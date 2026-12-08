@@ -778,6 +778,97 @@ class ServerTest {
         assertEquals(403, call("POST", "/Marti/api/signal/identity?clientUid=SIG-1", basic("bob", "bobpass12"), bundle).statusCode());
     }
 
+    /** A WebSocket test client that collects text and binary messages. */
+    static final class WsClient implements java.net.http.WebSocket.Listener {
+        final BlockingQueue<Object> got = new ArrayBlockingQueue<>(1000);
+        private final java.io.ByteArrayOutputStream bin = new java.io.ByteArrayOutputStream();
+        private final StringBuilder text = new StringBuilder();
+
+        static java.net.http.WebSocket open(String path, String auth, WsClient l) throws Exception {
+            return HttpClient.newHttpClient().newWebSocketBuilder().header("Authorization", auth)
+                    .buildAsync(URI.create("ws://127.0.0.1:" + http + path), l).get(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket ws, CharSequence data, boolean last) {
+            text.append(data);
+            if (last) {
+                got.offer(text.toString());
+                text.setLength(0);
+            }
+            ws.request(1);
+            return null;
+        }
+
+        @Override
+        public java.util.concurrent.CompletionStage<?> onBinary(java.net.http.WebSocket ws, java.nio.ByteBuffer data, boolean last) {
+            byte[] b = new byte[data.remaining()];
+            data.get(b);
+            bin.write(b, 0, b.length);
+            if (last) {
+                got.offer(bin.toByteArray());
+                bin.reset();
+            }
+            ws.request(1);
+            return null;
+        }
+    }
+
+    @Test
+    void takProtocolOverWebSocket() throws Exception {
+        WsClient l = new WsClient();
+        java.net.http.WebSocket ws = WsClient.open("/takproto/1", alice(), l);
+        WsClient feed = new WsClient();
+        java.net.http.WebSocket stream = WsClient.open("/api/stream", basic("root", "rootpass1"), feed);
+        try (TakClient b = TakClient.tls("bob")) {
+            assertNotNull(b.next("t-x-takp-v", 5000));
+            long end = System.currentTimeMillis() + 5000;
+            while (server.broker.clients().stream().noneMatch(c -> c.kind.equals("websocket")) && System.currentTimeMillis() < end) {
+                Thread.sleep(50);
+            }
+            CotEvent e = CotEvent.parse(sa("WS-ALICE", "WSALICE"));
+            ws.sendBinary(java.nio.ByteBuffer.wrap(TakProto.encodeEvent(e)), true).get(5, TimeUnit.SECONDS);
+            CotEvent got = b.next("a-f-G-U-C", 5000);
+            assertNotNull(got, "a TLS client did not get the WebSocket client's event");
+            assertEquals("WSALICE", got.callsign());
+
+            b.send(sa("WS-BOB", "WSBOB"));
+            CotEvent back = null;
+            end = System.currentTimeMillis() + 5000;
+            while (back == null && System.currentTimeMillis() < end) {
+                Object o = l.got.poll(500, TimeUnit.MILLISECONDS);
+                if (o instanceof byte[] frame) {
+                    for (CotEvent x : org.jtak.api.ApiTestAccess.decode(frame)) {
+                        if (x.uid.equals("WS-BOB")) {
+                            back = x;
+                        }
+                    }
+                }
+            }
+            assertNotNull(back, "the WebSocket client did not get the TLS client's event");
+
+            boolean seen = false;
+            end = System.currentTimeMillis() + 5000;
+            while (!seen && System.currentTimeMillis() < end) {
+                Object o = feed.got.poll(500, TimeUnit.MILLISECONDS);
+                seen = o instanceof String t && t.contains("\"uid\":\"WS-BOB\"");
+            }
+            assertTrue(seen, "the live stream did not show the event");
+        } finally {
+            ws.abort();
+            stream.abort();
+        }
+        try (Socket raw = new Socket("127.0.0.1", http)) {
+            raw.getOutputStream().write(("GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1:" + http + "\r\nAuthorization: " + alice()
+                    + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://evil.example\r\n"
+                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            raw.setSoTimeout(5000);
+            byte[] head = new byte[12];
+            assertEquals(12, raw.getInputStream().readNBytes(head, 0, 12));
+            assertEquals("HTTP/1.1 403", new String(head, StandardCharsets.US_ASCII));
+        }
+    }
+
     static String alice() {
         return basic("alice", "alicepass1");
     }

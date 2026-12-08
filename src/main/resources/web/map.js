@@ -287,7 +287,7 @@
         const sh = m.shape;
         if (!sh) continue;
         const sel = m.uid === this.selected;
-        const color = withAlpha(sh.stroke, 1) || (sh.route ? "#7fd3df" : pal.text);
+        const color = withAlpha(sh.stroke, 1) || (sh.route ? pal.track : pal.text);
         this.shapePath(m);
         if (sh.closed && sh.fill) {
           ctx.fillStyle = withAlpha(sh.fill, 0.35, true);
@@ -334,8 +334,8 @@
 
     palette() {
       return this.dark
-        ? { empty: "#1a1a1d", grid: "#2a2a2e", halo: "rgba(17,17,19,0.92)", text: "#f2f2f2", ink: "#111113", track: "#7fd3df", select: "#f2f2f2" }
-        : { empty: "#e7e7e5", grid: "#d2d2d0", halo: "rgba(255,255,255,0.95)", text: "#161618", ink: "#161618", track: "#1f7f8c", select: "#161618" };
+        ? { empty: "#1a1a1d", grid: "#2a2a2e", halo: "rgba(17,17,19,0.92)", text: "#f2f2f2", ink: "#111113", track: "#dad4bc", select: "#f2f2f2" }
+        : { empty: "#e7e7e5", grid: "#d2d2d0", halo: "rgba(255,255,255,0.95)", text: "#161618", ink: "#161618", track: "#6e6650", select: "#161618" };
     }
 
     setStyle(tileFilter, dark) {

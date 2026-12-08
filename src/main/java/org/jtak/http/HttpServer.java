@@ -36,6 +36,7 @@ public final class HttpServer implements AutoCloseable {
     private static final int MAX_HEADERS = 100;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
     private static final int IDLE_TIMEOUT_MS = 60_000;
+    private static final ThreadLocal<Socket> CURRENT = new ThreadLocal<>();
 
     /** How a listener treats client certificates. */
     public enum ClientAuth { NONE, WANT, NEED }
@@ -96,6 +97,7 @@ public final class HttpServer implements AutoCloseable {
     }
 
     private void serve(Socket s) {
+        CURRENT.set(s);
         try (s) {
             s.setSoTimeout(IDLE_TIMEOUT_MS);
             s.setTcpNoDelay(true);
@@ -257,6 +259,10 @@ public final class HttpServer implements AutoCloseable {
         writeResponse(out, method, resp, keepAlive);
         if (resp.upgrade != null && resp.status == 101) {
             out.flush();
+            Socket sock = CURRENT.get();
+            if (sock != null) {
+                sock.setSoTimeout(0);
+            }
             resp.upgrade.run(in, out);
             return false;
         }

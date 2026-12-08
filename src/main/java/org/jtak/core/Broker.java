@@ -38,6 +38,17 @@ public final class Broker {
     private volatile int repeaterSeconds = 10;
     private volatile Qos qos;
     private final List<Consumer<CotEvent>> preprocessors = new CopyOnWriteArrayList<>();
+    private volatile Interceptor interceptor;
+
+    /** Lets a plugin drop or replace an event a client sent before it is routed. */
+    public interface Interceptor {
+        /** Returns the event to route, a replacement, or null to drop it. */
+        CotEvent filter(Client from, CotEvent e);
+    }
+
+    public void setInterceptor(Interceptor i) {
+        interceptor = i;
+    }
     private volatile long lastRepeat = System.nanoTime();
     private final java.util.concurrent.atomic.AtomicLong routed = new java.util.concurrent.atomic.AtomicLong();
 
@@ -64,6 +75,10 @@ public final class Broker {
     /** Adds a hook that sees every published message. */
     public void addListener(Consumer<Message> l) {
         listeners.add(l);
+    }
+
+    public void removeListener(Consumer<Message> l) {
+        listeners.remove(l);
     }
 
     public void onConnect(Consumer<Client> l) {
@@ -225,6 +240,14 @@ public final class Broker {
         }
         for (Consumer<CotEvent> p : preprocessors) {
             p.accept(e);
+        }
+        Interceptor ic = interceptor;
+        if (ic != null && !e.type.startsWith("t-x-")) {
+            e = ic.filter(c, e);
+            if (e == null) {
+                c.dropped.incrementAndGet();
+                return;
+            }
         }
         Message m = new Message(e, c, c.identity().inGroups());
         identify(c, e);

@@ -197,6 +197,7 @@
       h("label", null, "User name"), user,
       h("label", null, "Password"), pass,
       h("div", null, h("button", { class: "primary", type: "submit" }, "Sign in")));
+    document.body.classList.remove("menu-docked", "page-full");
     app.replaceChildren(
       h("div", { class: "loginbar" }, themeToggle()),
       h("div", { class: "login" },
@@ -236,16 +237,24 @@
     const main = h("div", { class: "main", id: "main" });
     const toggle = h("button", { type: "button", class: "navtoggle", "aria-label": "Menu", "aria-expanded": "false", "aria-controls": "navmenu" },
       h("span"), h("span"), h("span"));
-    const close = () => { nav.hidden = true; toggle.setAttribute("aria-expanded", "false"); };
-    toggle.addEventListener("click", e => {
-      e.stopPropagation();
-      nav.hidden = !nav.hidden;
-      toggle.setAttribute("aria-expanded", String(!nav.hidden));
-    });
+    const wide = window.matchMedia("(min-width: 1100px)");
+    const setOpen = open => {
+      nav.hidden = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+      document.body.classList.toggle("menu-docked", open && wide.matches);
+      try { localStorage.setItem("jtak-menu-open", open ? "1" : "0"); } catch (ex) { }
+      window.dispatchEvent(new Event("resize"));
+    };
+    const close = () => setOpen(false);
+    toggle.addEventListener("click", e => { e.stopPropagation(); setOpen(nav.hidden); });
     closeButton.addEventListener("click", e => { e.stopPropagation(); close(); });
-    nav.addEventListener("click", e => { if (e.target.closest("a")) close(); });
-    document.addEventListener("click", e => { if (!nav.hidden && !nav.contains(e.target)) close(); });
-    document.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
+    nav.addEventListener("click", e => { if (e.target.closest("a") && !wide.matches) close(); });
+    document.addEventListener("click", e => { if (!nav.hidden && !wide.matches && !nav.contains(e.target)) close(); });
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && !nav.hidden) close(); });
+    wide.addEventListener("change", () => {
+      document.body.classList.toggle("menu-docked", !nav.hidden && wide.matches);
+      window.dispatchEvent(new Event("resize"));
+    });
     app.replaceChildren(
       h("div", { class: "navbar" },
         h("a", { class: "brand", href: "#/overview", "aria-label": "JTAK Server" }, h("img", { src: "/web/logo-96.png", alt: "JTAK", width: 42, height: 42 })),
@@ -253,6 +262,9 @@
       main,
       h("div", { class: "footer", id: "footer" }));
     applyTheme(theme());
+    let wasOpen = false;
+    try { wasOpen = localStorage.getItem("jtak-menu-open") === "1"; } catch (ex) { }
+    setOpen(wasOpen && wide.matches);
     updateToolbar();
   }
 
@@ -1611,16 +1623,16 @@
       ctx.scale(dpr, dpr);
       const max = Math.max(1, ...vals) * 1.15;
       const dark = document.documentElement.dataset.theme === "dark";
-      ctx.fillStyle = dark ? "#1a1d21" : "#fbfbfb"; ctx.fillRect(0, 0, w, ht);
-      ctx.strokeStyle = dark ? "#33383f" : "#e1e4e8"; ctx.lineWidth = 1;
+      ctx.fillStyle = dark ? "#0d0d0d" : "#ffffff"; ctx.fillRect(0, 0, w, ht);
+      ctx.strokeStyle = dark ? "#333333" : "#d6d2c4"; ctx.lineWidth = 1;
       for (let i = 1; i < 4; i++) { const y = Math.round(i * ht / 4) + 0.5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
       if (vals.length > 1) {
         ctx.beginPath();
         vals.forEach((v, i) => { const x = (i / (vals.length - 1)) * (w - 2) + 1, y = ht - 2 - (v / max) * (ht - 8); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
         ctx.strokeStyle = dark ? "#ffffff" : "#000000"; ctx.lineWidth = 1.5; ctx.stroke();
-        ctx.lineTo(w - 1, ht - 1); ctx.lineTo(1, ht - 1); ctx.closePath(); ctx.fillStyle = dark ? "rgba(110,168,224,0.15)" : "rgba(51,122,183,0.12)"; ctx.fill();
+        ctx.lineTo(w - 1, ht - 1); ctx.lineTo(1, ht - 1); ctx.closePath(); ctx.fillStyle = dark ? "rgba(205,200,176,0.18)" : "rgba(110,102,80,0.15)"; ctx.fill();
       }
-      ctx.fillStyle = dark ? "#c4c9cf" : "#444"; ctx.font = "11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+      ctx.fillStyle = dark ? "#dad4bc" : "#4f4935"; ctx.font = "11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
       ctx.fillText("Peak " + Math.round(max / 1.15 * 10) / 10 + (unit ? " " + unit : ""), 6, 13);
     };
     setTimeout(draw, 0);

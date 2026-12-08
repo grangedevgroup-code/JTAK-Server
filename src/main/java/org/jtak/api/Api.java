@@ -57,6 +57,7 @@ public final class Api {
         new MapRoutes(this).register(router);
         new ChatRoutes(this).register(router);
         new LegacyRoutes(this).register(router);
+        new StreamSocketRoutes(this).register(router);
         new OpsRoutes(this).register(router);
         new WebRoutes(this).register(router);
     }
@@ -79,24 +80,14 @@ public final class Api {
         }
         r.params.putAll(m.params());
         String access = m.route().access();
-        Identity id = null;
         if (!access.equals(PUBLIC)) {
-            id = identify(r);
-            if (id == null) {
-                return challenge(r);
+            Response denied = guard(r, access);
+            if (denied != null) {
+                return denied;
             }
-            if (!access.equals(USER) && id.anonymous()) {
-                return challenge(r);
-            }
-            if (access.equals(ADMIN) && !id.admin()) {
-                return Response.text(403, "administrator access is required");
-            }
-            if (!r.method.equals("GET") && !r.method.equals("HEAD") && "session".equals(r.attrs.get("via"))
-                    && !sameOrigin(r)) {
-                return Response.text(403, "cross-site request refused");
-            }
+        } else {
+            r.attrs.put("identity", null);
         }
-        r.attrs.put("identity", id);
         try {
             return m.route().handler().handle(r);
         } catch (HttpException e) {
@@ -240,6 +231,26 @@ public final class Api {
             }
             return h.handle(q);
         };
+    }
+
+    /** Checks a request against an access level, storing its identity, and returns the refusal or null. */
+    Response guard(Request r, String access) {
+        Identity id = identify(r);
+        if (id == null) {
+            return challenge(r);
+        }
+        if (!access.equals(USER) && id.anonymous()) {
+            return challenge(r);
+        }
+        if (access.equals(ADMIN) && !id.admin()) {
+            return Response.text(403, "administrator access is required");
+        }
+        if (!r.method.equals("GET") && !r.method.equals("HEAD") && "session".equals(r.attrs.get("via"))
+                && !sameOrigin(r)) {
+            return Response.text(403, "cross-site request refused");
+        }
+        r.attrs.put("identity", id);
+        return null;
     }
 
     static Identity who(Request r) {
