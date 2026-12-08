@@ -10,8 +10,8 @@ a { color: #000; text-decoration: underline; }
 a:hover { color: #444; text-decoration: underline; }
 
 .navbar {
-  background: #1b1d1f;
-  border-bottom: 1px solid #000;
+  background: #222;
+  border-bottom: 2px solid #333;
   height: 50px;
   padding: 0 8px;
   display: flex;
@@ -29,51 +29,40 @@ a:hover { color: #444; text-decoration: underline; }
   flex-direction: column;
   gap: 5px;
 }
-.navtoggle span { display: block; width: 26px; height: 3px; background: #c8c8c8; border-radius: 1px; }
-.navtoggle:hover span, .navtoggle[aria-expanded="true"] span { background: #fff; }
+.navtoggle span { display: block; width: 28px; height: 4px; background: #dad4bc; border-radius: 2px; }
+.navtoggle:hover span { background: #fff; }
 .navtoggle:hover { background: transparent; }
 .navmenu {
   position: absolute;
   top: 52px;
   right: 0;
   z-index: 50;
-  width: 300px;
-  max-height: calc(100vh - 58px);
+  width: 360px;
+  max-height: calc(100vh - 52px);
   overflow-y: auto;
   overflow-x: hidden;
   box-sizing: border-box;
   scrollbar-width: thin;
-  scrollbar-color: #4a4f55 #26292c;
-  background: #26292c;
-  color: #e8e8e8;
-  border: 1px solid #3c4045;
-  border-top: 0;
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.4);
-  padding: 0 0 6px;
+  scrollbar-color: #979797 #000;
+  background: #000;
+  color: #fff;
 }
 .navmenu[hidden] { display: none; }
-.navmenu .menuhead { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px 6px 12px; background: #1b1d1f; border-bottom: 1px solid #3c4045; }
-.navmenu .menuhead b { font-size: 13px; font-weight: 600; color: #fff; }
-.navmenu .viewswitch { display: flex; border: 1px solid #4a4f55; border-radius: 3px; overflow: hidden; }
-.navmenu .viewswitch button { background: #26292c; border: 0; color: #c8c8c8; padding: 4px 8px; line-height: 0; cursor: pointer; border-radius: 0; }
-.navmenu .viewswitch button + button { border-left: 1px solid #4a4f55; }
-.navmenu .viewswitch button[aria-pressed="true"] { background: #fff; color: #000; }
-.navmenu .group { padding: 10px 12px 4px; font-size: 11px; font-weight: 600; color: #9a9a9a; letter-spacing: 0.02em; }
-.navmenu .items { padding: 0 8px; }
-.navmenu a { color: #e8e8e8; text-decoration: none; }
-.navmenu a:hover { background: #33393f; color: #fff; text-decoration: none; }
-.navmenu a.active { background: #fff; color: #000; }
-.navmenu.list .items a { display: flex; align-items: center; gap: 10px; padding: 6px 8px; white-space: nowrap; border-radius: 2px; }
-.navmenu.grid .items { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
-.navmenu.grid .items a { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 10px 4px 8px; text-align: center; font-size: 11px; line-height: 1.2; border-radius: 3px; background: #2f3337; min-height: 66px; }
-.navmenu.grid .items a:hover { background: #3a4046; }
-.navmenu.grid .items a.active { background: #fff; color: #000; }
-.navmenu .who { padding: 10px 12px 4px; font-size: 12px; color: #9aa1a9; border-top: 1px solid #3c4045; margin-top: 8px; }
-.navmenu .who b { color: #e8e8e8; }
-.navmenu .signout { display: flex; align-items: center; gap: 10px; padding: 6px 14px; }
-svg.icon[data-tone="red"] { color: #ff4444; }
-svg.icon[data-tone="green"] { color: #99cc00; }
-svg.icon[data-tone="blue"] { color: inherit; }
+.navmenu .menuhead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 6px 0 16px; background: #111; }
+.navmenu .menuhead b { font-size: 18px; font-weight: 400; color: #fff; }
+.navmenu .menuactions { display: flex; gap: 2px; }
+.navmenu .menuaction { background: transparent; border: 0; color: #cdc8b0; padding: 8px; line-height: 0; cursor: pointer; border-radius: 0; }
+.navmenu .menuaction:hover { background: transparent; color: #fff; }
+.navmenu a { color: #fff; text-decoration: none; }
+.navmenu a:hover { background: #1c1c1c; color: #fff; text-decoration: none; }
+.navmenu a.active { background: #333; color: #fff; }
+.navmenu.view-grid .items { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.navmenu.view-grid .items a { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 116px; padding: 10px 4px; box-sizing: border-box; text-align: center; font-size: 15px; line-height: 1.2; border-right: 1px solid #979797; border-bottom: 1px solid #979797; }
+.navmenu.view-grid .items a:nth-child(3n) { border-right: 0; }
+.navmenu.view-list .items a { display: flex; align-items: center; gap: 14px; padding: 10px 14px; font-size: 16px; white-space: nowrap; border-bottom: 1px solid #979797; }
+.navmenu.view-list .items a svg.icon { width: 34px; height: 34px; }
+.navmenu .who { padding: 10px 16px; font-size: 12px; color: #979797; background: #111; }
+.navmenu .who b { color: #fff; font-weight: 400; }
 
 .main { padding: 6px 8px 8px; min-width: 0; }
 .main h1 { font-size: 22px; font-weight: 500; line-height: 1.1; margin: 2px 0 8px; color: #000; }
@@ -218,8 +207,8 @@ input[type=datetime-local] { font: inherit; border: 1px solid #9aa2ab; padding: 
   button, .button, input[type=text], input[type=password], input[type=number], input[type=datetime-local], select { min-height: 44px; }
   button, .button { min-width: 44px; }
   input[type=checkbox] { width: 44px; height: 44px; margin: 0; }
-  .navmenu.list .items a, .navmenu .signout { min-height: 44px; box-sizing: border-box; }
-  .navmenu .viewswitch button { min-width: 44px; min-height: 44px; }
+  .navmenu.view-list .items a { min-height: 44px; box-sizing: border-box; }
+  .navmenu .menuaction { min-width: 44px; min-height: 44px; }
   .navtoggle { min-width: 44px; min-height: 44px; align-items: center; justify-content: center; }
   .panel a, .stat a { display: inline-block; padding: 14px 0; min-width: 44px; }
 }
@@ -234,7 +223,7 @@ form.inline textarea { flex: 1; min-width: 220px; }
 }
 
 .navtools { display: flex; align-items: center; gap: 4px; }
-.themetoggle { background: transparent; border: 0; padding: 8px; line-height: 0; color: #9d9d9d; }
+.themetoggle { background: transparent; border: 0; padding: 8px; line-height: 0; color: #dad4bc; }
 .themetoggle:hover { background: transparent; color: #fff; }
 .themetoggle svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .themetoggle svg .moon { fill: currentColor; stroke: none; }

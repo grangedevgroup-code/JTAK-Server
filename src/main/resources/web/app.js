@@ -142,7 +142,6 @@
   }
 
   const PAGES = [
-    { group: "Operations", icon: "operations" },
     { id: "map", title: "Situation map", icon: "map", render: pageMap },
     { id: "overview", title: "Server status", icon: "status", render: pageOverview },
     { id: "clients", title: "Connected clients", icon: "clients", admin: true, render: pageClients },
@@ -150,13 +149,11 @@
     { id: "chat", title: "Chat", icon: "chat", render: pageChat },
     { id: "emergency", title: "Emergency alerts", icon: "emergency", render: pageEmergency },
     { id: "connect", title: "Connect a device", icon: "connect", render: pageConnect },
-    { group: "Data", icon: "data" },
     { id: "missions", title: "Missions", icon: "missions", render: pageMissions },
     { id: "checklists", title: "Checklists", icon: "checklists", render: pageChecklists },
     { id: "reports", title: "Incident reports", icon: "reports", render: pageReports },
     { id: "files", title: "Data packages", icon: "packages", admin: true, render: pageFiles },
     { id: "search", title: "Message search", icon: "search", render: pageSearch },
-    { group: "Administration", icon: "administration", admin: true },
     { id: "users", title: "User accounts", icon: "users", admin: true, render: pageUsers },
     { id: "groups", title: "Groups", icon: "groups", admin: true, render: pageGroups },
     { id: "certificates", title: "Certificates", icon: "certificates", admin: true, render: pageCertificates },
@@ -169,7 +166,6 @@
     { id: "backup", title: "Backup", icon: "backup", admin: true, render: pageBackup },
     { id: "performance", title: "Performance", icon: "performance", admin: true, render: pagePerformance },
     { id: "logs", title: "Event log", icon: "logs", admin: true, render: pageLogs },
-    { group: "Account", icon: "account" },
     { id: "account", title: "My account", icon: "profile", render: pageAccount },
     { id: "tokens", title: "API tokens", icon: "tokens", render: pageTokens },
   ];
@@ -214,31 +210,26 @@
 
   function renderShell() {
     const nav = h("nav", { class: "navmenu", id: "navmenu", hidden: true, "aria-label": "Tools" });
-    const views = { grid: null, list: null };
+    const viewButton = h("button", { type: "button", class: "menuaction" });
     const setView = v => {
-      nav.classList.toggle("grid", v === "grid");
-      nav.classList.toggle("list", v === "list");
-      for (const k in views) views[k].setAttribute("aria-pressed", String(k === v));
+      nav.classList.toggle("view-grid", v === "grid");
+      nav.classList.toggle("view-list", v === "list");
+      const next = v === "grid" ? "list" : "grid";
+      viewButton.dataset.view = next;
+      viewButton.title = next === "list" ? "List" : "Grid";
+      viewButton.setAttribute("aria-label", next === "list" ? "Show tools as a list" : "Show tools as a grid");
+      viewButton.replaceChildren(Icon(next === "list" ? "viewlist" : "viewgrid", 26));
       try { localStorage.setItem("jtak-menu-view", v); } catch (ex) { }
     };
-    views.grid = h("button", { type: "button", title: "Grid", "aria-label": "Show tools as a grid", onclick: e => { e.stopPropagation(); setView("grid"); } }, Icon("viewgrid"));
-    views.list = h("button", { type: "button", title: "List", "aria-label": "Show tools as a list", onclick: e => { e.stopPropagation(); setView("list"); } }, Icon("viewlist"));
-    nav.append(h("div", { class: "menuhead" }, h("b", null, "Tools"), h("div", { class: "viewswitch" }, views.grid, views.list)));
-    let items = null;
+    viewButton.addEventListener("click", e => { e.stopPropagation(); setView(viewButton.dataset.view); });
+    const closeButton = h("button", { type: "button", class: "menuaction", title: "Close", "aria-label": "Close tools" }, Icon("close", 26));
+    nav.append(h("div", { class: "menuhead" }, h("b", null, "Tools"), h("div", { class: "menuactions" }, viewButton, closeButton)));
+    const items = h("div", { class: "items" });
     for (const p of visiblePages()) {
-      if (p.group) {
-        nav.append(h("div", { class: "group" }, p.group));
-        items = null;
-        continue;
-      }
-      if (!items) {
-        items = h("div", { class: "items" });
-        nav.append(items);
-      }
-      items.append(h("a", { href: "#/" + p.id, "data-page": p.id, title: p.title }, Icon(p.icon, 24), h("span", null, p.title)));
+      items.append(h("a", { href: "#/" + p.id, "data-page": p.id, title: p.title }, Icon(p.icon, 44), h("span", null, p.title)));
     }
-    nav.append(h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : ""),
-      h("a", { class: "signout", href: "#", onclick: logout }, Icon("account", 24), h("span", null, "Sign out")));
+    items.append(h("a", { class: "signout", href: "#", onclick: logout, title: "Sign out" }, Icon("signout", 44), h("span", null, "Sign out")));
+    nav.append(items, h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : ""));
     let saved = "grid";
     try { saved = localStorage.getItem("jtak-menu-view") || "grid"; } catch (ex) { }
     setView(saved === "list" ? "list" : "grid");
@@ -251,6 +242,7 @@
       nav.hidden = !nav.hidden;
       toggle.setAttribute("aria-expanded", String(!nav.hidden));
     });
+    closeButton.addEventListener("click", e => { e.stopPropagation(); close(); });
     nav.addEventListener("click", e => { if (e.target.closest("a")) close(); });
     document.addEventListener("click", e => { if (!nav.hidden && !nav.contains(e.target)) close(); });
     document.addEventListener("keydown", e => { if (e.key === "Escape") close(); });

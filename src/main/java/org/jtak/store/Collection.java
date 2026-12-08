@@ -22,7 +22,10 @@ public final class Collection {
 
     private final Path path;
     private final Map<String, Map<String, Object>> data = new LinkedHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger OPEN = new java.util.concurrent.atomic.AtomicInteger();
+
     private BufferedWriter out;
+    private boolean closed;
     private int writes;
     private int skipped;
 
@@ -54,6 +57,12 @@ public final class Collection {
             }
         }
         compact();
+        OPEN.incrementAndGet();
+    }
+
+    /** Number of collections opened in this process and not yet closed. */
+    public static int openCount() {
+        return OPEN.get();
     }
 
     public synchronized Map<String, Object> get(String key) {
@@ -144,6 +153,10 @@ public final class Collection {
         if (out != null) {
             out.close();
             out = null;
+        }
+        if (!closed) {
+            closed = true;
+            OPEN.decrementAndGet();
         }
     }
 }

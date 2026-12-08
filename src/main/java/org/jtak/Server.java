@@ -60,6 +60,7 @@ public final class Server implements AutoCloseable {
     private PrivateKey serverKey;
     private SSLContext sslContext;
     private final List<AutoCloseable> listeners = new ArrayList<>();
+    private final List<org.jtak.store.Collection> stores = new ArrayList<>();
     private final Instant started = Instant.now();
     private Api api;
 
@@ -442,6 +443,13 @@ public final class Server implements AutoCloseable {
         return listeners;
     }
 
+    /** Opens a store in the database folder that closes with the server. */
+    public synchronized org.jtak.store.Collection store(String name) throws IOException {
+        org.jtak.store.Collection c = new org.jtak.store.Collection(dataDir.resolve("db").resolve(name));
+        stores.add(c);
+        return c;
+    }
+
     @Override
     public void close() {
         try {
@@ -462,15 +470,23 @@ public final class Server implements AutoCloseable {
         }
         jobs.shutdownNow();
         broker.shutdown();
-        try {
-            files.close();
-            history.close();
-            tokens.close();
-            oauth.close();
-            missions.close();
-            chatStore.close();
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, "store close failed", e);
+        for (java.io.Closeable c : List.<java.io.Closeable>of(files::close, history::close, tokens::close, oauth::close,
+                missions::close, chatStore::close, directory::close)) {
+            try {
+                c.close();
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "store close failed", e);
+            }
+        }
+        synchronized (this) {
+            for (org.jtak.store.Collection c : stores) {
+                try {
+                    c.close();
+                } catch (IOException e) {
+                    LOG.log(Level.WARNING, "store close failed", e);
+                }
+            }
+            stores.clear();
         }
     }
 }

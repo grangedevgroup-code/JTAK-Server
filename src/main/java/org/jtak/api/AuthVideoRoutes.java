@@ -35,7 +35,7 @@ final class AuthVideoRoutes {
     AuthVideoRoutes(Api api) {
         this.api = api;
         try {
-            this.videos = new Collection(api.server.dataDir.resolve("db").resolve("video-connections.jsonl"));
+            this.videos = api.server.store("video-connections.jsonl");
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

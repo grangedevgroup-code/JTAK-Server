@@ -2,246 +2,161 @@
 
 (() => {
   const NS = "http://www.w3.org/2000/svg";
-  const INK = "currentColor";
-  const CYAN = "currentColor";
-  const GREEN = "#99cc00";
-  const YELLOW = "#ffbb33";
+
   function el(tag, attrs) {
     const e = document.createElementNS(NS, tag);
     for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
     return e;
   }
 
-  // Marks action icons with a tone so the glyph takes the tone's color instead of sitting on a tile.
-  function tile(svg, kind) {
-    if (kind) svg.setAttribute("data-tone", kind);
+  // Draws an outline path in the current text color.
+  function s(svg, d) {
+    svg.append(el("path", { d: d, fill: "none", stroke: "currentColor", "stroke-width": "1.9", "stroke-linecap": "round", "stroke-linejoin": "round" }));
   }
 
-  // Draws a glyph stroke in white or an accent color.
-  function s(svg, d, color, width) {
-    svg.append(el("path", { d: d, fill: "none", stroke: color || INK, "stroke-width": String(width || 1.3), "stroke-linecap": "round", "stroke-linejoin": "round" }));
+  function ring(svg, cx, cy, r) {
+    svg.append(el("circle", { cx: cx, cy: cy, r: r, fill: "none", stroke: "currentColor", "stroke-width": "1.9" }));
   }
 
-  function f(svg, d, color) {
-    svg.append(el("path", { d: d, fill: color || INK }));
+  function dot(svg, cx, cy, r) {
+    svg.append(el("circle", { cx: cx, cy: cy, r: r, fill: "currentColor" }));
   }
 
-  function dot(svg, cx, cy, r, color) {
-    svg.append(el("circle", { cx: cx, cy: cy, r: r, fill: color || INK }));
-  }
-
-  function person(svg, x, y, scale, color) {
-    const k = scale || 1;
-    dot(svg, x, y - 2.6 * k, 1.9 * k, color);
-    f(svg, `M${x - 3.6 * k} ${y + 4.4 * k}c0-2.6 1.6-4 3.6-4s3.6 1.4 3.6 4z`, color);
+  function box(svg, x, y, w, h, r, filled) {
+    svg.append(el("rect", filled ? { x: x, y: y, width: w, height: h, rx: r, fill: "currentColor" }
+      : { x: x, y: y, width: w, height: h, rx: r, fill: "none", stroke: "currentColor", "stroke-width": "1.9" }));
   }
 
   const DRAW = {
     viewgrid(v) {
-      for (const x of [2.5, 6.5, 10.5]) for (const y of [2.5, 6.5, 10.5]) v.append(el("rect", { x: x, y: y, width: "3", height: "3", fill: INK }));
+      for (const x of [4, 13]) for (const y of [4, 13]) box(v, x, y, 7, 7, 0.8, true);
     },
     viewlist(v) {
-      for (const y of [3, 7, 11]) {
-        v.append(el("rect", { x: "2.5", y: y, width: "2", height: "2", fill: INK }));
-        v.append(el("rect", { x: "6", y: y + 0.4, width: "7.5", height: "1.2", fill: INK }));
-      }
+      for (const y of [6, 12, 18]) dot(v, 5, y, 1.4);
+      s(v, "M9.5 6h11M9.5 12h11M9.5 18h11");
     },
-    operations(v) {
-      tile(v);
-      s(v, "M8 2.8v2.4M8 10.8v2.4M2.8 8h2.4M10.8 8h2.4");
-      v.append(el("circle", { cx: "8", cy: "8", r: "3.6", fill: "none", stroke: INK, "stroke-width": "1.3" }));
-      dot(v, 8, 8, 1, CYAN);
-    },
-    data(v) {
-      tile(v);
-      s(v, "M3.5 4.5v7c0 1 2 1.8 4.5 1.8s4.5-.8 4.5-1.8v-7M3.5 4.5c0 1 2 1.8 4.5 1.8s4.5-.8 4.5-1.8-2-1.8-4.5-1.8-4.5.8-4.5 1.8M3.5 8c0 1 2 1.8 4.5 1.8s4.5-.8 4.5-1.8");
-    },
-    administration(v) {
-      tile(v);
-      s(v, "M8 2.5l4.5 1.6v3.6c0 2.8-1.9 4.8-4.5 5.8-2.6-1-4.5-3-4.5-5.8V4.1z");
-      s(v, "M6 8l1.5 1.5L10.3 6.6", GREEN, 1.4);
-    },
-    account(v) {
-      tile(v);
-      v.append(el("circle", { cx: "8", cy: "8", r: "5.4", fill: "none", stroke: CYAN, "stroke-width": "1.1" }));
-      person(v, 8, 8.4, 0.85);
+    close(v) {
+      s(v, "M5 5l14 14M19 5L5 19");
     },
     map(v) {
-      tile(v);
-      s(v, "M2.8 4.2l3.4-1.4 3.6 1.4 3.4-1.4v9l-3.4 1.4-3.6-1.4-3.4 1.4zM6.2 2.8v9M9.8 4.2v9");
+      s(v, "M3 6l6-2.5 6 2.5 6-2.5v14l-6 2.5-6-2.5-6 2.5zM9 3.5v14M15 6v14.5");
     },
     status(v) {
-      tile(v);
-      s(v, "M3.2 3.5h9.6v3.4H3.2zM3.2 9.1h9.6v3.4H3.2z");
-      dot(v, 5, 5.2, 0.8, GREEN);
-      dot(v, 5, 10.8, 0.8, GREEN);
-      s(v, "M7.2 5.2h3.8M7.2 10.8h3.8", INK, 1);
+      box(v, 3, 4, 18, 7, 1.5);
+      box(v, 3, 13, 18, 7, 1.5);
+      dot(v, 7, 7.5, 1.1);
+      dot(v, 7, 16.5, 1.1);
+      s(v, "M12 7.5h5M12 16.5h5");
     },
     clients(v) {
-      tile(v);
-      dot(v, 8, 4, 1.5, CYAN);
-      dot(v, 4, 11.5, 1.5);
-      dot(v, 12, 11.5, 1.5);
-      s(v, "M8 5.5L4.6 10.2M8 5.5l3.4 4.7M5.5 11.5h5", INK, 1.1);
+      ring(v, 12, 5, 2.5);
+      ring(v, 5, 18.5, 2.5);
+      ring(v, 19, 18.5, 2.5);
+      s(v, "M10.8 7.2L6.2 16.3M13.2 7.2l4.6 9.1M7.5 18.5h9");
     },
     devices(v) {
-      tile(v);
-      s(v, "M5 2.5h6v11H5z");
-      s(v, "M6.8 11.6h2.4", INK, 1.1);
-      f(v, "M6.2 4h3.6v6H6.2z", CYAN);
+      box(v, 7, 2.5, 10, 19, 2);
+      s(v, "M10.5 18.5h3");
     },
     chat(v) {
-      tile(v);
-      s(v, "M2.8 3.5h10.4v6.8H7.6L4.8 12.8v-2.5h-2z");
-      s(v, "M5 6h6M5 8.2h4", CYAN, 1.1);
+      s(v, "M12 4c-5 0-9 3.2-9 7.2 0 2.3 1.3 4.3 3.3 5.6L5.5 20.5l4.4-2.4c.7.1 1.4.2 2.1.2 5 0 9-3.2 9-7.2S17 4 12 4z");
+      for (const x of [8.2, 12, 15.8]) dot(v, x, 11.2, 1.3);
     },
     emergency(v) {
-      tile(v, "red");
-      s(v, "M8 2.6l5.6 10H2.4z");
-      s(v, "M8 6.2v3", INK, 1.6);
-      dot(v, 8, 11, 0.85);
+      s(v, "M6.5 18v-5.5a5.5 5.5 0 0 1 11 0V18M4 18h16v3H4zM12 2.5v2M4.6 5.6l1.4 1.4M19.4 5.6L18 7M12 10v4");
     },
     connect(v) {
-      tile(v);
-      s(v, "M3 3h3.6v3.6H3zM9.4 3H13v3.6H9.4zM3 9.4h3.6V13H3z", INK, 1.1);
-      f(v, "M4.2 4.2h1.2v1.2H4.2zM10.6 4.2h1.2v1.2h-1.2zM4.2 10.6h1.2v1.2H4.2z");
-      f(v, "M9.4 9.4h1.4v1.4H9.4zM11.6 11.6H13V13h-1.4zM11.6 9.4H13v1.4h-1.4zM9.4 11.6h1.4V13H9.4z", CYAN);
+      box(v, 3.5, 3.5, 6.5, 6.5, 1);
+      box(v, 14, 3.5, 6.5, 6.5, 1);
+      box(v, 3.5, 14, 6.5, 6.5, 1);
+      s(v, "M14 14h2.5v2.5M20.5 14v0M14 20.5h2.5M20.5 18v2.5h-1");
     },
     packages(v) {
-      tile(v);
-      s(v, "M2.8 5.2L8 2.8l5.2 2.4v5.6L8 13.2l-5.2-2.4zM2.8 5.2L8 7.6l5.2-2.4M8 7.6v5.6");
-      s(v, "M5.4 4l5.2 2.4", YELLOW, 1.1);
+      s(v, "M3 7.5L12 3l9 4.5v9L12 21l-9-4.5zM3 7.5l9 4.5 9-4.5M12 12v9M7.5 5.2l9 4.5");
     },
     search(v) {
-      tile(v);
-      v.append(el("circle", { cx: "7", cy: "7", r: "3.6", fill: "none", stroke: INK, "stroke-width": "1.4" }));
-      s(v, "M9.7 9.7l3.3 3.3", INK, 1.8);
+      ring(v, 10.5, 10.5, 6.5);
+      s(v, "M15.3 15.3L21 21");
     },
     users(v) {
-      tile(v);
-      person(v, 8, 8.2, 1.15, INK);
+      ring(v, 12, 8, 4);
+      s(v, "M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7");
     },
     groups(v) {
-      tile(v);
-      person(v, 10.4, 8.4, 0.9, CYAN);
-      person(v, 6, 8.6, 1, INK);
+      ring(v, 12, 8.5, 3);
+      ring(v, 5.5, 10, 2.3);
+      ring(v, 18.5, 10, 2.3);
+      s(v, "M6.5 20c0-3.3 2.4-5.5 5.5-5.5s5.5 2.2 5.5 5.5M1.8 18.5c0-2.4 1.6-4 3.7-4M22.2 18.5c0-2.4-1.6-4-3.7-4");
     },
     certificates(v) {
-      tile(v);
-      v.append(el("circle", { cx: "8", cy: "6.4", r: "3.4", fill: "none", stroke: INK, "stroke-width": "1.3" }));
-      s(v, "M6 9.2l-1.2 4.2 1.9-.9 1.3 1.4M10 9.2l1.2 4.2-1.9-.9-1.3 1.4");
-      dot(v, 8, 6.4, 1.3, YELLOW);
+      ring(v, 12, 9, 5.5);
+      s(v, "M8.6 13.4L7 21l5-2.5 5 2.5-1.6-7.6");
     },
     security(v) {
-      tile(v);
-      s(v, "M5.4 7V5.4a2.6 2.6 0 0 1 5.2 0V7");
-      f(v, "M3.8 7h8.4v6.2H3.8z");
-      f(v, "M7.3 9h1.4v2.5H7.3z", "#22272c");
+      box(v, 5, 10.5, 14, 10.5, 2);
+      s(v, "M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v3");
     },
     configuration(v) {
-      tile(v);
-      let d = "";
-      for (let i = 0; i < 16; i++) {
-        const a = (i * Math.PI) / 8 - Math.PI / 2 - Math.PI / 16;
-        const r = i % 2 === 0 ? 5.6 : 4.1;
-        d += (i ? "L" : "M") + (8 + r * Math.cos(a)).toFixed(2) + " " + (8 + r * Math.sin(a)).toFixed(2);
-        const b = a + Math.PI / 8;
-        d += "L" + (8 + r * Math.cos(b)).toFixed(2) + " " + (8 + r * Math.sin(b)).toFixed(2);
-      }
-      f(v, d + "z");
-      dot(v, 8, 8, 1.9, "#22272c");
+      s(v, "M4 6h3M11 6h9M4 12h9M17 12h3M4 18h1M9 18h11");
+      ring(v, 9, 6, 2);
+      ring(v, 15, 12, 2);
+      ring(v, 7, 18, 2);
     },
     retention(v) {
-      tile(v);
-      v.append(el("circle", { cx: "8", cy: "8", r: "5", fill: "none", stroke: INK, "stroke-width": "1.3" }));
-      s(v, "M8 5v3.2l2.2 1.4", CYAN, 1.4);
+      s(v, "M6 3h12M6 21h12M7.5 3c0 5 4.5 6 4.5 9s-4.5 4-4.5 9M16.5 3c0 5-4.5 6-4.5 9s4.5 4 4.5 9");
     },
     backup(v) {
-      tile(v);
-      s(v, "M8 2.8v6.4M5.4 6.8L8 9.4l2.6-2.6", GREEN, 1.5);
-      s(v, "M3 9.6v3.2h10V9.6");
+      box(v, 3, 4, 18, 4.5, 1);
+      s(v, "M5 8.5V20h14V8.5M10 12.5h4");
     },
     performance(v) {
-      tile(v);
-      s(v, "M2.8 12.8h10.4", INK, 1.1);
-      s(v, "M3.2 10.4l2.8-3 2.4 2 4.2-5.2", GREEN, 1.5);
+      s(v, "M3.5 17a8.5 8.5 0 1 1 17 0M12 17l4-5M6.2 11.2l1.2 1M17.8 11.2l-1.2 1M12 8.5v1.5");
+      dot(v, 12, 17, 1.4);
     },
     logs(v) {
-      tile(v);
-      s(v, "M4 2.8h5.4L12 5.4v7.8H4z");
-      s(v, "M5.8 7h4.4M5.8 9h4.4M5.8 11h3", CYAN, 1);
+      s(v, "M6 2.5h8.5L19 7v14.5H6zM14.5 2.5V7H19M9 12h7M9 15.5h7M9 19h4");
     },
     profile(v) {
-      tile(v);
-      s(v, "M2.6 4h10.8v8H2.6z");
-      person(v, 5.8, 8.4, 0.75);
-      s(v, "M9 6.8h2.8M9 8.8h2.8", CYAN, 1);
+      ring(v, 12, 12, 9.5);
+      ring(v, 12, 10, 3);
+      s(v, "M6.3 18.6c1.3-2.3 3.3-3.6 5.7-3.6s4.4 1.3 5.7 3.6");
     },
     tokens(v) {
-      tile(v);
-      v.append(el("circle", { cx: "5.6", cy: "6.4", r: "2.6", fill: "none", stroke: YELLOW, "stroke-width": "1.4" }));
-      s(v, "M7.6 8.2l5 4.6M10.6 11l1.4-1.4M11.8 12.1l1.2-1.2", YELLOW, 1.4);
+      ring(v, 7.5, 16.5, 4);
+      s(v, "M10.4 13.6L20 4M16 8l3 3M13.5 10.5l2 2");
     },
     missions(v) {
-      tile(v);
-      s(v, "M4 13.4V2.8");
-      f(v, "M4.6 3h7.6l-1.8 2.6 1.8 2.6H4.6z", CYAN);
-      dot(v, 4, 13.4, 1.1);
+      s(v, "M5 21V3.5M5 4h13l-3 4 3 4H5");
     },
     feeds(v) {
-      tile(v);
-      dot(v, 4.2, 11.8, 1.3, GREEN);
-      s(v, "M3.6 7.6a4.8 4.8 0 0 1 4.8 4.8M3.6 4.2a8.2 8.2 0 0 1 8.2 8.2");
+      dot(v, 12, 12, 1.6);
+      s(v, "M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13");
     },
     checklists(v) {
-      tile(v);
-      s(v, "M3.4 4.6l1 1 1.8-2M3.4 9.6l1 1 1.8-2M7.6 4.6h5M7.6 9.6h5M7.6 13h5");
+      s(v, "M4 6l1.8 1.8L9 4.5M4 12.5l1.8 1.8L9 11M4 19l1.8 1.8L9 17.5M12.5 6.5h7.5M12.5 13h7.5M12.5 19.5h7.5");
     },
     reports(v) {
-      tile(v);
-      f(v, "M8 2.6l5.6 10H2.4z", YELLOW);
-      s(v, "M8 6.4v3.2M8 11.2v.4");
+      box(v, 5, 4, 14, 17.5, 1.5);
+      s(v, "M9 4V2.5h6V4M12 9v5");
+      dot(v, 12, 17, 1.1);
     },
     profiles(v) {
-      tile(v);
-      f(v, "M5 2.4h6v11.2H5z", CYAN);
-      s(v, "M6.6 5h2.8M6.6 7.4h2.8M6.6 9.8h1.6");
+      box(v, 6.5, 2.5, 11, 19, 2);
+      s(v, "M9.5 8h5M9.5 11.5h5M9.5 15h3");
     },
     remote(v) {
-      tile(v);
-      dot(v, 4, 4, 1.4, CYAN);
-      dot(v, 12, 4, 1.4, CYAN);
-      dot(v, 8, 12, 1.4, GREEN);
-      s(v, "M4 4l4 8 4-8M4 4h8");
+      box(v, 3, 4, 18, 13, 1.5);
+      s(v, "M8 21h8M12 17v4M7.5 8.5l2.5 2-2.5 2M12 12.5h4");
     },
-    refresh(v) {
-      tile(v, "blue");
-      s(v, "M12 8a4 4 0 1 1-1.2-2.9", INK, 1.5);
-      f(v, "M10 2.8l3.2.4-.4 3.2z");
-    },
-    add(v) {
-      tile(v, "green");
-      s(v, "M8 4.5v7M4.5 8h7", INK, 1.8);
-    },
-    remove(v) {
-      tile(v, "red");
-      s(v, "M5.2 5.2l5.6 5.6M10.8 5.2l-5.6 5.6", INK, 1.8);
-    },
-    download(v) {
-      tile(v, "blue");
-      s(v, "M8 3v6.4M5.4 7L8 9.6 10.6 7", INK, 1.5);
-      s(v, "M3.4 10v2.8h9.2V10");
-    },
-    send(v) {
-      tile(v, "blue");
-      f(v, "M2.8 8l10.4-4.8-3.4 10-2.2-3.2z");
+    signout(v) {
+      s(v, "M14 4H5v16h9M10 12h11M17.5 8.5L21 12l-3.5 3.5");
     },
   };
 
   window.Icon = function (name, size) {
     const draw = DRAW[name];
     const px = String(size || 16);
-    const svg = el("svg", { viewBox: "0 0 16 16", width: px, height: px, class: "icon", "aria-hidden": "true", focusable: "false" });
+    const svg = el("svg", { viewBox: "0 0 24 24", width: px, height: px, class: "icon", "aria-hidden": "true", focusable: "false" });
     if (draw) draw(svg);
     return svg;
   };

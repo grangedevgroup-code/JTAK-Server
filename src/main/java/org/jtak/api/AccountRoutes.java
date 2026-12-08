@@ -40,7 +40,7 @@ final class AccountRoutes {
     AccountRoutes(Api api) {
         this.api = api;
         try {
-            this.properties = new Collection(api.server.dataDir.resolve("db").resolve("properties.jsonl"));
+            this.properties = api.server.store("properties.jsonl");
         } catch (IOException e) {
             throw new java.io.UncheckedIOException(e);
         }

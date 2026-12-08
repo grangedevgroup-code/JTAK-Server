@@ -42,6 +42,13 @@ public final class Directory {
         this.ldap = new Ldap(config);
     }
 
+    /** Closes the user, group and certificate stores. */
+    public void close() throws IOException {
+        users.close();
+        groups.close();
+        certs.close();
+    }
+
     /** A stored user. */
     public record User(String name, String hash, boolean admin, List<String> inGroups, List<String> outGroups,
                        boolean disabled, String created) {

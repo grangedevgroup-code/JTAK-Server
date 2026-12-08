@@ -68,7 +68,7 @@ final class DeviceProfileRoutes {
 
     private synchronized Collection profiles() throws IOException {
         if (profiles == null) {
-            profiles = new Collection(api.server.dataDir.resolve("db").resolve("device-profiles.jsonl"));
+            profiles = api.server.store("device-profiles.jsonl");
         }
         return profiles;
     }

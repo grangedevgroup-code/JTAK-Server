@@ -62,7 +62,7 @@ final class CiTrapRoutes {
 
     private synchronized Collection db() throws IOException {
         if (reports == null) {
-            reports = new Collection(api.server.dataDir.resolve("db").resolve("citrap.jsonl"));
+            reports = api.server.store("citrap.jsonl");
         }
         return reports;
     }

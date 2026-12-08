@@ -55,7 +55,7 @@ public final class Federation implements AutoCloseable {
     public Federation(Server server) throws IOException {
         this.server = server;
         this.config = new FedConfig(server.dataDir.resolve("federation.json"), 9001);
-        this.seen = new Collection(server.dataDir.resolve("db").resolve("federates-seen.jsonl"));
+        this.seen = server.store("federates-seen.jsonl");
         server.broker.onIdentified(this::announce);
     }
 

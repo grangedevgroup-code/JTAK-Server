@@ -45,12 +45,11 @@ final class ExtraRoutes {
 
     ExtraRoutes(Api api) {
         this.api = api;
-        Path db = api.server.dataDir.resolve("db");
         try {
-            mapLayers = new Collection(db.resolve("map-layers.jsonl"));
-            injectors = new Collection(db.resolve("injectors.jsonl"));
-            iconsets = new Collection(db.resolve("iconsets.jsonl"));
-            vbm = new Collection(db.resolve("vbm.jsonl"));
+            mapLayers = api.server.store("map-layers.jsonl");
+            injectors = api.server.store("injectors.jsonl");
+            iconsets = api.server.store("iconsets.jsonl");
+            vbm = api.server.store("vbm.jsonl");
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

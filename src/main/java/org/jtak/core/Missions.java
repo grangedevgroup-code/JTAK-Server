@@ -450,7 +450,11 @@ public final class Missions {
     }
 
     public void close() throws IOException {
-        db.close();
-        cots.close();
+        try {
+            db.close();
+            cots.close();
+        } finally {
+            archive.close();
+        }
     }
 }
