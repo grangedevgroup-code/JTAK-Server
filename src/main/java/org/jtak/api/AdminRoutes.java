@@ -65,6 +65,7 @@ final class AdminRoutes {
         r.add("DELETE", "/api/emergencies/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
                 ? Response.empty(204) : Response.text(404, "not active"));
         r.add("GET", "/api/connect", SIGNED_IN, this::connectInfo);
+        r.add("POST", "/api/connect/qr", SIGNED_IN, this::connectQr);
         r.add("GET", "/api/files", ADMIN, q -> {
             List<Map<String, Object>> out = new ArrayList<>();
             for (Map<String, Object> f : api.server.files.all()) {
@@ -186,6 +187,40 @@ final class AdminRoutes {
                 "itakTls", Packages.itakString(c, host, false), "itakTcp", Packages.itakString(c, host, true),
                 "atakEnroll", Packages.enrollLink(c, host, id.name(), ""),
                 "caFingerprint", CertAuthority.fingerprint(api.server.ca.cert())));
+    }
+
+    private Response connectQr(Request q) throws Exception {
+        Identity id = Api.who(q);
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        String user = Json.str(m, "user", id.name());
+        String host = Json.str(m, "host", api.hostOf(q)).strip();
+        String kind = Json.str(m, "kind", "atak");
+        if (!host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
+            return Response.text(400, "bad host name");
+        }
+        Config c = api.config();
+        String text;
+        String expires = "";
+        switch (kind) {
+            case "atak" -> {
+                if (!user.equalsIgnoreCase(id.name()) && !id.admin()) {
+                    return Response.text(403, "you may only make a code for your own account");
+                }
+                if (api.server.directory.user(user) == null) {
+                    return Response.text(404, "no such user");
+                }
+                org.jtak.auth.Tokens.Created t = api.server.tokens.createEnrollment(user, java.time.Duration.ofHours(24));
+                text = Packages.enrollLink(c, host, user, t.token());
+                expires = Json.str(t.info(), "expires", "");
+            }
+            case "itak" -> text = Packages.itakString(c, host, false);
+            case "itak-tcp" -> text = Packages.itakString(c, host, true);
+            case "dashboard" -> text = "https://" + (host.contains(":") && !host.startsWith("[") && host.indexOf(':') != host.lastIndexOf(':') ? "[" + host + "]" : host) + ":" + c.httpsPort + "/";
+            default -> {
+                return Response.text(400, "kind must be atak, itak, itak-tcp or dashboard");
+            }
+        }
+        return Response.json(Json.map("kind", kind, "text", text, "expires", expires, "svg", org.jtak.util.Qr.encode(text).svg()));
     }
 
     private Response kick(Request q) {

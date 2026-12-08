@@ -20,7 +20,25 @@ class InstallerTest {
         assertTrue(unit.contains("SuccessExitStatus=143"));
         assertTrue(Installer.openrcScript(L).contains("command_user=\"jtak:jtak\""));
         assertTrue(Installer.runitScript(L).contains("chpst -u jtak:jtak"));
-        assertTrue(Installer.rcdScript(L).contains("command_args=\"-u jtak"));
+        assertTrue(Installer.rcdScript(L).contains("command_args=\"-r -R 5 -u jtak"));
         assertTrue(Installer.launchdPlist(L).contains("<string>/var/lib/jtak</string>"));
+    }
+
+    @Test
+    void servicesComeBackAfterCrashesAndReboots() {
+        assertTrue(Installer.systemdUnit(L).contains("Restart=always"));
+        assertTrue(Installer.systemdUnit(L).contains("StartLimitIntervalSec=0"));
+        assertTrue(Installer.openrcScript(L).contains("supervisor=supervise-daemon"));
+        assertTrue(Installer.launchdPlist(L).contains("<key>KeepAlive</key><true/>"));
+        String agent = Installer.agentSystemdUnit(L);
+        assertTrue(agent.contains("ExecStart=/opt/jtak/bin/jtak agent --data /var/lib/jtak"));
+        assertTrue(agent.contains("Restart=always"));
+        assertTrue(!agent.contains("User="), "the agent runs as root");
+        assertTrue(Installer.agentOpenrcScript(L).contains("respawn_max=0"));
+        assertTrue(Installer.agentRcdScript(L).contains("-r -R 5"));
+        String task = Installer.windowsTaskXml(L);
+        assertTrue(task.contains("<RestartOnFailure>"));
+        assertTrue(task.contains("<BootTrigger>"));
+        assertTrue(task.contains("S-1-5-18"));
     }
 }

@@ -161,6 +161,7 @@
     { id: "groups", title: "Groups", icon: "groups", admin: true, render: pageGroups },
     { id: "certificates", title: "Certificates", icon: "certificates", admin: true, render: pageCertificates },
     { id: "security", title: "Security and LDAP", icon: "security", admin: true, render: pageSecurity },
+    { id: "remote", title: "Remote access", icon: "remote", admin: true, render: pageRemote },
     { id: "profiles", title: "Device profiles", icon: "profiles", admin: true, render: pageProfiles },
     { id: "feeds", title: "Data feeds and inputs", icon: "feeds", admin: true, render: pageFeeds },
     { id: "settings", title: "Configuration", icon: "configuration", admin: true, render: pageSettings },
@@ -323,8 +324,120 @@
           ["Expires", fmtTime(status.caExpires)],
           ["Download", h("a", { href: "/api/ca.pem" }, "ca.pem")],
         ]))));
-    if (me.admin) out.append(await systemPanels());
+    if (me.admin) out.append(await controlPanel(), await systemPanels());
     return out;
+  }
+
+  async function runAction(note, action, args, doneText) {
+    flash(note, "notice", "Working on it...");
+    const r = await api("POST", "/api/control/actions", { action, args: args || {} });
+    for (let i = 0; i < 300; i++) {
+      await new Promise(res => setTimeout(res, 2000));
+      let res;
+      try { res = await api("GET", "/api/control/actions/" + r.id); } catch (ex) { continue; }
+      if (res.pending || res.running) continue;
+      note.replaceChildren(message(res.ok ? "ok" : "error", res.message || doneText || "Done."),
+        res.output ? h("pre", { class: "log" }, res.output) : null);
+      return res;
+    }
+    flash(note, "notice", "Still working. Check back in a minute.");
+    return null;
+  }
+
+  async function controlPanel() {
+    const c = await api("GET", "/api/control");
+    const note = h("div");
+    if (!c.agent) {
+      return panel("Server control", h("div", { class: "body" },
+        h("p", null, "Restart, reboot, update and VPN settings need the JTAK control service, which runs with administrator rights."),
+        h("p", { class: "hint" }, "It is set up by the install command. Run the install command again on this computer to add it.")));
+    }
+    const pick = h("input", { type: "file", accept: ".jar" });
+    const wrap = fn => async () => { try { await fn(); } catch (ex) { flash(note, "error", ex.message); } };
+    return panel("Server control", h("div", { class: "body" }, note,
+      c.certNeedsRestart ? message("notice", "New addresses were added for this server. Restart it so its certificate includes them.") : null,
+      kv([
+        ["Version", c.version],
+        ["Control service", h("span", { class: "status-on" }, "Running") ],
+        ["Service manager", c.agent.serviceManager],
+        ["Operating system", c.agent.os],
+      ]),
+      h("p", { class: "actions" },
+        btn("refresh", "Restart JTAK Server", { class: "primary", onclick: wrap(async () => {
+          if (!confirm("Restart JTAK Server? Connected devices reconnect on their own within a minute.")) return;
+          await runAction(note, "restart", {}, "Restarting. This page reloads when the server is back.");
+        }) }), " ",
+        btn("power", "Reboot this computer", { class: "danger", onclick: wrap(async () => {
+          if (prompt("This reboots the whole computer. Type REBOOT to go ahead.") !== "REBOOT") return;
+          await runAction(note, "reboot", {});
+        }) })),
+      h("form", { class: "inline", onsubmit: e => {
+        e.preventDefault();
+        const f = pick.files[0];
+        if (!f) return;
+        wrap(async () => {
+          if (!confirm("Install " + f.name + " and restart the server?")) return;
+          flash(note, "notice", "Uploading...");
+          const r = await fetch("/api/control/update", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/java-archive" }, body: f });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(j.error || "upload failed (" + r.status + ")");
+          flash(note, "ok", "Update uploaded. The server installs it and restarts; this page reloads when it is back.");
+        })();
+      } }, h("label", null, "Update from file "), pick, " ", h("button", { type: "submit" }, "Install update")),
+      h("p", { class: "hint" }, "Use lib/jtak-server.jar from a JTAK Server release. The previous version is kept next to it as jtak-server.jar.prev.")));
+  }
+
+  async function pageRemote() {
+    const c = await api("GET", "/api/control");
+    const note = h("div");
+    if (!c.agent) {
+      return panel("Remote access", h("div", { class: "body" },
+        h("p", null, "Tailscale and ZeroTier let devices reach this server from anywhere without opening ports on your router."),
+        h("p", { class: "hint" }, "Joining needs the JTAK control service. Run the install command again on this computer to add it, or use the command line: sudo jtak tailscale up, sudo jtak zerotier join NETWORK_ID.")));
+    }
+    const ts = c.agent.vpn.tailscale || {};
+    const zt = c.agent.vpn.zerotier || {};
+    const key = h("input", { type: "password", autocomplete: "off", placeholder: "tskey-auth-..." });
+    const host = h("input", { type: "text", maxlength: 63, placeholder: "jtak" });
+    const net = h("input", { type: "text", maxlength: 16, placeholder: "16 hexadecimal characters" });
+    const go = (action, args) => async () => { try { await runAction(note, action, args); route(); } catch (ex) { flash(note, "error", ex.message); } };
+    return h("div", null, note,
+      c.certNeedsRestart ? message("notice", "New VPN addresses were added. Restart the server from Server status so its certificate includes them.") : null,
+      h("div", { class: "grid" },
+        panel("Tailscale", h("div", { class: "body" },
+          kv([
+            ["Installed", ts.installed ? "Yes" : "No, it is installed when you connect"],
+            ts.installed ? ["State", ts.state === "Running" ? h("span", { class: "status-on" }, "Connected") : (ts.state || "Not connected")] : null,
+            ts.dnsName ? ["Name", h("span", { class: "mono" }, ts.dnsName)] : null,
+            (ts.addresses || []).length ? ["Addresses", (ts.addresses || []).join(", ")] : null,
+            ts.tailnet ? ["Tailnet", ts.tailnet] : null,
+          ]),
+          h("form", { class: "fields", onsubmit: e => {
+            e.preventDefault();
+            const args = {};
+            if (key.value.trim()) args.authKey = key.value.trim();
+            if (host.value.trim()) args.hostname = host.value.trim();
+            go("tailscale-up", args)();
+          } },
+            field("Auth key", key, "Create one in the Tailscale admin console under Settings, Keys. Without a key, the result shows a sign-in link."),
+            field("Device name", host, "Optional. The name this server gets on your tailnet."),
+            h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Connect"), " ",
+              ts.state === "Running" ? btn("remove", "Disconnect", { onclick: go("tailscale-down", {}) }) : null)))),
+        panel("ZeroTier", h("div", { class: "body" },
+          kv([
+            ["Installed", zt.installed ? "Yes" : "No, it is installed when you join"],
+            zt.node ? ["Node id", h("span", { class: "mono" }, zt.node)] : null,
+          ]),
+          table([
+            ["Network", n => h("span", { class: "mono" }, n.id)],
+            ["Name", n => n.name],
+            ["Status", n => n.status === "OK" ? h("span", { class: "status-on" }, "Connected") : n.status === "ACCESS_DENIED" ? "Waiting for approval" : n.status],
+            ["Addresses", n => (n.addresses || []).join(", ")],
+            ["", n => btn("remove", "Leave", { class: "danger", onclick: () => confirm("Leave network " + n.id + "?") && go("zerotier-leave", { network: n.id })() })],
+          ], zt.networks || [], "Not in any network."),
+          h("form", { class: "fields", onsubmit: e => { e.preventDefault(); go("zerotier-join", { network: net.value.trim() })(); } },
+            field("Network id", net, "From my.zerotier.com. On a private network, approve this server's node id in the member list."),
+            h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")))))));
   }
 
   function fmtBytes(n) {
@@ -469,6 +582,7 @@
             dl("cert", "Package with certificate"), " ",
             dl("enroll", "Enrollment package"), " ",
             dl("tcp", "Unencrypted TCP package"))))),
+      qrPanel(pick, host),
       panel("Manual settings", kv([
         ["Server", c.host],
         ["Streaming (TLS)", c.host + ":" + c.tlsPort + ":ssl"],
@@ -477,6 +591,32 @@
         ["ATAK enrollment link", h("span", { class: "mono" }, c.atakEnroll)],
         ["CA fingerprint", h("span", { class: "mono" }, c.caFingerprint)],
       ])));
+  }
+
+  function qrPanel(pick, host) {
+    const out = h("div", { class: "qr-out" }, h("p", { class: "hint" }, "Pick a code, then scan it with the device."));
+    const show = async (kind) => {
+      out.replaceChildren(h("p", { class: "hint" }, "Making the code..."));
+      try {
+        const r = await api("POST", "/api/connect/qr", { kind, user: pick.value, host: host.value.trim() });
+        const notes = {
+          atak: "ATAK or TAKX: Settings, Network preferences, Manage server connections, Add, then scan. The code signs the device in as " + pick.value + " and works until " + fmtTime(r.expires) + ".",
+          itak: "iTAK: Settings, Network, Servers, Add, Scan QR. iTAK then asks for the user name and password.",
+          dashboard: "Opens this dashboard on a phone or tablet.",
+        };
+        out.replaceChildren(
+          h("img", { class: "qr", alt: "QR code", src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg) }),
+          h("div", null, h("p", null, notes[kind]), h("p", { class: "mono" }, kind === "atak" ? r.text.replace(/token=[^&]+/, "token=(hidden)") : r.text)));
+      } catch (ex) {
+        out.replaceChildren(h("div", { class: "error" }, ex.message));
+      }
+    };
+    return panel("Scan to connect", h("div", { class: "body" },
+      h("div", { class: "actions" },
+        h("button", { type: "button", onclick: () => show("atak") }, "ATAK or TAKX code"), " ",
+        h("button", { type: "button", onclick: () => show("itak") }, "iTAK code"), " ",
+        h("button", { type: "button", onclick: () => show("dashboard") }, "Dashboard link")),
+      out));
   }
 
   async function pageFiles() {
@@ -1506,10 +1646,15 @@
     try { status = await api("GET", "/api/status"); } catch (ex) { status = null; }
     renderShell();
     route();
+    const started = status ? status.started : null;
     clearInterval(timer);
     timer = setInterval(async () => {
-      try { status = await api("GET", "/api/status"); updateToolbar(); } catch (ex) { }
-    }, 15000);
+      try {
+        status = await api("GET", "/api/status");
+        if (started && status.started !== started) { location.reload(); return; }
+        updateToolbar();
+      } catch (ex) { }
+    }, 5000);
   }
 
   window.addEventListener("hashchange", route);

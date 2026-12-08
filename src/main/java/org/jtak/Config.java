@@ -58,6 +58,7 @@ public final class Config {
     public int historyDays = 7;
     public int fileDays = 0;
     public int missionDays = 0;
+    public List<String> extraHostNames = new ArrayList<>();
     public int packageDays = 0;
     public int geochatDays = 0;
     public List<String> exemptKeywords = new ArrayList<>();
@@ -158,6 +159,9 @@ public final class Config {
         tileUrl = Json.str(m, "tileUrl", tileUrl);
         basemap = Json.str(m, "basemap", basemap);
         repeaterSeconds = (int) Json.num(m, "repeaterSeconds", repeaterSeconds);
+        if (m.get("extraHostNames") instanceof List<?>) {
+            extraHostNames = new ArrayList<>(Json.strings(m, "extraHostNames"));
+        }
         Map<String, Object> ret = Json.obj(m, "retention");
         historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
         fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
@@ -189,7 +193,7 @@ public final class Config {
 
     public Map<String, Object> toJson() {
         return Json.map(
-                "name", name, "address", address, "nodeId", nodeId, "bind", bind,
+                "name", name, "address", address, "extraHostNames", extraHostNames, "nodeId", nodeId, "bind", bind,
                 "ports", Json.map("tcp", tcpPort, "udp", udpPort, "tls", tlsPort, "http", httpPort,
                         "https", httpsPort, "enroll", enrollPort, "federation", federationPort),
                 "federationEnabled", federationEnabled,

@@ -32,14 +32,30 @@ public final class Tokens {
     }
 
     public Created create(String user, String name, int days) {
+        return create(user, name, days > 0 ? Duration.ofDays(days) : null, "api");
+    }
+
+    /** Creates a token that only signs a device in for certificate enrollment. */
+    public Created createEnrollment(String user, Duration life) {
+        Instant now = Instant.now();
+        for (Map<String, Object> rec : store.values()) {
+            String exp = Json.str(rec, "expires", "");
+            if ("enroll".equals(Json.str(rec, "scope", "")) && !exp.isEmpty() && Instant.parse(exp).isBefore(now)) {
+                store.delete(Json.str(rec, "id", ""));
+            }
+        }
+        return create(user, "QR enrollment", life, "enroll");
+    }
+
+    private Created create(String user, String name, Duration life, String scope) {
         byte[] raw = new byte[32];
         RANDOM.nextBytes(raw);
         String token = PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
         String id = UUID.randomUUID().toString();
         Instant now = Instant.now();
         Map<String, Object> rec = Json.map("id", id, "user", user, "name", name, "hash", hash(token),
-                "created", now.toString(), "expires", days > 0 ? now.plus(Duration.ofDays(days)).toString() : "",
-                "lastUsed", "");
+                "created", now.toString(), "expires", life != null ? now.plus(life).toString() : "",
+                "lastUsed", "", "scope", scope);
         store.put(id, rec);
         return new Created(token, view(rec));
     }
@@ -63,8 +79,17 @@ public final class Tokens {
         return store.delete(id);
     }
 
-    /** Returns the user a token belongs to, or null if it is unknown or expired. */
+    /** Returns the user an API token belongs to, or null if it is unknown, expired or for enrollment only. */
     public String userFor(String token) {
+        return userFor(token, "api");
+    }
+
+    /** Returns the user an enrollment token belongs to, or null if it is unknown or expired. */
+    public String enrollmentUser(String token) {
+        return userFor(token, "enroll");
+    }
+
+    private String userFor(String token, String scope) {
         if (token == null || !token.startsWith(PREFIX)) {
             return null;
         }
@@ -76,7 +101,7 @@ public final class Tokens {
                 continue;
             }
             String exp = Json.str(rec, "expires", "");
-            if (!exp.isEmpty() && Instant.parse(exp).isBefore(now)) {
+            if (!scope.equals(Json.str(rec, "scope", "api")) || !exp.isEmpty() && Instant.parse(exp).isBefore(now)) {
                 return null;
             }
             String last = Json.str(rec, "lastUsed", "");

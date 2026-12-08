@@ -441,6 +441,29 @@ class ServerTest {
     }
 
     @Test
+    void qrEnrollmentTokenOnlySignsInForEnrollment() throws Exception {
+        HttpResponse<String> qr = call("POST", "/api/connect/qr", basic("alice", "alicepass1"),
+                "{\"kind\":\"atak\",\"host\":\"tak.example\"}");
+        assertEquals(200, qr.statusCode(), qr.body());
+        Map<String, Object> m = Json.parseObject(qr.body());
+        assertTrue(Json.str(m, "svg", "").startsWith("<svg"));
+        String token = between(Json.str(m, "text", "") + "&", "token=", "&");
+        assertTrue(token.startsWith("jtak_"), token);
+        HttpClient hc = httpClient(trustOnly());
+        String base = "https://127.0.0.1:" + enroll;
+        HttpResponse<String> cfg = hc.send(HttpRequest.newBuilder(URI.create(base + "/Marti/api/tls/config"))
+                .header("Authorization", basic("alice", token)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, cfg.statusCode());
+        HttpResponse<String> other = hc.send(HttpRequest.newBuilder(URI.create(base + "/Marti/api/tls/config"))
+                .header("Authorization", basic("bob", token)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(401, other.statusCode());
+        assertEquals(401, call("GET", "/api/status", basic("alice", token), null).statusCode());
+        assertEquals(401, call("GET", "/api/status", "Bearer " + token, null).statusCode());
+        assertEquals(403, call("POST", "/api/connect/qr", basic("alice", "alicepass1"),
+                "{\"kind\":\"atak\",\"user\":\"bob\"}").statusCode());
+    }
+
+    @Test
     void missionsSyncBetweenSubscribers() throws Exception {
         String alice = basic("alice", "alicepass1");
         String bob = basic("bob", "bobpass12");
@@ -681,6 +704,49 @@ class ServerTest {
         call("PUT", b + "policy", root, "{\"files\":null,\"missionpackages\":null}");
         call("PUT", b + "service/schedule", root, "\"-\"");
         call("PUT", b + "missionarchiveconfig", root, "{\"timeToArchiveAfterNoActivityDays\":0}");
+    }
+
+    @Test
+    void serverControlGoesThroughTheAgent() throws Exception {
+        String root = basic("root", "rootpass1");
+        String alice = basic("alice", "alicepass1");
+        assertEquals(403, call("POST", "/api/control/actions", alice, "{\"action\":\"restart\"}").statusCode());
+        assertEquals(400, call("POST", "/api/control/actions", root,
+                "{\"action\":\"zerotier-join\",\"args\":{\"network\":\"abc; rm -rf /\"}}").statusCode());
+        assertEquals(400, call("POST", "/api/control/actions", root,
+                "{\"action\":\"tailscale-up\",\"args\":{\"authKey\":\"$(reboot)\"}}").statusCode());
+        assertEquals(400, call("POST", "/api/control/actions", root, "{\"action\":\"rm\"}").statusCode());
+        assertEquals(503, call("POST", "/api/control/actions", root, "{\"action\":\"vpn-status\"}").statusCode());
+
+        org.jtak.agent.Agent agent = new org.jtak.agent.Agent(server.dataDir, server.dataDir.resolve("home"));
+        Thread t = new Thread(agent);
+        t.setDaemon(true);
+        t.start();
+        try {
+            long until = System.currentTimeMillis() + 10_000;
+            while (!call("GET", "/api/control", root, null).body().contains("\"alive\"")) {
+                assertTrue(System.currentTimeMillis() < until, "the agent never reported in");
+                Thread.sleep(200);
+            }
+            HttpResponse<String> made = call("POST", "/api/control/actions", root, "{\"action\":\"vpn-status\"}");
+            assertEquals(202, made.statusCode(), made.body());
+            String id = between(made.body(), "\"id\":\"", "\"");
+            String res = "";
+            until = System.currentTimeMillis() + 15_000;
+            while (!res.contains("\"ok\":true")) {
+                assertTrue(System.currentTimeMillis() < until, "no result: " + res);
+                Thread.sleep(300);
+                res = call("GET", "/api/control/actions/" + id, root, null).body();
+            }
+            HttpResponse<String> bad = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:" + http + "/api/control/update")).header("Authorization", root)
+                    .header("Content-Type", "application/octet-stream")
+                    .POST(HttpRequest.BodyPublishers.ofString("not a program")).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, bad.statusCode(), bad.body());
+        } finally {
+            agent.stop();
+            t.join(5000);
+        }
     }
 
     static String between(String s, String a, String b) {

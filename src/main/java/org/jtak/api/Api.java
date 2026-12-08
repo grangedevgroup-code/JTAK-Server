@@ -46,6 +46,7 @@ public final class Api {
         new InputRoutes(this).register(router);
         profiles.register(router);
         new RetentionRoutes(this).register(router);
+        new ControlRoutes(this).register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
         new MapRoutes(this).register(router);
@@ -153,6 +154,16 @@ public final class Api {
             try {
                 String dec = new String(Base64.getDecoder().decode(auth.substring(6).trim()), StandardCharsets.UTF_8);
                 int c = dec.indexOf(':');
+                if (c > 0 && r.path.startsWith("/Marti/api/tls/")
+                        && dec.substring(c + 1).startsWith(org.jtak.auth.Tokens.PREFIX)) {
+                    String user = server.tokens.enrollmentUser(dec.substring(c + 1));
+                    org.jtak.auth.Directory.User u = user == null || !user.equalsIgnoreCase(dec.substring(0, c))
+                            ? null : server.directory.user(user);
+                    if (u != null && !u.disabled()) {
+                        r.attrs.put("via", "enrollment token");
+                        return server.directory.identity(u, "token");
+                    }
+                }
                 if (c > 0) {
                     Identity id = server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1));
                     if (id != null) {

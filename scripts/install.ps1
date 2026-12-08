@@ -64,7 +64,12 @@ try {
     }
 
     Write-Host "Installed JTAK Server $((Get-Content (Join-Path $Prefix 'VERSION')).Trim()) into $Prefix"
-    & (Join-Path $bin 'jtak.cmd') install @args
+    $extra = @()
+    if ($env:JTAK_ADDRESS) { $extra += @('--address', $env:JTAK_ADDRESS) }
+    if ($env:JTAK_TAILSCALE) { $extra += @('--tailscale', $env:JTAK_TAILSCALE) }
+    if ($env:JTAK_TAILSCALE_HOSTNAME) { $extra += @('--tailscale-hostname', $env:JTAK_TAILSCALE_HOSTNAME) }
+    if ($env:JTAK_ZEROTIER) { $extra += @('--zerotier', $env:JTAK_ZEROTIER) }
+    & (Join-Path $bin 'jtak.cmd') install @args @extra
     exit $LASTEXITCODE
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

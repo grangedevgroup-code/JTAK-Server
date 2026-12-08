@@ -45,6 +45,8 @@ public final class Server implements AutoCloseable {
     public final org.jtak.auth.Tokens tokens;
     public final org.jtak.core.Metrics metrics;
     public final org.jtak.core.SystemMonitor system;
+    public final org.jtak.agent.AgentFiles agentFiles;
+    private org.jtak.agent.Agent localAgent;
     public final org.jtak.core.Missions missions;
     public final org.jtak.core.Inputs inputs;
     public final org.jtak.core.ChatStore chatStore;
@@ -79,6 +81,7 @@ public final class Server implements AutoCloseable {
         this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
         this.system = new org.jtak.core.SystemMonitor(dataDir);
+        this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
         this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
         this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
                 this::sslContext, version);
@@ -163,9 +166,48 @@ public final class Server implements AutoCloseable {
         return org.jtak.util.Json.map("archived", archived, "removed", dropped);
     }
 
+    /** Runs server control inside this process when it already has root or administrator rights. */
+    public void startLocalAgentIfPrivileged() {
+        if (localAgent != null || !Main.isAdmin() || "false".equals(System.getenv("JTAK_LOCAL_AGENT"))) {
+            return;
+        }
+        localAgent = new org.jtak.agent.Agent(dataDir, Main.home());
+        Thread t = new Thread(localAgent, "jtak-agent");
+        t.setDaemon(true);
+        t.start();
+        LOG.info("server control runs inside the server because it has administrator rights");
+    }
+
+    /** Adds Tailscale and ZeroTier names the agent reports to the extra certificate names. */
+    void syncVpnNames() {
+        java.util.Map<String, Object> st = agentFiles.agentStatus();
+        if (st == null) {
+            return;
+        }
+        Config c = new Config();
+        c.apply(config.toJson());
+        boolean changed = false;
+        for (String n : org.jtak.agent.Agent.vpnNames(st)) {
+            if (!c.extraHostNames.contains(n) && !n.equals(c.address)) {
+                c.extraHostNames.add(n);
+                changed = true;
+            }
+        }
+        if (changed) {
+            try {
+                updateConfig(c);
+                LOG.info("added VPN names to the certificate list: " + c.extraHostNames
+                        + "; restart the server to put them in its certificate");
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "could not save VPN names", e);
+            }
+        }
+    }
+
     private void scheduledJobs() {
         java.time.ZonedDateTime now = java.time.ZonedDateTime.now();
         Config c = config;
+        syncVpnNames();
         boolean retention = org.jtak.util.Cron.off(c.retentionSchedule) ? now.getMinute() == 0
                 : org.jtak.util.Cron.due(c.retentionSchedule, now);
         try {
@@ -197,6 +239,11 @@ public final class Server implements AutoCloseable {
         Set<String> hosts = new LinkedHashSet<>();
         if (!config.address.isBlank()) {
             hosts.add(config.address.trim());
+        }
+        for (String n : config.extraHostNames) {
+            if (!n.isBlank()) {
+                hosts.add(n.trim());
+            }
         }
         try {
             hosts.add(InetAddress.getLocalHost().getHostName());
@@ -236,6 +283,24 @@ public final class Server implements AutoCloseable {
         return "localhost";
     }
 
+    /** True when a certificate names the configured address and every extra host name. */
+    private boolean certCovers(X509Certificate c) {
+        if (!config.address.isBlank() && !sanContains(c, config.address.trim())) {
+            return false;
+        }
+        for (String n : config.extraHostNames) {
+            if (!n.isBlank() && !sanContains(c, n.trim())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** True when the server certificate in use is missing a configured name, so a restart is needed. */
+    public boolean certNeedsRestart() {
+        return !certCovers(serverCert);
+    }
+
     private void loadServerCert() throws IOException, GeneralSecurityException {
         Path dir = dataDir.resolve("certs");
         Path certFile = dir.resolve("server.pem");
@@ -246,8 +311,7 @@ public final class Server implements AutoCloseable {
             X509Certificate c = Pem.readCertificates(java.nio.file.Files.readString(certFile)).getFirst();
             boolean fresh = c.getNotAfter().toInstant().isAfter(Instant.now().plus(Duration.ofDays(30)));
             boolean sameCa = c.getIssuerX500Principal().equals(ca.cert().getSubjectX500Principal());
-            boolean covers = !config.address.isBlank() && sanContains(c, config.address.trim())
-                    || config.address.isBlank();
+            boolean covers = certCovers(c);
             if (fresh && sameCa && covers) {
                 serverCert = c;
                 serverKey = Pem.readPrivateKey(java.nio.file.Files.readString(keyFile));
@@ -332,6 +396,7 @@ public final class Server implements AutoCloseable {
             listeners.add(h);
         }
         inputs.start();
+        startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
     }
@@ -364,6 +429,9 @@ public final class Server implements AutoCloseable {
     public void close() {
         try {
             inputs.close();
+            if (localAgent != null) {
+                localAgent.stop();
+            }
         } catch (IOException e) {
             LOG.log(Level.WARNING, "inputs close failed", e);
         }

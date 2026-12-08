@@ -297,3 +297,6 @@ form.inline textarea { flex: 1; min-width: 220px; }
 [data-theme="dark"] .chat-msg { border-bottom-color: #3a4048; }
 [data-theme="dark"] .chat-meta { color: #9aa1a9; }
 [data-theme="dark"] input[type=datetime-local] { background: #1a1d21; border-color: #4a515a; color: #e6e8eb; }
+.qr-out { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin-top: 12px; }
+.qr-out img.qr { width: 240px; height: 240px; border: 1px solid #ccc; background: #fff; image-rendering: pixelated; }
+.qr-out > div { flex: 1 1 260px; min-width: 0; }

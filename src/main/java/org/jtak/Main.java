@@ -58,8 +58,19 @@ public final class Main {
               user del NAME
               users import FILE            import an official UserAuthenticationFile.xml
               package tcp|enroll|cert [--user NAME] [--host HOST] --out FILE.zip
-              install [--address HOST]     install as a system service and open the firewall (run as root)
+              install [--address HOST] [--tailscale KEY|login] [--tailscale-hostname NAME] [--zerotier ID]
+                                           install as a service that restarts after crashes and reboots,
+                                           open the firewall and optionally join a VPN (run as root)
               uninstall                    remove the service, keeping the data folder
+              restart                      restart the JTAK service (run as root)
+              reboot                       reboot this computer (run as root)
+              update FILE.jar              install a new lib/jtak-server.jar and restart (run as root)
+              tailscale status|up [KEY] [--hostname NAME]|down
+                                           install Tailscale and join your tailnet (run as root)
+              zerotier status|join ID|leave ID
+                                           install ZeroTier and join a network (run as root)
+              agent                        run server control as root (the installer sets this up)
+              qr [--host HOST]             print QR codes for the dashboard and iTAK
               version
 
             options:
@@ -100,11 +111,14 @@ public final class Main {
         int code = switch (cmd) {
             case "run" -> run(data);
             case "init" -> init(data);
+            case "qr" -> qr(data, opts);
             case "user" -> user(data, rest, opts, flags);
             case "users" -> importUsers(data, rest);
             case "package" -> pkg(data, rest, opts);
             case "install" -> install(opts, flags);
             case "uninstall" -> uninstall(flags);
+            case "agent" -> agent(data);
+            case "restart", "reboot", "update", "tailscale", "zerotier" -> control(data, rest, opts);
             case "version" -> {
                 OUT.println("JTAK Server " + version());
                 yield 0;
@@ -199,6 +213,13 @@ public final class Main {
         return b.toString();
     }
 
+    static int qr(Path data, Map<String, String> opts) throws Exception {
+        try (Server s = new Server(data, version())) {
+            printQrCodes(s.config(), opts.getOrDefault("host", s.publicHost()));
+        }
+        return 0;
+    }
+
     static int init(Path data) throws Exception {
         try (Server s = new Server(data, version())) {
             if (s.directory.userCount() == 0) {
@@ -288,6 +309,97 @@ public final class Main {
         return 0;
     }
 
+    static int agent(Path data) throws InterruptedException {
+        if (!isAdmin()) {
+            System.err.println("the agent needs root or administrator rights");
+            return 1;
+        }
+        org.jtak.agent.Agent a = new org.jtak.agent.Agent(data, home());
+        Runtime.getRuntime().addShutdownHook(new Thread(a::stop));
+        Logger.getLogger("jtak.agent").info("server control agent started for " + data);
+        a.run();
+        return 0;
+    }
+
+    static int control(Path data, List<String> rest, Map<String, String> opts) throws Exception {
+        if (!isAdmin()) {
+            System.err.println(rest.getFirst() + " needs root or administrator rights; run it with sudo");
+            return 1;
+        }
+        org.jtak.agent.Agent a = new org.jtak.agent.Agent(data, home());
+        String cmd = rest.getFirst();
+        String sub = rest.size() > 1 ? rest.get(1) : "status";
+        String action;
+        Map<String, Object> args = new java.util.LinkedHashMap<>();
+        switch (cmd) {
+            case "restart", "reboot" -> action = cmd;
+            case "update" -> {
+                if (rest.size() < 2) {
+                    System.err.println("usage: update FILE.jar");
+                    return 2;
+                }
+                action = "update";
+                String staged = a.stageFile(Path.of(rest.get(1)));
+                args.put("file", staged);
+                args.put("sha256", staged.replace(".jar", ""));
+            }
+            case "tailscale" -> {
+                switch (sub) {
+                    case "status" -> {
+                        OUT.println(org.jtak.util.Json.pretty(org.jtak.util.Json.obj(a.status(), "vpn").get("tailscale")));
+                        return 0;
+                    }
+                    case "up" -> {
+                        action = "tailscale-up";
+                        String key = rest.size() > 2 ? rest.get(2) : opts.getOrDefault("auth-key", "");
+                        if (!key.isEmpty() && !key.equals("login")) {
+                            args.put("authKey", key);
+                        }
+                        if (opts.containsKey("hostname")) {
+                            args.put("hostname", opts.get("hostname"));
+                        }
+                    }
+                    case "down" -> action = "tailscale-down";
+                    default -> {
+                        System.err.println("usage: tailscale status|up [KEY] [--hostname NAME]|down");
+                        return 2;
+                    }
+                }
+            }
+            default -> {
+                switch (sub) {
+                    case "status" -> {
+                        OUT.println(org.jtak.util.Json.pretty(org.jtak.util.Json.obj(a.status(), "vpn").get("zerotier")));
+                        return 0;
+                    }
+                    case "join", "leave" -> {
+                        if (rest.size() < 3) {
+                            System.err.println("usage: zerotier " + sub + " NETWORK_ID");
+                            return 2;
+                        }
+                        action = "zerotier-" + sub;
+                        args.put("network", rest.get(2));
+                    }
+                    default -> {
+                        System.err.println("usage: zerotier status|join ID|leave ID");
+                        return 2;
+                    }
+                }
+            }
+        }
+        try {
+            String[] r = a.runNow(action, args);
+            if (!r[2].isBlank()) {
+                OUT.println(r[2].strip());
+            }
+            OUT.println(r[1]);
+            return r[0].equals("ok") ? 0 : 1;
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            return 2;
+        }
+    }
+
     /** The folder the program was installed into, from the launcher or the jar location. */
     static Path home() {
         String h = System.getProperty("jtak.home");
@@ -349,6 +461,10 @@ public final class Main {
             fingerprint = CertAuthority.fingerprint(s.ca.cert());
             host = s.publicHost();
         }
+        String vpnHost = dry ? null : joinVpns(l, opts);
+        if (vpnHost != null) {
+            host = vpnHost;
+        }
         org.jtak.install.Installer in = new org.jtak.install.Installer(l, dry);
         List<Integer> tcp = new ArrayList<>();
         for (int p : new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}) {
@@ -371,11 +487,73 @@ public final class Main {
         OUT.println("  TAK clients:     " + host + ":" + c.tlsPort + " (TLS), " + host + ":" + c.tcpPort + " (TCP)");
         OUT.println("  enrollment:      " + host + ":" + c.enrollPort);
         OUT.println("  CA fingerprint:  " + fingerprint);
-        if (password != null) {
-            OUT.println("  admin password:  " + password + "   (also in " + l.data().resolve("admin-password.txt")
-                    + ")");
-        }
+        OUT.println("  admin user:      admin");
+        OUT.println("  admin password:  " + (password != null ? password + "   (also in " : "unchanged (see ")
+                + l.data().resolve("admin-password.txt") + ")");
+        printQrCodes(c, host);
         return 0;
+    }
+
+    /** Prints QR codes for the dashboard and for iTAK so a phone can connect straight from the terminal. */
+    static void printQrCodes(Config c, String host) {
+        String h = host.indexOf(':') != host.lastIndexOf(':') ? "[" + host + "]" : host;
+        OUT.println();
+        OUT.println("Scan to open the dashboard (https://" + h + ":" + c.httpsPort + "/):");
+        OUT.print(org.jtak.util.Qr.encode("https://" + h + ":" + c.httpsPort + "/").terminal());
+        String itak = org.jtak.api.Packages.itakString(c, host, false);
+        OUT.println("Scan in iTAK (Settings, Network, Servers, Add, Scan QR): " + itak);
+        OUT.print(org.jtak.util.Qr.encode(itak).terminal());
+        OUT.println("ATAK and TAKX codes for each user are on the dashboard under Connect a device.");
+    }
+
+    /** Joins Tailscale or ZeroTier when the install asked for it and returns the best VPN address to show. */
+    static String joinVpns(org.jtak.install.Installer.Layout l, Map<String, String> opts) throws Exception {
+        String ts = opts.get("tailscale");
+        String zt = opts.get("zerotier");
+        if (ts == null && zt == null) {
+            return null;
+        }
+        org.jtak.agent.Agent a = new org.jtak.agent.Agent(l.data(), home());
+        if (ts != null) {
+            OUT.println("Connecting to Tailscale" + (ts.equals("login") ? "; sign in with the link below" : ""));
+            Map<String, Object> args = new java.util.LinkedHashMap<>();
+            if (!ts.isBlank() && !ts.equals("login")) {
+                args.put("authKey", ts);
+            }
+            if (opts.containsKey("tailscale-hostname")) {
+                args.put("hostname", opts.get("tailscale-hostname"));
+            }
+            String[] r = a.runNow("tailscale-up", args);
+            OUT.println("  " + r[1]);
+        }
+        if (zt != null) {
+            OUT.println("Joining ZeroTier network " + zt);
+            String[] r = a.runNow("zerotier-join", Map.of("network", zt));
+            OUT.println("  " + r[1]);
+        }
+        List<String> names = org.jtak.agent.Agent.vpnNames(a.status());
+        if (names.isEmpty()) {
+            return null;
+        }
+        try (Server s = new Server(l.data(), version())) {
+            Config c = s.config();
+            for (String n : names) {
+                if (!c.extraHostNames.contains(n)) {
+                    c.extraHostNames.add(n);
+                }
+            }
+            s.updateConfig(c);
+        }
+        try (Server s = new Server(l.data(), version())) {
+            OUT.println("  VPN names " + (s.certNeedsRestart() ? "saved, certificate update pending: "
+                    : "added to the server certificate: ") + String.join(", ", names));
+        }
+        for (String n : names) {
+            if (n.contains(".") && !n.matches("[0-9.]+")) {
+                return n;
+            }
+        }
+        return names.getFirst();
     }
 
     static int uninstall(List<String> flags) throws Exception {

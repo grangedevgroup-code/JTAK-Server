@@ -176,13 +176,14 @@ public final class Installer {
                 Description=JTAK Server
                 After=network-online.target
                 Wants=network-online.target
+                StartLimitIntervalSec=0
 
                 [Service]
                 Type=simple
                 User=jtak
                 Group=jtak
                 ExecStart=%s run --data %s
-                Restart=on-failure
+                Restart=always
                 SuccessExitStatus=143
                 RestartSec=5
                 LimitNOFILE=65536
@@ -197,14 +198,105 @@ public final class Installer {
                 """.formatted(l.launcher, l.data, l.data);
     }
 
+    /** The systemd unit for the root agent that restarts, updates and joins VPNs for the server. */
+    public static String agentSystemdUnit(Layout l) {
+        return """
+                [Unit]
+                Description=JTAK Server control
+                After=network-online.target
+                StartLimitIntervalSec=0
+
+                [Service]
+                Type=simple
+                ExecStart=%s agent --data %s
+                Restart=always
+                RestartSec=5
+
+                [Install]
+                WantedBy=multi-user.target
+                """.formatted(l.launcher, l.data);
+    }
+
+    public static String agentOpenrcScript(Layout l) {
+        return """
+                #!/sbin/openrc-run
+                name="JTAK Server control"
+                supervisor=supervise-daemon
+                respawn_delay=5
+                respawn_max=0
+                command="%s"
+                command_args="agent --data %s"
+                pidfile="/run/jtak-agent.pid"
+                output_log="%s"
+                error_log="%s"
+
+                depend() {
+                	need net
+                }
+                """.formatted(l.launcher, l.data, l.log, l.log);
+    }
+
+    public static String agentRunitScript(Layout l) {
+        return """
+                #!/bin/sh
+                exec 2>&1
+                exec %s agent --data %s
+                """.formatted(l.launcher, l.data);
+    }
+
+    public static String agentRcdScript(Layout l) {
+        return """
+                #!/bin/sh
+                # PROVIDE: jtak_agent
+                # REQUIRE: NETWORKING
+                # KEYWORD: shutdown
+                . /etc/rc.subr
+                name=jtak_agent
+                rcvar=jtak_agent_enable
+                pidfile=/var/run/jtak_agent.pid
+                command=/usr/sbin/daemon
+                command_args="-r -R 5 -P ${pidfile} -o %s %s agent --data %s"
+                load_rc_config $name
+                : ${jtak_agent_enable:=NO}
+                run_rc_command "$1"
+                """.formatted(l.log, l.launcher, l.data);
+    }
+
+    /** A Windows scheduled task that starts at boot as SYSTEM and restarts the server after a crash. */
+    public static String windowsTaskXml(Layout l) {
+        String args = ("run --data \"" + l.data + "\" --log \"" + l.log + "\"").replace("&", "&amp;")
+                .replace("<", "&lt;").replace("\"", "&quot;");
+        String cmd = l.launcher.toString().replace("&", "&amp;").replace("<", "&lt;");
+        return """
+                <?xml version="1.0" encoding="UTF-16"?>
+                <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+                  <RegistrationInfo><Description>JTAK Server</Description></RegistrationInfo>
+                  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+                  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+                  <Settings>
+                    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+                    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+                    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+                    <StartWhenAvailable>true</StartWhenAvailable>
+                    <Enabled>true</Enabled>
+                  </Settings>
+                  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
+                </Task>
+                """.formatted(cmd, args);
+    }
+
     public static String openrcScript(Layout l) {
         return """
                 #!/sbin/openrc-run
                 name="JTAK Server"
+                supervisor=supervise-daemon
+                respawn_delay=5
+                respawn_max=0
                 command="%s"
                 command_args="run --data %s"
                 command_user="jtak:jtak"
-                command_background=true
                 pidfile="/run/jtak.pid"
                 output_log="%s"
                 error_log="%s"
@@ -235,7 +327,7 @@ public final class Installer {
                 rcvar=jtak_enable
                 pidfile=/var/run/jtak.pid
                 command=/usr/sbin/daemon
-                command_args="-u jtak -P ${pidfile} -o %s %s run --data %s"
+                command_args="-r -R 5 -u jtak -P ${pidfile} -o %s %s run --data %s"
                 load_rc_config $name
                 : ${jtak_enable:=NO}
                 run_rc_command "$1"
@@ -310,29 +402,41 @@ public final class Installer {
         switch (m) {
             case SYSTEMD -> {
                 write(Path.of("/etc/systemd/system/jtak.service"), systemdUnit(layout), "rw-r--r--");
+                write(Path.of("/etc/systemd/system/jtak-agent.service"), agentSystemdUnit(layout), "rw-r--r--");
                 run("systemctl", "daemon-reload");
-                run("systemctl", "enable", "jtak");
+                run("systemctl", "enable", "jtak", "jtak-agent");
+                run("systemctl", "restart", "jtak-agent");
                 run("systemctl", "restart", "jtak");
             }
             case OPENRC -> {
                 write(Path.of("/etc/init.d/jtak"), openrcScript(layout), "rwxr-xr-x");
+                write(Path.of("/etc/init.d/jtak-agent"), agentOpenrcScript(layout), "rwxr-xr-x");
                 run("rc-update", "add", "jtak", "default");
+                run("rc-update", "add", "jtak-agent", "default");
+                run("rc-service", "jtak-agent", "restart");
                 run("rc-service", "jtak", "restart");
             }
             case RUNIT -> {
-                Path sv = exists("/etc/runit/sv") ? Path.of("/etc/runit/sv/jtak") : Path.of("/etc/sv/jtak");
-                write(sv.resolve("run"), runitScript(layout), "rwxr-xr-x");
-                Path enabled = exists("/var/service") ? Path.of("/var/service/jtak")
-                        : Path.of("/etc/runit/runsvdir/default/jtak");
-                if (!Files.exists(enabled)) {
-                    run("ln", "-s", sv.toString(), enabled.toString());
-                } else {
-                    run("sv", "restart", "jtak");
+                Path svRoot = exists("/etc/runit/sv") ? Path.of("/etc/runit/sv") : Path.of("/etc/sv");
+                Path enabledRoot = exists("/var/service") ? Path.of("/var/service")
+                        : Path.of("/etc/runit/runsvdir/default");
+                write(svRoot.resolve("jtak-agent").resolve("run"), agentRunitScript(layout), "rwxr-xr-x");
+                write(svRoot.resolve("jtak").resolve("run"), runitScript(layout), "rwxr-xr-x");
+                for (String svc : List.of("jtak-agent", "jtak")) {
+                    Path enabled = enabledRoot.resolve(svc);
+                    if (!Files.exists(enabled)) {
+                        run("ln", "-s", svRoot.resolve(svc).toString(), enabled.toString());
+                    } else {
+                        run("sv", "restart", svc);
+                    }
                 }
             }
             case RCD -> {
                 write(Path.of("/usr/local/etc/rc.d/jtak"), rcdScript(layout), "rwxr-xr-x");
+                write(Path.of("/usr/local/etc/rc.d/jtak_agent"), agentRcdScript(layout), "rwxr-xr-x");
                 run("sysrc", "jtak_enable=YES");
+                run("sysrc", "jtak_agent_enable=YES");
+                run("service", "jtak_agent", "restart");
                 run("service", "jtak", "restart");
             }
             case LAUNCHD -> {
@@ -343,10 +447,13 @@ public final class Installer {
             }
             case WINDOWS -> {
                 run("schtasks", "/End", "/TN", "JTAK Server");
-                String tr = "\"" + layout.launcher + "\" run --data \"" + layout.data + "\" --log \"" + layout.log
-                        + "\"";
-                if (run("schtasks", "/Create", "/F", "/TN", "JTAK Server", "/TR", tr, "/SC", "ONSTART", "/RU",
-                        "SYSTEM", "/RL", "HIGHEST") != 0) {
+                Path xml = layout.data.resolve("jtak-task.xml");
+                actions.add("write " + xml);
+                if (!dryRun) {
+                    Files.createDirectories(layout.data);
+                    Files.writeString(xml, windowsTaskXml(layout), StandardCharsets.UTF_16);
+                }
+                if (run("schtasks", "/Create", "/F", "/TN", "JTAK Server", "/XML", xml.toString()) != 0) {
                     throw new IOException("could not create the startup task");
                 }
                 run("schtasks", "/Run", "/TN", "JTAK Server");
@@ -370,23 +477,28 @@ public final class Installer {
     public void uninstall() throws IOException, InterruptedException {
         switch (detect()) {
             case SYSTEMD -> {
-                run("systemctl", "disable", "--now", "jtak");
-                actions.add("delete /etc/systemd/system/jtak.service");
+                run("systemctl", "disable", "--now", "jtak", "jtak-agent");
+                actions.add("delete /etc/systemd/system/jtak.service and jtak-agent.service");
                 if (!dryRun) {
                     Files.deleteIfExists(Path.of("/etc/systemd/system/jtak.service"));
+                    Files.deleteIfExists(Path.of("/etc/systemd/system/jtak-agent.service"));
                 }
                 run("systemctl", "daemon-reload");
             }
             case OPENRC -> {
-                run("rc-service", "jtak", "stop");
-                run("rc-update", "del", "jtak", "default");
-                if (!dryRun) {
-                    Files.deleteIfExists(Path.of("/etc/init.d/jtak"));
+                for (String svc : List.of("jtak", "jtak-agent")) {
+                    run("rc-service", svc, "stop");
+                    run("rc-update", "del", svc, "default");
+                    if (!dryRun) {
+                        Files.deleteIfExists(Path.of("/etc/init.d/" + svc));
+                    }
                 }
             }
             case RUNIT -> {
                 run("sv", "stop", "jtak");
-                for (String p : List.of("/var/service/jtak", "/etc/runit/runsvdir/default/jtak")) {
+                run("sv", "stop", "jtak-agent");
+                for (String p : List.of("/var/service/jtak", "/etc/runit/runsvdir/default/jtak",
+                        "/var/service/jtak-agent", "/etc/runit/runsvdir/default/jtak-agent")) {
                     if (!dryRun) {
                         Files.deleteIfExists(Path.of(p));
                     }
@@ -394,9 +506,12 @@ public final class Installer {
             }
             case RCD -> {
                 run("service", "jtak", "stop");
+                run("service", "jtak_agent", "stop");
                 run("sysrc", "-x", "jtak_enable");
+                run("sysrc", "-x", "jtak_agent_enable");
                 if (!dryRun) {
                     Files.deleteIfExists(Path.of("/usr/local/etc/rc.d/jtak"));
+                    Files.deleteIfExists(Path.of("/usr/local/etc/rc.d/jtak_agent"));
                 }
             }
             case LAUNCHD -> {

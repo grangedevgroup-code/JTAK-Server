@@ -211,6 +211,13 @@
       f(v, "M5 2.4h6v11.2H5z", CYAN);
       s(v, "M6.6 5h2.8M6.6 7.4h2.8M6.6 9.8h1.6");
     },
+    remote(v) {
+      tile(v);
+      dot(v, 4, 4, 1.4, CYAN);
+      dot(v, 12, 4, 1.4, CYAN);
+      dot(v, 8, 12, 1.4, GREEN);
+      s(v, "M4 4l4 8 4-8M4 4h8");
+    },
     refresh(v) {
       tile(v, "blue");
       s(v, "M12 8a4 4 0 1 1-1.2-2.9", INK, 1.5);

@@ -235,6 +235,11 @@ main() {
 	done
 
 	say "Installed JTAK Server $(cat "$PREFIX/VERSION") into $PREFIX"
+	set -- "$@"
+	[ -n "${JTAK_ADDRESS:-}" ] && set -- "$@" --address "$JTAK_ADDRESS"
+	[ -n "${JTAK_TAILSCALE:-}" ] && set -- "$@" --tailscale "$JTAK_TAILSCALE"
+	[ -n "${JTAK_TAILSCALE_HOSTNAME:-}" ] && set -- "$@" --tailscale-hostname "$JTAK_TAILSCALE_HOSTNAME"
+	[ -n "${JTAK_ZEROTIER:-}" ] && set -- "$@" --zerotier "$JTAK_ZEROTIER"
 	as_root "$PREFIX/bin/jtak" install "$@"
 }
 
