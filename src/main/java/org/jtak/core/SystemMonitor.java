@@ -1,0 +1,401 @@
+package org.jtak.core;
+
+import org.jtak.util.Json;
+
+import java.io.File;
+import java.io.IOException;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryUsage;
+import java.lang.management.ThreadMXBean;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileStore;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+/** Reads CPU, memory, GPU, network, disk, temperature and process figures for the host. */
+public final class SystemMonitor {
+    private static final long GPU_CACHE_NANOS = TimeUnit.SECONDS.toNanos(5);
+
+    private final Path dataDir;
+    private final com.sun.management.OperatingSystemMXBean os;
+    private final Map<String, long[]> lastNet = new HashMap<>();
+    private long lastNetNanos;
+    private long[] lastIo;
+    private long lastIoNanos;
+    private List<Map<String, Object>> gpuCache = List.of();
+    private long gpuAt;
+    private boolean nvidiaMissing;
+
+    public SystemMonitor(Path dataDir) {
+        this.dataDir = dataDir;
+        this.os = (com.sun.management.OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
+    }
+
+    /** Takes a full reading; rates cover the time since the previous call. */
+    public synchronized Map<String, Object> snapshot() {
+        return Json.map("cpu", cpu(), "memory", memory(), "gpus", gpus(), "network", network(), "disk", disk(),
+                "temperatures", temperatures(), "process", process(),
+                "os", System.getProperty("os.name") + " " + System.getProperty("os.version") + " "
+                        + System.getProperty("os.arch"),
+                "hostname", hostname());
+    }
+
+    private static double pct(double v) {
+        return v < 0 || Double.isNaN(v) ? -1 : Math.round(v * 1000) / 10.0;
+    }
+
+    private static String read(Path p) {
+        try {
+            return Files.isReadable(p) ? Files.readString(p, StandardCharsets.UTF_8).strip() : "";
+        } catch (IOException | RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static long readLong(Path p) {
+        try {
+            return Long.parseLong(read(p));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static String hostname() {
+        String h = read(Path.of("/etc/hostname"));
+        if (!h.isEmpty()) {
+            return h;
+        }
+        try {
+            return java.net.InetAddress.getLocalHost().getHostName();
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private Map<String, Object> cpu() {
+        String model = "";
+        for (String line : read(Path.of("/proc/cpuinfo")).split("\n")) {
+            if (line.startsWith("model name")) {
+                model = line.substring(line.indexOf(':') + 1).strip();
+                break;
+            }
+        }
+        List<Double> load = new ArrayList<>();
+        String[] la = read(Path.of("/proc/loadavg")).split("\\s+");
+        if (la.length >= 3) {
+            for (int i = 0; i < 3; i++) {
+                try {
+                    load.add(Double.parseDouble(la[i]));
+                } catch (NumberFormatException e) {
+                    load.clear();
+                    break;
+                }
+            }
+        }
+        if (load.isEmpty() && os.getSystemLoadAverage() >= 0) {
+            load.add(Math.round(os.getSystemLoadAverage() * 100) / 100.0);
+        }
+        return Json.map("model", model, "cores", os.getAvailableProcessors(), "systemPercent", pct(os.getCpuLoad()),
+                "processPercent", pct(os.getProcessCpuLoad()), "load", load);
+    }
+
+    private Map<String, Object> memory() {
+        MemoryUsage heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+        MemoryUsage nonHeap = ManagementFactory.getMemoryMXBean().getNonHeapMemoryUsage();
+        long total = os.getTotalMemorySize();
+        long available = os.getFreeMemorySize();
+        long memAvail = meminfoKb(read(Path.of("/proc/meminfo")), "MemAvailable");
+        if (memAvail >= 0) {
+            available = memAvail * 1024;
+        }
+        long rss = -1;
+        for (String line : read(Path.of("/proc/self/status")).split("\n")) {
+            if (line.startsWith("VmRSS:")) {
+                rss = parseKb(line) * 1024;
+            }
+        }
+        return Json.map("totalBytes", total, "usedBytes", total - available, "availableBytes", available,
+                "swapTotalBytes", os.getTotalSwapSpaceSize(),
+                "swapUsedBytes", os.getTotalSwapSpaceSize() - os.getFreeSwapSpaceSize(),
+                "heapUsedBytes", heap.getUsed(), "heapCommittedBytes", heap.getCommitted(), "heapMaxBytes", heap.getMax(),
+                "nonHeapUsedBytes", nonHeap.getUsed(), "processResidentBytes", rss);
+    }
+
+    private static long meminfoKb(String meminfo, String key) {
+        for (String line : meminfo.split("\n")) {
+            if (line.startsWith(key + ":")) {
+                return parseKb(line);
+            }
+        }
+        return -1;
+    }
+
+    private static long parseKb(String line) {
+        String[] f = line.substring(line.indexOf(':') + 1).strip().split("\\s+");
+        try {
+            return Long.parseLong(f[0]);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private List<Map<String, Object>> gpus() {
+        long now = System.nanoTime();
+        if (gpuAt != 0 && now - gpuAt < GPU_CACHE_NANOS) {
+            return gpuCache;
+        }
+        List<Map<String, Object>> out = new ArrayList<>(nvidia());
+        out.addAll(drmGpus(!out.isEmpty()));
+        gpuCache = out;
+        gpuAt = now;
+        return out;
+    }
+
+    private List<Map<String, Object>> nvidia() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (nvidiaMissing) {
+            return out;
+        }
+        try {
+            Process p = new ProcessBuilder("nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                    "--format=csv,noheader,nounits").redirectErrorStream(true).start();
+            p.getOutputStream().close();
+            if (!p.waitFor(2, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return out;
+            }
+            String text = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (p.exitValue() != 0) {
+                return out;
+            }
+            for (String line : text.split("\n")) {
+                String[] f = line.split(",");
+                if (f.length < 5) {
+                    continue;
+                }
+                out.add(Json.map("name", f[0].strip(), "vendor", "NVIDIA", "busyPercent", num(f[1]),
+                        "memoryUsedBytes", mib(f[2]), "memoryTotalBytes", mib(f[3]),
+                        "temperatureC", num(f[4]), "powerWatts", f.length > 5 ? num(f[5]) : -1.0));
+            }
+        } catch (IOException e) {
+            nvidiaMissing = true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return out;
+    }
+
+    private static double num(String s) {
+        try {
+            return Double.parseDouble(s.strip());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static long mib(String s) {
+        double v = num(s);
+        return v < 0 ? -1 : (long) (v * 1048576);
+    }
+
+    private static List<Map<String, Object>> drmGpus(boolean skipNvidia) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        Path drm = Path.of("/sys/class/drm");
+        if (!Files.isDirectory(drm)) {
+            return out;
+        }
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(drm, "card[0-9]*")) {
+            for (Path card : ds) {
+                if (card.getFileName().toString().contains("-")) {
+                    continue;
+                }
+                Path dev = card.resolve("device");
+                String vendor = switch (read(dev.resolve("vendor")).toLowerCase(Locale.ROOT)) {
+                    case "0x1002" -> "AMD";
+                    case "0x8086" -> "Intel";
+                    case "0x10de" -> "NVIDIA";
+                    default -> "";
+                };
+                if (vendor.isEmpty() || skipNvidia && vendor.equals("NVIDIA")) {
+                    continue;
+                }
+                double temp = -1;
+                Path hwmon = dev.resolve("hwmon");
+                if (Files.isDirectory(hwmon)) {
+                    try (DirectoryStream<Path> hw = Files.newDirectoryStream(hwmon)) {
+                        for (Path h : hw) {
+                            long t = readLong(h.resolve("temp1_input"));
+                            if (t > 0) {
+                                temp = t / 1000.0;
+                            }
+                        }
+                    }
+                }
+                out.add(Json.map("name", vendor + " " + card.getFileName(), "vendor", vendor,
+                        "busyPercent", (double) readLong(dev.resolve("gpu_busy_percent")),
+                        "memoryUsedBytes", readLong(dev.resolve("mem_info_vram_used")),
+                        "memoryTotalBytes", readLong(dev.resolve("mem_info_vram_total")),
+                        "temperatureC", temp, "powerWatts", -1.0));
+            }
+        } catch (IOException e) {
+            return out;
+        }
+        return out;
+    }
+
+    private List<Map<String, Object>> network() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        long now = System.nanoTime();
+        double secs = lastNetNanos == 0 ? 0 : (now - lastNetNanos) / 1e9;
+        Map<String, long[]> seen = new HashMap<>();
+        for (String line : read(Path.of("/proc/net/dev")).split("\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0) {
+                continue;
+            }
+            String name = line.substring(0, colon).strip();
+            String[] f = line.substring(colon + 1).strip().split("\\s+");
+            if (name.equals("lo") || f.length < 9) {
+                continue;
+            }
+            long rx;
+            long tx;
+            try {
+                rx = Long.parseLong(f[0]);
+                tx = Long.parseLong(f[8]);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            long[] prev = lastNet.get(name);
+            long rxRate = prev == null || secs <= 0 ? -1 : Math.round(Math.max(0, rx - prev[0]) / secs);
+            long txRate = prev == null || secs <= 0 ? -1 : Math.round(Math.max(0, tx - prev[1]) / secs);
+            seen.put(name, new long[] {rx, tx});
+            out.add(Json.map("name", name, "state", read(Path.of("/sys/class/net", name, "operstate")),
+                    "speedMbps", readLong(Path.of("/sys/class/net", name, "speed")), "rxBytes", rx, "txBytes", tx,
+                    "rxBytesPerSecond", rxRate, "txBytesPerSecond", txRate));
+        }
+        lastNet.clear();
+        lastNet.putAll(seen);
+        lastNetNanos = now;
+        return out;
+    }
+
+    private Map<String, Object> disk() {
+        long total;
+        long free;
+        String device = "";
+        try {
+            FileStore fs = Files.getFileStore(dataDir);
+            total = fs.getTotalSpace();
+            free = fs.getUsableSpace();
+            device = fs.name();
+        } catch (IOException e) {
+            File d = dataDir.toFile();
+            total = d.getTotalSpace();
+            free = d.getUsableSpace();
+        }
+        long read = -1;
+        long written = -1;
+        for (String line : read(Path.of("/proc/self/io")).split("\n")) {
+            try {
+                if (line.startsWith("read_bytes:")) {
+                    read = Long.parseLong(line.substring(11).strip());
+                } else if (line.startsWith("write_bytes:")) {
+                    written = Long.parseLong(line.substring(12).strip());
+                }
+            } catch (NumberFormatException e) {
+                read = -1;
+            }
+        }
+        long now = System.nanoTime();
+        long readRate = -1;
+        long writeRate = -1;
+        if (read >= 0 && written >= 0 && lastIo != null) {
+            double secs = Math.max(0.001, (now - lastIoNanos) / 1e9);
+            readRate = Math.round(Math.max(0, read - lastIo[0]) / secs);
+            writeRate = Math.round(Math.max(0, written - lastIo[1]) / secs);
+        }
+        if (read >= 0 && written >= 0) {
+            lastIo = new long[] {read, written};
+            lastIoNanos = now;
+        }
+        return Json.map("path", dataDir.toAbsolutePath().toString(), "device", device, "totalBytes", total,
+                "usedBytes", total - free, "freeBytes", free, "readBytesPerSecond", readRate,
+                "writeBytesPerSecond", writeRate);
+    }
+
+    private static List<Map<String, Object>> temperatures() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        Path hwmon = Path.of("/sys/class/hwmon");
+        if (!Files.isDirectory(hwmon)) {
+            return out;
+        }
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(hwmon)) {
+            for (Path h : ds) {
+                String chip = read(h.resolve("name"));
+                if (chip.equals("amdgpu") || chip.equals("nouveau") || chip.equals("radeon")) {
+                    continue;
+                }
+                try (DirectoryStream<Path> ts = Files.newDirectoryStream(h, "temp*_input")) {
+                    for (Path t : ts) {
+                        long milli = readLong(t);
+                        if (milli <= 0 || milli > 150000) {
+                            continue;
+                        }
+                        String base = t.getFileName().toString().replace("_input", "");
+                        String label = read(h.resolve(base + "_label"));
+                        out.add(Json.map("sensor", chip, "label", label.isEmpty() ? base : label,
+                                "celsius", Math.round(milli / 100.0) / 10.0));
+                    }
+                }
+            }
+        } catch (IOException e) {
+            return out;
+        }
+        out.sort((a, b) -> (Json.str(a, "sensor", "") + " " + Json.str(a, "label", ""))
+                .compareTo(Json.str(b, "sensor", "") + " " + Json.str(b, "label", "")));
+        return out.size() > 24 ? new ArrayList<>(out.subList(0, 24)) : out;
+    }
+
+    private static Map<String, Object> process() {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long gcCount = 0;
+        long gcMillis = 0;
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            gcCount += Math.max(0, gc.getCollectionCount());
+            gcMillis += Math.max(0, gc.getCollectionTime());
+        }
+        long fds = -1;
+        long maxFds = -1;
+        Path fdDir = Path.of("/proc/self/fd");
+        if (Files.isDirectory(fdDir)) {
+            try (var s = Files.list(fdDir)) {
+                fds = s.count();
+            } catch (IOException e) {
+                fds = -1;
+            }
+            for (String line : read(Path.of("/proc/self/limits")).split("\n")) {
+                if (line.startsWith("Max open files")) {
+                    try {
+                        maxFds = Long.parseLong(line.substring(14).strip().split("\\s+")[0]);
+                    } catch (NumberFormatException e) {
+                        maxFds = -1;
+                    }
+                }
+            }
+        }
+        return Json.map("pid", ProcessHandle.current().pid(), "threads", threads.getThreadCount(),
+                "peakThreads", threads.getPeakThreadCount(), "openFiles", fds, "maxOpenFiles", maxFds,
+                "gcCount", gcCount, "gcMillis", gcMillis,
+                "uptimeSeconds", ManagementFactory.getRuntimeMXBean().getUptime() / 1000);
+    }
+}

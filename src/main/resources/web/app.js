@@ -2,6 +2,39 @@
 
 (() => {
   const app = document.getElementById("app");
+  const THEME_KEY = "jtak-theme";
+
+  function theme() {
+    return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+  }
+
+  function applyTheme(t) {
+    document.documentElement.dataset.theme = t;
+    for (const b of document.querySelectorAll(".themetoggle")) {
+      b.setAttribute("aria-label", t === "dark" ? "Switch to light mode" : "Switch to dark mode");
+      b.title = b.getAttribute("aria-label");
+      b.setAttribute("aria-pressed", String(t === "dark"));
+    }
+    window.dispatchEvent(new Event("jtak-theme"));
+  }
+
+  function themeToggle() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "22");
+    svg.setAttribute("height", "22");
+    svg.setAttribute("aria-hidden", "true");
+    svg.innerHTML = '<path class="moon" d="M20.5 14.6A8.5 8.5 0 0 1 9.4 3.5a8.5 8.5 0 1 0 11.1 11.1z"/>' +
+      '<g class="sun"><circle cx="12" cy="12" r="4.2"/><path d="M12 1.8v2.6M12 19.6v2.6M1.8 12h2.6M19.6 12h2.6M4.8 4.8l1.8 1.8M17.4 17.4l1.8 1.8M4.8 19.2l1.8-1.8M17.4 6.6l1.8-1.8"/></g>';
+    const b = h("button", { type: "button", class: "themetoggle", onclick: () => {
+      const next = theme() === "dark" ? "light" : "dark";
+      localStorage.setItem(THEME_KEY, next);
+      applyTheme(next);
+    } }, svg);
+    return b;
+  }
+
+  document.documentElement.dataset.theme = theme();
   let me = null;
   let status = null;
   let timer = null;
@@ -168,11 +201,13 @@
       h("label", null, "Password"), pass,
       h("div", null, h("button", { class: "primary", type: "submit" }, "Sign in")));
     app.replaceChildren(
+      h("div", { class: "loginbar" }, themeToggle()),
       h("div", { class: "login" },
         h("div", { class: "head" }, "JTAK Server Administration"),
         h("div", { class: "crest" }, h("img", { src: "/web/logo.png", alt: "JTAK", width: 160, height: 160 })),
         form),
       h("div", { class: "footer" }, "Authorized users only. Activity on this system is logged."));
+    applyTheme(theme());
     user.focus();
   }
 
@@ -198,10 +233,11 @@
     document.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
     app.replaceChildren(
       h("div", { class: "navbar" },
-        h("a", { class: "brand", href: "#/overview", "aria-label": "JTAK Server" }, h("img", { src: "/web/logo-96.png", alt: "JTAK", width: 48, height: 48 })),
-        toggle, nav),
+        h("a", { class: "brand", href: "#/overview", "aria-label": "JTAK Server" }, h("img", { src: "/web/logo-96.png", alt: "JTAK", width: 42, height: 42 })),
+        h("div", { class: "navtools" }, themeToggle(), toggle), nav),
       main,
       h("div", { class: "footer", id: "footer" }));
+    applyTheme(theme());
     updateToolbar();
   }
 
@@ -225,6 +261,7 @@
     for (const a of document.querySelectorAll(".navmenu a[data-page]")) a.classList.toggle("active", a.dataset.page === page.id);
     const main = document.getElementById("main");
     const title = () => h("h1", null, page.title);
+    document.body.classList.toggle("page-full", page.id === "map");
     main.replaceChildren(title(), h("div", { class: "empty" }, "Loading..."));
     document.title = page.title + " - JTAK Server";
     try {
@@ -286,7 +323,98 @@
           ["Expires", fmtTime(status.caExpires)],
           ["Download", h("a", { href: "/api/ca.pem" }, "ca.pem")],
         ]))));
+    if (me.admin) out.append(await systemPanels());
     return out;
+  }
+
+  function fmtBytes(n) {
+    if (n === undefined || n < 0) return "n/a";
+    const u = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(n < 10 ? 2 : 1) : n) + " " + u[i];
+  }
+
+  function fmtRate(n) {
+    return n === undefined || n < 0 ? "measuring" : fmtBytes(n) + "/s";
+  }
+
+  function meter(label, pct, text) {
+    const known = pct !== undefined && pct >= 0;
+    const p = known ? Math.max(0, Math.min(100, pct)) : 0;
+    const fill = h("div", { class: "meter-fill " + (p >= 90 ? "high" : p >= 70 ? "mid" : "low") });
+    fill.style.width = p + "%";
+    return h("div", { class: "meter" },
+      h("div", { class: "meter-label" }, h("span", null, label), h("span", null, known ? text : "n/a")),
+      h("div", { class: "meter-bar", role: "progressbar", "aria-label": label, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(p) }, fill));
+  }
+
+  async function systemPanels() {
+    const host = h("div", { class: "system" });
+    const render = s => {
+      const c = s.cpu, m = s.memory, d = s.disk, p = s.process;
+      const pctOf = (a, b) => b > 0 ? a * 100 / b : -1;
+      const meters = [
+        meter("CPU, whole system", c.systemPercent, c.systemPercent + "% of " + c.cores + " cores"),
+        meter("CPU, JTAK Server", c.processPercent, c.processPercent + "%"),
+        meter("Memory", pctOf(m.usedBytes, m.totalBytes), fmtBytes(m.usedBytes) + " of " + fmtBytes(m.totalBytes)),
+        m.swapTotalBytes > 0 ? meter("Swap", pctOf(m.swapUsedBytes, m.swapTotalBytes), fmtBytes(m.swapUsedBytes) + " of " + fmtBytes(m.swapTotalBytes)) : null,
+        meter("Java heap", pctOf(m.heapUsedBytes, m.heapMaxBytes), fmtBytes(m.heapUsedBytes) + " of " + fmtBytes(m.heapMaxBytes)),
+        meter("Disk (data folder)", pctOf(d.usedBytes, d.totalBytes), fmtBytes(d.usedBytes) + " of " + fmtBytes(d.totalBytes)),
+      ];
+      for (const g of s.gpus) {
+        meters.push(meter(g.name + " load", g.busyPercent, g.busyPercent + "%"));
+        if (g.memoryTotalBytes > 0) meters.push(meter(g.name + " memory", pctOf(g.memoryUsedBytes, g.memoryTotalBytes), fmtBytes(g.memoryUsedBytes) + " of " + fmtBytes(g.memoryTotalBytes)));
+      }
+      host.replaceChildren(
+        h("div", { class: "grid" },
+          panel("Resource use", h("div", { class: "body" }, meters)),
+          panel("Host", kv([
+            ["Host name", s.hostname],
+            ["Operating system", s.os],
+            ["Processor", c.model || c.cores + " cores"],
+            ["Load average", c.load.length ? c.load.map(x => x.toFixed(2)).join(", ") + (c.load.length === 3 ? " (1, 5, 15 min)" : "") : "n/a"],
+            ["Disk reads", fmtRate(d.readBytesPerSecond)],
+            ["Disk writes", fmtRate(d.writeBytesPerSecond)],
+            ["Free disk space", fmtBytes(d.freeBytes)],
+          ])),
+          panel("Server process", kv([
+            ["Process ID", String(p.pid)],
+            ["Resident memory", fmtBytes(m.processResidentBytes)],
+            ["Non-heap memory", fmtBytes(m.nonHeapUsedBytes)],
+            ["Threads", p.threads + " (peak " + p.peakThreads + ")"],
+            ["Open files", p.openFiles < 0 ? "n/a" : p.openFiles + (p.maxOpenFiles > 0 ? " of " + p.maxOpenFiles : "")],
+            ["Garbage collection", p.gcCount + " runs, " + (p.gcMillis / 1000).toFixed(1) + " s total"],
+          ]))),
+        h("div", { class: "grid" },
+          panel("Network", h("div", { class: "body flush" }, table([
+            ["Interface", r => r.name],
+            ["State", r => r.state === "up" ? h("span", { class: "status-on" }, "Up") : h("span", { class: "status-off" }, r.state || "unknown")],
+            ["Speed", r => r.speedMbps > 0 ? r.speedMbps + " Mb/s" : ""],
+            ["Receiving", r => fmtRate(r.rxBytesPerSecond), "num"],
+            ["Sending", r => fmtRate(r.txBytesPerSecond), "num"],
+            ["Received", r => fmtBytes(r.rxBytes), "num"],
+            ["Sent", r => fmtBytes(r.txBytes), "num"],
+          ], s.network, "No network interfaces could be read."))),
+          s.gpus.length ? panel("Graphics", h("div", { class: "body flush" }, table([
+            ["GPU", g => g.name],
+            ["Load", g => g.busyPercent >= 0 ? g.busyPercent + "%" : "n/a", "num"],
+            ["Memory", g => g.memoryTotalBytes > 0 ? fmtBytes(g.memoryUsedBytes) + " of " + fmtBytes(g.memoryTotalBytes) : "n/a", "num"],
+            ["Temperature", g => g.temperatureC >= 0 ? g.temperatureC + " °C" : "n/a", "num"],
+            ["Power", g => g.powerWatts >= 0 ? g.powerWatts.toFixed(1) + " W" : "n/a", "num"],
+          ], s.gpus))) : panel("Graphics", h("div", { class: "empty" }, "No graphics card readings are available on this host.")),
+          panel("Temperatures", h("div", { class: "body flush" }, table([
+            ["Sensor", t => t.sensor],
+            ["Reading", t => t.label],
+            ["Temperature", t => h("span", { class: t.celsius >= 85 ? "status-alert" : null }, t.celsius.toFixed(1) + " °C"), "num"],
+          ], s.temperatures, "No temperature sensors could be read.")))));
+    };
+    render(await api("GET", "/api/system"));
+    const poll = setInterval(async () => {
+      if (!document.body.contains(host)) { clearInterval(poll); return; }
+      try { render(await api("GET", "/api/system")); } catch (ex) { clearInterval(poll); }
+    }, 3000);
+    return host;
   }
 
   async function pageClients() {
@@ -686,8 +814,24 @@
       if (!document.body.contains(canvas)) { clearInterval(poll); map.destroy(); return; }
       load().catch(() => clearInterval(poll));
     }, 5000);
-    return h("div", { class: "map-layout" },
-      panel("Situation map", h("div", { class: "body flush" }, canvas, h("div", { class: "map-credit" }, "Drag to pan, scroll to zoom. ", credit)), h("span", null, h("label", null, "Base map "), picker)),
+    const stage = h("div", { class: "map-stage" });
+    const full = h("button", { type: "button", class: "map-full", "aria-label": "Full screen", title: "Full screen", onclick: () => {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else if (stage.requestFullscreen) stage.requestFullscreen().catch(ex => flash(info, "error", "Full screen is not available: " + ex.message));
+    } }, "Full screen");
+    const onFull = () => {
+      if (!document.body.contains(stage)) { document.removeEventListener("fullscreenchange", onFull); return; }
+      const on = document.fullscreenElement === stage;
+      full.textContent = on ? "Exit full screen" : "Full screen";
+      full.setAttribute("aria-label", full.textContent);
+      full.title = on ? "Exit full screen (Esc)" : "Full screen";
+    };
+    document.addEventListener("fullscreenchange", onFull);
+    if (!document.fullscreenEnabled) full.hidden = true;
+    stage.append(canvas,
+        h("div", { class: "map-overlay" }, picker, full),
+        h("div", { class: "map-credit" }, "Drag to pan, scroll to zoom. ", credit));
+    return h("div", { class: "map-layout" }, stage,
       h("div", { class: "map-side" }, panel("Units", h("div", { class: "body flush" }, list)), panel("Selected", info)));
   }
 
@@ -1312,19 +1456,22 @@
       const ctx = c.getContext("2d");
       ctx.scale(dpr, dpr);
       const max = Math.max(1, ...vals) * 1.15;
-      ctx.fillStyle = "#fbfbfb"; ctx.fillRect(0, 0, w, ht);
-      ctx.strokeStyle = "#e1e4e8"; ctx.lineWidth = 1;
+      const dark = document.documentElement.dataset.theme === "dark";
+      ctx.fillStyle = dark ? "#1a1d21" : "#fbfbfb"; ctx.fillRect(0, 0, w, ht);
+      ctx.strokeStyle = dark ? "#33383f" : "#e1e4e8"; ctx.lineWidth = 1;
       for (let i = 1; i < 4; i++) { const y = Math.round(i * ht / 4) + 0.5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
       if (vals.length > 1) {
         ctx.beginPath();
         vals.forEach((v, i) => { const x = (i / (vals.length - 1)) * (w - 2) + 1, y = ht - 2 - (v / max) * (ht - 8); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
-        ctx.strokeStyle = "#2f5d8a"; ctx.lineWidth = 1.5; ctx.stroke();
-        ctx.lineTo(w - 1, ht - 1); ctx.lineTo(1, ht - 1); ctx.closePath(); ctx.fillStyle = "rgba(47,93,138,0.12)"; ctx.fill();
+        ctx.strokeStyle = dark ? "#6ea8e0" : "#337ab7"; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.lineTo(w - 1, ht - 1); ctx.lineTo(1, ht - 1); ctx.closePath(); ctx.fillStyle = dark ? "rgba(110,168,224,0.15)" : "rgba(51,122,183,0.12)"; ctx.fill();
       }
-      ctx.fillStyle = "#444"; ctx.font = "11px Tahoma, Verdana, sans-serif";
+      ctx.fillStyle = dark ? "#c4c9cf" : "#444"; ctx.font = "11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
       ctx.fillText("Peak " + Math.round(max / 1.15 * 10) / 10 + (unit ? " " + unit : ""), 6, 13);
     };
     setTimeout(draw, 0);
+    const redraw = () => { if (document.body.contains(c)) draw(); else window.removeEventListener("jtak-theme", redraw); };
+    window.addEventListener("jtak-theme", redraw);
     const now = vals.length ? vals[vals.length - 1] : 0;
     return panel(label, h("div", { class: "body" }, c, h("div", { class: "hint" }, "Now: " + now + (unit ? " " + unit : "") + ". Last hour, one point every 10 seconds.")));
   }

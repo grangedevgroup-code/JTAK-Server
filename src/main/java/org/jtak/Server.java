@@ -44,6 +44,7 @@ public final class Server implements AutoCloseable {
     public final History history;
     public final org.jtak.auth.Tokens tokens;
     public final org.jtak.core.Metrics metrics;
+    public final org.jtak.core.SystemMonitor system;
     public final org.jtak.core.Missions missions;
     public final org.jtak.core.Inputs inputs;
     public final org.jtak.core.ChatStore chatStore;
@@ -77,6 +78,7 @@ public final class Server implements AutoCloseable {
         this.history = new History(dataDir.resolve("db"), this::config);
         this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
+        this.system = new org.jtak.core.SystemMonitor(dataDir);
         this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
         this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
                 this::sslContext, version);

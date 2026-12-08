@@ -46,6 +46,7 @@ final class AdminRoutes {
                 .attachment("UserAuthenticationFile.xml"));
         r.add("POST", "/api/users/import", ADMIN, q -> Response.json(Json.map("imported",
                 api.server.directory.importUserFile(q.bodyText()))));
+        r.add("GET", "/api/system", ADMIN, q -> Response.json(api.server.system.snapshot()));
         r.add("GET", "/api/groups", ADMIN, this::groups);
         r.add("POST", "/api/groups", ADMIN, this::putGroup);
         r.add("DELETE", "/api/groups/{name}", ADMIN, q -> api.server.directory.deleteGroup(q.param("name"))
