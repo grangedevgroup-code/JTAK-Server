@@ -42,10 +42,35 @@ jtak user add NAME [--admin] [--groups A,B]
 jtak user passwd NAME
 jtak users import UserAuthenticationFile.xml
 jtak package cert --user NAME --out NAME.zip
+jtak plugin add NAME [--admin] [--groups A,B] -- COMMAND [ARGS...]
+jtak plugin list
+jtak plugin del NAME
 jtak uninstall
 ```
 
 `jtak package` makes a connection data package that clients import directly. `enroll` packages ask for a user name and password instead of carrying a certificate.
+
+## Plugins
+
+Server plugins are programs the server starts, restarts if they crash, and gives an account and API token of their own. Put a plugin's files in `plugins/NAME` inside the data folder and register it with `jtak plugin add` on the server computer. Administrators can turn plugins on and off, restart them, read their output and change their settings from the Server plugins page, but only someone on the server computer can choose what program a plugin runs.
+
+A plugin gets these environment variables, also available with the `GOLANGTAKSERVER_` prefix:
+
+| Variable | Value |
+| --- | --- |
+| `JTAK_TOKEN` | API token for its account, sent as `Authorization: Bearer` |
+| `JTAK_URL`, `JTAK_STREAM_URL` | the server's HTTP address and live event WebSocket |
+| `JTAK_COT_TCP` | the plain CoT TCP input |
+| `JTAK_CA` | the server's CA certificate |
+| `JTAK_PLUGIN_DATA` | a folder it can keep files in |
+| `JTAK_PLUGIN_SETTINGS` | its settings as JSON |
+| `JTAK_PLUGIN_HTTP` | the loopback address to serve a web page on, when it has one |
+
+An optional `plugin.json` in the plugin folder gives a version, description, a settings form (`settings`: key, label, type of text, number, bool, select or secret) and `"http": true` for a web page. That page is served under `/plugins/NAME/` to signed-in users and appears in the tools menu. The request carries `X-JTAK-User`, `X-JTAK-Admin` and `X-JTAK-Groups`, never the user's cookie or password. Plugins run with the server's rights and can act through their account, so install only plugins you trust.
+
+A plugin can also inspect messages before they are delivered: it opens a WebSocket to `/api/plugins/intercept?types=a-f`, receives each matching event as `{"id", "xml", "type", "uid", "source"}` and answers `{"id", "action": "keep" | "drop" | "replace", "xml"}`. Messages pass unchanged if it does not answer in time.
+
+The ATAK plugins page is an update repository for ATAK. Upload APKs there and set ATAK's update server to `https://HOST:8443/api/packages`. APKs marked for enrollment or connection are sent to devices with their profile.
 
 ## Build
 

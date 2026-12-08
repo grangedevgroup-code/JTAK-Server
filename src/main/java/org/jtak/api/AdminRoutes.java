@@ -21,6 +21,7 @@ import java.util.Map;
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.PUBLIC;
 import static org.jtak.api.Api.SIGNED_IN;
+import static org.jtak.api.Api.USER;
 
 /** The JSON API behind the web dashboard, plus sign-in and sign-out. */
 final class AdminRoutes {
@@ -55,7 +56,14 @@ final class AdminRoutes {
         r.add("POST", "/api/certificates/{serial}/revoke", ADMIN, this::revoke);
         r.add("GET", "/api/ca.pem", SIGNED_IN, q -> Response.bytes(200, "application/x-pem-file",
                 Pem.certificate(api.server.ca.cert()).getBytes(StandardCharsets.US_ASCII)).attachment("ca.pem"));
-        r.add("GET", "/api/packages/{kind}", SIGNED_IN, this::connectionPackage);
+        r.add("GET", "/api/packages/{kind}", PUBLIC, q -> {
+            boolean repo = !List.of("tcp", "enroll", "cert").contains(q.param("kind"));
+            Response denied = api.guard(q, repo ? USER : SIGNED_IN);
+            if (denied != null) {
+                return denied;
+            }
+            return repo ? api.pluginRoutes.repoFile(q.param("kind")) : connectionPackage(q);
+        });
         r.add("GET", "/api/config", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/config", ADMIN, this::putConfig);
         r.add("GET", "/api/logs", ADMIN, q -> Response.json(org.jtak.util.LogBuffer.get().since(

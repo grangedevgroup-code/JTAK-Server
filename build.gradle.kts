@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.24")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.25")
 
 repositories {
     mavenCentral()
@@ -24,6 +24,10 @@ dependencies {
 application {
     mainClass = "org.jtak.Main"
     applicationName = "jtak"
+}
+
+tasks.startScripts {
+    enabled = false
 }
 
 tasks.withType<JavaCompile>().configureEach {

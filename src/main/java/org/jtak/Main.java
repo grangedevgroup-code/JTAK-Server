@@ -55,6 +55,9 @@ public final class Main {
               user passwd NAME [--password P]
               user list
               user del NAME
+              plugin list
+              plugin add NAME [--admin] [--groups A,B] [--dir D] [--disabled] -- COMMAND [ARGS...]
+              plugin del NAME
               users import FILE            import an official UserAuthenticationFile.xml
               package tcp|enroll|cert [--user NAME] [--host HOST] --out FILE.zip
               install [--address HOST] [--tailscale KEY|login] [--tailscale-hostname NAME] [--zerotier ID]
@@ -83,6 +86,10 @@ public final class Main {
         List<String> flags = new ArrayList<>();
         for (int k = 0; k < rest.size(); k++) {
             String a = rest.get(k);
+            if (a.equals("--")) {
+                rest.remove(k);
+                break;
+            }
             if (a.startsWith("--")) {
                 String name = a.substring(2);
                 int eq = name.indexOf('=');
@@ -103,7 +110,7 @@ public final class Main {
             return;
         }
         String env = System.getenv("JTAK_DATA");
-        Path data = Path.of(opts.getOrDefault("data", env != null && !env.isBlank() ? env : "data"))
+        Path data = Path.of(opts.getOrDefault("data", env != null && !env.isBlank() ? env : defaultData()))
                 .toAbsolutePath();
         String cmd = rest.isEmpty() ? "run" : rest.getFirst();
         setupLogging(opts.get("log"));
@@ -130,6 +137,7 @@ public final class Main {
             case "install" -> install(opts, flags);
             case "uninstall" -> uninstall(flags);
             case "firewall" -> firewall(data);
+            case "plugin" -> plugin(data, rest, opts, flags);
             case "agent" -> agent(data);
             case "restart", "reboot", "update", "tailscale", "zerotier" -> control(data, rest, opts);
             case "version" -> {
@@ -263,6 +271,71 @@ public final class Main {
         }
         String line = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).strip();
         return line.isEmpty() ? randomPassword() : line;
+    }
+
+    /** The installed data folder when this is an installed copy that has one, else ./data. */
+    static String defaultData() {
+        if (System.getProperty("jtak.home") != null) {
+            Path installed = org.jtak.install.Installer.defaults(home()).data();
+            if (Files.isDirectory(installed)) {
+                return installed.toString();
+            }
+        }
+        return "data";
+    }
+
+    /** Lists, adds and removes server plugins in plugins.json, which the running server picks up by itself. */
+    static int plugin(Path data, List<String> rest, Map<String, String> opts, List<String> flags) throws Exception {
+        Path file = data.resolve("plugins.json");
+        List<org.jtak.core.ServerPlugins.Def> defs = new ArrayList<>(org.jtak.core.ServerPlugins.readDefs(file));
+        String sub = rest.size() > 1 ? rest.get(1) : "list";
+        switch (sub) {
+            case "list" -> {
+                if (defs.isEmpty()) {
+                    OUT.println("No server plugins. Add one with: jtak plugin add NAME -- COMMAND [ARGS...]");
+                }
+                for (org.jtak.core.ServerPlugins.Def d : defs) {
+                    OUT.println(d.name() + (d.enabled() ? "" : " (disabled)") + (d.admin() ? " (admin)" : "") + ": "
+                            + d.command() + (d.args().isEmpty() ? "" : " " + String.join(" ", d.args())));
+                }
+            }
+            case "add" -> {
+                if (rest.size() < 4) {
+                    System.err.println("plugin add needs a name and a command");
+                    return 2;
+                }
+                String name = rest.get(2);
+                if (!org.jtak.core.ServerPlugins.NAME.matcher(name).matches()) {
+                    System.err.println("plugin names use letters, digits, dot, dash and underscore");
+                    return 2;
+                }
+                List<String> groups = opts.containsKey("groups")
+                        ? Arrays.stream(opts.get("groups").split(",")).map(String::trim).filter(g -> !g.isEmpty()).toList()
+                        : List.of();
+                org.jtak.core.ServerPlugins.Def d = new org.jtak.core.ServerPlugins.Def(name, rest.get(3),
+                        List.copyOf(rest.subList(4, rest.size())), opts.getOrDefault("dir", ""), Map.of(),
+                        flags.contains("admin"), groups, !flags.contains("disabled"));
+                defs.removeIf(x -> x.name().equalsIgnoreCase(name));
+                defs.add(d);
+                org.jtak.core.ServerPlugins.writeDefs(file, defs);
+                OUT.println("Saved plugin " + name + ". A running server starts it within a few seconds; "
+                        + "its output is on the dashboard under Server plugins.");
+            }
+            case "del" -> {
+                String name = rest.size() > 2 ? rest.get(2) : "";
+                if (!defs.removeIf(x -> x.name().equalsIgnoreCase(name))) {
+                    System.err.println("no server plugin named " + name);
+                    return 1;
+                }
+                org.jtak.core.ServerPlugins.writeDefs(file, defs);
+                OUT.println("Removed plugin " + name + "; the running server stops it and deletes its account.");
+            }
+            default -> {
+                System.err.print(USAGE);
+                return 2;
+            }
+        }
+        return 0;
     }
 
     static int user(Path data, List<String> rest, Map<String, String> opts, List<String> flags) throws Exception {

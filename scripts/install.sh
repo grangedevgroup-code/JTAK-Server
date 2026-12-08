@@ -123,6 +123,14 @@ system_java() {
 	[ -n "$best" ] && echo "$best"
 }
 
+# Installs pkgin from the NetBSD binary package site when the system does not have it yet.
+ensure_pkgin() {
+	PATH="$PATH:/usr/pkg/bin:/usr/pkg/sbin"
+	have pkgin && return 0
+	say "Installing pkgin"
+	as_root env PKG_PATH="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/$(uname -r | cut -d_ -f1)/All" pkg_add pkgin
+}
+
 # Installs Java 25 from the system packages, or Java 21 where 25 is not packaged.
 install_java() {
 	say "Installing a Java runtime from the system packages"
@@ -155,14 +163,15 @@ install_java() {
 		for p in dev-java/openjdk-bin:25 dev-java/openjdk-jre-bin:21 dev-java/openjdk-bin:21; do
 			as_root emerge --quiet --noreplace "$p" && return 0
 		done
-	elif have pkg_add; then
+	elif [ "$(uname -s)" = OpenBSD ]; then
 		for v in 25 21; do
 			as_root pkg_add -I "jdk%$v" && return 0
 		done
-	elif have pkgin; then
-		as_root pkgin -y update
+	elif [ "$(uname -s)" = NetBSD ]; then
+		ensure_pkgin || return 1
+		as_root "$(command -v pkgin)" -y update
 		for v in 25 21; do
-			as_root pkgin -y install "openjdk$v" && return 0
+			as_root "$(command -v pkgin)" -y install "openjdk$v" && return 0
 		done
 	elif have pkg; then
 		for v in 25 21; do
@@ -217,10 +226,10 @@ need_tools() {
 		as_root xbps-install -Sy $missing
 	elif have emerge; then
 		as_root emerge --quiet --noreplace $missing
-	elif have pkg_add; then
+	elif [ "$(uname -s)" = OpenBSD ]; then
 		as_root pkg_add -I $missing
-	elif have pkgin; then
-		as_root pkgin -y install $missing
+	elif [ "$(uname -s)" = NetBSD ]; then
+		ensure_pkgin && as_root "$(command -v pkgin)" -y install $missing
 	elif have pkg; then
 		as_root pkg install -y $missing
 	else

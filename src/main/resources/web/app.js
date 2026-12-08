@@ -161,6 +161,8 @@
     { id: "remote", title: "Remote access", icon: "remote", admin: true, render: pageRemote },
     { id: "profiles", title: "Device profiles", icon: "profiles", admin: true, render: pageProfiles },
     { id: "feeds", title: "Data feeds and inputs", icon: "feeds", admin: true, render: pageFeeds },
+    { id: "plugins", title: "Server plugins", icon: "plugins", admin: true, render: pagePlugins },
+    { id: "atakplugins", title: "ATAK plugins", icon: "apps", admin: true, render: pageAtakPlugins },
     { id: "settings", title: "Configuration", icon: "configuration", admin: true, render: pageSettings },
     { id: "retention", title: "Data retention", icon: "retention", admin: true, render: pageRetention },
     { id: "backup", title: "Backup", icon: "backup", admin: true, render: pageBackup },
@@ -170,8 +172,16 @@
     { id: "tokens", title: "API tokens", icon: "tokens", render: pageTokens },
   ];
 
+  let pluginPages = [];
+
   function visiblePages() {
-    return PAGES.filter(p => !p.admin || me.admin);
+    const extra = pluginPages.map(p => ({ id: "plugin-" + p.name, title: p.page, icon: "plugins", render: () => pagePluginView(p) }));
+    return PAGES.filter(p => !p.admin || me.admin).concat(extra);
+  }
+
+  function pagePluginView(p) {
+    return h("div", { class: "pluginview" }, h("iframe", { src: p.url, title: p.page, class: "pluginframe" }),
+      h("div", { class: "actions" }, h("a", { class: "button", href: p.url, target: "_blank", rel: "noopener" }, "Open in a new tab")));
   }
 
   function renderLogin(note) {
@@ -1525,6 +1535,108 @@
         }, pick, " ", h("button", { type: "submit" }, "Add file"))))));
   }
 
+  async function pagePlugins() {
+    const list = await api("GET", "/api/server-plugins");
+    const note = h("div");
+    const act = async (fn, ok) => { try { await fn(); if (ok) flash(note, "ok", ok); route(); } catch (ex) { flash(note, "error", ex.message); } };
+    const out = h("div", null, note);
+    if (!list.length) {
+      out.append(panel("No server plugins", h("div", { class: "body" },
+        h("p", null, "A server plugin is a program the server starts, keeps running and gives its own API token. For safety, only someone signed in to the server computer can add one:"),
+        h("pre", { class: "mono" }, "jtak plugin add NAME -- COMMAND [ARGS...]"),
+        h("p", { class: "hint" }, "Put the plugin's files in the plugins/NAME folder of the data folder. It appears here within a few seconds."))));
+      return out;
+    }
+    for (const p of list) {
+      const logs = h("pre", { class: "log logbox" }, "");
+      const showLogs = async () => {
+        try { logs.textContent = (await api("GET", "/api/server-plugins/" + encodeURIComponent(p.name) + "/logs")).join("\n") || "No output yet."; logs.scrollTop = logs.scrollHeight; }
+        catch (ex) { logs.textContent = ex.message; }
+      };
+      const state = p.state === "running" ? h("span", { class: "status-ok" }, "Running")
+        : p.state === "disabled" ? h("span", { class: "muted" }, "Off")
+          : h("span", { class: "status-alert" }, p.state === "restarting" ? "Restarting" : p.state);
+      const inputs = {};
+      const form = (p.schema || []).length ? h("form", {
+        class: "fields", onsubmit: e => {
+          e.preventDefault();
+          const body = {};
+          for (const [k, el] of Object.entries(inputs)) body[k] = el.type === "checkbox" ? String(el.checked) : el.value;
+          act(() => api("PUT", "/api/server-plugins/" + encodeURIComponent(p.name) + "/settings", body), "Settings saved. The plugin restarts with them.");
+        },
+      }, (p.schema || []).flatMap(s => {
+        const v = (p.settings || {})[s.key] || "";
+        let el;
+        if (s.type === "select") el = h("select", null, (s.options || []).map(o => h("option", { value: o, selected: o === v }, o)));
+        else if (s.type === "bool") el = h("input", { type: "checkbox", checked: v === "true" });
+        else el = h("input", { type: s.type === "secret" ? "password" : s.type === "number" ? "number" : "text", value: v, step: "any", autocomplete: "off" });
+        inputs[s.key] = el;
+        return field(s.label || s.key, el, s.help || s.description || "");
+      }), h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save settings"))) : null;
+      out.append(panel(p.name + (p.version ? " " + p.version : ""), h("div", { class: "body" },
+        p.description ? h("p", null, p.description) : null,
+        h("dl", { class: "facts" },
+          h("dt", null, "State"), h("dd", null, state, p.pid ? h("span", { class: "muted" }, " process " + p.pid) : null),
+          h("dt", null, "Command"), h("dd", { class: "mono" }, [p.command].concat(p.args || []).join(" ")),
+          h("dt", null, "Folder"), h("dd", { class: "mono" }, p.dir),
+          h("dt", null, "Account"), h("dd", null, "plugin-" + p.name.toLowerCase() + (p.admin ? " (administrator)" : "") + ((p.groups || []).length ? ", groups " + p.groups.join(", ") : "")),
+          p.restarts ? h("dt", null, "Restarts") : null, p.restarts ? h("dd", null, String(p.restarts) + (p.lastExit ? ", last: " + p.lastExit : "")) : null),
+        h("div", { class: "actions" },
+          p.enabled ? btn("off", "Turn off", { onclick: () => act(() => api("POST", "/api/server-plugins/" + encodeURIComponent(p.name) + "/disable"), p.name + " turned off.") })
+            : h("button", { type: "button", class: "primary", onclick: () => act(() => api("POST", "/api/server-plugins/" + encodeURIComponent(p.name) + "/enable"), p.name + " turned on.") }, "Turn on"), " ",
+          p.enabled ? btn("restart", "Restart", { onclick: () => act(() => api("POST", "/api/server-plugins/" + encodeURIComponent(p.name) + "/restart"), p.name + " restarted.") }) : null, " ",
+          btn("logs", "Show output", { onclick: showLogs }), " ",
+          p.url && p.enabled ? h("a", { class: "button", href: "#/plugin-" + p.name }, "Open page") : null),
+        form ? h("h3", null, "Settings") : null, form, logs)));
+    }
+    out.append(h("p", { class: "hint" }, "Add or remove plugins on the server computer with jtak plugin add and jtak plugin del."));
+    return out;
+  }
+
+  async function pageAtakPlugins() {
+    const list = await api("GET", "/api/plugins");
+    const note = h("div");
+    const act = async (fn, ok) => { try { await fn(); if (ok) flash(note, "ok", ok); route(); } catch (ex) { flash(note, "error", ex.message); } };
+    const pick = h("input", { type: "file", accept: ".apk,application/vnd.android.package-archive", required: true });
+    const atak = h("input", { type: "text", maxlength: 64, placeholder: "Any version" });
+    const desc = h("input", { type: "text", maxlength: 300 });
+    const onEnroll = h("input", { type: "checkbox" });
+    const onConnect = h("input", { type: "checkbox" });
+    const repo = location.origin + "/api/packages";
+    return h("div", null, note,
+      panel(list.length + " plugin(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => h("a", { href: "/api/packages/" + encodeURIComponent(r.file) }, r.name)],
+        ["Package", r => r.package, "mono"],
+        ["Version", r => r.version + (r.revision ? " (" + r.revision + ")" : "")],
+        ["ATAK", r => r.atakVersion || "Any"],
+        ["Size", r => fmtSize(r.size), "num"],
+        ["Sent with", r => [r.enrollment ? "enrollment" : "", r.connection ? "connection" : ""].filter(Boolean).join(", ") || "Nothing"],
+        ["", r => btn("remove", "Remove", { class: "danger", onclick: () => confirm("Remove " + r.name + " from the repository?") && act(() => api("DELETE", "/api/plugins/" + encodeURIComponent(r.id)), "Removed.") })],
+      ], list, "No ATAK plugins yet."))),
+      panel("Add a plugin", h("div", { class: "body" }, h("form", {
+        class: "fields", onsubmit: e => {
+          e.preventDefault();
+          const f = pick.files[0];
+          if (!f) return;
+          const qs = new URLSearchParams({ file: f.name, atakVersion: atak.value.trim(), description: desc.value.trim(), enrollment: onEnroll.checked, connection: onConnect.checked });
+          act(async () => {
+            const r = await fetch("/api/plugins?" + qs, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/vnd.android.package-archive" }, body: f });
+            if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+          }, "Plugin added.");
+        },
+      },
+        field("APK file", pick, "The package name, version and minimum Android version are read from the APK."),
+        field("ATAK version", atak, "Leave empty to offer it to every ATAK version."),
+        field("Description", desc),
+        field("Send on enrollment", onEnroll),
+        field("Send on connect", onConnect),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Upload"))))),
+      panel("Point ATAK at this repository", h("div", { class: "body" },
+        h("p", null, "In ATAK open Settings, Tool Preferences, Package Management, Edit, and set the update server to:"),
+        h("pre", { class: "mono" }, repo),
+        h("p", { class: "hint" }, "ATAK reads product.infz from that address and lists the plugins above as available or updatable."))));
+  }
+
   const INPUT_PROTOCOLS = [["tcp", "TCP"], ["tls", "TLS (certificate required)"], ["udp", "UDP"], ["mcast", "Multicast UDP"]];
 
   async function pageFeeds() {
@@ -1670,6 +1782,7 @@
       return;
     }
     try { status = await api("GET", "/api/status"); } catch (ex) { status = null; }
+    try { pluginPages = await api("GET", "/api/plugin-pages"); } catch (ex) { pluginPages = []; }
     renderShell();
     route();
     const started = status ? status.started : null;

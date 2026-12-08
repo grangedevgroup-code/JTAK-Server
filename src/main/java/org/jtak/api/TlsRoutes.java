@@ -113,8 +113,10 @@ final class TlsRoutes {
 
     private Response profile(Request q, boolean enrollment) throws Exception {
         Config c = api.config();
-        List<Packages.Entry> extra = api.profiles.entriesFor(enrollment, null,
-                api.profiles.clientGroups(q, q.query("clientUid", "")), DeviceProfileRoutes.cutoff(q));
+        java.time.Instant cutoff = DeviceProfileRoutes.cutoff(q);
+        List<Packages.Entry> extra = new java.util.ArrayList<>(api.profiles.entriesFor(enrollment, null,
+                api.profiles.clientGroups(q, q.query("clientUid", "")), cutoff));
+        extra.addAll(api.pluginRoutes.profileApks(enrollment, cutoff));
         if (!enrollment) {
             if (extra.isEmpty()) {
                 return Response.empty(204);

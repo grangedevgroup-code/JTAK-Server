@@ -675,8 +675,8 @@ public final class Installer {
             case RCD -> {
                 write(Path.of("/usr/local/etc/rc.d/jtak"), rcdScript(layout), "rwxr-xr-x");
                 write(Path.of("/usr/local/etc/rc.d/jtak_agent"), agentRcdScript(layout), "rwxr-xr-x");
-                run("sysrc", "jtak_enable=YES");
-                run("sysrc", "jtak_agent_enable=YES");
+                rcConf(true, "jtak_enable");
+                rcConf(true, "jtak_agent_enable");
                 run("service", "jtak_agent", "restart");
                 run("service", "jtak", "restart");
             }
@@ -758,6 +758,22 @@ public final class Installer {
         return m;
     }
 
+    /** Sets or clears an rc.conf switch with sysrc, or by editing rc.conf where sysrc is missing. */
+    private void rcConf(boolean on, String key) throws IOException, InterruptedException {
+        if (have("sysrc")) {
+            if (on) {
+                run("sysrc", key + "=YES");
+            } else {
+                run("sysrc", "-x", key);
+            }
+        } else if (on) {
+            enableInRcConf(Path.of("/etc/rc.conf"), key + "=\"YES\"");
+        } else {
+            disableInRcConf(Path.of("/etc/rc.conf"), key + "=\"YES\"");
+            disableInRcConf(Path.of("/etc/rc.conf"), key + "=YES");
+        }
+    }
+
     /** Adds a line to an rc.conf style file once. */
     private void enableInRcConf(Path conf, String line) throws IOException {
         actions.add("add " + line + " to " + conf);
@@ -827,8 +843,8 @@ public final class Installer {
             case RCD -> {
                 run("service", "jtak", "stop");
                 run("service", "jtak_agent", "stop");
-                run("sysrc", "-x", "jtak_enable");
-                run("sysrc", "-x", "jtak_agent_enable");
+                rcConf(false, "jtak_enable");
+                rcConf(false, "jtak_agent_enable");
                 if (!dryRun) {
                     Files.deleteIfExists(Path.of("/usr/local/etc/rc.d/jtak"));
                     Files.deleteIfExists(Path.of("/usr/local/etc/rc.d/jtak_agent"));

@@ -9,9 +9,9 @@ until curl -fs http://127.0.0.1:8080/Marti/api/version >/dev/null 2>&1 || ftp -o
 	i=$((i + 1)); [ $i -lt 180 ] || fail "the server did not answer"; sleep 1
 done
 echo "server answers"
-ps -axo user,command | grep '[j]tak-server.jar run' | grep -q '^jtak ' || { ps -axo user,command | grep '[j]ava'; fail "the server does not run as jtak"; }
-ps -axo user,command | grep -q '[j]tak-server.jar agent' || fail "the control agent is not running"
+ps -axwwo user,command | grep '[j]tak-server.jar run' | grep -q '^jtak ' || { ps -axwwo user,command | grep '[j]ava'; fail "the server does not run as jtak"; }
+ps -axwwo user,command | grep -q '[j]tak-server.jar agent' || fail "the control agent is not running"
 sudo jtak uninstall
 sleep 8
-! ps -axo command | grep -q '[j]tak-server.jar' || fail "JTAK still runs after uninstall"
+! ps -axwwo command | grep -q '[j]tak-server.jar' || fail "JTAK still runs after uninstall"
 echo "PASS: $(uname -sr)"

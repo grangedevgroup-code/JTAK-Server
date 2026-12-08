@@ -46,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Timeout(120)
@@ -1298,5 +1299,167 @@ class ServerTest {
         assertEquals(400, call("GET", "/api/tiles/google-satellite/30/0/0", alice, null).statusCode());
         assertEquals(404, call("GET", "/api/tiles/elsewhere/1/0/0", alice, null).statusCode());
         assertTrue(call("GET", "/api/basemaps", alice, null).body().contains("\"default\":\"google-satellite\""));
+    }
+
+    static String waitFor(java.util.concurrent.Callable<String> probe, String want, long ms) throws Exception {
+        long end = System.currentTimeMillis() + ms;
+        String last = "";
+        while (System.currentTimeMillis() < end) {
+            last = probe.call();
+            if (last.contains(want)) {
+                return last;
+            }
+            Thread.sleep(200);
+        }
+        return last;
+    }
+
+    @Test
+    @Timeout(120)
+    void serverPluginRunsBehindTheProxy() throws Exception {
+        String root = basic("root", "rootpass1");
+        Path dir = server.dataDir.resolve("plugins").resolve("echo");
+        Files.createDirectories(dir);
+        try (var in = ServerTest.class.getResourceAsStream("/org/jtak/plugin/Echo.java")) {
+            Files.write(dir.resolve("Echo.java"), in.readAllBytes());
+        }
+        Files.writeString(dir.resolve("plugin.json"), """
+                {"version": "1.2", "description": "echo test", "http": true, "page": "Echo",
+                 "settings": [{"key": "color", "label": "Color", "type": "select", "options": ["red", "blue"], "default": "blue"},
+                              {"key": "apiKey", "label": "API key", "type": "secret"}]}
+                """);
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        org.jtak.core.ServerPlugins.writeDefs(server.dataDir.resolve("plugins.json"), List.of(new org.jtak.core.ServerPlugins.Def(
+                "echo", java, List.of("Echo.java"), "", Map.of(), false, List.of("Blue"), true)));
+        server.plugins.reload();
+        try {
+            String logs = waitFor(() -> call("GET", "/api/server-plugins/echo/logs", root, null).body(), "echo ready", 60_000);
+            assertTrue(logs.contains("echo ready"), logs);
+            assertEquals(403, call("GET", "/api/server-plugins", alice(), null).statusCode());
+            String list = call("GET", "/api/server-plugins", root, null).body();
+            assertTrue(list.contains("\"state\":\"running\"") && list.contains("\"version\":\"1.2\""), list);
+
+            HttpResponse<String> r = call("GET", "/plugins/echo/a/b/?x=1", alice(), null);
+            assertEquals(200, r.statusCode(), r.body());
+            assertTrue(r.body().contains("path=/a/b/?x=1") && r.body().contains("user=alice"), r.body());
+            assertTrue(r.body().contains("auth=false") && r.body().contains("token=true") && r.body().contains("alias=true"), r.body());
+            assertTrue(r.body().contains("base=/plugins/echo/") && r.body().contains("\"color\":\"blue\""), r.body());
+            assertTrue(r.headers().firstValue("set-cookie").isEmpty(), "a plugin must not set the server's cookies");
+            HttpResponse<String> anon = call("GET", "/plugins/echo/", null, null);
+            assertEquals(401, anon.statusCode());
+            assertFalse(anon.body().contains("user="), "an anonymous request reached the plugin");
+            assertTrue(call("GET", "/api/plugin-pages", alice(), null).body().contains("\"page\":\"Echo\""));
+
+            String token = Files.readString(dir.resolve(".token")).strip();
+            assertEquals("plugin-echo", server.tokens.userFor(token));
+            WsClient.open("/api/plugins/intercept", "Bearer " + token, new WsClient()).abort();
+
+            assertEquals(403, call("PUT", "/api/server-plugins/echo", root, "{\"command\":\"/bin/sh\"}").statusCode());
+            assertEquals(403, call("DELETE", "/api/server-plugins/echo", root, null).statusCode());
+            assertEquals(400, call("PUT", "/api/server-plugins/echo/settings", root, "{\"color\":\"green\"}").statusCode());
+            assertEquals(400, call("PUT", "/api/server-plugins/echo/settings", root, "{\"nope\":\"1\"}").statusCode());
+            assertEquals(200, call("PUT", "/api/server-plugins/echo/settings", root, "{\"color\":\"red\",\"apiKey\":\"s3cret\"}").statusCode());
+            list = call("GET", "/api/server-plugins", root, null).body();
+            assertFalse(list.contains("s3cret"), "secret settings must be masked");
+            String red = waitFor(() -> { HttpResponse<String> x = call("GET", "/plugins/echo/", alice(), null); return x.statusCode() + " " + x.body(); }, "\"color\":\"red\"", 60_000);
+            assertTrue(red.contains("\"apiKey\":\"s3cret\""), red);
+
+            String marti = call("GET", "/Marti/api/plugins/info/all", alice(), null).body();
+            assertTrue(marti.contains("\"name\":\"echo\"") && marti.contains("PluginInfo"), marti);
+
+            assertEquals(200, call("POST", "/api/server-plugins/echo/disable", root, null).statusCode());
+            assertEquals(404, call("GET", "/plugins/echo/", alice(), null).statusCode());
+            assertTrue(call("GET", "/api/server-plugins", root, null).body().contains("\"state\":\"disabled\""));
+            assertEquals(200, call("POST", "/api/server-plugins/echo/enable", root, null).statusCode());
+            waitFor(() -> call("GET", "/plugins/echo/", alice(), null).body(), "user=alice", 60_000);
+        } finally {
+            org.jtak.core.ServerPlugins.writeDefs(server.dataDir.resolve("plugins.json"), List.of());
+            server.plugins.reload();
+        }
+        assertNull(server.directory.user("plugin-echo"), "a removed plugin keeps no account");
+        assertEquals(404, call("GET", "/plugins/echo/", alice(), null).statusCode());
+    }
+
+    @Test
+    void atakPluginRepository() throws Exception {
+        String root = basic("root", "rootpass1");
+        byte[] apk = "not really an apk".getBytes(StandardCharsets.UTF_8);
+        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                + "/api/plugins?package=com.example.tool&name=Tool,%20Pro&version=2.0&atakVersion=5.4.0&file=tool.apk&connection=true"))
+                .header("Authorization", root).header("Content-Type", "application/vnd.android.package-archive")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(apk)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, up.statusCode(), up.body());
+        String id = (String) Json.parseObject(up.body()).get("id");
+        try {
+            String inf = call("GET", "/api/packages/product.inf", alice(), null).body();
+            assertTrue(inf.startsWith("Android,plugin,com.example.tool,\"Tool, Pro\",2.0,1,tool.apk,"), inf);
+            assertTrue(call("GET", "/api/packages/5.4.0/product.inf", alice(), null).body().contains("com.example.tool"));
+            assertEquals("5.4.0\n", call("GET", "/api/packages/repositories.inf", alice(), null).body());
+            HttpResponse<byte[]> z = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                    + "/api/packages/product.infz")).header("Authorization", alice()).build(), HttpResponse.BodyHandlers.ofByteArray());
+            try (ZipInputStream zin = new ZipInputStream(new ByteArrayInputStream(z.body()))) {
+                assertEquals("product.inf", zin.getNextEntry().getName());
+                assertTrue(new String(zin.readAllBytes(), StandardCharsets.UTF_8).contains("com.example.tool"));
+            }
+            assertEquals("not really an apk", call("GET", "/api/packages/tool.apk", alice(), null).body());
+            assertEquals("not really an apk", call("GET", "/api/packages/5.4.0/tool.apk", alice(), null).body());
+            assertEquals(401, call("GET", "/api/packages/tcp", null, null).statusCode());
+            HttpResponse<byte[]> prof = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                    + "/Marti/api/device/profile/connection")).header("Authorization", alice()).build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, prof.statusCode());
+            boolean hasApk = false;
+            try (ZipInputStream zin = new ZipInputStream(new ByteArrayInputStream(prof.body()))) {
+                for (var e = zin.getNextEntry(); e != null; e = zin.getNextEntry()) {
+                    hasApk |= e.getName().equals("apks/tool.apk");
+                }
+            }
+            assertTrue(hasApk, "the connection profile does not carry the marked plugin");
+            assertEquals(403, call("DELETE", "/api/plugins/" + id, alice(), null).statusCode());
+        } finally {
+            assertEquals(200, call("DELETE", "/api/plugins/" + id, root, null).statusCode());
+        }
+        assertEquals(404, call("GET", "/api/packages/tool.apk", alice(), null).statusCode());
+    }
+
+    @Test
+    @Timeout(60)
+    void interceptorDropsAndRewritesMessages() throws Exception {
+        WsClient l = new WsClient();
+        assertThrows(Exception.class, () -> WsClient.open("/api/plugins/intercept", alice(), new WsClient()));
+        java.net.http.WebSocket ws = WsClient.open("/api/plugins/intercept?types=a-f-G&timeoutMs=3000", basic("root", "rootpass1"), l);
+        Thread answer = Thread.ofVirtual().start(() -> {
+            try {
+                while (true) {
+                    Object o = l.got.take();
+                    Map<String, Object> m = Json.parseObject((String) o);
+                    String xml = (String) m.get("xml");
+                    String reply = xml.contains("INT-DROP") ? Json.write(Json.map("id", m.get("id"), "action", "drop"))
+                            : Json.write(Json.map("id", m.get("id"), "action", "replace", "xml", xml.replace("INTKEEP", "CHANGED")));
+                    ws.sendText(reply, true).get(5, TimeUnit.SECONDS);
+                }
+            } catch (Exception e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            assertNotNull(b.next("t-x-takp-v", 5000));
+            b.send(sa("INT-DROP", "INTDROP"));
+            b.send(sa("INT-KEEP", "INTKEEP"));
+            CotEvent got = null;
+            long end = System.currentTimeMillis() + 15000;
+            while (got == null && System.currentTimeMillis() < end) {
+                CotEvent e = a.next("a-f-G-U-C", 1000);
+                assertTrue(e == null || !e.uid.equals("INT-DROP"), "a dropped event was delivered");
+                if (e != null && e.uid.equals("INT-KEEP")) {
+                    got = e;
+                }
+            }
+            assertNotNull(got, "the rewritten event did not arrive");
+            assertEquals("CHANGED", got.callsign());
+        } finally {
+            ws.abort();
+            answer.interrupt();
+        }
     }
 }

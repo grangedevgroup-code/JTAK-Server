@@ -82,6 +82,11 @@ public final class Request {
         return m;
     }
 
+    /** Every request header, with lowercase names. */
+    public Map<String, String> headers() {
+        return java.util.Collections.unmodifiableMap(headers);
+    }
+
     public String header(String name) {
         return headers.get(name.toLowerCase(Locale.ROOT));
     }

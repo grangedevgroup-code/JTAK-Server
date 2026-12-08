@@ -248,6 +248,12 @@ form.fields input[type=text], form.fields input[type=password], form.fields inpu
 pre.log { margin: 0; max-height: 520px; overflow: auto; background: var(--field); color: var(--text-2); font: 12px/1.4 Menlo, Monaco, Consolas, "Courier New", monospace; padding: 9.5px; }
 pre.log .WARNING { color: #d8a400; }
 pre.log .SEVERE { color: var(--bad); }
+pre.logbox:empty { display: none; }
+pre.logbox { margin-top: 12px; max-height: 360px; }
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 12px; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; overflow-wrap: anywhere; }
+.pluginframe { width: 100%; height: calc(100vh - 220px); min-height: 420px; border: 1px solid var(--line); background: var(--surface); }
 
 @media (max-width: 760px) {
   .main { padding: 4px 10px 20px; }
@@ -325,3 +331,4 @@ form.inline textarea { flex: 1; min-width: 220px; }
 .qr-out { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin-top: 12px; }
 .qr-out img.qr { width: 240px; height: 240px; border: 1px solid var(--line-2); background: #fff; image-rendering: pixelated; }
 .qr-out > div { flex: 1 1 260px; min-width: 0; }
+.muted { color: var(--muted); }

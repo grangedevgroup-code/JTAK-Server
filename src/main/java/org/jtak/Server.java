@@ -48,6 +48,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.auth.OAuth oauth;
     public final org.jtak.fed.Federation federation;
     public final org.jtak.core.Subscriptions subscriptions;
+    public final org.jtak.core.ServerPlugins plugins;
     public final org.jtak.core.Metrics metrics;
     public final org.jtak.core.SystemMonitor system;
     public final org.jtak.agent.AgentFiles agentFiles;
@@ -91,6 +92,7 @@ public final class Server implements AutoCloseable {
         this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
         this.federation = new org.jtak.fed.Federation(this);
         this.subscriptions = new org.jtak.core.Subscriptions(this);
+        this.plugins = new org.jtak.core.ServerPlugins(this);
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
         this.system = new org.jtak.core.SystemMonitor(dataDir);
         this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
@@ -419,6 +421,7 @@ public final class Server implements AutoCloseable {
         inputs.start();
         federation.apply();
         subscriptions.start();
+        plugins.start();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
@@ -492,6 +495,7 @@ public final class Server implements AutoCloseable {
             LOG.log(Level.WARNING, "inputs close failed", e);
         }
         federation.close();
+        plugins.close();
         subscriptions.close();
         for (AutoCloseable l : listeners) {
             try {
