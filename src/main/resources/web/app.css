@@ -10,9 +10,9 @@ a { color: #00449e; text-decoration: none; }
 a:hover { text-decoration: underline; }
 
 .masthead {
-  background: #1d3557;
+  background: #4a4f55;
   color: #fff;
-  border-bottom: 3px solid #b8860b;
+  border-bottom: 1px solid #3a3e43;
   padding: 0 14px;
   height: 44px;
   display: flex;
@@ -21,8 +21,8 @@ a:hover { text-decoration: underline; }
 }
 .masthead .title { font-size: 16px; font-weight: bold; letter-spacing: 0.3px; display: flex; align-items: center; gap: 8px; }
 .masthead .title img { display: block; }
-.masthead .title small { font-weight: normal; font-size: 12px; color: #c9d3e0; margin-left: 8px; }
-.masthead .who { font-size: 11px; color: #dbe2ea; }
+.masthead .title small { font-weight: normal; font-size: 12px; color: #d3d6da; margin-left: 8px; }
+.masthead .who { font-size: 11px; color: #e1e3e6; }
 .masthead .who a { color: #fff; margin-left: 10px; }
 
 .toolbar {
@@ -164,7 +164,7 @@ form.fields input[type=text], form.fields input[type=password], form.fields inpu
   background: #fff;
   border: 1px solid #9aa2ab;
 }
-.login .head { background: #1d3557; color: #fff; padding: 6px 10px; font-weight: bold; border-bottom: 3px solid #b8860b; }
+.login .head { background: #4a4f55; color: #fff; padding: 6px 10px; font-weight: bold; border-bottom: 1px solid #3a3e43; }
 .login .crest { text-align: center; padding: 16px 0 0; }
 .login .crest img { display: inline-block; }
 .login form { padding: 14px; display: grid; gap: 8px; }
