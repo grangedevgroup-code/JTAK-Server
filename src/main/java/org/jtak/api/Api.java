@@ -67,10 +67,10 @@ public final class Api {
         if (!access.equals(PUBLIC)) {
             id = identify(r);
             if (id == null) {
-                return challenge();
+                return challenge(r);
             }
             if (!access.equals(USER) && id.anonymous()) {
-                return challenge();
+                return challenge(r);
             }
             if (access.equals(ADMIN) && !id.admin()) {
                 return Response.text(403, "administrator access is required");
@@ -93,8 +93,9 @@ public final class Api {
         }
     }
 
-    static Response challenge() {
-        return Response.text(401, "sign in required").header("WWW-Authenticate", "Basic realm=\"JTAK\"");
+    static Response challenge(Request r) {
+        Response res = Response.text(401, "sign in required");
+        return r.path.startsWith("/api/") ? res : res.header("WWW-Authenticate", "Basic realm=\"JTAK\"");
     }
 
     private static boolean sameOrigin(Request r) {

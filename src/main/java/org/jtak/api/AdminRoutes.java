@@ -57,6 +57,13 @@ final class AdminRoutes {
         r.add("GET", "/api/packages/{kind}", SIGNED_IN, this::connectionPackage);
         r.add("GET", "/api/config", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/config", ADMIN, this::putConfig);
+        r.add("GET", "/api/logs", ADMIN, q -> Response.json(org.jtak.util.LogBuffer.get().since(
+                MartiRoutes.parseLong(q.query("after"), 0), 500)));
+        r.add("GET", "/api/devices", SIGNED_IN, this::devices);
+        r.add("GET", "/api/emergencies", SIGNED_IN, this::emergencies);
+        r.add("DELETE", "/api/emergencies/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
+                ? Response.empty(204) : Response.text(404, "not active"));
+        r.add("GET", "/api/connect", SIGNED_IN, this::connectInfo);
         r.add("GET", "/api/files", ADMIN, q -> {
             List<Map<String, Object>> out = new ArrayList<>();
             for (Map<String, Object> f : api.server.files.all()) {
@@ -133,6 +140,51 @@ final class AdminRoutes {
                     "dropped", c.dropped.get(), "groups", new ArrayList<>(c.identity().allGroups())));
         }
         return Response.json(out);
+    }
+
+    private Response devices(Request q) {
+        Identity id = Api.who(q);
+        java.util.Set<String> online = new java.util.HashSet<>();
+        for (Client c : api.server.broker.clients()) {
+            online.add(c.uid);
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (org.jtak.store.History.Entry e : api.server.history.latestAll()) {
+            if (!org.jtak.core.Broker.isSa(e.event()) || !Api.visible(id, List.copyOf(e.groups()), null)) {
+                continue;
+            }
+            org.jtak.util.Xml takv = e.event().detail.child("takv");
+            out.add(Json.map("uid", e.event().uid, "callsign", e.event().callsign(), "type", e.event().type,
+                    "team", e.event().groupName(), "lastSeen", e.received().toString(),
+                    "lat", e.event().lat, "lon", e.event().lon,
+                    "takv", takv == null ? "" : (takv.attr("platform") + " " + takv.attr("version")).trim(),
+                    "online", online.contains(e.event().uid)));
+        }
+        out.sort((a, b) -> Json.str(b, "lastSeen", "").compareTo(Json.str(a, "lastSeen", "")));
+        return Response.json(out);
+    }
+
+    private Response emergencies(Request q) {
+        Identity id = Api.who(q);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (org.jtak.core.Message m : api.server.broker.repeating()) {
+            if (id.admin() || m.readableBy(id)) {
+                out.add(Json.map("uid", m.event.uid, "type", m.event.type, "callsign", m.event.callsign(),
+                        "time", m.event.time.toString(), "lat", m.event.lat, "lon", m.event.lon));
+            }
+        }
+        return Response.json(out);
+    }
+
+    private Response connectInfo(Request q) {
+        Config c = api.config();
+        String host = api.hostOf(q);
+        Identity id = Api.who(q);
+        return Response.json(Json.map("host", host, "name", c.name, "tlsPort", c.tlsPort, "tcpPort", c.tcpPort,
+                "enrollPort", c.enrollPort, "httpsPort", c.httpsPort, "user", id.name(),
+                "itakTls", Packages.itakString(c, host, false), "itakTcp", Packages.itakString(c, host, true),
+                "atakEnroll", Packages.enrollLink(c, host, id.name(), ""),
+                "caFingerprint", CertAuthority.fingerprint(api.server.ca.cert())));
     }
 
     private Response kick(Request q) {

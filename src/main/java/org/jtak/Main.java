@@ -150,6 +150,7 @@ public final class Main {
             }
         });
         root.addHandler(h);
+        org.jtak.util.LogBuffer.install();
         if (logFile != null && !logFile.isBlank()) {
             java.util.logging.FileHandler fh = new java.util.logging.FileHandler(logFile, 10 << 20, 3, true);
             fh.setLevel(lv);
