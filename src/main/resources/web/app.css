@@ -220,3 +220,11 @@ input[type=datetime-local] { font: inherit; border: 1px solid #9aa2ab; padding: 
   .masthead .who a { display: inline-block; padding: 14px 4px; }
   .panel a, .stat a { display: inline-block; padding: 14px 0; min-width: 44px; }
 }
+
+form.inline { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+form.inline textarea { flex: 1; min-width: 220px; }
+.bad { color: #a3231b; font-weight: bold; }
+@media (pointer: coarse) {
+  .back a { display: inline-block; padding: 14px 0; }
+  form.inline textarea { min-height: 44px; }
+}

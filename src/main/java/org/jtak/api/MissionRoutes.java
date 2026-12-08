@@ -1,0 +1,2629 @@
+package org.jtak.api;
+
+import org.jtak.Config;
+import org.jtak.auth.Bcrypt;
+import org.jtak.auth.Identity;
+import org.jtak.core.Client;
+import org.jtak.core.Message;
+import org.jtak.core.Missions;
+import org.jtak.core.Missions.MissionException;
+import org.jtak.cot.CotEvent;
+import org.jtak.http.HttpException;
+import org.jtak.http.Request;
+import org.jtak.http.Response;
+import org.jtak.http.Router;
+import org.jtak.store.Files;
+import org.jtak.store.History;
+import org.jtak.util.Json;
+import org.jtak.util.Xml;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.logging.Logger;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+
+import static org.jtak.api.Api.USER;
+
+/** The Marti mission API: data sync missions, subscriptions, roles, contents, logs, layers and invitations. */
+final class MissionRoutes {
+    private static final Logger LOG = Logger.getLogger(MissionRoutes.class.getName());
+    private static final List<String> LAYER_TYPES = List.of("GROUP", "UID", "CONTENTS", "MAPLAYER", "ITEM");
+    private static final List<String> INVITE_TYPES = List.of("clientuid", "callsign", "username", "group", "team");
+    private final Api api;
+
+    MissionRoutes(Api api) {
+        this.api = api;
+        api.server.broker.addListener(this::onMessage);
+    }
+
+    void register(Router r) {
+        r.add("*", "/Marti/api/missions/{path*}", USER, this::dispatch);
+        r.add("GET", "/Marti/api/pagedmissions", USER, this::paged);
+    }
+
+    private Missions ms() {
+        return api.server.missions;
+    }
+
+    /** The mission a request names, by name or by guid. */
+    private record Target(String name, String guid) {
+    }
+
+    private Response dispatch(Request q) throws Exception {
+        String path = q.param("path");
+        List<String> seg = path == null || path.isEmpty() ? List.of() : Arrays.asList(path.split("/"));
+        try {
+            return route(q, seg);
+        } catch (MissionException e) {
+            return Response.text(e.status, e.getMessage());
+        }
+    }
+
+    private Response route(Request q, List<String> seg) throws Exception {
+        String method = q.method;
+        boolean read = method.equals("GET") || method.equals("HEAD");
+        boolean write = method.equals("PUT") || method.equals("POST");
+        if (seg.isEmpty()) {
+            if (read) {
+                return list(q);
+            }
+            if (method.equals("DELETE")) {
+                return deleteByQuery(q);
+            }
+            return unknown();
+        }
+        String s0 = seg.get(0);
+        if (seg.size() == 1 && s0.equals("invitations") && read) {
+            return invitations(q, null);
+        }
+        if (seg.size() == 3 && s0.equals("all") && seg.get(1).equals("subscriptions") && seg.get(2).equals("guid")) {
+            return allSubscriptionsGuid(q);
+        }
+        if (seg.size() == 2 && s0.equals("all")) {
+            return switch (seg.get(1)) {
+                case "invitations" -> invitations(q, null);
+                case "subscriptions" -> allSubscriptions(q);
+                case "logs" -> allLogs(q);
+                default -> unknown();
+            };
+        }
+        if (seg.size() >= 2 && s0.equals("logs") && seg.get(1).equals("entries")) {
+            if (seg.size() == 2 && write) {
+                return logCreate(q);
+            }
+            if (seg.size() == 3 && read) {
+                return logGet(q, seg.get(2));
+            }
+            if (seg.size() == 3 && method.equals("DELETE")) {
+                return logDelete(q, seg.get(2));
+            }
+            return unknown();
+        }
+        Target t;
+        List<String> rest;
+        if (s0.equals("guid")) {
+            if (seg.size() < 2) {
+                return unknown();
+            }
+            Map<String, Object> byGuid = ms().byGuid(seg.get(1));
+            t = new Target(byGuid == null ? null : Json.str(byGuid, "name", null), seg.get(1));
+            rest = seg.subList(2, seg.size());
+        } else {
+            t = new Target(s0, null);
+            rest = seg.subList(1, seg.size());
+        }
+        String action = rest.isEmpty() ? "" : rest.get(0);
+        switch (action) {
+            case "" -> {
+                if (read) {
+                    return get(q, t);
+                }
+                if (write) {
+                    return t.guid() != null ? unknown() : create(q, t.name());
+                }
+                if (method.equals("DELETE")) {
+                    return delete(q, t);
+                }
+                return unknown();
+            }
+            case "subscription" -> {
+                if (method.equals("POST")) {
+                    String body = q.bodyText().strip();
+                    if (body.startsWith("[")) {
+                        return setSubscriptionRoles(q, t, body);
+                    }
+                }
+                if (write) {
+                    return subscribe(q, t);
+                }
+                if (read) {
+                    return subscription(q, t);
+                }
+                if (method.equals("DELETE")) {
+                    return unsubscribe(q, t);
+                }
+                return unknown();
+            }
+            case "subscriptions" -> {
+                return rest.size() == 2 && rest.get(1).equals("roles") ? roles(q, t) : subscriptions(q, t);
+            }
+            case "role" -> {
+                return method.equals("PUT") ? setRole(q, t) : myRole(q, t);
+            }
+            case "contents" -> {
+                if (rest.size() == 2 && rest.get(1).equals("missionpackage") && write) {
+                    return contentsPackage(q, t);
+                }
+                if (write) {
+                    return contentsAdd(q, t);
+                }
+                if (method.equals("DELETE")) {
+                    return contentsRemove(q, t);
+                }
+                return read ? contentsList(q, t) : unknown();
+            }
+            case "changes" -> {
+                return changes(q, t);
+            }
+            case "cot" -> {
+                return cot(q, t);
+            }
+            case "log" -> {
+                return logs(q, t);
+            }
+            case "kml" -> {
+                return kml(q, t);
+            }
+            case "archive" -> {
+                return archive(q, t);
+            }
+            case "keywords" -> {
+                return keywords(q, t, rest.size() == 2 ? rest.get(1) : null);
+            }
+            case "password" -> {
+                return password(q, t);
+            }
+            case "expiration" -> {
+                return expiration(q, t);
+            }
+            case "invite" -> {
+                if (rest.size() == 3) {
+                    return method.equals("DELETE") ? uninvite(q, t, rest.get(1), rest.get(2))
+                            : invite(q, t, rest.get(1), rest.get(2));
+                }
+                return method.equals("POST") ? invite(q, t, null, null) : unknown();
+            }
+            case "invitations" -> {
+                return invitations(q, t);
+            }
+            case "contacts" -> {
+                return contacts(q, t);
+            }
+            case "parent" -> {
+                if (rest.size() == 3 && rest.get(1).equals("guid") && method.equals("PUT")) {
+                    Map<String, Object> p = ms().byGuid(rest.get(2));
+                    return setParent(q, t, p == null ? rest.get(2) : Json.str(p, "name", ""));
+                }
+                if (rest.size() == 2) {
+                    return setParent(q, t, rest.get(1));
+                }
+                if (method.equals("DELETE")) {
+                    return setParent(q, t, null);
+                }
+                return parent(q, t);
+            }
+            case "children" -> {
+                return children(q, t);
+            }
+            case "externaldata" -> {
+                String id = rest.size() >= 2 ? rest.get(1) : null;
+                if (rest.size() == 3 && rest.get(2).equals("change") && method.equals("POST")) {
+                    return externalDataChanged(q, t, id);
+                }
+                return rest.size() > 2 ? unknown() : externalData(q, t, id);
+            }
+            case "feed", "feeds" -> {
+                if (rest.size() == 1 && write) {
+                    return feedAdd(q, t);
+                }
+                if (rest.size() == 2 && method.equals("DELETE")) {
+                    return feedDelete(q, t, rest.get(1));
+                }
+                if (rest.size() == 1 && read) {
+                    Map<String, Object> m = load(q, t);
+                    List<Map<String, Object>> out = new ArrayList<>();
+                    for (Map<String, Object> f : Missions.list(m, "feeds")) {
+                        out.add(feedJson(f));
+                    }
+                    return Response.apiResult("MissionFeed", out);
+                }
+                return unknown();
+            }
+            case "maplayers" -> {
+                if (rest.size() == 1 && write) {
+                    return mapLayerSave(q, t);
+                }
+                if (rest.size() == 2 && method.equals("DELETE")) {
+                    return mapLayerDelete(q, t, rest.get(1));
+                }
+                if (rest.size() == 1 && read) {
+                    return Response.apiResult("MapLayer", Missions.list(load(q, t), "mapLayers"));
+                }
+                return unknown();
+            }
+            case "properties" -> {
+                return properties(q, t, rest.size() == 2 ? rest.get(1) : null);
+            }
+            case "layers" -> {
+                return layers(q, t, rest.subList(1, rest.size()));
+            }
+            case "copy" -> {
+                return write ? copy(q, t) : unknown();
+            }
+            case "send" -> {
+                return write ? send(q, t) : unknown();
+            }
+            case "token" -> {
+                return token(q, t);
+            }
+            case "content", "uid" -> {
+                if (rest.size() == 3 && rest.get(2).equals("keywords")
+                        && (method.equals("PUT") || method.equals("DELETE"))) {
+                    return itemKeywords(q, t, action, rest.get(1));
+                }
+                return unknown();
+            }
+            default -> {
+                return unknown();
+            }
+        }
+    }
+
+    private static Response unknown() {
+        return Response.text(404, "not found");
+    }
+
+    private static Response error(int status, String msg) {
+        return Response.json(status, Json.map("error", msg));
+    }
+
+    private static Response created(Response r) {
+        r.status = 201;
+        return r;
+    }
+
+    private static boolean bool(Request q, String name) {
+        return "true".equalsIgnoreCase(q.query(name, ""));
+    }
+
+    private static boolean has(Request q, String name) {
+        return q.query.containsKey(name);
+    }
+
+    private static String first(String... v) {
+        for (String s : v) {
+            if (s != null && !s.isEmpty()) {
+                return s;
+            }
+        }
+        return "";
+    }
+
+    private static List<String> splitList(String v) {
+        List<String> out = new ArrayList<>();
+        if (v != null) {
+            for (String p : v.split(",")) {
+                if (!p.isBlank()) {
+                    out.add(p.strip());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static List<String> uniqueSorted(List<String> in) {
+        return new ArrayList<>(new java.util.TreeSet<>(in));
+    }
+
+    private static String isoOf(String stored) {
+        if (stored == null || stored.isEmpty()) {
+            return "";
+        }
+        try {
+            return Missions.iso(Instant.parse(stored));
+        } catch (java.time.format.DateTimeParseException e) {
+            return stored;
+        }
+    }
+
+    private static boolean validName(String n) {
+        return n != null && !n.isBlank() && n.length() <= 255 && n.chars().noneMatch(c -> c == 0 || c == '\r' || c == '\n');
+    }
+
+    // Access rules.
+
+    private Map<String, Object> missionToken(Request q) {
+        String h = q.header("authorization");
+        if (h != null && h.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return ms().parseToken(h.substring(7));
+        }
+        return null;
+    }
+
+    private String callerUid(Request q) {
+        Map<String, Object> tok = missionToken(q);
+        if (tok != null && !Json.str(tok, "sub", "").isEmpty()) {
+            return Json.str(tok, "sub", "");
+        }
+        return first(q.query("creatorUid"), q.query("CreatorUid"), q.query("clientUid"), q.query("uid"));
+    }
+
+    private boolean subBelongsTo(Request q, Map<String, Object> sub) {
+        Map<String, Object> tok = missionToken(q);
+        if (tok != null && Json.str(tok, "sub", "").equals(Json.str(sub, "clientUid", ""))) {
+            return true;
+        }
+        String user = Json.str(sub, "username", "");
+        if (user.isEmpty()) {
+            return true;
+        }
+        Identity id = Api.who(q);
+        return id != null && !id.anonymous() && id.name().equalsIgnoreCase(user);
+    }
+
+    /** The caller's role in a mission, or an empty string when the caller has none. */
+    private String callerRole(Request q, Map<String, Object> m) {
+        Identity id = Api.who(q);
+        if (id != null && id.admin()) {
+            return Missions.OWNER;
+        }
+        Map<String, Object> sub = Missions.sub(m, callerUid(q));
+        if (sub != null && subBelongsTo(q, sub)) {
+            return Missions.normalizeRole(Json.str(sub, "role", ""));
+        }
+        if (id != null && !id.anonymous()) {
+            for (Map<String, Object> s : Missions.list(m, "subs")) {
+                if (id.name().equals(Json.str(s, "username", "")) && Missions.OWNER.equals(Json.str(s, "role", ""))) {
+                    return Missions.OWNER;
+                }
+            }
+            if (id.name().equals(Json.str(m, "creatorUser", ""))) {
+                return Missions.OWNER;
+            }
+        }
+        Map<String, Object> tok = missionToken(q);
+        if (tok != null && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""))) {
+            return Missions.normalizeRole(Json.str(m, "defaultRole", ""));
+        }
+        if (Json.bool(m, "inviteOnly", false) || !Json.str(m, "passwordHash", "").isEmpty()) {
+            return "";
+        }
+        return Missions.normalizeRole(Json.str(m, "defaultRole", ""));
+    }
+
+    private void require(Request q, Map<String, Object> m, String permission) {
+        if (!Missions.allows(callerRole(q, m), permission)) {
+            throw new HttpException(403, "your mission role does not allow " + permission);
+        }
+    }
+
+    private static boolean visible(Identity id, Map<String, Object> m) {
+        return Api.visible(id, Json.strings(m, "groups"), Json.str(m, "creatorUser", ""));
+    }
+
+    private Map<String, Object> load(Request q, Target t) {
+        Map<String, Object> m = t.guid() != null ? ms().byGuid(t.guid()) : ms().get(t.name());
+        if (m == null && t.guid() == null) {
+            m = ms().byGuid(t.name());
+        }
+        if (m == null) {
+            throw new HttpException(404, "mission not found");
+        }
+        if (!visible(Api.who(q), m)) {
+            throw new HttpException(403, "you are not in a group that can see this mission");
+        }
+        return m;
+    }
+
+    private static String name(Map<String, Object> m) {
+        return Json.str(m, "name", "");
+    }
+
+    private Config.MissionPolicy policy() {
+        return api.config().missionPolicy();
+    }
+
+    private List<String> identityGroups(Identity id) {
+        return api.writeGroups(id);
+    }
+
+    // JSON views.
+
+    static Map<String, Object> itemJson(Map<String, Object> it) {
+        return Json.map("keywords", Json.strings(it, "keywords"), "data", Json.str(it, "uid", ""),
+                "timestamp", isoOf(Json.str(it, "added", "")), "creatorUid", Json.str(it, "creatorUid", ""),
+                "details", Json.map("type", Json.str(it, "type", ""), "callsign", Json.str(it, "callsign", ""),
+                        "iconsetPath", Json.str(it, "iconsetPath", ""), "color", Json.str(it, "color", ""),
+                        "location", Json.map("lat", Json.dbl(it, "lat", 0), "lon", Json.dbl(it, "lon", 0))));
+    }
+
+    private Map<String, Object> resourceOf(String uid, String hash) {
+        Map<String, Object> res = api.server.files.get(uid);
+        if (res == null) {
+            res = api.server.files.get(hash);
+        }
+        return res != null ? res : Json.map("uid", uid, "hash", hash);
+    }
+
+    private Map<String, Object> contentJson(Map<String, Object> c) {
+        Map<String, Object> out = Json.map("data", SyncRoutes.resource(resourceOf(Json.str(c, "uid", ""),
+                Json.str(c, "hash", ""))), "timestamp", isoOf(Json.str(c, "added", "")),
+                "creatorUid", Json.str(c, "creatorUid", ""));
+        List<String> kw = Json.strings(c, "keywords");
+        if (!kw.isEmpty()) {
+            out.put("keywords", kw);
+        }
+        return out;
+    }
+
+    private Map<String, Object> changeJson(Map<String, Object> m, Map<String, Object> c) {
+        Map<String, Object> out = Json.map("isFederatedChange", false, "type", Json.str(c, "type", ""),
+                "contentUid", Json.str(c, "contentUid", ""), "missionName", name(m),
+                "missionGuid", Json.str(m, "guid", ""), "timestamp", isoOf(Json.str(c, "timestamp", "")),
+                "creatorUid", Json.str(c, "creatorUid", ""), "serverTime", isoOf(Json.str(c, "timestamp", "")));
+        Map<String, Object> res = Json.obj(c, "resource");
+        if (!res.isEmpty()) {
+            out.put("contentResource", SyncRoutes.resource(res));
+            out.put("contentHash", Json.str(res, "hash", ""));
+        }
+        Map<String, Object> it = Json.obj(c, "item");
+        if (!it.isEmpty()) {
+            out.put("details", itemJson(it).get("details"));
+        }
+        Map<String, Object> feed = Json.obj(c, "feed");
+        if (!feed.isEmpty()) {
+            out.put("missionFeed", feedJson(feed));
+        }
+        Map<String, Object> layer = Json.obj(c, "mapLayer");
+        if (!layer.isEmpty()) {
+            out.put("mapLayer", layer);
+        }
+        return out;
+    }
+
+    private static Map<String, Object> logJson(Map<String, Object> m, Map<String, Object> l) {
+        return Json.map("id", Json.str(l, "id", ""), "content", Json.str(l, "content", ""),
+                "creatorUid", Json.str(l, "creatorUid", ""), "entryUid", Json.str(l, "id", ""),
+                "missionNames", List.of(name(m)), "servertime", isoOf(Json.str(l, "servertime", "")),
+                "dtg", isoOf(Json.str(l, "dtg", "")), "created", isoOf(Json.str(l, "created", "")),
+                "contentHashes", Json.strings(l, "contentHashes"), "keywords", Json.strings(l, "keywords"));
+    }
+
+    private Map<String, Object> feedJson(Map<String, Object> f) {
+        List<String> types = Json.strings(f, "filterCotTypes");
+        Map<String, Object> out = Json.map("uid", Json.str(f, "uid", ""), "dataFeedUid", Json.str(f, "dataFeedUid", ""),
+                "filterCotTypesSerialized", Json.write(types), "filterCotTypes", types);
+        if (!Json.str(f, "filterPolygon", "").isEmpty()) {
+            out.put("filterPolygon", Json.str(f, "filterPolygon", ""));
+        }
+        if (!Json.str(f, "filterCallsign", "").isEmpty()) {
+            out.put("filterCallsign", Json.str(f, "filterCallsign", ""));
+        }
+        String feedName = api.server.dataFeedName(Json.str(f, "dataFeedUid", ""));
+        if (feedName != null) {
+            out.put("name", feedName);
+        }
+        return out;
+    }
+
+    /** Which parts of a mission to include in its JSON. */
+    private record Opts(boolean changes, boolean logs, Instant since, Instant until) {
+        static final Opts NONE = new Opts(false, false, null, null);
+    }
+
+    private static boolean inWindow(String ts, Instant since, Instant until) {
+        if (since == null && until == null) {
+            return true;
+        }
+        Instant t;
+        try {
+            t = Instant.parse(ts);
+        } catch (java.time.format.DateTimeParseException e) {
+            return true;
+        }
+        return (since == null || !t.isBefore(since)) && (until == null || !t.isAfter(until));
+    }
+
+    Map<String, Object> missionJson(Map<String, Object> m, Opts o) {
+        List<Map<String, Object>> uids = new ArrayList<>();
+        for (Map<String, Object> it : Missions.list(m, "items")) {
+            uids.add(itemJson(it));
+        }
+        List<Map<String, Object>> contents = new ArrayList<>();
+        for (Map<String, Object> c : Missions.list(m, "contents")) {
+            contents.add(contentJson(c));
+        }
+        List<Map<String, Object>> feeds = new ArrayList<>();
+        for (Map<String, Object> f : Missions.list(m, "feeds")) {
+            feeds.add(feedJson(f));
+        }
+        Map<String, Object> out = Json.map("name", name(m), "description", Json.str(m, "description", ""),
+                "chatRoom", Json.str(m, "chatRoom", ""), "baseLayer", Json.str(m, "baseLayer", ""),
+                "bbox", Json.str(m, "bbox", ""), "path", Json.str(m, "path", ""),
+                "classification", Json.str(m, "classification", ""), "tool", first(Json.str(m, "tool", ""), "public"),
+                "keywords", Json.strings(m, "keywords"), "creatorUid", Json.str(m, "creatorUid", ""),
+                "createTime", isoOf(Json.str(m, "created", "")), "externalData", Missions.list(m, "externalData"),
+                "feeds", feeds, "mapLayers", Missions.list(m, "mapLayers"),
+                "defaultRole", Missions.roleJson(Json.str(m, "defaultRole", "")),
+                "inviteOnly", Json.bool(m, "inviteOnly", false), "expiration", Json.num(m, "expiration", -1),
+                "guid", Json.str(m, "guid", ""), "uids", uids, "contents", contents,
+                "passwordProtected", !Json.str(m, "passwordHash", "").isEmpty(), "groups", Json.strings(m, "groups"));
+        if (!Json.str(m, "parent", "").isEmpty()) {
+            out.put("parentMission", Json.str(m, "parent", ""));
+        }
+        if (o.changes()) {
+            List<Map<String, Object>> ch = new ArrayList<>();
+            for (Map<String, Object> c : Missions.list(m, "changes")) {
+                if (inWindow(Json.str(c, "timestamp", ""), o.since(), o.until())) {
+                    ch.add(changeJson(m, c));
+                }
+            }
+            out.put("missionChanges", ch);
+        }
+        if (o.logs()) {
+            List<Map<String, Object>> logs = new ArrayList<>();
+            for (Map<String, Object> l : Missions.list(m, "logs")) {
+                logs.add(logJson(m, l));
+            }
+            out.put("logs", logs);
+        }
+        return out;
+    }
+
+    private static Instant[] window(Request q) {
+        Instant since = null;
+        Instant until = null;
+        long secago = MartiRoutes.parseLong(q.query("secago"), 0);
+        if (secago > 0) {
+            since = Instant.now().minusSeconds(secago);
+        }
+        if (q.query("start") != null) {
+            since = CotEvent.time(q.query("start"));
+        }
+        if (q.query("end") != null) {
+            until = CotEvent.time(q.query("end"));
+        }
+        return new Instant[] {since, until};
+    }
+
+    // Missions.
+
+    private Response list(Request q) {
+        Identity id = Api.who(q);
+        boolean includePw = bool(q, "passwordProtected");
+        String tool = q.query("tool", "");
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> m : ms().all()) {
+            if (!visible(id, m) || (!Json.str(m, "passwordHash", "").isEmpty() && !includePw)) {
+                continue;
+            }
+            if (!tool.isEmpty() && !first(Json.str(m, "tool", ""), "public").equalsIgnoreCase(tool)) {
+                continue;
+            }
+            data.add(missionJson(m, Opts.NONE));
+        }
+        return Response.apiResult("Mission", data);
+    }
+
+    private Response paged(Request q) {
+        Identity id = Api.who(q);
+        boolean includePw = !"false".equals(q.query("passwordProtected"));
+        String tool = q.query("tool", "");
+        String nameFilter = q.query("nameFilter", "").toLowerCase(Locale.ROOT);
+        String uidFilter = q.query("uidFilter", "");
+        List<String> keywords = q.query.getOrDefault("keywordFilter", List.of());
+        List<String> groups = q.query.getOrDefault("groupFilter", List.of());
+        List<Map<String, Object>> found = new ArrayList<>();
+        for (Map<String, Object> m : ms().all()) {
+            if (!visible(id, m) || (!Json.str(m, "passwordHash", "").isEmpty() && !includePw)) {
+                continue;
+            }
+            if (!tool.isEmpty() && !first(Json.str(m, "tool", ""), "public").equalsIgnoreCase(tool)) {
+                continue;
+            }
+            if (!nameFilter.isEmpty() && !name(m).toLowerCase(Locale.ROOT).contains(nameFilter)) {
+                continue;
+            }
+            if (!uidFilter.isEmpty() && !uidFilter.equals(Json.str(m, "guid", ""))
+                    && !uidFilter.equals(Json.str(m, "creatorUid", ""))) {
+                continue;
+            }
+            if (!keywords.isEmpty() && keywords.stream().noneMatch(Json.strings(m, "keywords")::contains)) {
+                continue;
+            }
+            if (!groups.isEmpty() && groups.stream().noneMatch(Json.strings(m, "groups")::contains)) {
+                continue;
+            }
+            found.add(m);
+        }
+        String sort = q.query("sort", "");
+        java.util.Comparator<Map<String, Object>> cmp = switch (sort) {
+            case "createTime", "created" -> java.util.Comparator.comparing(m -> Json.str(m, "created", ""));
+            case "creatorUid" -> java.util.Comparator.comparing(m -> Json.str(m, "creatorUid", ""));
+            default -> java.util.Comparator.comparing(m -> name(m).toLowerCase(Locale.ROOT));
+        };
+        if ("false".equals(q.query("ascending"))) {
+            cmp = cmp.reversed();
+        }
+        found.sort(cmp);
+        int size = (int) MartiRoutes.parseLong(first(q.query("pagesize"), q.query("limit")), 10);
+        size = Math.min(size <= 0 ? 10 : size, 500);
+        int page = (int) Math.max(0, MartiRoutes.parseLong(q.query("page"), 0));
+        int start = (int) Math.min((long) page * size, found.size());
+        int end = Math.min(start + size, found.size());
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> m : found.subList(start, end)) {
+            data.add(missionJson(m, Opts.NONE));
+        }
+        return Response.json(Json.map("version", "3", "type", "Mission", "data", data,
+                "nodeId", api.config().nodeId, "total", found.size()));
+    }
+
+    private boolean mayCreate(Identity id) {
+        String re = policy().createGroupsRegex();
+        if (re == null || re.isEmpty()) {
+            return true;
+        }
+        try {
+            Pattern p = Pattern.compile(re);
+            for (String g : identityGroups(id)) {
+                if (p.matcher(g).find()) {
+                    return true;
+                }
+            }
+        } catch (PatternSyntaxException e) {
+            return false;
+        }
+        return false;
+    }
+
+    private Response create(Request q, String rawName) {
+        Identity id = Api.who(q);
+        String nm = rawName == null ? "" : rawName.strip();
+        if (!validName(nm)) {
+            return error(400, "invalid mission name");
+        }
+        String creator = first(q.query("creatorUid"), q.query("uid"), q.query("clientUid"));
+        List<String> groups = new ArrayList<>(splitList(q.query("group")));
+        groups.addAll(q.query.getOrDefault("groups", List.of()));
+        if (groups.isEmpty()) {
+            groups.addAll(identityGroups(id));
+        }
+        for (String g : groups) {
+            if (api.server.directory.group(g) == null) {
+                return error(404, "group not found: " + g);
+            }
+            if (!id.admin() && !id.allGroups().contains(g) && !identityGroups(id).contains(g)) {
+                return error(403, "you are not a member of group " + g);
+            }
+        }
+        Map<String, Object> m;
+        boolean isNew;
+        synchronized (ms()) {
+            m = ms().get(nm);
+            isNew = m == null;
+            if (isNew && !id.admin() && !mayCreate(id)) {
+                return error(403, "you are not in a group allowed to create missions");
+            }
+            if (!isNew) {
+                if (!visible(id, m)) {
+                    return error(403, "only the mission owner can change this mission");
+                }
+                Map<String, Object> sub = Missions.sub(m, creator);
+                String role = sub == null ? "" : Json.str(sub, "role", "");
+                boolean creatorUser = !id.anonymous() && id.name().equals(Json.str(m, "creatorUser", ""));
+                if (!id.admin() && !Missions.OWNER.equals(role) && !creatorUser) {
+                    return error(403, "only the mission owner can change this mission");
+                }
+                if (policy().allowGroupChange() && (has(q, "group") || has(q, "groups"))) {
+                    m.put("groups", groups);
+                }
+            } else {
+                m = Json.map("name", nm, "guid", CotEvent.newUid(), "created", Instant.now().toString(),
+                        "creatorUid", creator, "creatorUser", id.anonymous() ? "" : id.name(), "groups", groups,
+                        "expiration", -1L, "keywords", new ArrayList<>(), "defaultRole", Missions.SUBSCRIBER,
+                        "tool", "public");
+            }
+            for (String f : List.of("description", "chatRoom", "baseLayer", "bbox", "path", "classification", "tool")) {
+                if (has(q, f)) {
+                    m.put(f, q.query(f, ""));
+                }
+            }
+            if (Json.str(m, "tool", "").isEmpty()) {
+                m.put("tool", "public");
+            }
+            if (has(q, "defaultRole") && !Missions.normalizeRole(q.query("defaultRole")).isEmpty()) {
+                m.put("defaultRole", Missions.normalizeRole(q.query("defaultRole")));
+            }
+            if (has(q, "inviteOnly")) {
+                m.put("inviteOnly", bool(q, "inviteOnly"));
+            }
+            if (has(q, "expiration")) {
+                try {
+                    m.put("expiration", Long.parseLong(q.query("expiration").strip()));
+                } catch (NumberFormatException e) {
+                    return error(400, "expiration must be seconds since 1970 or -1");
+                }
+            }
+            List<String> kws = q.query.get("keywords");
+            if (kws != null && !kws.isEmpty()) {
+                m.put("keywords", splitList(String.join(",", kws)));
+            }
+            String pw = q.query("password", "");
+            if (isNew && !pw.isEmpty()) {
+                m.put("passwordHash", Bcrypt.hash(pw));
+            }
+            if (isNew) {
+                if (!creator.isEmpty()) {
+                    Missions.list(m, "subs").add(Json.map("clientUid", creator, "username", id.name(),
+                            "role", Missions.OWNER, "created", Instant.now().toString()));
+                }
+                Missions.addChange(m, Missions.change("CREATE_MISSION", creator, null));
+            }
+            m = ms().put(m);
+        }
+        Map<String, Object> out = missionJson(m, Opts.NONE);
+        if (!creator.isEmpty()) {
+            out.put("token", ms().signToken(creator, nm, Json.str(m, "guid", "")));
+        }
+        if (isNew) {
+            out.put("ownerRole", Missions.roleJson(Missions.OWNER));
+            LOG.info("mission created: " + name(m) + " by " + id.name());
+            notifyAll(m, "t-x-m-n", "CREATE", creator);
+            return created(Response.apiResult("Mission", List.of(out)));
+        }
+        return Response.apiResult("Mission", List.of(out));
+    }
+
+    private Response get(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        String hash = Json.str(m, "passwordHash", "");
+        if (!hash.isEmpty() && callerRole(q, m).isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
+            return error(401, "this mission is password protected");
+        }
+        Instant[] w = window(q);
+        return Response.apiResult("Mission", List.of(missionJson(m,
+                new Opts(bool(q, "changes"), bool(q, "logs"), w[0], w[1]))));
+    }
+
+    private Response delete(Request q, Target t) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_DELETE");
+        if (policy().deleteRequiresOwner() && !Missions.OWNER.equals(callerRole(q, m))) {
+            return error(403, "only the mission owner can delete this mission");
+        }
+        ms().delete(name(m));
+        if (bool(q, "deepDelete")) {
+            Identity id = Api.who(q);
+            for (Map<String, Object> c : Missions.list(m, "contents")) {
+                if (missionUsesHash(Json.str(c, "hash", ""))) {
+                    continue;
+                }
+                Map<String, Object> res = api.server.files.get(Json.str(c, "uid", ""));
+                if (res != null && (id.admin() || !id.anonymous() && id.name().equals(Json.str(res, "submitter", "")))) {
+                    api.server.files.delete(Json.str(res, "uid", ""));
+                }
+            }
+        }
+        LOG.info("mission deleted: " + name(m) + " by " + Api.who(q).name());
+        notifyAll(m, "t-x-m-d", "DELETE", callerUid(q));
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    private boolean missionUsesHash(String hash) {
+        for (Map<String, Object> m : ms().all()) {
+            if (Missions.find(Missions.list(m, "contents"), "hash", hash) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Response deleteByQuery(Request q) throws IOException {
+        String guid = q.query("guid", "");
+        Map<String, Object> m = guid.isEmpty() ? null : ms().byGuid(guid);
+        if (m == null) {
+            m = ms().get(guid);
+        }
+        if (m == null) {
+            return error(404, "mission not found");
+        }
+        return delete(q, new Target(name(m), null));
+    }
+
+    // Subscriptions and roles.
+
+    private void ensureSystemMission(String nm, String desc, Identity id) {
+        synchronized (ms()) {
+            if (ms().exists(nm)) {
+                return;
+            }
+            ms().put(Json.map("name", nm, "guid", CotEvent.newUid(), "description", desc, "tool", "public",
+                    "created", Instant.now().toString(), "defaultRole", Missions.SUBSCRIBER, "expiration", -1L,
+                    "keywords", new ArrayList<>(), "groups",
+                    id != null && !id.anonymous() ? identityGroups(id) : new ArrayList<>()));
+        }
+    }
+
+    private Response subscribe(Request q, Target t) {
+        Identity id = Api.who(q);
+        if (t.guid() == null && "citrap".equalsIgnoreCase(t.name()) && !ms().exists("citrap")) {
+            ensureSystemMission("citrap", "Reports", id);
+        }
+        Map<String, Object> m = load(q, t);
+        String uid = first(q.query("uid"), q.query("clientUid"), callerUid(q));
+        if (uid.isEmpty()) {
+            return error(400, "uid is required");
+        }
+        Map<String, Object> tok = missionToken(q);
+        boolean hasToken = tok != null && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
+        boolean invited = isInvited(m, uid, id);
+        if (!hasToken && Missions.sub(m, uid) == null && !id.admin()) {
+            String hash = Json.str(m, "passwordHash", "");
+            if (!hash.isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
+                return error(401, "invalid mission password");
+            }
+            if (Json.bool(m, "inviteOnly", false) && !invited) {
+                return error(403, "this mission is invite only");
+            }
+        }
+        m = ms().update(name(m), x -> {
+            if (Missions.sub(x, uid) == null) {
+                String role = Missions.normalizeRole(Json.str(x, "defaultRole", ""));
+                for (Map<String, Object> inv : Missions.list(x, "invites")) {
+                    if (inviteMatches(inv, uid, id) && !Json.str(inv, "role", "").isEmpty()) {
+                        role = Missions.normalizeRole(Json.str(inv, "role", ""));
+                    }
+                }
+                Missions.list(x, "subs").add(Json.map("clientUid", uid, "username", id.name(), "role", role,
+                        "created", Instant.now().toString()));
+            }
+            Missions.list(x, "invites").removeIf(inv -> inviteMatches(inv, uid, id));
+        });
+        Map<String, Object> sub = Missions.sub(m, uid);
+        Instant[] w = window(q);
+        Map<String, Object> data = Json.map("token", ms().signToken(uid, name(m), Json.str(m, "guid", "")),
+                "clientUid", uid, "username", Json.str(sub, "username", ""),
+                "createTime", isoOf(Json.str(sub, "created", "")), "role", Missions.roleJson(Json.str(sub, "role", "")),
+                "mission", missionJson(m, new Opts(w[0] != null, false, w[0], w[1])));
+        LOG.info("mission subscription: " + name(m) + " client " + uid + " user " + id.name());
+        return created(Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", data));
+    }
+
+    private Response subscription(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        String uid = first(q.query("uid"), callerUid(q));
+        Map<String, Object> sub = Missions.sub(m, uid);
+        if (sub == null) {
+            return error(404, "not subscribed");
+        }
+        return Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", Json.map(
+                "token", ms().signToken(uid, name(m), Json.str(m, "guid", "")), "clientUid", uid,
+                "username", Json.str(sub, "username", ""), "createTime", isoOf(Json.str(sub, "created", "")),
+                "role", Missions.roleJson(Json.str(sub, "role", ""))));
+    }
+
+    private Response unsubscribe(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        String uid = first(q.query("uid"), callerUid(q));
+        if (!bool(q, "disconnectOnly")) {
+            ms().update(name(m), x -> Missions.list(x, "subs").removeIf(s -> uid.equals(Json.str(s, "clientUid", ""))));
+        }
+        return Response.empty(200);
+    }
+
+    private Response subscriptions(Request q, Target t) {
+        List<String> uids = new ArrayList<>();
+        for (Map<String, Object> s : Missions.list(load(q, t), "subs")) {
+            uids.add(Json.str(s, "clientUid", ""));
+        }
+        return Response.apiResult("MissionSubscription", uids);
+    }
+
+    private static Map<String, Object> subJson(Map<String, Object> s) {
+        return Json.map("clientUid", Json.str(s, "clientUid", ""), "username", Json.str(s, "username", ""),
+                "createTime", isoOf(Json.str(s, "created", "")), "role", Missions.roleJson(Json.str(s, "role", "")));
+    }
+
+    private Response roles(Request q, Target t) {
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> s : Missions.list(load(q, t), "subs")) {
+            data.add(subJson(s));
+        }
+        return Response.apiResult("MissionSubscription", data);
+    }
+
+    private Response myRole(Request q, Target t) {
+        String role = callerRole(q, load(q, t));
+        return Response.apiResult("com.bbn.marti.sync.model.MissionRole",
+                Missions.roleJson(role.isEmpty() ? Missions.READONLY : role));
+    }
+
+    private Response setRole(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_SET_ROLE");
+        String target = q.query("clientUid", "");
+        if (target.isEmpty()) {
+            return error(400, "clientUid is required");
+        }
+        String raw = q.query("role", "");
+        String role = Missions.normalizeRole(raw);
+        if (!raw.isEmpty() && role.isEmpty()) {
+            return error(400, "invalid role");
+        }
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> subs = Missions.list(x, "subs");
+            if (raw.isEmpty()) {
+                subs.removeIf(s -> target.equals(Json.str(s, "clientUid", "")));
+                return;
+            }
+            Map<String, Object> s = Missions.sub(x, target);
+            if (s != null) {
+                s.put("role", role);
+            } else {
+                subs.add(Json.map("clientUid", target, "username", "", "role", role,
+                        "created", Instant.now().toString()));
+            }
+        });
+        CotEvent e = missionEvent(m, "t-x-m-r", "INVITE", callerUid(q));
+        if (!raw.isEmpty()) {
+            addRoleXml(e.detail.child("mission"), role);
+        }
+        sendToUid(target, e);
+        return Response.empty(200);
+    }
+
+    private Response setSubscriptionRoles(Request q, Target t, String body) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_SET_ROLE");
+        if (!(Json.parse(body) instanceof List<?> raw)) {
+            return error(400, "expected a JSON list of mission subscriptions");
+        }
+        List<String[]> changes = new ArrayList<>();
+        for (Object o : raw) {
+            if (!(o instanceof Map<?, ?> e)) {
+                return error(400, "expected a JSON list of mission subscriptions");
+            }
+            Object r = e.get("role");
+            String role = r instanceof Map<?, ?> rm ? String.valueOf(rm.get("type")) : r == null ? "" : r.toString();
+            role = Missions.normalizeRole(role);
+            String uid = e.get("clientUid") == null ? "" : e.get("clientUid").toString();
+            String user = e.get("username") == null ? "" : e.get("username").toString();
+            if (role.isEmpty()) {
+                return error(400, "invalid role for " + first(uid, user));
+            }
+            changes.add(new String[] {uid, user, role});
+        }
+        m = ms().update(name(m), x -> {
+            for (String[] c : changes) {
+                for (Map<String, Object> s : Missions.list(x, "subs")) {
+                    boolean match = !c[0].isEmpty() ? c[0].equals(Json.str(s, "clientUid", ""))
+                            : !c[1].isEmpty() && c[1].equalsIgnoreCase(Json.str(s, "username", ""));
+                    if (match) {
+                        s.put("role", c[2]);
+                        c[0] = Json.str(s, "clientUid", "");
+                    }
+                }
+            }
+        });
+        for (String[] c : changes) {
+            CotEvent e = missionEvent(m, "t-x-m-r", "INVITE", first(q.query("creatorUid"), callerUid(q)));
+            addRoleXml(e.detail.child("mission"), c[2]);
+            sendToUid(c[0], e);
+        }
+        return Response.empty(200);
+    }
+
+    private static void addRoleXml(Xml mission, String role) {
+        Xml rn = mission.add("role").attr("type", role);
+        Xml perms = rn.add("permissions");
+        for (String p : Missions.permissions(role)) {
+            perms.add("permission").attr("type", p);
+        }
+    }
+
+    private Response allSubscriptions(Request q) {
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> m : ms().all()) {
+            if (!visible(Api.who(q), m)) {
+                continue;
+            }
+            for (Map<String, Object> s : Missions.list(m, "subs")) {
+                Map<String, Object> j = subJson(s);
+                j.put("missionName", name(m));
+                j.put("missionGuid", Json.str(m, "guid", ""));
+                data.add(j);
+            }
+        }
+        return Response.apiResult("MissionSubscription", data);
+    }
+
+    private Response allSubscriptionsGuid(Request q) {
+        if (!Api.who(q).admin()) {
+            return error(403, "administrators only");
+        }
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> m : ms().all()) {
+            for (Map<String, Object> s : Missions.list(m, "subs")) {
+                data.add(Json.map("missionName", name(m), "missionGuid", Json.str(m, "guid", ""),
+                        "clientUid", Json.str(s, "clientUid", ""), "username", Json.str(s, "username", "")));
+            }
+        }
+        return Response.apiResult("MissionSubscription", data);
+    }
+
+    private Response contacts(Request q, Target t) {
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> s : Missions.list(load(q, t), "subs")) {
+            String uid = Json.str(s, "clientUid", "");
+            History.Entry dev = api.server.history.latest(uid);
+            CotEvent ev = dev == null ? null : dev.event();
+            data.add(Json.map("uid", uid, "callsign", ev == null ? "" : ev.callsign(),
+                    "username", Json.str(s, "username", ""), "team", ev == null ? "" : ev.groupName(),
+                    "role", ev == null ? "" : ev.groupRole(),
+                    "lastEventTime", dev == null ? "" : Missions.iso(dev.received()),
+                    "lastStatus", api.server.broker.byUid(uid) != null ? "Connected" : "Disconnected"));
+        }
+        return Response.json(data);
+    }
+
+    // Contents.
+
+    private Response contentsList(Request q, Target t) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> c : Missions.list(load(q, t), "contents")) {
+            out.add(contentJson(c));
+        }
+        return Response.apiResult("MissionContent", out);
+    }
+
+    private Map<String, Object> itemFromCache(String uid, String creator) {
+        Map<String, Object> it = Json.map("uid", uid, "creatorUid", creator, "added", Instant.now().toString());
+        Message c = api.server.broker.latest(uid);
+        if (c != null) {
+            fillItem(it, c.event);
+        } else {
+            History.Entry h = api.server.history.latest(uid);
+            if (h != null) {
+                fillItem(it, h.event());
+            }
+        }
+        return it;
+    }
+
+    private static void fillItem(Map<String, Object> it, CotEvent e) {
+        it.put("type", e.type);
+        it.put("callsign", first(e.callsign(), Json.str(it, "callsign", "")));
+        it.put("lat", e.lat);
+        it.put("lon", e.lon);
+        Xml icon = e.detail.child("usericon");
+        if (icon != null) {
+            it.put("iconsetPath", first(icon.attr("iconsetpath"), icon.attr("iconsetPath")));
+        }
+        Xml color = e.detail.child("color");
+        if (color != null) {
+            it.put("color", first(color.attr("argb"), color.attr("value")));
+        }
+    }
+
+    private Response contentsAdd(Request q, Target t) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        Map<String, Object> body;
+        try {
+            body = Json.parseObject(new String(q.body(4L << 20), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Json.ParseException e) {
+            return error(400, "expected JSON with hashes and/or uids");
+        }
+        List<String> hashes = Json.strings(body, "hashes");
+        List<String> uids = Json.strings(body, "uids");
+        for (String h : hashes) {
+            if (api.server.files.get(h) == null) {
+                return error(404, "no file with hash " + h);
+            }
+        }
+        String creator = callerUid(q);
+        List<Map<String, Object>> newRes = new ArrayList<>();
+        List<Map<String, Object>> newItems = new ArrayList<>();
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> contents = Missions.list(x, "contents");
+            for (String h : hashes) {
+                Map<String, Object> res = api.server.files.get(h);
+                String hash = Json.str(res, "hash", "");
+                if (Missions.find(contents, "hash", hash) != null) {
+                    continue;
+                }
+                contents.add(Json.map("uid", Json.str(res, "uid", ""), "hash", hash, "creatorUid", creator,
+                        "added", Instant.now().toString()));
+                Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, Json.str(res, "uid", ""));
+                ch.put("resource", res);
+                Missions.addChange(x, ch);
+                newRes.add(res);
+            }
+            for (String uid : uids) {
+                if (Missions.item(x, uid) != null) {
+                    continue;
+                }
+                Map<String, Object> it = itemFromCache(uid, creator);
+                Missions.list(x, "items").add(it);
+                Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
+                ch.put("item", it);
+                Missions.addChange(x, ch);
+                newItems.add(it);
+            }
+        });
+        for (Map<String, Object> it : newItems) {
+            Message c = api.server.broker.latest(Json.str(it, "uid", ""));
+            if (c != null) {
+                ms().setCot(name(m), Json.str(it, "uid", ""), c.event.toXmlString());
+            }
+        }
+        for (Map<String, Object> res : newRes) {
+            notifyChange(m, "ADD_CONTENT", creator, res, null);
+        }
+        for (Map<String, Object> it : newItems) {
+            notifyChange(m, "ADD_CONTENT", creator, null, it);
+        }
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    private Response contentsRemove(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        String hash = q.query("hash", "");
+        String uid = q.query("uid", "");
+        String creator = callerUid(q);
+        Map<String, Object>[] removed = newPair();
+        try {
+            m = ms().update(name(m), x -> {
+                if (!hash.isEmpty()) {
+                    List<Map<String, Object>> contents = Missions.list(x, "contents");
+                    Map<String, Object> c = Missions.find(contents, "hash", hash.toLowerCase(Locale.ROOT));
+                    if (c == null) {
+                        c = Missions.find(contents, "uid", hash);
+                    }
+                    if (c == null) {
+                        throw new MissionException(404, "content not found in mission");
+                    }
+                    contents.remove(c);
+                    Map<String, Object> res = resourceOf(Json.str(c, "uid", ""), Json.str(c, "hash", ""));
+                    removed[0] = res;
+                    Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, Json.str(res, "uid", ""));
+                    ch.put("resource", res);
+                    Missions.addChange(x, ch);
+                }
+                if (!uid.isEmpty()) {
+                    Map<String, Object> it = Missions.item(x, uid);
+                    if (it == null) {
+                        throw new MissionException(404, "content not found in mission");
+                    }
+                    Missions.list(x, "items").remove(it);
+                    removed[1] = it;
+                    Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, uid);
+                    ch.put("item", it);
+                    Missions.addChange(x, ch);
+                }
+            });
+        } catch (MissionException e) {
+            return error(e.status, e.getMessage());
+        }
+        if (removed[1] != null) {
+            ms().deleteCot(name(m), uid);
+            notifyChange(m, "REMOVE_CONTENT", creator, null, removed[1]);
+        }
+        if (removed[0] != null) {
+            notifyChange(m, "REMOVE_CONTENT", creator, removed[0], null);
+        }
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object>[] newPair() {
+        return (Map<String, Object>[]) new Map<?, ?>[2];
+    }
+
+    private Response contentsPackage(Request q, Target t) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        Identity id = Api.who(q);
+        String creator = callerUid(q);
+        Map<String, Object> res = SyncRoutes.store(api.server.files, q, Json.map("name", name(m) + ".zip",
+                "mimeType", "application/zip", "keywords", List.of("missionpackage"), "tool", "public",
+                "submitter", id.name(), "creatorUid", creator, "groups", Json.strings(m, "groups"),
+                "uid", CotEvent.newUid(), "package", true));
+        m = ms().update(name(m), x -> {
+            Missions.list(x, "contents").add(Json.map("uid", Json.str(res, "uid", ""), "hash", Json.str(res, "hash", ""),
+                    "creatorUid", creator, "added", Instant.now().toString()));
+            Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, Json.str(res, "uid", ""));
+            ch.put("resource", res);
+            Missions.addChange(x, ch);
+        });
+        notifyChange(m, "ADD_CONTENT", creator, res, null);
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    private Response itemKeywords(Request q, Target t, String kind, String key) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        List<String> kws = new ArrayList<>();
+        if (q.method.equals("PUT")) {
+            kws = readKeywords(q);
+            if (kws == null || kws.isEmpty()) {
+                return error(400, "empty keywords array");
+            }
+        }
+        List<String> set = kws;
+        String creator = callerUid(q);
+        try {
+            m = ms().update(name(m), x -> {
+                boolean found = false;
+                List<Map<String, Object>> target = Missions.list(x, kind.equals("content") ? "contents" : "items");
+                for (Map<String, Object> e : target) {
+                    if (key.equals(Json.str(e, "uid", "")) || kind.equals("content") && key.equals(Json.str(e, "hash", ""))) {
+                        e.put("keywords", set);
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    throw new MissionException(404, "not in this mission");
+                }
+                Missions.addChange(x, Missions.change("CHANGE", creator, key));
+            });
+        } catch (MissionException e) {
+            return error(e.status, e.getMessage());
+        }
+        sendToSubscribers(m, missionEvent(m, "t-x-m-c", "CHANGE", creator), null);
+        return Response.empty(200);
+    }
+
+    private static List<String> readKeywords(Request q) throws IOException {
+        Object v;
+        try {
+            v = Json.parse(new String(q.body(64 << 10), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Json.ParseException e) {
+            return null;
+        }
+        if (!(v instanceof List<?> l)) {
+            return null;
+        }
+        List<String> out = new ArrayList<>();
+        for (Object o : l) {
+            if (o != null && !o.toString().isBlank()) {
+                out.add(o.toString());
+            }
+        }
+        return uniqueSorted(out);
+    }
+
+    private Response changes(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        Instant[] w = window(q);
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (Map<String, Object> c : Missions.list(m, "changes")) {
+            if (inWindow(Json.str(c, "timestamp", ""), w[0], w[1])) {
+                list.add(c);
+            }
+        }
+        if (bool(q, "squashed")) {
+            Map<String, Integer> seen = new LinkedHashMap<>();
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Map<String, Object> c : list) {
+                String k = Json.str(c, "contentUid", "");
+                if (k.isEmpty()) {
+                    out.add(c);
+                } else if (seen.containsKey(k)) {
+                    out.set(seen.get(k), c);
+                } else {
+                    seen.put(k, out.size());
+                    out.add(c);
+                }
+            }
+            list = out;
+        }
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> c : list) {
+            data.add(changeJson(m, c));
+        }
+        return Response.apiResult("MissionChange", data);
+    }
+
+    private Response cot(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
+        for (Map<String, Object> it : Missions.list(m, "items")) {
+            String uid = Json.str(it, "uid", "");
+            String x = ms().cot(name(m), uid);
+            if (x != null) {
+                b.append(stripDeclaration(x));
+            } else {
+                Message c = api.server.broker.latest(uid);
+                if (c != null) {
+                    b.append(stripDeclaration(c.event.toXmlString()));
+                }
+            }
+        }
+        return Response.xml(b.append("</events>").toString());
+    }
+
+    private static String stripDeclaration(String x) {
+        String s = x.strip();
+        if (s.startsWith("<?xml")) {
+            int end = s.indexOf("?>");
+            return end > 0 ? s.substring(end + 2).strip() : s;
+        }
+        return s;
+    }
+
+    private Response kml(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document><name>").append(Xml.escape(name(m)))
+                .append("</name>");
+        for (Map<String, Object> it : Missions.list(m, "items")) {
+            b.append("<Placemark><name>").append(Xml.escape(first(Json.str(it, "callsign", ""), Json.str(it, "uid", ""))))
+                    .append("</name><description>").append(Xml.escape(Json.str(it, "type", "")))
+                    .append("</description><Point><coordinates>").append(Json.dbl(it, "lon", 0)).append(',')
+                    .append(Json.dbl(it, "lat", 0)).append(",0</coordinates></Point></Placemark>");
+        }
+        b.append("</Document></kml>");
+        return Response.bytes(200, "application/vnd.google-earth.kml+xml",
+                b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).attachment(name(m) + ".kml");
+    }
+
+    byte[] archiveBytes(Map<String, Object> m) throws IOException {
+        List<Packages.Entry> entries = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (Map<String, Object> c : Missions.list(m, "contents")) {
+            Map<String, Object> res = api.server.files.get(Json.str(c, "uid", ""));
+            if (res == null) {
+                continue;
+            }
+            String hash = Json.str(res, "hash", "");
+            if (!Files.validHash(hash) || !api.server.files.exists(hash)) {
+                continue;
+            }
+            String n = hash.substring(0, 16) + "/" + first(SyncRoutes.safeName(Json.str(res, "name", "")), hash);
+            entries.add(new Packages.Entry(n, java.nio.file.Files.readAllBytes(api.server.files.blob(hash))));
+            names.add(n);
+        }
+        for (Map<String, Object> it : Missions.list(m, "items")) {
+            String uid = Json.str(it, "uid", "");
+            String x = ms().cot(name(m), uid);
+            if (x != null) {
+                String n = "cot/" + first(SyncRoutes.safeName(uid), "item") + ".cot";
+                entries.add(new Packages.Entry(n, x.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                names.add(n);
+            }
+        }
+        List<Packages.Entry> all = new ArrayList<>();
+        all.add(new Packages.Entry("MANIFEST/manifest.xml", Packages.manifest(Json.str(m, "guid", ""), name(m), false,
+                names).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        all.addAll(entries);
+        return Packages.zip(all);
+    }
+
+    private Response archive(Request q, Target t) throws IOException {
+        Map<String, Object> m = load(q, t);
+        return Response.bytes(200, "application/zip", archiveBytes(m)).attachment(name(m) + ".zip");
+    }
+
+    // Logs.
+
+    private Response logs(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> l : Missions.list(m, "logs")) {
+            data.add(logJson(m, l));
+        }
+        return Response.apiResult("com.bbn.marti.sync.model.LogEntry", data);
+    }
+
+    private Response logCreate(Request q) throws IOException {
+        Map<String, Object> body;
+        try {
+            body = Json.parseObject(new String(q.body(1 << 20), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Json.ParseException e) {
+            body = Map.of();
+        }
+        List<String> names = Json.strings(body, "missionNames");
+        if (names.isEmpty()) {
+            return error(400, "expected a log entry with missionNames");
+        }
+        Identity id = Api.who(q);
+        String bodyId = Json.str(body, "id", "");
+        String creator = Json.str(body, "creatorUid", "");
+        Instant now = Instant.now();
+        Instant dtg = Json.str(body, "dtg", "").isEmpty() ? now : CotEvent.time(Json.str(body, "dtg", ""));
+        Map<String, Object> entry = Json.map("id", first(bodyId, CotEvent.newUid()), "content", Json.str(body, "content", ""),
+                "creatorUid", creator, "servertime", now.toString(), "dtg", (dtg == null ? now : dtg).toString(),
+                "created", now.toString(), "contentHashes", Json.strings(body, "contentHashes"),
+                "keywords", Json.strings(body, "keywords"));
+        boolean update = q.method.equals("PUT") && !bodyId.isEmpty();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (String n : names) {
+            Map<String, Object> m = ms().get(n);
+            if (m == null || !visible(id, m)) {
+                return error(404, "mission not found: " + n);
+            }
+            if (!Missions.allows(callerRole(q, m), "MISSION_WRITE")) {
+                return error(403, "your mission role does not allow MISSION_WRITE in " + n);
+            }
+            Map<String, Object> saved = new LinkedHashMap<>(entry);
+            Map<String, Object> mm = ms().update(name(m), x -> {
+                if (update) {
+                    Map<String, Object> l = Missions.find(Missions.list(x, "logs"), "id", bodyId);
+                    if (l != null) {
+                        l.put("content", entry.get("content"));
+                        l.put("keywords", entry.get("keywords"));
+                        l.put("contentHashes", entry.get("contentHashes"));
+                        saved.clear();
+                        saved.putAll(l);
+                    }
+                } else {
+                    Missions.list(x, "logs").add(entry);
+                    Missions.addChange(x, Missions.change("CHANGE", creator, null));
+                }
+            });
+            out.add(logJson(mm, saved));
+            sendToSubscribers(mm, missionEvent(mm, "t-x-m-c-l", "CHANGE", creator), null);
+        }
+        Response r = Response.apiResult("com.bbn.marti.sync.model.LogEntry", out);
+        return update ? r : created(r);
+    }
+
+    private Response logDelete(Request q, String logId) {
+        boolean found = false;
+        for (Map<String, Object> m : ms().all()) {
+            if (!visible(Api.who(q), m) || Missions.find(Missions.list(m, "logs"), "id", logId) == null) {
+                continue;
+            }
+            if (!Missions.allows(callerRole(q, m), "MISSION_WRITE")) {
+                return error(403, "your mission role does not allow MISSION_WRITE");
+            }
+            ms().update(name(m), x -> Missions.list(x, "logs").removeIf(l -> logId.equals(Json.str(l, "id", ""))));
+            found = true;
+        }
+        return found ? Response.empty(200) : error(404, "log entry not found");
+    }
+
+    private Response logGet(Request q, String logId) {
+        for (Map<String, Object> m : ms().all()) {
+            if (!visible(Api.who(q), m)) {
+                continue;
+            }
+            Map<String, Object> l = Missions.find(Missions.list(m, "logs"), "id", logId);
+            if (l != null) {
+                return Response.apiResult("com.bbn.marti.sync.model.LogEntry", List.of(logJson(m, l)));
+            }
+        }
+        return error(404, "log entry not found");
+    }
+
+    private Response allLogs(Request q) {
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> m : ms().all()) {
+            if (visible(Api.who(q), m)) {
+                for (Map<String, Object> l : Missions.list(m, "logs")) {
+                    data.add(logJson(m, l));
+                }
+            }
+        }
+        return Response.apiResult("com.bbn.marti.sync.model.LogEntry", data);
+    }
+
+    // Mission settings.
+
+    private Response keywords(Request q, Target t, String single) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        List<String> kws = null;
+        if (q.method.equals("PUT")) {
+            kws = readKeywords(q);
+            if (kws == null) {
+                return error(400, "expected a JSON list of keywords");
+            }
+        }
+        List<String> add = kws;
+        String creator = callerUid(q);
+        m = ms().update(name(m), x -> {
+            List<String> cur = new ArrayList<>(Json.strings(x, "keywords"));
+            if (add != null) {
+                cur.addAll(add);
+                x.put("keywords", uniqueSorted(cur));
+            } else if (single != null) {
+                cur.remove(single);
+                x.put("keywords", cur);
+            } else {
+                x.put("keywords", new ArrayList<>());
+            }
+            Missions.addChange(x, Missions.change("CHANGE", creator, null));
+        });
+        sendToSubscribers(m, missionEvent(m, "t-x-m-c-k", "CHANGE", creator), null);
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    private Response password(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_SET_PASSWORD");
+        String pw = q.query("password", "");
+        if (q.method.equals("PUT") && pw.isEmpty()) {
+            return error(400, "password is required");
+        }
+        boolean clear = q.method.equals("DELETE");
+        ms().update(name(m), x -> x.put("passwordHash", clear ? "" : Bcrypt.hash(pw)));
+        return Response.empty(200);
+    }
+
+    private Response expiration(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_SET_PASSWORD");
+        long exp;
+        try {
+            exp = Long.parseLong(q.query("expiration", "").strip());
+        } catch (NumberFormatException e) {
+            return error(400, "expiration must be seconds since 1970 or -1");
+        }
+        ms().update(name(m), x -> x.put("expiration", exp));
+        return Response.empty(200);
+    }
+
+    private Response setParent(Request q, Target t, String parentName) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        String parent = "";
+        if (parentName != null && q.method.equals("PUT")) {
+            Map<String, Object> p = ms().get(parentName);
+            if (p == null) {
+                return error(404, "parent mission not found");
+            }
+            if (name(p).equalsIgnoreCase(name(m))) {
+                return error(400, "a mission cannot be its own parent");
+            }
+            for (String cur = name(p); !cur.isEmpty(); ) {
+                Map<String, Object> up = ms().get(cur);
+                if (up == null) {
+                    break;
+                }
+                if (name(up).equalsIgnoreCase(name(m))) {
+                    return error(400, "that would make a loop of parent missions");
+                }
+                cur = Json.str(up, "parent", "");
+            }
+            parent = name(p);
+        }
+        String set = parent;
+        ms().update(name(m), x -> x.put("parent", set));
+        return Response.empty(200);
+    }
+
+    private Response parent(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        Map<String, Object> p = ms().get(Json.str(m, "parent", ""));
+        if (p == null) {
+            return error(404, "no parent mission");
+        }
+        return Response.apiResult("Mission", missionJson(p, Opts.NONE));
+    }
+
+    private Response children(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> c : ms().all()) {
+            if (Json.str(c, "parent", "").equalsIgnoreCase(name(m)) && visible(Api.who(q), c)) {
+                data.add(missionJson(c, Opts.NONE));
+            }
+        }
+        return Response.apiResult("Mission", data);
+    }
+
+    private Response externalData(Request q, Target t, String idParam) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        Map<String, Object> body = null;
+        if (q.method.equals("POST") || q.method.equals("PUT")) {
+            try {
+                body = Json.parseObject(new String(q.body(1 << 20), java.nio.charset.StandardCharsets.UTF_8));
+            } catch (Json.ParseException e) {
+                return error(400, "expected JSON");
+            }
+            body.putIfAbsent("id", CotEvent.newUid());
+        } else if (!q.method.equals("DELETE")) {
+            return unknown();
+        }
+        Map<String, Object> data = body;
+        String creator = callerUid(q);
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> ext = Missions.list(x, "externalData");
+            if (data == null) {
+                ext.removeIf(d -> String.valueOf(d.get("id")).equals(idParam));
+            } else {
+                Map<String, Object> old = Missions.find(ext, "id", String.valueOf(data.get("id")));
+                if (old != null) {
+                    ext.set(ext.indexOf(old), data);
+                } else {
+                    ext.add(data);
+                }
+            }
+            Missions.addChange(x, Missions.change("CHANGE", creator, null));
+        });
+        sendToSubscribers(m, missionEvent(m, "t-x-m-c-e", "CHANGE", creator), null);
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    private Response externalDataChanged(Request q, Target t, String extId) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        if (Missions.find(Missions.list(m, "externalData"), "id", extId) == null) {
+            return error(404, "external data not found");
+        }
+        String notes = first(q.query("notes"), q.bodyText().strip());
+        String creator = first(q.query("creatorUid"), callerUid(q));
+        m = ms().update(name(m), x -> Missions.addChange(x, Missions.change("CHANGE", creator, extId)));
+        CotEvent e = missionEvent(m, "t-x-m-c-e", "CHANGE", creator);
+        Xml ext = e.detail.child("mission").add("externalData").attr("uid", extId);
+        if (!notes.isEmpty()) {
+            ext.attr("notes", notes);
+        }
+        sendToSubscribers(m, e, null);
+        return Response.empty(200);
+    }
+
+    private Response properties(Request q, Target t, String key) throws IOException {
+        Map<String, Object> m = load(q, t);
+        Map<String, Object> props = Json.obj(m, "properties");
+        switch (q.method) {
+            case "GET", "HEAD" -> {
+                if (key != null) {
+                    if (!props.containsKey(key)) {
+                        return error(404, "no property with that key");
+                    }
+                    return Response.apiResult("MissionProperty", Json.map("key", key, "value", String.valueOf(props.get(key))));
+                }
+                String prefix = q.query("prefix", "");
+                List<Map<String, Object>> out = new ArrayList<>();
+                for (Map.Entry<String, Object> e : new TreeMap<>(props).entrySet()) {
+                    if (e.getKey().startsWith(prefix)) {
+                        out.add(Json.map("key", e.getKey(), "value", String.valueOf(e.getValue())));
+                    }
+                }
+                return Response.apiResult("MissionProperty", out);
+            }
+            case "PUT", "POST" -> {
+                require(q, m, "MISSION_WRITE");
+                Map<String, Object> body;
+                try {
+                    body = Json.parseObject(new String(q.body(128 << 10), java.nio.charset.StandardCharsets.UTF_8));
+                } catch (Json.ParseException e) {
+                    body = Map.of();
+                }
+                String k = Json.str(body, "key", "");
+                String v = Json.str(body, "value", "");
+                if (k.isEmpty() || k.length() > 255 || v.length() > 64 << 10) {
+                    return error(400, "expected a key up to 255 characters and a value up to 64 KB");
+                }
+                String creator = first(q.query("creatorUid"), callerUid(q));
+                try {
+                    m = ms().update(name(m), x -> {
+                        Map<String, Object> p = Missions.object(x, "properties");
+                        if (!p.containsKey(k) && p.size() >= 1000) {
+                            throw new MissionException(400, "a mission can have up to 1000 properties");
+                        }
+                        p.put(k, v);
+                        Missions.addChange(x, Missions.change("CHANGE", creator, k));
+                    });
+                } catch (MissionException e) {
+                    return error(e.status, e.getMessage());
+                }
+                sendToSubscribers(m, missionEvent(m, "t-x-m-c", "CHANGE", creator), null);
+                return Response.apiResult("MissionProperty", Json.map("key", k, "value", v));
+            }
+            case "DELETE" -> {
+                require(q, m, "MISSION_WRITE");
+                String creator = first(q.query("creatorUid"), callerUid(q));
+                ms().update(name(m), x -> {
+                    if (key == null) {
+                        x.remove("properties");
+                    } else {
+                        Missions.object(x, "properties").remove(key);
+                    }
+                    Missions.addChange(x, Missions.change("CHANGE", creator, key));
+                });
+                return Response.empty(200);
+            }
+            default -> {
+                return unknown();
+            }
+        }
+    }
+
+    private Response token(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        String hash = Json.str(m, "passwordHash", "");
+        if (!hash.isEmpty() && callerRole(q, m).isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
+            return error(403, "wrong mission password");
+        }
+        return created(Response.apiResult("java.lang.String",
+                ms().signToken(CotEvent.newUid(), name(m), Json.str(m, "guid", ""))));
+    }
+
+    // Invitations.
+
+    private boolean inviteMatches(Map<String, Object> inv, String uid, Identity id) {
+        String invitee = Json.str(inv, "invitee", "");
+        switch (Json.str(inv, "type", "").toLowerCase(Locale.ROOT)) {
+            case "clientuid" -> {
+                return invitee.equals(uid);
+            }
+            case "callsign" -> {
+                History.Entry d = api.server.history.latest(uid);
+                return d != null && d.event().callsign().equalsIgnoreCase(invitee);
+            }
+            case "username" -> {
+                return id != null && !id.anonymous() && id.name().equalsIgnoreCase(invitee);
+            }
+            case "group" -> {
+                return id != null && (id.allGroups().contains(invitee) || identityGroups(id).contains(invitee));
+            }
+            case "team" -> {
+                History.Entry d = api.server.history.latest(uid);
+                return d != null && d.event().groupName().equalsIgnoreCase(invitee);
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    private boolean isInvited(Map<String, Object> m, String uid, Identity id) {
+        for (Map<String, Object> inv : Missions.list(m, "invites")) {
+            if (inviteMatches(inv, uid, id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Response invite(Request q, Target t, String type, String invitee) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        String creator = callerUid(q);
+        List<Map<String, Object>> invites = new ArrayList<>();
+        if (type == null) {
+            Object v;
+            try {
+                v = Json.parse(new String(q.body(1 << 20), java.nio.charset.StandardCharsets.UTF_8));
+            } catch (Json.ParseException e) {
+                v = null;
+            }
+            if (!(v instanceof List<?> l)) {
+                return error(400, "expected a JSON list of invitations");
+            }
+            for (Object o : l) {
+                if (o instanceof Map<?, ?> e) {
+                    Object role = e.get("role");
+                    String rt = role instanceof Map<?, ?> rm && rm.get("type") != null ? rm.get("type").toString() : "";
+                    invites.add(Json.map("type", String.valueOf(e.get("type")), "invitee", String.valueOf(e.get("invitee")),
+                            "role", rt.isEmpty() ? "" : Missions.normalizeRole(rt), "creatorUid", creator,
+                            "created", Instant.now().toString()));
+                }
+            }
+        } else {
+            String rq = q.query("role", "");
+            invites.add(Json.map("type", type, "invitee", invitee, "role", rq.isEmpty() ? "" : Missions.normalizeRole(rq),
+                    "creatorUid", creator, "created", Instant.now().toString()));
+        }
+        for (Map<String, Object> inv : invites) {
+            if (!INVITE_TYPES.contains(Json.str(inv, "type", "").toLowerCase(Locale.ROOT))) {
+                return error(400, "invalid invitation type " + Json.str(inv, "type", ""));
+            }
+        }
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> cur = Missions.list(x, "invites");
+            for (Map<String, Object> inv : invites) {
+                cur.removeIf(old -> Json.str(old, "type", "").equalsIgnoreCase(Json.str(inv, "type", ""))
+                        && Json.str(old, "invitee", "").equals(Json.str(inv, "invitee", "")));
+                cur.add(inv);
+            }
+        });
+        for (Map<String, Object> inv : invites) {
+            deliverInvite(m, inv);
+        }
+        return Response.empty(200);
+    }
+
+    private void deliverInvite(Map<String, Object> m, Map<String, Object> inv) {
+        String role = first(Json.str(inv, "role", ""), Missions.normalizeRole(Json.str(m, "defaultRole", "")));
+        String type = Json.str(inv, "type", "").toLowerCase(Locale.ROOT);
+        String invitee = Json.str(inv, "invitee", "");
+        for (Client c : api.server.broker.clients()) {
+            String uid = c.uid;
+            if (uid.isEmpty()) {
+                continue;
+            }
+            boolean match = switch (type) {
+                case "clientuid" -> uid.equals(invitee);
+                case "callsign" -> c.callsign.equalsIgnoreCase(invitee);
+                case "username" -> c.identity().name().equalsIgnoreCase(invitee);
+                case "group" -> c.identity().allGroups().contains(invitee);
+                case "team" -> c.team.equalsIgnoreCase(invitee);
+                default -> false;
+            };
+            if (match) {
+                CotEvent e = missionEvent(m, "t-x-m-i", "INVITE", Json.str(inv, "creatorUid", ""));
+                Xml mn = e.detail.child("mission");
+                mn.attr("token", ms().signToken(uid, name(m), Json.str(m, "guid", "")));
+                addRoleXml(mn, role);
+                c.send(Message.server(e));
+            }
+        }
+    }
+
+    private Response uninvite(Request q, Target t, String type, String invitee) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        ms().update(name(m), x -> Missions.list(x, "invites").removeIf(inv ->
+                Json.str(inv, "type", "").equalsIgnoreCase(type) && Json.str(inv, "invitee", "").equals(invitee)));
+        return Response.empty(200);
+    }
+
+    private Response invitations(Request q, Target only) {
+        Identity id = Api.who(q);
+        String uid = q.query("clientUid", "");
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (Map<String, Object> m : ms().all()) {
+            if (only != null && only.name() != null && !name(m).equalsIgnoreCase(only.name())) {
+                continue;
+            }
+            if (only != null && only.guid() != null && !only.guid().equals(Json.str(m, "guid", ""))) {
+                continue;
+            }
+            if (!visible(id, m) && uid.isEmpty()) {
+                continue;
+            }
+            for (Map<String, Object> inv : Missions.list(m, "invites")) {
+                if (!uid.isEmpty() && !inviteMatches(inv, uid, id)) {
+                    continue;
+                }
+                data.add(Json.map("missionName", name(m), "missionGuid", Json.str(m, "guid", ""),
+                        "invitee", Json.str(inv, "invitee", ""), "type", Json.str(inv, "type", ""),
+                        "role", Missions.roleJson(first(Json.str(inv, "role", ""), Json.str(m, "defaultRole", ""))),
+                        "creatorUid", Json.str(inv, "creatorUid", ""), "createTime", isoOf(Json.str(inv, "created", "")),
+                        "token", ms().signToken(uid, name(m), Json.str(m, "guid", ""))));
+            }
+        }
+        return Response.apiResult("MissionInvitation", data);
+    }
+
+    // Feeds, map layers and layer tree.
+
+    private Response feedAdd(Request q, Target t) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        String feedUid = q.query("dataFeedUid", "").strip();
+        Map<String, Object> feedDef = feedUid.isEmpty() ? null : api.server.inputs.find(feedUid, true);
+        if (feedDef == null || !feedUid.equals(Json.str(feedDef, "uuid", ""))) {
+            return error(404, "no data feed with that dataFeedUid");
+        }
+        Identity caller = Api.who(q);
+        List<String> feedGroups = Json.strings(feedDef, "filterGroups");
+        if (!caller.admin() && !feedGroups.isEmpty() && feedGroups.stream().noneMatch(caller.allGroups()::contains)) {
+            return error(403, "you cannot use that data feed");
+        }
+        Map<String, Object> mf = Json.map("uid", first(q.query("uid"), CotEvent.newUid()), "dataFeedUid", feedUid,
+                "filterCallsign", q.query("filterCallsign", "").strip());
+        String raw = q.query("filterCotTypes", "");
+        if (!raw.isEmpty()) {
+            List<String> types = new ArrayList<>();
+            try {
+                if (Json.parse(raw) instanceof List<?> l) {
+                    for (Object o : l) {
+                        types.add(String.valueOf(o));
+                    }
+                }
+            } catch (Json.ParseException e) {
+                types = splitList(raw);
+            }
+            mf.put("filterCotTypes", uniqueSorted(types));
+        }
+        List<String> pts = q.query.get("filterPolygon");
+        if (pts != null && !pts.isEmpty()) {
+            mf.put("filterPolygon", polygonParam(pts));
+        }
+        String creator = first(q.query("creatorUid"), callerUid(q));
+        boolean[] added = {false};
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> feeds = Missions.list(x, "feeds");
+            if (Missions.find(feeds, "uid", Json.str(mf, "uid", "")) == null) {
+                feeds.add(mf);
+                Map<String, Object> ch = Missions.change("CREATE_DATA_FEED", creator, Json.str(mf, "uid", ""));
+                ch.put("feed", mf);
+                Missions.addChange(x, ch);
+                added[0] = true;
+            }
+        });
+        if (added[0]) {
+            notifyFeedChange(m, "CREATE_DATA_FEED", creator, mf);
+        }
+        return Response.apiResult("MissionFeed", feedJson(mf));
+    }
+
+    private Response feedDelete(Request q, Target t, String uid) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        String creator = first(q.query("creatorUid"), callerUid(q));
+        Map<String, Object>[] removed = newPair();
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> feeds = Missions.list(x, "feeds");
+            Map<String, Object> f = Missions.find(feeds, "uid", uid);
+            if (f != null) {
+                feeds.remove(f);
+                removed[0] = f;
+                Map<String, Object> ch = Missions.change("DELETE_DATA_FEED", creator, uid);
+                ch.put("feed", f);
+                Missions.addChange(x, ch);
+            }
+        });
+        if (removed[0] == null) {
+            return error(404, "that feed is not in the mission");
+        }
+        notifyFeedChange(m, "DELETE_DATA_FEED", creator, removed[0]);
+        return Response.empty(200);
+    }
+
+    static String polygonParam(List<String> points) {
+        List<String> clean = new ArrayList<>();
+        for (String p : points) {
+            for (String part : p.split(";")) {
+                String s = part.strip().replace(" ", "");
+                if (!s.isEmpty()) {
+                    clean.add(s);
+                }
+            }
+        }
+        if (clean.size() < 3) {
+            return "";
+        }
+        for (String p : clean) {
+            String[] xy = p.split(",");
+            if (xy.length != 2) {
+                return "";
+            }
+            try {
+                Double.parseDouble(xy[0]);
+                Double.parseDouble(xy[1]);
+            } catch (NumberFormatException e) {
+                return "";
+            }
+        }
+        if (!clean.getFirst().equals(clean.getLast())) {
+            clean.add(clean.getFirst());
+        }
+        List<String> out = new ArrayList<>();
+        for (String p : clean) {
+            out.add(p.replaceFirst(",", " "));
+        }
+        return String.join(",", out);
+    }
+
+    private void notifyFeedChange(Map<String, Object> m, String typ, String author, Map<String, Object> f) {
+        CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
+        Xml mc = changeXml(m, typ, author, null, null);
+        Xml mf = mc.add("missionFeed");
+        mf.add("uid").text = Json.str(f, "uid", "");
+        mf.add("dataFeedUid").text = Json.str(f, "dataFeedUid", "");
+        if (!Json.str(f, "filterPolygon", "").isEmpty()) {
+            mf.add("filterPolygon").text = Json.str(f, "filterPolygon", "");
+        }
+        mf.add("filterCotTypesSerialized").text = Json.write(Json.strings(f, "filterCotTypes"));
+        if (!Json.str(f, "filterCallsign", "").isEmpty()) {
+            mf.add("filterCallsign").text = Json.str(f, "filterCallsign", "");
+        }
+        e.detail.child("mission").add("MissionChanges").add(mc);
+        sendToSubscribers(m, e, null);
+    }
+
+    private static final List<String> LAYER_FIELDS = List.of("uid", "creatorUid", "name", "description", "type", "url",
+            "tileType", "serverParts", "backgroundColor", "tileUpdate", "additionalParameters", "coordinateSystem",
+            "version", "layers", "path", "after", "minZoom", "maxZoom", "north", "south", "east", "west", "opacity",
+            "defaultLayer", "enabled", "ignoreErrors", "invertYCoordinate");
+
+    private Response mapLayerSave(Request q, Target t) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        Map<String, Object> raw;
+        try {
+            raw = Json.parseObject(new String(q.body(1 << 20), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Json.ParseException e) {
+            return error(400, "expected a MapLayer in JSON");
+        }
+        Map<String, Object> l = new LinkedHashMap<>();
+        for (String f : LAYER_FIELDS) {
+            if (raw.containsKey(f) && raw.get(f) != null) {
+                l.put(f, raw.get(f));
+            }
+        }
+        String nm = Json.str(l, "name", "").strip();
+        if (nm.isEmpty() || nm.length() > 255 || Json.str(l, "type", "").isEmpty()) {
+            return error(400, "a map layer needs a name and a type");
+        }
+        String url = Json.str(l, "url", "");
+        if (!url.isEmpty() && !url.matches("(?i)^(https?|file)://.*")) {
+            return error(400, "a map layer url must start with http, https or file");
+        }
+        String creator = first(q.query("creatorUid"), callerUid(q));
+        boolean update = q.method.equals("PUT");
+        if (!update && Json.str(l, "uid", "").isEmpty()) {
+            l.put("uid", CotEvent.newUid());
+        }
+        l.putIfAbsent("creatorUid", creator);
+        for (String f : List.of("defaultLayer", "enabled", "ignoreErrors", "invertYCoordinate")) {
+            l.put(f, Json.bool(l, f, false));
+        }
+        boolean[] found = {false};
+        String now = Missions.iso(Instant.now());
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> layers = Missions.list(x, "mapLayers");
+            Map<String, Object> old = Missions.find(layers, "uid", Json.str(l, "uid", ""));
+            if (update && old == null) {
+                return;
+            }
+            l.put("modifiedTime", now);
+            if (old != null) {
+                l.put("createTime", Json.str(old, "createTime", now));
+                layers.set(layers.indexOf(old), l);
+            } else {
+                l.put("createTime", now);
+                layers.add(l);
+            }
+            Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, Json.str(l, "uid", ""));
+            ch.put("mapLayer", l);
+            Missions.addChange(x, ch);
+            found[0] = true;
+        });
+        if (!found[0]) {
+            return error(404, "no map layer with that uid in the mission");
+        }
+        notifyMapLayerChange(m, "ADD_CONTENT", creator, l);
+        return Response.apiResult("MapLayer", l);
+    }
+
+    private Response mapLayerDelete(Request q, Target t, String uid) {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_WRITE");
+        String creator = first(q.query("creatorUid"), callerUid(q));
+        Map<String, Object>[] removed = newPair();
+        m = ms().update(name(m), x -> {
+            List<Map<String, Object>> layers = Missions.list(x, "mapLayers");
+            Map<String, Object> l = Missions.find(layers, "uid", uid);
+            if (l != null) {
+                layers.remove(l);
+                removed[0] = l;
+                Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, uid);
+                ch.put("mapLayer", l);
+                Missions.addChange(x, ch);
+            }
+        });
+        if (removed[0] == null) {
+            return error(404, "no map layer with that uid in the mission");
+        }
+        notifyMapLayerChange(m, "REMOVE_CONTENT", creator, removed[0]);
+        return Response.empty(200);
+    }
+
+    private void notifyMapLayerChange(Map<String, Object> m, String typ, String author, Map<String, Object> l) {
+        CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
+        Xml mc = changeXml(m, typ, author, null, null);
+        Xml n = mc.add("mapLayer");
+        for (String f : LAYER_FIELDS) {
+            Object v = l.get(f);
+            if (v != null && !String.valueOf(v).isEmpty()) {
+                n.add(f).text = String.valueOf(v);
+            }
+        }
+        e.detail.child("mission").add("MissionChanges").add(mc);
+        sendToSubscribers(m, e, null);
+    }
+
+    private static Map<String, Object> layerJson(Map<String, Object> l, List<Map<String, Object>> all) {
+        Map<String, Object> out = Json.map("uid", Json.str(l, "uid", ""), "name", Json.str(l, "name", ""),
+                "type", Json.str(l, "type", ""));
+        String uid = Json.str(l, "uid", "");
+        if (!Json.str(l, "parent", "").isEmpty()) {
+            out.put("parentUid", Json.str(l, "parent", ""));
+        }
+        List<Map<String, Object>> kids = new ArrayList<>();
+        for (Map<String, Object> c : all) {
+            if (uid.equals(Json.str(c, "parent", ""))) {
+                kids.add(layerJson(c, all));
+            }
+        }
+        if (!kids.isEmpty()) {
+            out.put("mission_layers", kids);
+        }
+        return out;
+    }
+
+    private static void moveLayer(List<Map<String, Object>> list, Map<String, Object> l, String after) {
+        String uid = Json.str(l, "uid", "");
+        list.removeIf(x -> uid.equals(Json.str(x, "uid", "")));
+        int pos = -1;
+        if (after != null && !after.isEmpty()) {
+            for (int k = 0; k < list.size(); k++) {
+                if (after.equals(Json.str(list.get(k), "uid", ""))) {
+                    pos = k;
+                }
+            }
+        }
+        if (pos >= 0) {
+            list.add(pos + 1, l);
+            return;
+        }
+        String parent = Json.str(l, "parent", "");
+        for (int k = 0; k < list.size(); k++) {
+            if (parent.equals(Json.str(list.get(k), "parent", ""))) {
+                list.add(k, l);
+                return;
+            }
+        }
+        list.add(l);
+    }
+
+    private static Set<String> descendants(List<Map<String, Object>> list, String uid) {
+        Set<String> out = new HashSet<>(Set.of(uid));
+        for (boolean changed = true; changed; ) {
+            changed = false;
+            for (Map<String, Object> l : list) {
+                if (!out.contains(Json.str(l, "uid", "")) && out.contains(Json.str(l, "parent", ""))) {
+                    out.add(Json.str(l, "uid", ""));
+                    changed = true;
+                }
+            }
+        }
+        return out;
+    }
+
+    private Response layers(Request q, Target t, List<String> seg) {
+        Map<String, Object> m = load(q, t);
+        boolean read = q.method.equals("GET") || q.method.equals("HEAD");
+        List<Map<String, Object>> all = Missions.list(m, "layers");
+        if (read) {
+            if (!seg.isEmpty()) {
+                Map<String, Object> l = Missions.find(all, "uid", seg.get(0));
+                return l == null ? error(404, "layer not found") : Response.apiResult("MissionLayer", layerJson(l, all));
+            }
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Map<String, Object> l : all) {
+                if (Json.str(l, "parent", "").isEmpty()) {
+                    out.add(layerJson(l, all));
+                }
+            }
+            return Response.apiResult("MissionLayer", out);
+        }
+        require(q, m, "MISSION_WRITE");
+        String creator = callerUid(q);
+        Map<String, Object>[] made = newPair();
+        try {
+            m = ms().update(name(m), x -> {
+                List<Map<String, Object>> list = Missions.list(x, "layers");
+                if (q.method.equals("PUT") && seg.isEmpty()) {
+                    String typ = q.query("type", "").toUpperCase(Locale.ROOT);
+                    String nm = q.query("name", "").strip();
+                    if (nm.isEmpty() || !LAYER_TYPES.contains(typ)) {
+                        throw new MissionException(400, "name and a type of GROUP, UID, CONTENTS, MAPLAYER or ITEM are required");
+                    }
+                    String uid = first(q.query("uid"), CotEvent.newUid());
+                    if (Missions.find(list, "uid", uid) != null) {
+                        throw new MissionException(400, "a layer with that uid already exists");
+                    }
+                    String parent = q.query("parentUid", "");
+                    if (!parent.isEmpty() && Missions.find(list, "uid", parent) == null) {
+                        throw new MissionException(400, "parent layer not found");
+                    }
+                    Map<String, Object> l = Json.map("uid", uid, "name", nm, "type", typ, "parent", parent,
+                            "creatorUid", creator, "created", Instant.now().toString());
+                    moveLayer(list, l, q.query("afterUid"));
+                    made[0] = l;
+                } else if (q.method.equals("PUT") && seg.size() == 1 && seg.get(0).equals("parent")) {
+                    String parent = q.query("parentUid", "");
+                    if (!parent.isEmpty() && Missions.find(list, "uid", parent) == null) {
+                        throw new MissionException(400, "parent layer not found");
+                    }
+                    String after = q.query("afterUid");
+                    for (String uid : q.query.getOrDefault("layerUid", List.of())) {
+                        Map<String, Object> l = Missions.find(list, "uid", uid);
+                        if (l == null) {
+                            throw new MissionException(400, "layer " + uid + " not found");
+                        }
+                        if (descendants(list, uid).contains(parent)) {
+                            throw new MissionException(400, "a layer cannot be moved under itself");
+                        }
+                        l.put("parent", parent);
+                        moveLayer(list, l, after);
+                        after = uid;
+                    }
+                } else if (q.method.equals("PUT") && seg.size() == 2 && seg.get(1).equals("name")) {
+                    Map<String, Object> l = Missions.find(list, "uid", seg.get(0));
+                    String nm = q.query("name", "").strip();
+                    if (l == null || nm.isEmpty()) {
+                        throw new MissionException(400, "layer not found or empty name");
+                    }
+                    l.put("name", nm);
+                } else if (q.method.equals("PUT") && seg.size() == 2 && seg.get(1).equals("position")) {
+                    Map<String, Object> l = Missions.find(list, "uid", seg.get(0));
+                    if (l == null) {
+                        throw new MissionException(400, "layer not found");
+                    }
+                    moveLayer(list, l, q.query("afterUid"));
+                } else if (q.method.equals("DELETE") && seg.isEmpty()) {
+                    Set<String> remove = new HashSet<>();
+                    for (String uid : q.query.getOrDefault("uid", List.of())) {
+                        remove.addAll(descendants(list, uid));
+                    }
+                    list.removeIf(l -> remove.contains(Json.str(l, "uid", "")));
+                } else {
+                    throw new MissionException(404, "not found");
+                }
+                Missions.addChange(x, Missions.change("CHANGE", creator, null));
+            });
+        } catch (MissionException e) {
+            return error(e.status, e.getMessage());
+        }
+        sendToSubscribers(m, missionEvent(m, "t-x-m-c", "CHANGE", creator), null);
+        if (made[0] != null) {
+            return Response.apiResult("MissionLayer", layerJson(made[0], Missions.list(m, "layers")));
+        }
+        return Response.empty(200);
+    }
+
+    // Copy and send.
+
+    private Response copy(Request q, Target t) {
+        Map<String, Object> src = load(q, t);
+        require(q, src, "MISSION_READ");
+        String copyName = q.query("copyName", "").strip();
+        if (!validName(copyName)) {
+            return error(400, "copyName is required");
+        }
+        Identity id = Api.who(q);
+        String creator = callerUid(q);
+        Map<String, Object> m;
+        synchronized (ms()) {
+            if (ms().exists(copyName)) {
+                return error(409, "a mission with that name already exists");
+            }
+            Map<String, Object> c = Json.parseObject(Json.write(src));
+            c.put("name", copyName);
+            c.put("guid", CotEvent.newUid());
+            c.put("created", Instant.now().toString());
+            c.put("creatorUid", creator);
+            c.put("creatorUser", id.anonymous() ? "" : id.name());
+            for (String k : List.of("parent", "subs", "invites", "logs", "changes", "properties", "passwordHash")) {
+                c.remove(k);
+            }
+            c.put("nextSeq", 0L);
+            if (has(q, "copyPath")) {
+                c.put("path", q.query("copyPath", ""));
+            }
+            if (has(q, "defaultRole") && !Missions.normalizeRole(q.query("defaultRole")).isEmpty()) {
+                c.put("defaultRole", Missions.normalizeRole(q.query("defaultRole")));
+            }
+            if (!q.query("password", "").isEmpty()) {
+                c.put("passwordHash", Bcrypt.hash(q.query("password")));
+            }
+            if (!creator.isEmpty()) {
+                Missions.list(c, "subs").add(Json.map("clientUid", creator, "username", Json.str(c, "creatorUser", ""),
+                        "role", Missions.OWNER, "created", Instant.now().toString()));
+            }
+            Missions.addChange(c, Missions.change("CREATE_MISSION", creator, null));
+            m = ms().put(c);
+        }
+        for (Map<String, Object> it : Missions.list(src, "items")) {
+            String x = ms().cot(name(src), Json.str(it, "uid", ""));
+            if (x != null) {
+                ms().setCot(name(m), Json.str(it, "uid", ""), x);
+            }
+        }
+        LOG.info("mission copied from " + name(src) + " to " + name(m) + " by " + id.name());
+        notifyAll(m, "t-x-m-n", "CREATE", creator);
+        Map<String, Object> out = missionJson(m, Opts.NONE);
+        if (!creator.isEmpty()) {
+            out.put("token", ms().signToken(creator, name(m), Json.str(m, "guid", "")));
+            out.put("ownerRole", Missions.roleJson(Missions.OWNER));
+        }
+        return Response.apiResult("Mission", List.of(out));
+    }
+
+    private Response send(Request q, Target t) throws IOException {
+        Map<String, Object> m = load(q, t);
+        require(q, m, "MISSION_READ");
+        List<String> contacts = new ArrayList<>();
+        for (String c : q.query.getOrDefault("contacts", List.of())) {
+            contacts.addAll(splitList(c));
+        }
+        if (contacts.isEmpty()) {
+            return error(400, "empty contacts array");
+        }
+        Identity id = Api.who(q);
+        byte[] data = archiveBytes(m);
+        Files.Stored st = api.server.files.put(data);
+        String fileName = first(SyncRoutes.safeName(name(m)), "mission") + ".zip";
+        api.server.files.record(Json.map("uid", st.hash(), "hash", st.hash(), "name", fileName,
+                "mimeType", "application/zip", "size", st.size(), "keywords", List.of("missionpackage"),
+                "tool", "public", "creatorUid", callerUid(q), "submitter", id.name(),
+                "groups", Json.strings(m, "groups"), "package", true));
+        String url = api.baseUrl(q) + "/Marti/sync/content?hash=" + st.hash();
+        CotEvent e = CotEvent.create(st.hash(), "b-f-t-r", 600);
+        e.how = "h-e";
+        e.hae = 0;
+        e.detail.add("fileshare").attr("filename", fileName).attr("senderUrl", url)
+                .attr("sizeInBytes", Long.toString(st.size())).attr("sha256", st.hash())
+                .attr("senderUid", first(callerUid(q), "JTAK-Server")).attr("senderCallsign", first(id.name(), "JTAK Server"))
+                .attr("name", name(m));
+        e.detail.add("ackrequest").attr("uid", CotEvent.newUid()).attr("ackrequested", "true").attr("tag", fileName);
+        for (String c : contacts) {
+            Client target = api.server.broker.byUid(c);
+            if (target != null) {
+                target.send(Message.server(e));
+            }
+        }
+        return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    // Notifications to clients.
+
+    CotEvent missionEvent(Map<String, Object> m, String cotType, String msgType, String author) {
+        CotEvent e = CotEvent.create(CotEvent.newUid(), cotType, 20);
+        e.how = "h-g-i-g-o";
+        e.access = "Undefined";
+        e.hae = 0;
+        Xml mn = e.detail.add("mission").attr("type", msgType).attr("tool", first(Json.str(m, "tool", ""), "public"))
+                .attr("name", name(m)).attr("guid", Json.str(m, "guid", ""));
+        if (author != null && !author.isEmpty()) {
+            mn.attr("authorUid", author);
+        }
+        return e;
+    }
+
+    private static Xml changeXml(Map<String, Object> m, String typ, String author, Map<String, Object> res,
+                                 Map<String, Object> it) {
+        Xml mc = new Xml("MissionChange");
+        if (res != null) {
+            Xml cr = mc.add("contentResource");
+            cr.add("creatorUid").text = Json.str(res, "creatorUid", "");
+            cr.add("expiration").text = Long.toString(Json.num(res, "expiration", -1));
+            cr.add("groupVector").text = "0";
+            cr.add("hash").text = Json.str(res, "hash", "");
+            for (String k : Json.strings(res, "keywords")) {
+                cr.add("keywords").text = k;
+            }
+            cr.add("mimeType").text = Json.str(res, "mimeType", "");
+            cr.add("name").text = Json.str(res, "name", "");
+            cr.add("size").text = Long.toString(Json.num(res, "size", 0));
+            cr.add("submissionTime").text = isoOf(Json.str(res, "submitted", ""));
+            cr.add("submitter").text = Json.str(res, "submitter", "");
+            cr.add("tool").text = first(Json.str(res, "tool", ""), "public");
+            cr.add("uid").text = Json.str(res, "uid", "");
+            mc.add("contentUid").text = Json.str(res, "uid", "");
+        }
+        if (it != null) {
+            Xml d = mc.add("details").attr("type", Json.str(it, "type", ""));
+            for (String a : List.of("callsign", "color", "iconsetPath")) {
+                if (!Json.str(it, a, "").isEmpty()) {
+                    d.attr(a, Json.str(it, a, ""));
+                }
+            }
+            d.add("location").attr("lat", Double.toString(Json.dbl(it, "lat", 0)))
+                    .attr("lon", Double.toString(Json.dbl(it, "lon", 0)));
+            mc.add("contentUid").text = Json.str(it, "uid", "");
+        }
+        mc.add("creatorUid").text = author == null ? "" : author;
+        mc.add("isFederatedChange").text = "false";
+        mc.add("missionGuid").text = Json.str(m, "guid", "");
+        mc.add("missionName").text = name(m);
+        mc.add("timestamp").text = CotEvent.fmtTime(Instant.now());
+        mc.add("type").text = typ;
+        return mc;
+    }
+
+    private void notifyChange(Map<String, Object> m, String typ, String author, Map<String, Object> res,
+                              Map<String, Object> it) {
+        CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
+        e.detail.child("mission").add("MissionChanges").add(changeXml(m, typ, author, res, it));
+        sendToSubscribers(m, e, null);
+    }
+
+    private void notifyAll(Map<String, Object> m, String cotType, String msgType, String author) {
+        CotEvent e = missionEvent(m, cotType, msgType, author);
+        List<String> groups = Json.strings(m, "groups");
+        Message msg = new Message(e, null, new LinkedHashSet<>(groups));
+        msg.noCache = true;
+        msg.everyone = groups.isEmpty();
+        api.server.broker.route(msg);
+    }
+
+    private void sendToUid(String uid, CotEvent e) {
+        Client c = api.server.broker.byUid(uid);
+        if (c != null) {
+            c.send(Message.server(e));
+        }
+    }
+
+    private void sendToSubscribers(Map<String, Object> m, CotEvent e, String exceptUid) {
+        deliverToSubscribers(m, Message.server(e), exceptUid);
+    }
+
+    private void deliverToSubscribers(Map<String, Object> m, Message msg, String exceptUid) {
+        Set<Client> sent = new HashSet<>();
+        for (Map<String, Object> s : Missions.list(m, "subs")) {
+            String uid = Json.str(s, "clientUid", "");
+            if (uid.equals(exceptUid)) {
+                continue;
+            }
+            Client c = api.server.broker.byUid(uid);
+            if (c != null && c != msg.from && sent.add(c)) {
+                c.send(msg);
+            }
+        }
+    }
+
+    /** A mission's link to a data feed with its filters ready to test. */
+    private record FeedRef(String mission, List<String> types, String callsign, double[][] polygon) {
+        boolean matches(CotEvent e) {
+            if (!types.isEmpty() && types.stream().noneMatch(e.type::startsWith)) {
+                return false;
+            }
+            if (!callsign.isEmpty() && !callsign.equalsIgnoreCase(e.callsign())) {
+                return false;
+            }
+            return polygon == null || InputRoutes.inside(e.lat, e.lon, polygon);
+        }
+    }
+
+    private volatile long feedIndexVersion = -1;
+    private volatile Map<String, List<FeedRef>> feedIndex = Map.of();
+
+    private Map<String, List<FeedRef>> feedIndex() {
+        long v = ms().version();
+        if (v != feedIndexVersion) {
+            Map<String, List<FeedRef>> idx = new java.util.HashMap<>();
+            for (Map<String, Object> m : ms().all()) {
+                for (Map<String, Object> f : Missions.list(m, "feeds")) {
+                    idx.computeIfAbsent(Json.str(f, "dataFeedUid", ""), k -> new ArrayList<>()).add(new FeedRef(name(m),
+                            Json.strings(f, "filterCotTypes"), Json.str(f, "filterCallsign", ""),
+                            InputRoutes.parsePolygon(Json.str(f, "filterPolygon", ""))));
+                }
+            }
+            feedIndex = idx;
+            feedIndexVersion = v;
+        }
+        return feedIndex;
+    }
+
+    /** Passes data feed CoT to the subscribers of missions that include the feed. */
+    private void feedToMissions(Message msg) {
+        Set<String> done = new HashSet<>();
+        for (FeedRef r : feedIndex().getOrDefault(msg.feed, List.of())) {
+            if (!done.contains(r.mission()) && r.matches(msg.event)) {
+                Map<String, Object> m = ms().get(r.mission());
+                if (m != null) {
+                    done.add(r.mission());
+                    deliverToSubscribers(m, msg, null);
+                }
+            }
+        }
+    }
+
+    /** Stores CoT sent to a mission and passes it to the mission's subscribers. */
+    private void onMessage(Message msg) {
+        if (!msg.feed.isEmpty()) {
+            feedToMissions(msg);
+        }
+        CotEvent e = msg.event;
+        Set<String> names = new LinkedHashSet<>();
+        for (CotEvent.Dest d : e.destinations()) {
+            if (!d.mission.isEmpty()) {
+                names.add(d.mission);
+            } else if (!d.missionGuid.isEmpty()) {
+                Map<String, Object> m = ms().byGuid(d.missionGuid);
+                if (m != null) {
+                    names.add(name(m));
+                }
+            }
+        }
+        if (names.isEmpty()) {
+            return;
+        }
+        String sender = msg.from == null ? "" : msg.from.uid;
+        for (String n : names) {
+            Map<String, Object> m = ms().get(n);
+            if (m == null) {
+                continue;
+            }
+            if (msg.from != null) {
+                Identity id = msg.from.identity();
+                Map<String, Object> sub = Missions.sub(m, sender);
+                String role = "";
+                if (sub != null) {
+                    role = Json.str(sub, "role", "");
+                } else if (visible(id, m) && !Json.bool(m, "inviteOnly", false)
+                        && Json.str(m, "passwordHash", "").isEmpty() && !policy().strictUidMembership()) {
+                    role = Missions.normalizeRole(Json.str(m, "defaultRole", ""));
+                }
+                if (id.admin()) {
+                    role = Missions.OWNER;
+                }
+                if (!Missions.allows(role, "MISSION_WRITE")) {
+                    continue;
+                }
+            }
+            boolean delete = e.type.equals("t-x-d-d");
+            if (e.type.startsWith("b-t-f") || (e.type.startsWith("t-x") && !delete)) {
+                deliverToSubscribers(m, msg, null);
+                continue;
+            }
+            if (delete) {
+                for (Xml link : e.detail.all("link")) {
+                    String uid = link.attr("uid");
+                    Map<String, Object>[] removed = newPair();
+                    m = ms().update(name(m), x -> {
+                        Map<String, Object> it = Missions.item(x, uid);
+                        if (it != null) {
+                            Missions.list(x, "items").remove(it);
+                            removed[0] = it;
+                            Map<String, Object> ch = Missions.change("REMOVE_CONTENT", sender, uid);
+                            ch.put("item", it);
+                            Missions.addChange(x, ch);
+                        }
+                    });
+                    if (removed[0] != null) {
+                        ms().deleteCot(name(m), uid);
+                        notifyChange(m, "REMOVE_CONTENT", sender, null, removed[0]);
+                    }
+                }
+                deliverToSubscribers(m, msg, null);
+                continue;
+            }
+            Map<String, Object>[] added = newPair();
+            m = ms().update(name(m), x -> {
+                Map<String, Object> it = Missions.item(x, e.uid);
+                if (it != null) {
+                    fillItem(it, e);
+                    return;
+                }
+                Map<String, Object> nu = Json.map("uid", e.uid, "creatorUid", sender, "added", Instant.now().toString());
+                fillItem(nu, e);
+                Missions.list(x, "items").add(nu);
+                added[0] = nu;
+                Map<String, Object> ch = Missions.change("ADD_CONTENT", sender, e.uid);
+                ch.put("item", nu);
+                Missions.addChange(x, ch);
+            });
+            ms().setCot(name(m), e.uid, e.toXmlString());
+            deliverToSubscribers(m, msg, null);
+            if (added[0] != null) {
+                notifyChange(m, "ADD_CONTENT", sender, null, added[0]);
+            }
+        }
+    }
+}

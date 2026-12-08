@@ -48,7 +48,7 @@ public final class History {
     /** Stores a routed message unless it is a control message. */
     public void record(Message m) {
         CotEvent e = m.event;
-        if (m.noCache || e.type.startsWith("t-x-") || e.type.startsWith("t-b")) {
+        if (m.noCache || m.noHistory || e.type.startsWith("t-x-") || e.type.startsWith("t-b")) {
             return;
         }
         Instant now = Instant.now();

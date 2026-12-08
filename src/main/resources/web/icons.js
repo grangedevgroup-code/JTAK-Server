@@ -186,6 +186,17 @@
       v.append(el("circle", { cx: "5.6", cy: "6.4", r: "2.6", fill: "none", stroke: YELLOW, "stroke-width": "1.4" }));
       s(v, "M7.6 8.2l5 4.6M10.6 11l1.4-1.4M11.8 12.1l1.2-1.2", YELLOW, 1.4);
     },
+    missions(v) {
+      tile(v);
+      s(v, "M4 13.4V2.8");
+      f(v, "M4.6 3h7.6l-1.8 2.6 1.8 2.6H4.6z", CYAN);
+      dot(v, 4, 13.4, 1.1);
+    },
+    feeds(v) {
+      tile(v);
+      dot(v, 4.2, 11.8, 1.3, GREEN);
+      s(v, "M3.6 7.6a4.8 4.8 0 0 1 4.8 4.8M3.6 4.2a8.2 8.2 0 0 1 8.2 8.2");
+    },
     refresh(v) {
       tile(v, "blue");
       s(v, "M12 8a4 4 0 1 1-1.2-2.9", INK, 1.5);

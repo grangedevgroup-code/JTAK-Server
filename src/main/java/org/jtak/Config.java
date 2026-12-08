@@ -57,6 +57,22 @@ public final class Config {
     public boolean sendLatestSa = true;
     public int historyDays = 7;
     public int fileDays = 0;
+    public int missionDays = 0;
+    public boolean storeForwardChat = false;
+    public String missionCreateGroupsRegex = "";
+    public boolean missionDeleteRequiresOwner = false;
+    public boolean missionAllowGroupChange = false;
+    public boolean missionStrictUidMembership = false;
+
+    /** Rules for who may create, delete and write to missions. */
+    public record MissionPolicy(String createGroupsRegex, boolean deleteRequiresOwner, boolean allowGroupChange,
+                                boolean strictUidMembership) {
+    }
+
+    public MissionPolicy missionPolicy() {
+        return new MissionPolicy(missionCreateGroupsRegex, missionDeleteRequiresOwner, missionAllowGroupChange,
+                missionStrictUidMembership);
+    }
 
     public List<String> ldapUrls = new ArrayList<>();
     public String ldapBindDn = "";
@@ -136,6 +152,13 @@ public final class Config {
         Map<String, Object> ret = Json.obj(m, "retention");
         historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
         fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
+        missionDays = (int) Math.max(0, Json.num(ret, "missionDays", missionDays));
+        storeForwardChat = Json.bool(m, "storeForwardChat", storeForwardChat);
+        Map<String, Object> mp = Json.obj(m, "missionPolicy");
+        missionCreateGroupsRegex = Json.str(mp, "createGroupsRegex", missionCreateGroupsRegex);
+        missionDeleteRequiresOwner = Json.bool(mp, "deleteRequiresOwner", missionDeleteRequiresOwner);
+        missionAllowGroupChange = Json.bool(mp, "allowGroupChange", missionAllowGroupChange);
+        missionStrictUidMembership = Json.bool(mp, "strictUidMembership", missionStrictUidMembership);
     }
 
     private static int port(Map<String, Object> m, String k, int def) {
@@ -160,8 +183,11 @@ public final class Config {
                                 "groupPrefix", ldapGroupPrefix)),
                 "limits", Json.map("maxClients", maxClients, "maxMessageBytes", maxMessageBytes,
                         "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec),
-                "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "repeaterSeconds", repeaterSeconds,
-                "retention", Json.map("historyDays", historyDays, "fileDays", fileDays));
+                "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "storeForwardChat", storeForwardChat, "repeaterSeconds", repeaterSeconds,
+                "retention", Json.map("historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays),
+                "missionPolicy", Json.map("createGroupsRegex", missionCreateGroupsRegex,
+                        "deleteRequiresOwner", missionDeleteRequiresOwner, "allowGroupChange", missionAllowGroupChange,
+                        "strictUidMembership", missionStrictUidMembership));
     }
 
     /** Settings safe to show to signed-in users, without passwords. */

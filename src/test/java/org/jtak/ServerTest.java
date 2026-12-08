@@ -439,6 +439,159 @@ class ServerTest {
     }
 
     @Test
+    void missionsSyncBetweenSubscribers() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String bob = basic("bob", "bobpass12");
+        String carol = basic("carol", "carolpass");
+        String base = "/Marti/api/missions/Op%20North";
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            a.send(sa("mis-a", "MIS-A"));
+            b.send(sa("mis-b", "MIS-B"));
+            assertNotNull(b.next("a-f-G-U-C", 3000));
+
+            HttpResponse<String> made = call("PUT", base + "?creatorUid=mis-a&description=north", alice, null);
+            assertEquals(201, made.statusCode(), made.body());
+            assertTrue(made.body().contains("\"token\""));
+            assertTrue(made.body().contains("MISSION_OWNER"));
+            assertEquals(403, call("GET", base, carol, null).statusCode());
+
+            HttpResponse<String> sub = call("PUT", base + "/subscription?uid=mis-b", bob, null);
+            assertEquals(201, sub.statusCode(), sub.body());
+            assertTrue(sub.body().contains("MISSION_SUBSCRIBER"));
+
+            CotEvent marker = CotEvent.create("mis-marker", "u-d-p", 600);
+            marker.lat = 47.2;
+            marker.lon = -122.3;
+            marker.detail.add("contact").attr("callsign", "Rally");
+            marker.detail.add("marti").add("dest").attr("mission", "Op North");
+            a.send(marker.toXmlString());
+            assertNotNull(b.next("u-d-p", 3000), "subscriber gets mission CoT");
+            assertNotNull(b.next("t-x-m-c", 3000), "subscriber gets the change notice");
+            HttpResponse<String> got = call("GET", base + "?changes=true", bob, null);
+            assertTrue(got.body().contains("\"mis-marker\""), got.body());
+            assertTrue(got.body().contains("ADD_CONTENT"));
+            assertTrue(call("GET", base + "/cot", bob, null).body().contains("uid=\"mis-marker\""));
+
+            assertEquals(200, call("PUT", base + "/contents?creatorUid=mis-a", alice, "{\"uids\":[\"mis-a\"]}").statusCode());
+            assertTrue(call("GET", base, alice, null).body().contains("MIS-A"));
+
+            HttpResponse<String> log = call("POST", "/Marti/api/missions/logs/entries", alice,
+                    "{\"missionNames\":[\"Op North\"],\"content\":\"checkpoint reached\",\"creatorUid\":\"mis-a\"}");
+            assertEquals(201, log.statusCode(), log.body());
+            assertTrue(call("GET", base + "/log", bob, null).body().contains("checkpoint reached"));
+            assertEquals(200, call("PUT", base + "/keywords?creatorUid=mis-a", alice, "[\"alpha\"]").statusCode());
+
+            assertEquals(403, call("DELETE", base + "?creatorUid=mis-b", bob, null).statusCode());
+            assertEquals(200, call("PUT", base + "/role?clientUid=mis-b&role=MISSION_READONLY_SUBSCRIBER", alice, null)
+                    .statusCode());
+            assertNotNull(b.next("t-x-m-r", 3000), "role change reaches the client");
+            assertEquals(403, call("PUT", base + "/contents?creatorUid=mis-b", bob, "{\"uids\":[\"mis-b\"]}").statusCode());
+            assertTrue(call("GET", base + "/role?clientUid=mis-b", bob, null).body().contains("MISSION_READONLY_SUBSCRIBER"));
+
+            assertEquals(200, call("PUT", base + "/layers?name=Phase%201&type=GROUP&creatorUid=mis-a", alice, null).statusCode());
+            assertTrue(call("GET", base + "/layers", bob, null).body().contains("Phase 1"));
+            assertEquals(200, call("PUT", base + "/properties?creatorUid=mis-a", alice,
+                    "{\"key\":\"grid\",\"value\":\"MGRS\"}").statusCode());
+            assertTrue(call("GET", base + "/properties/grid", bob, null).body().contains("MGRS"));
+
+            HttpResponse<String> copy = call("PUT", base + "/copy?copyName=Op%20South&creatorUid=mis-a", alice, null);
+            assertEquals(200, copy.statusCode(), copy.body());
+            assertTrue(call("GET", "/Marti/api/missions/Op%20South", alice, null).body().contains("mis-marker"));
+            assertTrue(call("GET", "/Marti/api/pagedmissions?nameFilter=op", alice, null).body().contains("\"total\":2"));
+
+            HttpResponse<byte[]> zip = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:" + http + base + "/archive")).header("Authorization", alice).build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            List<String> names = zipNames(zip.body());
+            assertTrue(names.contains("MANIFEST/manifest.xml"), names.toString());
+            assertTrue(names.contains("cot/mis-marker.cot"), names.toString());
+
+            String token = Json.objects(Json.parseObject(made.body()), "data").getFirst().get("token").toString();
+            HttpResponse<String> byToken = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:" + http + base)).header("Authorization", "Bearer " + token).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertTrue(byToken.statusCode() != 401, "a mission token is not refused as a bad sign-in");
+
+            assertEquals(200, call("DELETE", base + "?creatorUid=mis-a", alice, null).statusCode());
+            assertNotNull(b.next("t-x-m-d", 3000), "delete notice reaches group members");
+            assertEquals(404, call("GET", base, alice, null).statusCode());
+            assertEquals(200, call("DELETE", "/Marti/api/missions/Op%20South?creatorUid=mis-a", alice, null).statusCode());
+        }
+    }
+
+    static String chatTo(String fromUid, String toUid, String text) {
+        CotEvent e = CotEvent.create("GeoChat." + fromUid + "." + toUid + "." + CotEvent.newUid(), "b-t-f", 3600);
+        e.detail.add("__chat").attr("chatroom", "DAVE").attr("id", toUid).attr("senderCallsign", "MIS-A");
+        e.detail.add("link").attr("uid", fromUid).attr("type", "a-f-G-U-C").attr("relation", "p-p");
+        e.detail.add("remarks").text = text;
+        e.detail.add("marti").add("dest").attr("uid", toUid);
+        return e.toXmlString();
+    }
+
+    @Test
+    void inputsFeedsAndStoredChat() throws Exception {
+        String root = basic("root", "rootpass1");
+        int feedPort = freePort();
+        HttpResponse<String> made = call("POST", "/Marti/api/datafeeds", root, "{\"name\":\"Harbor AIS\",\"protocol\":\"tcp\","
+                + "\"port\":" + feedPort + ",\"tags\":[\"ais\"],\"filterGroups\":[\"Red\"]}");
+        assertEquals(200, made.statusCode(), made.body());
+        String uuid = Json.obj(Json.parseObject(made.body()), "data").get("uuid").toString();
+        assertEquals(403, call("POST", "/Marti/api/datafeeds", basic("alice", "alicepass1"), "{\"name\":\"x\"}").statusCode());
+
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            a.send(sa("feed-a", "FEED-A"));
+            b.send(sa("feed-b", "FEED-B"));
+            assertNotNull(a.next("a-f-G-U-C", 3000));
+            assertEquals(201, call("PUT", "/Marti/api/missions/Sea?creatorUid=feed-b", root, null).statusCode());
+            assertEquals(201, call("PUT", "/Marti/api/missions/Sea/subscription?uid=feed-b", basic("bob", "bobpass12"), null)
+                    .statusCode());
+            HttpResponse<String> link = call("PUT", "/Marti/api/missions/Sea/feed?dataFeedUid=" + uuid
+                    + "&filterCotTypes=a-n&creatorUid=feed-b", root, null);
+            assertEquals(200, link.statusCode(), link.body());
+            assertTrue(link.body().contains("Harbor AIS"));
+
+            try (java.net.Socket feed = new java.net.Socket("127.0.0.1", feedPort)) {
+                CotEvent ship = CotEvent.create("ship-1", "a-n-S", 600);
+                ship.lat = 47.6;
+                ship.lon = -122.4;
+                feed.getOutputStream().write(ship.toBytes());
+                feed.getOutputStream().flush();
+                assertNotNull(b.next("a-n-S", 3000), "mission subscriber gets feed CoT");
+                assertNull(a.next("a-n-S", 800), "a Blue user outside the mission does not see a Red feed");
+            }
+            HttpResponse<String> stats = call("GET", "/Marti/api/datafeeds/stats/" + uuid, root, null);
+            assertTrue(stats.body().contains("\"dataFeedMsgCount\":1"), stats.body());
+            assertTrue(call("GET", "/Marti/api/datafeeds/" + uuid + "/cots_types", root, null).body().contains("a-n-S"));
+            assertTrue(call("GET", "/Marti/api/datafeeds/bounds/48,-123,47,-122", root, null).body().contains(uuid));
+
+            int inPort = freePort();
+            HttpResponse<String> input = call("POST", "/Marti/api/inputs", root, "{\"name\":\"extra tcp\",\"protocol\":\"tcp\","
+                    + "\"port\":" + inPort + ",\"filtergroup\":[\"Blue\"]}");
+            assertEquals(200, input.statusCode(), input.body());
+            try (java.net.Socket s = new java.net.Socket("127.0.0.1", inPort)) {
+                s.getOutputStream().write(sa("extra-1", "EXTRA").getBytes(StandardCharsets.UTF_8));
+                s.getOutputStream().flush();
+                assertNotNull(a.next("a-f-G-U-C", 3000), "Blue reader sees what the Blue input sent");
+            }
+            assertTrue(call("GET", "/Marti/api/inputs", root, null).body().contains("extra tcp"));
+            assertEquals(200, call("DELETE", "/Marti/api/inputs/extra%20tcp", root, null).statusCode());
+            assertEquals(200, call("DELETE", "/Marti/api/datafeeds/" + uuid, root, null).statusCode());
+            assertEquals(200, call("DELETE", "/Marti/api/missions/Sea", root, null).statusCode());
+
+            assertEquals(200, call("PUT", "/Marti/api/inputs/storeForwardChat/enable", root, null).statusCode());
+            a.send(chatTo("feed-a", "sf-dave", "meet at the bridge"));
+            Thread.sleep(300);
+            try (TakClient d = TakClient.tls("bob")) {
+                d.send(sa("sf-dave", "DAVE"));
+                CotEvent got = d.next("b-t-f", 3000);
+                assertNotNull(got, "stored chat is delivered when the recipient connects");
+                assertTrue(got.detail.child("remarks").text.contains("bridge"));
+            }
+            assertEquals(200, call("PUT", "/Marti/api/inputs/storeForwardChat/disable", root, null).statusCode());
+        }
+    }
+
+    @Test
     void dashboardFeatures() throws Exception {
         String alice = basic("alice", "alicepass1");
         String carol = basic("carol", "carolpass");

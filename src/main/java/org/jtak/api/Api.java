@@ -40,6 +40,8 @@ public final class Api {
         this.server = server;
         new MartiRoutes(this).register(router);
         new SyncRoutes(this).register(router);
+        new MissionRoutes(this).register(router);
+        new InputRoutes(this).register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
         new MapRoutes(this).register(router);
@@ -133,7 +135,8 @@ public final class Api {
             return null;
         }
         String auth = r.header("authorization");
-        if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+        if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)
+                && auth.substring(7).strip().startsWith(org.jtak.auth.Tokens.PREFIX)) {
             String user = server.tokens.userFor(auth.substring(7).strip());
             org.jtak.auth.Directory.User u = user == null ? null : server.directory.user(user);
             if (u == null || u.disabled()) {

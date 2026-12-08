@@ -27,9 +27,12 @@ public final class UdpServer implements AutoCloseable {
     private final DatagramSocket socket;
     private final Broker broker;
     private final Client client;
+    private final org.jtak.core.Inputs.Run input;
     private volatile boolean running = true;
 
-    private UdpServer(DatagramSocket socket, Broker broker, Supplier<Config> config, String kind) {
+    private UdpServer(DatagramSocket socket, Broker broker, Supplier<Config> config, String kind,
+                      org.jtak.core.Inputs.Run input) {
+        this.input = input;
         this.socket = socket;
         this.broker = broker;
         Config c = config.get();
@@ -46,8 +49,8 @@ public final class UdpServer implements AutoCloseable {
             public void close() {
             }
         };
-        this.client = new Client(kind, "udp:" + socket.getLocalPort(), Identity.anonymous(c.anonymousGroup), none,
-                16);
+        this.client = new Client(kind, "udp:" + socket.getLocalPort(),
+                input != null ? input.anonymousIdentity() : Identity.anonymous(c.anonymousGroup), none, 16);
     }
 
     public static UdpServer unicast(String bind, int port, Broker broker, Supplier<Config> config)
@@ -55,15 +58,41 @@ public final class UdpServer implements AutoCloseable {
         DatagramSocket s = new DatagramSocket(null);
         s.setReuseAddress(true);
         s.bind(new InetSocketAddress(bind, port));
-        return new UdpServer(s, broker, config, "udp");
+        return new UdpServer(s, broker, config, "udp", null);
+    }
+
+    /** Opens a UDP or multicast listener for an added input. */
+    public static UdpServer input(String bind, int port, String group, String iface, Broker broker,
+                                  Supplier<Config> config, org.jtak.core.Inputs.Run run) throws IOException {
+        if (group == null || group.isEmpty()) {
+            DatagramSocket s = new DatagramSocket(null);
+            s.setReuseAddress(true);
+            s.bind(new InetSocketAddress(bind, port));
+            return new UdpServer(s, broker, config, run.feed() ? "feed" : "input", run);
+        }
+        MulticastSocket s = joined(group, port, iface);
+        return new UdpServer(s, broker, config, run.feed() ? "feed" : "input", run);
     }
 
     public static UdpServer multicast(String group, int port, Broker broker, Supplier<Config> config)
             throws IOException {
+        return new UdpServer(joined(group, port, null), broker, config, "multicast", null);
+    }
+
+    private static MulticastSocket joined(String group, int port, String iface) throws IOException {
         MulticastSocket s = new MulticastSocket(null);
         s.setReuseAddress(true);
         s.bind(new InetSocketAddress(port));
         InetAddress g = InetAddress.getByName(group);
+        if (iface != null && !iface.isEmpty()) {
+            NetworkInterface ni = NetworkInterface.getByName(iface);
+            if (ni == null) {
+                s.close();
+                throw new IOException("no network interface named " + iface);
+            }
+            s.joinGroup(new InetSocketAddress(g, port), ni);
+            return s;
+        }
         int joined = 0;
         for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
             try {
@@ -78,7 +107,7 @@ public final class UdpServer implements AutoCloseable {
         if (joined == 0) {
             s.joinGroup(new InetSocketAddress(g, port), null);
         }
-        return new UdpServer(s, broker, config, "multicast");
+        return s;
     }
 
     public int port() {
@@ -97,7 +126,12 @@ public final class UdpServer implements AutoCloseable {
                 p.setLength(buf.length);
                 socket.receive(p);
                 CotEvent e = decode(buf, p.getLength());
-                if (e != null) {
+                if (e != null && input != null && input.feed()) {
+                    input.ingest(e, p.getLength());
+                } else if (e != null) {
+                    if (input != null) {
+                        input.counted(p.getLength());
+                    }
                     broker.receive(client, e);
                 }
             } catch (IOException e) {

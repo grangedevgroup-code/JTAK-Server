@@ -45,6 +45,20 @@ public final class Broker {
         timer.scheduleWithFixedDelay(this::repeat, 1, 1, TimeUnit.SECONDS);
     }
 
+    private final List<java.util.function.BiConsumer<Message, CotEvent.Dest>> undelivered =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final List<Consumer<Client>> identified = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Adds a hook for direct messages whose recipient is not connected. */
+    public void onUndelivered(java.util.function.BiConsumer<Message, CotEvent.Dest> l) {
+        undelivered.add(l);
+    }
+
+    /** Adds a hook that runs when a client first reports its uid. */
+    public void onIdentified(Consumer<Client> l) {
+        identified.add(l);
+    }
+
     /** Adds a hook that sees every published message. */
     public void addListener(Consumer<Message> l) {
         listeners.add(l);
@@ -226,7 +240,9 @@ public final class Broker {
             return;
         }
         String cs = e.callsign();
+        boolean first = false;
         if (c.uid.isEmpty() || c.uid.equals(e.uid)) {
+            first = c.uid.isEmpty();
             c.uid = e.uid;
             if (!cs.isEmpty() && !cs.equals(c.callsign)) {
                 if (!c.callsign.isEmpty()) {
@@ -252,6 +268,16 @@ public final class Broker {
         if (!cs.isEmpty()) {
             byCallsign.put(cs, c);
         }
+        if (first) {
+            for (Consumer<Client> l : identified) {
+                timer.execute(() -> l.accept(c));
+            }
+        }
+    }
+
+    /** True for control types the server answers itself and never routes. */
+    public static boolean consumed(String type) {
+        return CONSUMED.contains(type) || type.startsWith("t-x-takp");
     }
 
     public static boolean isSa(CotEvent e) {
@@ -304,6 +330,10 @@ public final class Broker {
         boolean direct = false;
         List<Client> targets = new ArrayList<>();
         for (CotEvent.Dest d : dests) {
+            if (!d.mission.isEmpty() || !d.missionGuid.isEmpty()) {
+                direct = true;
+                continue;
+            }
             Client t = null;
             if (!d.uid.isEmpty()) {
                 t = byUid.get(d.uid);
@@ -314,6 +344,10 @@ public final class Broker {
             }
             if (t != null && !targets.contains(t)) {
                 targets.add(t);
+            } else if (t == null) {
+                for (var l : undelivered) {
+                    l.accept(m, d);
+                }
             }
         }
         if (direct) {

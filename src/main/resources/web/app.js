@@ -118,6 +118,7 @@
     { id: "emergency", title: "Emergency alerts", icon: "emergency", render: pageEmergency },
     { id: "connect", title: "Connect a device", icon: "connect", render: pageConnect },
     { group: "Data", icon: "data" },
+    { id: "missions", title: "Missions", icon: "missions", render: pageMissions },
     { id: "files", title: "Data packages", icon: "packages", admin: true, render: pageFiles },
     { id: "search", title: "Message search", icon: "search", render: pageSearch },
     { group: "Administration", icon: "administration", admin: true },
@@ -125,6 +126,7 @@
     { id: "groups", title: "Groups", icon: "groups", admin: true, render: pageGroups },
     { id: "certificates", title: "Certificates", icon: "certificates", admin: true, render: pageCertificates },
     { id: "security", title: "Security and LDAP", icon: "security", admin: true, render: pageSecurity },
+    { id: "feeds", title: "Data feeds and inputs", icon: "feeds", admin: true, render: pageFeeds },
     { id: "settings", title: "Configuration", icon: "configuration", admin: true, render: pageSettings },
     { id: "retention", title: "Data retention", icon: "retention", admin: true, render: pageRetention },
     { id: "backup", title: "Backup", icon: "backup", admin: true, render: pageBackup },
@@ -912,6 +914,222 @@
           field("Expires after", days),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Create token")))),
         h("p", { class: "hint" }, "Send it as the header Authorization: Bearer TOKEN. It has the same rights as your account.")));
+  }
+
+  const MISSION_ROLES = [["MISSION_SUBSCRIBER", "Subscriber"], ["MISSION_READONLY_SUBSCRIBER", "Read only"], ["MISSION_OWNER", "Owner"]];
+
+  function roleName(r) {
+    const t = r && r.type ? r.type : r;
+    const f = MISSION_ROLES.find(x => x[0] === t);
+    return f ? f[1] : t || "";
+  }
+
+  function missionPath(name) {
+    return "/Marti/api/missions/" + encodeURIComponent(name);
+  }
+
+  async function pageMissions() {
+    const parts = location.hash.replace(/^#\//, "").split("/");
+    if (parts[1]) return pageMission(decodeURIComponent(parts.slice(1).join("/")));
+    const res = await api("GET", "/Marti/api/missions?passwordProtected=true");
+    const list = res.data || [];
+    const groups = await api("GET", "/api/groups").catch(() => []);
+    const note = h("div");
+    const name = h("input", { type: "text", maxlength: 255, required: true });
+    const desc = h("input", { type: "text", maxlength: 500 });
+    const groupSel = h("select", { multiple: true, size: Math.min(5, Math.max(2, groups.length)) },
+      groups.map(g => h("option", { value: g.name }, g.name)));
+    const role = h("select", null, MISSION_ROLES.slice(0, 2).map(([v, t]) => h("option", { value: v }, t)));
+    const invite = h("input", { type: "checkbox" });
+    const pw = h("input", { type: "password", autocomplete: "new-password" });
+    return h("div", null, note,
+      panel(list.length + " mission(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => h("a", { href: "#/missions/" + encodeURIComponent(r.name) }, r.name)],
+        ["Description", r => r.description],
+        ["Items", r => String((r.uids || []).length), "num"],
+        ["Files", r => String((r.contents || []).length), "num"],
+        ["Groups", r => (r.groups || []).join(", ")],
+        ["Default role", r => roleName(r.defaultRole)],
+        ["Access", r => [r.passwordProtected ? "Password" : null, r.inviteOnly ? "Invite only" : null].filter(Boolean).join(", ") || "Open"],
+        ["Created", r => fmtTime(r.createTime)],
+      ], list, "No missions yet. ATAK users create them under Data Sync, or create one below."))),
+      panel("Create a mission", h("div", { class: "body" },
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            const qs = new URLSearchParams({ description: desc.value.trim(), defaultRole: role.value, inviteOnly: invite.checked });
+            for (const o of groupSel.selectedOptions) qs.append("groups", o.value);
+            if (pw.value) qs.set("password", pw.value);
+            try {
+              await api("PUT", missionPath(name.value.trim()) + "?" + qs);
+              location.hash = "#/missions/" + encodeURIComponent(name.value.trim());
+            } catch (ex) { flash(note, "error", ex.message); }
+          },
+        },
+          field("Name", name),
+          field("Description", desc),
+          field("Groups", groupSel, "Members of these groups can see the mission. Leave empty for your own groups."),
+          field("Default role", role, "The role people get when they subscribe."),
+          field("Invite only", invite, "Only invited people can subscribe."),
+          field("Password", pw, "Optional. Subscribers must enter it."),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Create mission"))))));
+  }
+
+  async function pageMission(name) {
+    const base = missionPath(name);
+    const m = (await api("GET", base + "?logs=true")).data[0];
+    const roles = (await api("GET", base + "/subscriptions/roles")).data || [];
+    const mine = (await api("GET", base + "/role")).data;
+    const canWrite = (mine.permissions || []).includes("MISSION_WRITE");
+    const isOwner = mine.type === "MISSION_OWNER";
+    const note = h("div");
+    const back = h("p", { class: "back" }, h("a", { href: "#/missions" }, "All missions"));
+    const act = async (fn, ok) => { try { await fn(); if (ok) flash(note, "ok", ok); route(); } catch (ex) { flash(note, "error", ex.message); } };
+    const logText = h("textarea", { rows: 2, maxlength: 4000, "aria-label": "New log entry" });
+    const files = canWrite ? await api("GET", "/api/files").catch(() => []) : [];
+    const filePick = h("select", null, h("option", { value: "" }, "Choose a data package"),
+      files.filter(f => !(m.contents || []).some(c => c.data.hash === f.hash)).map(f => h("option", { value: f.hash }, f.name || f.hash)));
+    return h("div", null, back, note,
+      panel(m.name, h("div", { class: "body" }, kv([
+        ["Description", m.description || ""],
+        ["Groups", (m.groups || []).join(", ") || "Everyone"],
+        ["Default role", roleName(m.defaultRole)],
+        ["Your role", roleName(mine)],
+        ["Access", [m.passwordProtected ? "Password protected" : null, m.inviteOnly ? "Invite only" : null].filter(Boolean).join(", ") || "Open"],
+        ["Keywords", (m.keywords || []).join(", ")],
+        ["Created", fmtTime(m.createTime)],
+        ["Mission id", h("span", { class: "mono" }, m.guid)],
+      ]), h("p", { class: "actions" },
+        btn("download", "Download as data package", { onclick: () => { location.href = base + "/archive"; } }), " ",
+        btn("download", "Export KML", { onclick: () => { location.href = base + "/kml"; } }), " ",
+        isOwner ? btn("remove", "Delete mission", {
+          class: "danger", onclick: () => confirm("Delete the mission " + m.name + "? Its files stay on the server.")
+            && act(async () => { await api("DELETE", base); location.hash = "#/missions"; })
+        }) : null))),
+      panel((m.uids || []).length + " map item(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => r.details.callsign || r.data],
+        ["Type", r => h("span", { class: "mono" }, r.details.type)],
+        ["Position", r => fmtPos(r.details.location.lat, r.details.location.lon)],
+        ["Added", r => fmtTime(r.timestamp)],
+        canWrite ? ["", r => btn("remove", "Remove", { class: "danger", onclick: () => act(() => api("DELETE", base + "/contents?uid=" + encodeURIComponent(r.data))) })] : null,
+      ].filter(Boolean), m.uids || [], "No map items. Items appear when someone adds them to the mission in ATAK."))),
+      panel((m.contents || []).length + " file(s)", h("div", { class: "body flush" },
+        table([
+          ["Name", r => h("a", { href: "/Marti/sync/content?hash=" + encodeURIComponent(r.data.hash) }, r.data.name || r.data.hash)],
+          ["Size", r => fmtSize(r.data.size || 0), "num"],
+          ["Added", r => fmtTime(r.timestamp)],
+          canWrite ? ["", r => btn("remove", "Remove", { class: "danger", onclick: () => act(() => api("DELETE", base + "/contents?hash=" + encodeURIComponent(r.data.hash))) })] : null,
+        ].filter(Boolean), m.contents || [], "No files in this mission."),
+        canWrite ? h("div", { class: "body" }, h("form", {
+          class: "inline", onsubmit: e => { e.preventDefault(); if (filePick.value) act(() => api("PUT", base + "/contents", { hashes: [filePick.value] }), "File added."); },
+        }, filePick, " ", h("button", { type: "submit" }, Icon("add"), " Add file"))) : null)),
+      panel(roles.length + " subscriber(s)", h("div", { class: "body flush" }, table([
+        ["Device", r => h("span", { class: "mono" }, r.clientUid)],
+        ["User", r => r.username],
+        ["Role", r => isOwner ? h("select", {
+          "aria-label": "Role for " + r.clientUid,
+          onchange: e => act(() => api("PUT", base + "/role?clientUid=" + encodeURIComponent(r.clientUid) + "&role=" + e.target.value), "Role changed."),
+        }, MISSION_ROLES.map(([v, t]) => h("option", { value: v, selected: r.role.type === v }, t))) : roleName(r.role)],
+        ["Since", r => fmtTime(r.createTime)],
+      ], roles, "Nobody has subscribed."))),
+      panel((m.logs || []).length + " log entr" + ((m.logs || []).length === 1 ? "y" : "ies"), h("div", { class: "body flush" },
+        table([
+          ["Time", r => fmtTime(r.dtg)],
+          ["Entry", r => r.content],
+          ["By", r => h("span", { class: "mono" }, r.creatorUid)],
+          canWrite ? ["", r => btn("remove", "Delete", { class: "danger", onclick: () => act(() => api("DELETE", "/Marti/api/missions/logs/entries/" + encodeURIComponent(r.id))) })] : null,
+        ].filter(Boolean), m.logs || [], "No log entries."),
+        canWrite ? h("div", { class: "body" }, h("form", {
+          class: "inline", onsubmit: e => {
+            e.preventDefault();
+            if (logText.value.trim()) act(() => api("POST", "/Marti/api/missions/logs/entries", { missionNames: [m.name], content: logText.value.trim() }));
+          },
+        }, logText, " ", h("button", { type: "submit" }, Icon("add"), " Add entry"))) : null)));
+  }
+
+  const INPUT_PROTOCOLS = [["tcp", "TCP"], ["tls", "TLS (certificate required)"], ["udp", "UDP"], ["mcast", "Multicast UDP"]];
+
+  async function pageFeeds() {
+    const inputs = (await api("GET", "/Marti/api/inputs")).data || [];
+    const feeds = (await api("GET", "/Marti/api/datafeeds")).data || [];
+    const msg = await api("GET", "/Marti/api/inputs/config");
+    const sf = (await api("GET", "/Marti/api/inputs/storeForwardChat/enabled")).data;
+    const groups = await api("GET", "/api/groups").catch(() => []);
+    const note = h("div");
+    const act = async (fn, ok) => { try { await fn(); if (ok) flash(note, "ok", ok); route(); } catch (ex) { flash(note, "error", ex.message); } };
+    const form = kind => {
+      const name = h("input", { type: "text", maxlength: 100, required: true });
+      const proto = h("select", null, INPUT_PROTOCOLS.map(([v, t]) => h("option", { value: v }, t)));
+      const port = h("input", { type: "number", min: 1, max: 65535, required: true });
+      const mgroup = h("input", { type: "text", placeholder: "239.2.3.1" });
+      const gsel = h("select", { multiple: true, size: Math.min(5, Math.max(2, groups.length)) }, groups.map(g => h("option", { value: g.name }, g.name)));
+      const tags = h("input", { type: "text", placeholder: "ais, sensors" });
+      const archive = h("input", { type: "checkbox", checked: true });
+      return h("form", {
+        class: "fields", onsubmit: e => {
+          e.preventDefault();
+          const body = { name: name.value.trim(), protocol: proto.value, port: Number(port.value), archive: archive.checked,
+            filterGroups: Array.from(gsel.selectedOptions).map(o => o.value) };
+          if (proto.value === "mcast") body.group = mgroup.value.trim();
+          if (kind === "feed") body.tags = tags.value.split(",").map(s => s.trim()).filter(Boolean);
+          act(() => api("POST", kind === "feed" ? "/Marti/api/datafeeds" : "/Marti/api/inputs", body), kind === "feed" ? "Data feed added." : "Input added.");
+        },
+      },
+        field("Name", name),
+        field("Protocol", proto),
+        field("Port", port),
+        field("Multicast group", mgroup, "Only for multicast."),
+        field("Groups", gsel, kind === "feed" ? "Who can see the feed. Leave empty for everyone." : "Groups that devices connecting here join. Leave empty for the anonymous group."),
+        kind === "feed" ? field("Tags", tags, "Separate tags with commas.") : null,
+        field("Keep in history", archive),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), kind === "feed" ? " Add data feed" : " Add input")));
+    };
+    const latest = h("input", { type: "checkbox", checked: msg.latestSA });
+    const archive = h("input", { type: "checkbox", checked: msg.archive });
+    const store = h("input", { type: "checkbox", checked: sf });
+    return h("div", null, note,
+      panel("Inputs", h("div", { class: "body flush" }, table([
+        ["Name", r => r.input.name],
+        ["Protocol", r => r.input.protocol.toUpperCase()],
+        ["Port", r => String(r.input.port), "num"],
+        ["Sign-in", r => r.input.auth === "X_509" ? "Certificate" : r.input.auth === "FILE" ? "Account" : "Anonymous"],
+        ["Groups", r => (r.input.filtergroup || []).join(", ") || (r.input.builtIn ? "" : r.dataFeedUuid ? "Everyone" : "Anonymous group")],
+        ["Clients", r => String(r.numClients), "num"],
+        ["Messages", r => String(r.messagesReceived), "num"],
+        ["Status", r => r.error ? h("span", { class: "bad" }, r.error) : r.running ? "Listening" : "Stopped"],
+        ["", r => r.input.builtIn || r.dataFeedUuid ? (r.input.builtIn ? "Built in" : "Data feed") : btn("remove", "Delete", {
+          class: "danger", onclick: () => confirm("Delete the input " + r.input.name + "? Devices connected to it are dropped.")
+            && act(() => api("DELETE", "/Marti/api/inputs/" + encodeURIComponent(r.input.name)))
+        })],
+      ], inputs, "No inputs."))),
+      panel("Add an input", h("div", { class: "body" }, h("p", { class: "hint" }, "An input is another port where ATAK, iTAK and WinTAK devices can connect."), form("input"))),
+      panel(feeds.length + " data feed(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => r.name],
+        ["Type", r => r.type === "Predicate" ? "Predicate" : (r.protocol || "").toUpperCase() + " " + (r.port || "")],
+        ["Tags", r => (r.tags || []).join(", ")],
+        ["Groups", r => (r.filterGroups || []).join(", ") || "Everyone"],
+        ["Messages", r => String(r.messages), "num"],
+        ["Last message", r => r.lastSeen ? fmtAgo(r.lastSeen) : "None yet"],
+        ["Status", r => r.error ? h("span", { class: "bad" }, r.error) : r.enabled ? "Listening" : "Off"],
+        ["", r => btn("remove", "Delete", {
+          class: "danger", onclick: () => confirm("Delete the data feed " + r.name + "? Missions using it stop getting its data.")
+            && act(() => api("DELETE", "/Marti/api/datafeeds/" + encodeURIComponent(r.uuid)))
+        })],
+      ], feeds, "No data feeds."))),
+      panel("Add a data feed", h("div", { class: "body" }, h("p", { class: "hint" }, "A data feed takes CoT from a sensor or another system. Devices do not receive anything on a feed port. Missions can include a feed."), form("feed"))),
+      panel("Messaging", h("div", { class: "body" }, h("form", {
+        class: "fields", onsubmit: e => {
+          e.preventDefault();
+          act(async () => {
+            await api("PUT", "/Marti/api/inputs/config", { latestSA: latest.checked, archive: archive.checked });
+            await api("PUT", "/Marti/api/inputs/storeForwardChat/" + (store.checked ? "enable" : "disable"));
+          }, "Messaging settings saved.");
+        },
+      },
+        field("Send latest positions", latest, "New devices get everyone's last position when they connect."),
+        field("Keep message history", archive),
+        field("Hold chat for offline users", store, "Direct chat to someone who is offline is delivered when they connect, for up to 7 days."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save"))))));
   }
 
   function chart(series, key, label, unit) {

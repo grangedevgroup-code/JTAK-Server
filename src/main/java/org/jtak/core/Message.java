@@ -18,6 +18,10 @@ public final class Message {
     public boolean everyone;
     /** Kept out of the latest-position cache and history. */
     public boolean noCache;
+    /** The uuid of the data feed it arrived on, or empty. */
+    public String feed = "";
+    /** Kept out of history while still cached and routed, for feeds that do not archive. */
+    public boolean noHistory;
 
     private volatile byte[] xml;
     private volatile byte[] proto;

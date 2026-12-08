@@ -44,6 +44,9 @@ public final class Server implements AutoCloseable {
     public final History history;
     public final org.jtak.auth.Tokens tokens;
     public final org.jtak.core.Metrics metrics;
+    public final org.jtak.core.Missions missions;
+    public final org.jtak.core.Inputs inputs;
+    public final org.jtak.core.ChatStore chatStore;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -74,10 +77,19 @@ public final class Server implements AutoCloseable {
         this.history = new History(dataDir.resolve("db"), this::config);
         this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
+        this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
+        this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
+                this::sslContext, version);
+        this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
         jobs.scheduleAtFixedRate(metrics::sample, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
         jobs.scheduleAtFixedRate(this::retentionQuietly, 1, 60, java.util.concurrent.TimeUnit.MINUTES);
         broker.addListener(history::record);
         loadServerCert();
+    }
+
+    /** The name of a data feed, or null when no feed has that uid. */
+    public String dataFeedName(String uid) {
+        return inputs.feedName(uid);
     }
 
     public Config config() {
@@ -100,8 +112,12 @@ public final class Server implements AutoCloseable {
         if (expired + old > 0) {
             LOG.info("retention removed " + (expired + old) + " file(s)");
         }
-        return org.jtak.util.Json.map("filesRemoved", expired + old, "historyDays", c.historyDays,
-                "fileDays", c.fileDays);
+        java.util.List<String> missionsGone = missions.expire(c.missionDays);
+        if (!missionsGone.isEmpty()) {
+            LOG.info("retention removed mission(s) " + missionsGone);
+        }
+        return org.jtak.util.Json.map("filesRemoved", expired + old, "missionsRemoved", missionsGone.size(),
+                "historyDays", c.historyDays, "fileDays", c.fileDays, "missionDays", c.missionDays);
     }
 
     private void retentionQuietly() {
@@ -263,6 +279,7 @@ public final class Server implements AutoCloseable {
             h.start();
             listeners.add(h);
         }
+        inputs.start();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
     }
@@ -293,6 +310,11 @@ public final class Server implements AutoCloseable {
 
     @Override
     public void close() {
+        try {
+            inputs.close();
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "inputs close failed", e);
+        }
         for (AutoCloseable l : listeners) {
             try {
                 l.close();
@@ -306,6 +328,8 @@ public final class Server implements AutoCloseable {
             files.close();
             history.close();
             tokens.close();
+            missions.close();
+            chatStore.close();
         } catch (IOException e) {
             LOG.log(Level.WARNING, "store close failed", e);
         }

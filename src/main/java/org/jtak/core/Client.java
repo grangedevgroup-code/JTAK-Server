@@ -46,7 +46,7 @@ public final class Client {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean writerStarted = new AtomicBoolean();
     private volatile boolean protobuf;
-    private volatile Runnable onClose;
+    private final java.util.List<Runnable> onClose = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /** Serial of the client certificate, in hex, for connections that presented one. */
     public volatile String certSerial = "";
@@ -90,8 +90,9 @@ public final class Client {
         return closed.get();
     }
 
+    /** Adds a callback that runs once when the client closes. */
     public void onClose(Runnable r) {
-        onClose = r;
+        onClose.add(r);
     }
 
     /** Starts the writer thread. */
@@ -158,8 +159,7 @@ public final class Client {
         if (closed.compareAndSet(false, true)) {
             sink.close();
             queue.clear();
-            Runnable r = onClose;
-            if (r != null) {
+            for (Runnable r : onClose) {
                 r.run();
             }
         }

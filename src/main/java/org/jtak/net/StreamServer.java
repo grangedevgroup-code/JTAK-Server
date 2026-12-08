@@ -38,10 +38,12 @@ public final class StreamServer implements AutoCloseable {
     private final Directory directory;
     private final Supplier<Config> config;
     private final String version;
+    private final org.jtak.core.Inputs.Run input;
     private volatile boolean running = true;
 
     private StreamServer(String kind, ServerSocket server, Broker broker, Directory directory,
-                         Supplier<Config> config, String version) {
+                         Supplier<Config> config, String version, org.jtak.core.Inputs.Run input) {
+        this.input = input;
         this.kind = kind;
         this.server = server;
         this.broker = broker;
@@ -55,7 +57,7 @@ public final class StreamServer implements AutoCloseable {
         ServerSocket s = new ServerSocket();
         s.setReuseAddress(true);
         s.bind(new InetSocketAddress(bind, port), 512);
-        return new StreamServer("tcp", s, broker, dir, config, version);
+        return new StreamServer("tcp", s, broker, dir, config, version, null);
     }
 
     public static StreamServer tls(String bind, int port, SSLContext ctx, Broker broker, Directory dir,
@@ -65,7 +67,25 @@ public final class StreamServer implements AutoCloseable {
         s.setNeedClientAuth(true);
         s.setEnabledProtocols(Tls.PROTOCOLS);
         s.bind(new InetSocketAddress(bind, port), 512);
-        return new StreamServer("tls", s, broker, dir, config, version);
+        return new StreamServer("tls", s, broker, dir, config, version, null);
+    }
+
+    /** Opens a listener for an added input, using TLS when a context is given. */
+    public static StreamServer input(String bind, int port, SSLContext ctx, Broker broker, Directory dir,
+                                     Supplier<Config> config, String version, org.jtak.core.Inputs.Run run)
+            throws IOException {
+        ServerSocket s;
+        if (ctx != null) {
+            SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
+            ss.setNeedClientAuth(true);
+            ss.setEnabledProtocols(Tls.PROTOCOLS);
+            s = ss;
+        } else {
+            s = new ServerSocket();
+        }
+        s.setReuseAddress(true);
+        s.bind(new InetSocketAddress(bind, port), 512);
+        return new StreamServer(run.feed() ? "feed" : "input", s, broker, dir, config, version, run);
     }
 
     public int port() {
@@ -109,6 +129,8 @@ public final class StreamServer implements AutoCloseable {
                     s.close();
                     return;
                 }
+            } else if (input != null) {
+                id = input.anonymousIdentity();
             } else {
                 Config c = config.get();
                 if (!c.allowAnonymous) {
@@ -141,8 +163,21 @@ public final class StreamServer implements AutoCloseable {
             Config cfg = config.get();
             client = new Client(kind, remote, id, sink, cfg.queueLength);
             client.certSerial = serial;
+            if (input != null && input.feed()) {
+                input.stats.clients.incrementAndGet();
+                try {
+                    readLoop(s, client, cfg.maxMessageBytes);
+                } finally {
+                    input.stats.clients.decrementAndGet();
+                }
+                return;
+            }
             if (!broker.register(client)) {
                 return;
+            }
+            if (input != null) {
+                input.stats.clients.incrementAndGet();
+                client.onClose(input.stats.clients::decrementAndGet);
             }
             if (cfg.protobuf) {
                 client.send(Message.server(announcement(version)));
@@ -206,6 +241,13 @@ public final class StreamServer implements AutoCloseable {
                     reader.useProtobuf();
                 }
                 continue;
+            }
+            if (input != null && input.feed()) {
+                input.ingest(e, f.data().length);
+                continue;
+            }
+            if (input != null) {
+                input.counted(f.data().length);
             }
             broker.receive(client, e);
         }

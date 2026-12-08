@@ -61,7 +61,7 @@ final class SyncRoutes {
     private record Upload(InputStream in, String filename, String contentType) {
     }
 
-    private Upload openUpload(Request q) throws IOException {
+    private static Upload openUpload(Request q) throws IOException {
         String boundary = Multipart.boundary(q.contentType());
         if (boundary != null) {
             Multipart mp = new Multipart(q.bodyStream(), boundary);
@@ -91,11 +91,12 @@ final class SyncRoutes {
         return s.length() > 200 ? s.substring(0, 200) : s;
     }
 
-    private Map<String, Object> store(Request q, Map<String, Object> defaults) throws IOException {
+    /** Stores an uploaded file with the given metadata defaults and returns its record. */
+    static Map<String, Object> store(Files files, Request q, Map<String, Object> defaults) throws IOException {
         Upload up = openUpload(q);
         Files.Stored st;
         try {
-            st = files().put(up.in(), q.maxBody());
+            st = files.put(up.in(), q.maxBody());
         } catch (Files.TooLargeException e) {
             throw new HttpException(413, "upload larger than the server limit");
         }
@@ -119,7 +120,7 @@ final class SyncRoutes {
         if (Json.str(m, "uid", "").isEmpty()) {
             m.put("uid", st.hash());
         }
-        return files().record(m);
+        return files.record(m);
     }
 
     private static List<String> list(String v) {
@@ -162,7 +163,7 @@ final class SyncRoutes {
         if (Files.validHash(hash)) {
             def.put("uid", hash);
         }
-        Map<String, Object> rec = store(q, def);
+        Map<String, Object> rec = store(files(), q, def);
         return Response.ok(api.baseUrl(q) + "/Marti/sync/content?hash=" + Json.str(rec, "uid", ""));
     }
 
@@ -191,7 +192,7 @@ final class SyncRoutes {
                 "lat", MartiRoutes.parseDouble(q.query("latitude"), 0),
                 "lon", MartiRoutes.parseDouble(q.query("longitude"), 0),
                 "alt", MartiRoutes.parseDouble(q.query("altitude"), 0));
-        return Response.json(legacy(store(q, def)));
+        return Response.json(legacy(store(files(), q, def)));
     }
 
     private boolean visible(Identity id, Map<String, Object> rec) {

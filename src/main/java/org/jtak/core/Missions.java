@@ -1,0 +1,367 @@
+package org.jtak.core;
+
+import org.jtak.store.Collection;
+import org.jtak.util.Json;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/** Data sync missions, their stored CoT and signed mission tokens. */
+public final class Missions {
+    public static final String OWNER = "MISSION_OWNER";
+    public static final String SUBSCRIBER = "MISSION_SUBSCRIBER";
+    public static final String READONLY = "MISSION_READONLY_SUBSCRIBER";
+    public static final int MAX_CHANGES = 5000;
+    private static final Map<String, List<String>> PERMISSIONS = Map.of(
+            OWNER, List.of("MISSION_MANAGE_FEEDS", "MISSION_SET_PASSWORD", "MISSION_WRITE", "MISSION_MANAGE_LAYERS",
+                    "MISSION_UPDATE_GROUPS", "MISSION_DELETE", "MISSION_SET_ROLE", "MISSION_READ"),
+            SUBSCRIBER, List.of("MISSION_READ", "MISSION_WRITE"),
+            READONLY, List.of("MISSION_READ"));
+    private static final DateTimeFormatter ISO =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
+    private static final String JWT_HEADER = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final Collection db;
+    private final Collection cots;
+    private final byte[] tokenKey;
+    private final java.util.concurrent.atomic.AtomicLong version = new java.util.concurrent.atomic.AtomicLong();
+
+    public Missions(Path dbDir, Path certDir) throws IOException {
+        this.db = new Collection(dbDir.resolve("missions.jsonl"));
+        this.cots = new Collection(dbDir.resolve("mission-cot.jsonl"));
+        this.tokenKey = loadKey(certDir.resolve("mission-token.key"));
+    }
+
+    /** A mission call that cannot go ahead, with the HTTP status to answer. */
+    public static final class MissionException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        public final int status;
+
+        public MissionException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
+    /** A change to apply to a mission map inside the store lock. */
+    public interface Edit {
+        void apply(Map<String, Object> m);
+    }
+
+    private static byte[] loadKey(Path p) throws IOException {
+        if (Files.exists(p)) {
+            byte[] b = Files.readAllBytes(p);
+            if (b.length >= 32) {
+                return java.util.Arrays.copyOf(b, 32);
+            }
+        }
+        byte[] k = new byte[32];
+        RANDOM.nextBytes(k);
+        Files.createDirectories(p.getParent());
+        Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
+        Files.write(tmp, k, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        try {
+            Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException e) {
+            tmp.toFile().setReadable(false, false);
+            tmp.toFile().setReadable(true, true);
+        }
+        Files.move(tmp, p, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        return k;
+    }
+
+    public static String iso(Instant t) {
+        return t == null ? "" : ISO.format(t);
+    }
+
+    public static String normalizeRole(String r) {
+        String v = r == null ? "" : r.strip().toUpperCase(Locale.ROOT);
+        return switch (v) {
+            case OWNER, "OWNER" -> OWNER;
+            case READONLY, "MISSION_READ_ONLY", "READ_ONLY", "READONLY", "READONLY_SUBSCRIBER" -> READONLY;
+            case SUBSCRIBER, "SUBSCRIBER", "" -> SUBSCRIBER;
+            default -> "";
+        };
+    }
+
+    public static Map<String, Object> roleJson(String r) {
+        String role = normalizeRole(r);
+        if (role.isEmpty()) {
+            role = SUBSCRIBER;
+        }
+        return Json.map("type", role, "permissions", PERMISSIONS.get(role));
+    }
+
+    public static List<String> permissions(String role) {
+        return PERMISSIONS.getOrDefault(role, List.of());
+    }
+
+    public static boolean allows(String role, String permission) {
+        return role != null && permissions(role).contains(permission);
+    }
+
+    /** The stored key for a mission name, matched without regard to case. */
+    public synchronized String key(String name) {
+        if (name == null) {
+            return "";
+        }
+        if (db.has(name)) {
+            return name;
+        }
+        for (String k : db.keys()) {
+            if (k.equalsIgnoreCase(name)) {
+                return k;
+            }
+        }
+        return name;
+    }
+
+    public synchronized Map<String, Object> get(String name) {
+        return name == null || name.isEmpty() ? null : db.get(key(name));
+    }
+
+    public synchronized Map<String, Object> byGuid(String guid) {
+        if (guid == null || guid.isEmpty()) {
+            return null;
+        }
+        for (Map<String, Object> m : db.values()) {
+            if (guid.equals(Json.str(m, "guid", ""))) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    public synchronized List<Map<String, Object>> all() {
+        List<Map<String, Object>> out = db.values();
+        out.sort((a, b) -> Json.str(a, "name", "").compareToIgnoreCase(Json.str(b, "name", "")));
+        return out;
+    }
+
+    /** Applies an edit to an existing mission and returns the saved copy. */
+    public synchronized Map<String, Object> update(String name, Edit fn) {
+        String k = key(name);
+        Map<String, Object> m = db.get(k);
+        if (m == null) {
+            throw new MissionException(404, "mission not found");
+        }
+        fn.apply(m);
+        db.put(k, m);
+        version.incrementAndGet();
+        return db.get(k);
+    }
+
+    /** Saves a mission map under its own name, replacing any mission with the same key. */
+    public synchronized Map<String, Object> put(Map<String, Object> m) {
+        String k = key(Json.str(m, "name", ""));
+        db.put(k, m);
+        version.incrementAndGet();
+        return db.get(k);
+    }
+
+    /** A counter that changes whenever any mission is saved or deleted. */
+    public long version() {
+        return version.get();
+    }
+
+    public synchronized boolean exists(String name) {
+        return get(name) != null;
+    }
+
+    public synchronized boolean delete(String name) {
+        String k = key(name);
+        boolean gone = db.delete(k);
+        deleteAllCot(k);
+        version.incrementAndGet();
+        return gone;
+    }
+
+    private static String cotKey(String mission, String uid) {
+        return mission + "\u0000" + uid;
+    }
+
+    public void setCot(String mission, String uid, String xml) {
+        cots.put(cotKey(mission, uid), Json.map("xml", xml));
+    }
+
+    public String cot(String mission, String uid) {
+        Map<String, Object> m = cots.get(cotKey(mission, uid));
+        return m == null ? null : Json.str(m, "xml", null);
+    }
+
+    public void deleteCot(String mission, String uid) {
+        cots.delete(cotKey(mission, uid));
+    }
+
+    public void deleteAllCot(String mission) {
+        String prefix = mission + "\u0000";
+        for (String k : cots.keys()) {
+            if (k.startsWith(prefix)) {
+                cots.delete(k);
+            }
+        }
+    }
+
+    /** Returns a mutable list stored under a key, creating it when missing. */
+    @SuppressWarnings("unchecked")
+    public static List<Map<String, Object>> list(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        if (!(v instanceof List)) {
+            v = new ArrayList<>();
+            m.put(k, v);
+        }
+        return (List<Map<String, Object>>) v;
+    }
+
+    /** Returns a mutable list of strings stored under a key, creating it when missing. */
+    @SuppressWarnings("unchecked")
+    public static List<String> strings(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        if (!(v instanceof List)) {
+            v = new ArrayList<>();
+            m.put(k, v);
+        }
+        return (List<String>) v;
+    }
+
+    /** Returns a mutable string map stored under a key, creating it when missing. */
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> object(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        if (!(v instanceof Map)) {
+            v = new LinkedHashMap<>();
+            m.put(k, v);
+        }
+        return (Map<String, Object>) v;
+    }
+
+    public static Map<String, Object> find(List<Map<String, Object>> list, String field, String value) {
+        for (Map<String, Object> e : list) {
+            if (value != null && value.equals(Json.str(e, field, null))) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    public static Map<String, Object> sub(Map<String, Object> m, String clientUid) {
+        return find(list(m, "subs"), "clientUid", clientUid);
+    }
+
+    public static Map<String, Object> item(Map<String, Object> m, String uid) {
+        return find(list(m, "items"), "uid", uid);
+    }
+
+    /** Records a change with the next sequence number, keeping the newest changes only. */
+    public static void addChange(Map<String, Object> m, Map<String, Object> change) {
+        long seq = Json.num(m, "nextSeq", 0) + 1;
+        m.put("nextSeq", seq);
+        change.put("seq", seq);
+        change.putIfAbsent("timestamp", Instant.now().toString());
+        List<Map<String, Object>> changes = list(m, "changes");
+        changes.add(change);
+        if (changes.size() > MAX_CHANGES) {
+            changes.subList(0, changes.size() - MAX_CHANGES).clear();
+        }
+    }
+
+    public static Map<String, Object> change(String type, String creator, String contentUid) {
+        Map<String, Object> c = Json.map("type", type, "creatorUid", creator == null ? "" : creator);
+        if (contentUid != null && !contentUid.isEmpty()) {
+            c.put("contentUid", contentUid);
+        }
+        return c;
+    }
+
+    /** Signs a mission token for a client uid and mission. */
+    public String signToken(String sub, String mission, String guid) {
+        byte[] jti = new byte[9];
+        RANDOM.nextBytes(jti);
+        Map<String, Object> claims = Json.map("jti", Base64.getUrlEncoder().withoutPadding().encodeToString(jti),
+                "iat", Instant.now().getEpochSecond(), "sub", sub == null ? "" : sub, "iss", "JTAK-Server",
+                "MISSION_NAME", mission, "MISSION_GUID", guid);
+        String body = JWT_HEADER + "." + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(Json.write(claims).getBytes(StandardCharsets.UTF_8));
+        return body + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(body));
+    }
+
+    /** Returns the claims of a valid mission token, or null. */
+    public Map<String, Object> parseToken(String token) {
+        if (token == null) {
+            return null;
+        }
+        String[] parts = token.strip().split("\\.");
+        if (parts.length != 3 || !parts[0].equals(JWT_HEADER)) {
+            return null;
+        }
+        try {
+            byte[] sig = Base64.getUrlDecoder().decode(parts[2]);
+            if (!MessageDigest.isEqual(sig, hmac(parts[0] + "." + parts[1]))) {
+                return null;
+            }
+            return Json.parseObject(new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
+        } catch (IllegalArgumentException | Json.ParseException e) {
+            return null;
+        }
+    }
+
+    private byte[] hmac(String body) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(tokenKey, "HmacSHA256"));
+            return mac.doFinal(body.getBytes(StandardCharsets.UTF_8));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Deletes missions past their expiration time or idle longer than the given days. */
+    public synchronized List<String> expire(int idleDays) {
+        List<String> gone = new ArrayList<>();
+        long now = Instant.now().getEpochSecond();
+        for (Map<String, Object> m : db.values()) {
+            long exp = Json.num(m, "expiration", -1);
+            boolean expired = exp > 0 && exp < now;
+            if (!expired && idleDays > 0) {
+                String last = Json.str(m, "created", Instant.now().toString());
+                List<Map<String, Object>> ch = list(m, "changes");
+                if (!ch.isEmpty()) {
+                    last = Json.str(ch.getLast(), "timestamp", last);
+                }
+                expired = Instant.parse(last).isBefore(Instant.now().minus(Duration.ofDays(idleDays)));
+            }
+            if (expired) {
+                String name = Json.str(m, "name", "");
+                delete(name);
+                gone.add(name);
+            }
+        }
+        return gone;
+    }
+
+    public void close() throws IOException {
+        db.close();
+        cots.close();
+    }
+}
