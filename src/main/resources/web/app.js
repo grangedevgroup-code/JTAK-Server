@@ -177,34 +177,38 @@
   }
 
   function renderShell() {
-    const nav = h("div", { class: "side" });
+    const nav = h("nav", { class: "navmenu", id: "navmenu", hidden: true });
     for (const p of visiblePages()) {
-      if (p.group) nav.append(h("div", { class: "group" }, Icon(p.icon), " ", p.group));
+      if (p.group) nav.append(h("div", { class: "group" }, p.group));
       else nav.append(h("a", { href: "#/" + p.id, "data-page": p.id }, Icon(p.icon), " ", p.title));
     }
+    nav.append(h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : ""),
+      h("a", { href: "#", onclick: logout }, Icon("account"), " Sign out"));
     const main = h("div", { class: "main", id: "main" });
-    nav.addEventListener("click", e => { if (e.target.closest("a")) nav.classList.remove("open"); });
-    const menu = h("button", { type: "button", class: "menu-toggle", "aria-expanded": "false", onclick: () => {
-      const open = nav.classList.toggle("open");
-      menu.setAttribute("aria-expanded", String(open));
-    } }, "Menu");
+    const toggle = h("button", { type: "button", class: "navtoggle", "aria-label": "Menu", "aria-expanded": "false", "aria-controls": "navmenu" },
+      h("span"), h("span"), h("span"));
+    const close = () => { nav.hidden = true; toggle.setAttribute("aria-expanded", "false"); };
+    toggle.addEventListener("click", e => {
+      e.stopPropagation();
+      nav.hidden = !nav.hidden;
+      toggle.setAttribute("aria-expanded", String(!nav.hidden));
+    });
+    nav.addEventListener("click", e => { if (e.target.closest("a")) close(); });
+    document.addEventListener("click", e => { if (!nav.hidden && !nav.contains(e.target)) close(); });
+    document.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
     app.replaceChildren(
-      h("div", { class: "masthead" },
-        h("div", { class: "title" }, h("img", { src: "/web/logo-96.png", alt: "", width: 34, height: 34 }),
-          "JTAK Server", h("small", null, "Administration Console")),
-        h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : "",
-          h("a", { href: "#", onclick: logout }, "Sign out"))),
-      h("div", { class: "toolbar" }, menu, h("span", { id: "toolbar" })),
-      h("div", { class: "layout" }, nav, main),
-      h("div", { class: "footer" }, "JTAK Server " + (status ? status.version : "") + " | Authorized users only. Activity on this system is logged."));
+      h("div", { class: "navbar" },
+        h("a", { class: "brand", href: "#/overview", "aria-label": "JTAK Server" }, h("img", { src: "/web/logo-96.png", alt: "JTAK", width: 48, height: 48 })),
+        toggle, nav),
+      main,
+      h("div", { class: "footer", id: "footer" }));
     updateToolbar();
   }
 
   function updateToolbar() {
-    const bar = document.getElementById("toolbar");
-    if (!bar || !status) return;
-    bar.textContent = "Host: " + status.host + "   |   Up " + fmtUptime(status.uptimeSeconds) + "   |   " +
-      status.clients + " client(s) connected   |   Updated " + fmtTime(new Date().toISOString());
+    const foot = document.getElementById("footer");
+    if (!foot || !status) return;
+    foot.replaceChildren(h("div", null, "JTAK Server " + status.version), h("div", { class: "node" }, "Node ID: " + status.nodeId));
   }
 
   async function logout(e) {
@@ -218,9 +222,9 @@
     if (!me) return;
     const id = (location.hash.replace(/^#\//, "") || "overview").split("/")[0];
     const page = visiblePages().find(p => p.id === id) || PAGES.find(p => p.id === "overview");
-    for (const a of document.querySelectorAll(".side a")) a.classList.toggle("active", a.dataset.page === page.id);
+    for (const a of document.querySelectorAll(".navmenu a[data-page]")) a.classList.toggle("active", a.dataset.page === page.id);
     const main = document.getElementById("main");
-    const title = () => h("h1", null, Icon(page.icon, 20), " ", page.title);
+    const title = () => h("h1", null, page.title);
     main.replaceChildren(title(), h("div", { class: "empty" }, "Loading..."));
     document.title = page.title + " - JTAK Server";
     try {
@@ -611,7 +615,7 @@
   }
 
   function btn(iconName, label, attrs) {
-    return h("button", Object.assign({ type: "button" }, attrs || {}), Icon(iconName), " ", label);
+    return h("button", Object.assign({ type: "button" }, attrs || {}), label);
   }
 
   async function pageMap() {
@@ -727,7 +731,7 @@
               log.scrollTop = log.scrollHeight;
             } catch (ex) { flash(note, "error", ex.message); }
           },
-        }, h("label", null, "To "), to, " ", text, " ", h("button", { class: "primary", type: "submit" }, Icon("send"), " Send")),
+        }, h("label", null, "To "), to, " ", text, " ", h("button", { class: "primary", type: "submit" }, "Send")),
         h("p", { class: "hint" }, "Messages go to TAK devices as GeoChat from " + me.name + "."))));
   }
 
@@ -799,7 +803,7 @@
           field("From", from), field("To", to),
           field("Type starts with", type, "CoT type prefix. a-f is friendly units, b-t-f is chat."),
           field("Callsign contains", callsign), field("UID", uid),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("search"), " Search"), " ",
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Search"), " ",
             btn("download", "KML tracks", { onclick: exp("kml") }), " ",
             btn("download", "CoT XML", { onclick: exp("xml") }), " ",
             btn("download", "CSV", { onclick: exp("csv") }))))),
@@ -915,7 +919,7 @@
         },
           field("Name", name, "What the token is for, such as a script name."),
           field("Expires after", days),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Create token")))),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create token")))),
         h("p", { class: "hint" }, "Send it as the header Authorization: Bearer TOKEN. It has the same rights as your account.")));
   }
 
@@ -975,7 +979,7 @@
           field("Default role", role, "The role people get when they subscribe."),
           field("Invite only", invite, "Only invited people can subscribe."),
           field("Password", pw, "Optional. Subscribers must enter it."),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Create mission"))))));
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create mission"))))));
   }
 
   async function pageMission(name) {
@@ -1025,7 +1029,7 @@
         ].filter(Boolean), m.contents || [], "No files in this mission."),
         canWrite ? h("div", { class: "body" }, h("form", {
           class: "inline", onsubmit: e => { e.preventDefault(); if (filePick.value) act(() => api("PUT", base + "/contents", { hashes: [filePick.value] }), "File added."); },
-        }, filePick, " ", h("button", { type: "submit" }, Icon("add"), " Add file"))) : null)),
+        }, filePick, " ", h("button", { type: "submit" }, "Add file"))) : null)),
       panel(roles.length + " subscriber(s)", h("div", { class: "body flush" }, table([
         ["Device", r => h("span", { class: "mono" }, r.clientUid)],
         ["User", r => r.username],
@@ -1047,7 +1051,7 @@
             e.preventDefault();
             if (logText.value.trim()) act(() => api("POST", "/Marti/api/missions/logs/entries", { missionNames: [m.name], content: logText.value.trim() }));
           },
-        }, logText, " ", h("button", { type: "submit" }, Icon("add"), " Add entry"))) : null)));
+        }, logText, " ", h("button", { type: "submit" }, "Add entry"))) : null)));
   }
 
   function xmlText(node, name) {
@@ -1100,7 +1104,7 @@
         },
           field("Name", name),
           field("File", csv),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Upload template"))))));
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Upload template"))))));
   }
 
   async function pageReports() {
@@ -1160,7 +1164,7 @@
         field("Type", type),
         field("Tool", tool, "Only for tool profiles."),
         field("Groups", gsel, "Devices in these groups get the profile. Leave empty for everyone."),
-        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Create profile"))))));
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create profile"))))));
   }
 
   async function pageProfile(name) {
@@ -1208,7 +1212,7 @@
               if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
             }, "File added.");
           },
-        }, pick, " ", h("button", { type: "submit" }, Icon("add"), " Add file"))))));
+        }, pick, " ", h("button", { type: "submit" }, "Add file"))))));
   }
 
   const INPUT_PROTOCOLS = [["tcp", "TCP"], ["tls", "TLS (certificate required)"], ["udp", "UDP"], ["mcast", "Multicast UDP"]];
@@ -1246,7 +1250,7 @@
         field("Groups", gsel, kind === "feed" ? "Who can see the feed. Leave empty for everyone." : "Groups that devices connecting here join. Leave empty for the anonymous group."),
         kind === "feed" ? field("Tags", tags, "Separate tags with commas.") : null,
         field("Keep in history", archive),
-        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), kind === "feed" ? " Add data feed" : " Add input")));
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, kind === "feed" ? "Add data feed" : "Add input")));
     };
     const latest = h("input", { type: "checkbox", checked: msg.latestSA });
     const archive = h("input", { type: "checkbox", checked: msg.archive });
