@@ -172,7 +172,7 @@
     app.replaceChildren(
       h("div", { class: "masthead" },
         h("div", { class: "title" }, h("img", { src: "/web/logo-96.png", alt: "", width: 34, height: 34 }),
-          status ? status.name : "JTAK Server", h("small", null, "Administration Console")),
+          "JTAK Server", h("small", null, "Administration Console")),
         h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : "",
           h("a", { href: "#", onclick: logout }, "Sign out"))),
       h("div", { class: "toolbar", id: "toolbar" }, ""),
