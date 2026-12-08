@@ -360,6 +360,7 @@ final class AccountRoutes {
         }
         try {
             api.server.directory.putUser(u.name(), Json.str(m, "password", ""), u.admin(), u.inGroups(), u.outGroups());
+            api.server.oauth.revokeUser(u.name());
         } catch (IllegalArgumentException e) {
             return Response.text(400, e.getMessage());
         }
@@ -374,6 +375,7 @@ final class AccountRoutes {
         if (!api.server.directory.deleteUser(name)) {
             return Response.text(404, "user not found");
         }
+        api.server.oauth.revokeUser(name);
         kickUser(name);
         return Response.empty(200);
     }
@@ -464,13 +466,22 @@ final class AccountRoutes {
                         "expiresAt", exp, "scope", Json.str(t, "scope", "api"), "expired", isExpired));
             }
         }
+        for (Map<String, Object> t : api.server.oauth.list()) {
+            String exp = Json.str(t, "expires", "");
+            boolean isExpired = !exp.isEmpty() && Instant.parse(exp).isBefore(now);
+            if (expired || !isExpired) {
+                out.add(Json.map("token", Json.str(t, "jti", ""), "username", Json.str(t, "user", ""),
+                        "name", "OAuth " + Json.str(t, "use", ""), "issuedAt", Json.str(t, "issued", ""),
+                        "expiresAt", exp, "scope", "oauth", "expired", isExpired));
+            }
+        }
         return Response.apiResult("TokenResult", out);
     }
 
     private Response revokeTokens(List<String> ids) {
         int n = 0;
         for (String id : ids) {
-            if (api.server.tokens.delete(id.strip())) {
+            if (api.server.tokens.delete(id.strip()) | api.server.oauth.revoke(id.strip())) {
                 n++;
             }
         }

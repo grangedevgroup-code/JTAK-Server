@@ -47,6 +47,7 @@ public final class Api {
         new AccountRoutes(this).register(router);
         new ConfigRoutes(this).register(router);
         new ExtraRoutes(this).register(router);
+        new AuthVideoRoutes(this).register(router);
         profiles.register(router);
         new RetentionRoutes(this).register(router);
         new ControlRoutes(this).register(router);
@@ -152,6 +153,17 @@ public final class Api {
             }
             r.attrs.put("via", "token");
             return server.directory.identity(u, "token");
+        }
+        if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            Map<String, Object> claims = server.oauth.check(auth.substring(7).strip(), "access");
+            if (claims != null) {
+                org.jtak.auth.Directory.User u = server.directory.user(org.jtak.util.Json.str(claims, "sub", ""));
+                if (u == null || u.disabled()) {
+                    return null;
+                }
+                r.attrs.put("via", "oauth");
+                return server.directory.identity(u, "oauth");
+            }
         }
         if (auth != null && auth.regionMatches(true, 0, "Basic ", 0, 6)) {
             try {

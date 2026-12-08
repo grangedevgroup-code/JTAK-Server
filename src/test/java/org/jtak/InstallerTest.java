@@ -47,4 +47,12 @@ class InstallerTest {
         byte[] b = Installer.taskXmlBytes("<?xml");
         org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[] {(byte) 0xFF, (byte) 0xFE, '<', 0, '?', 0}, java.util.Arrays.copyOf(b, 6));
     }
+
+    @Test
+    void windowsTaskQuotesTheLauncherPath() {
+        Installer.Layout w = new Installer.Layout(Path.of("C:/Program Files/JTAK"), Path.of("C:/Program Files/JTAK/bin/../bin/jtak.cmd"),
+                Path.of("C:/ProgramData/JTAK"), Path.of("C:/ProgramData/JTAK/jtak.log"), "windows");
+        String xml = Installer.windowsTaskXml(w);
+        assertTrue(xml.contains("<Command>\"" + Path.of("C:/Program Files/JTAK/bin/jtak.cmd") + "\"</Command>"), xml);
+    }
 }

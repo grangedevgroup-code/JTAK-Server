@@ -575,6 +575,40 @@ class ServerTest {
         assertTrue(call("GET", "/files/api/config", alice(), null).body().contains("uploadSizeLimit"));
     }
 
+    static HttpResponse<String> form(String path, String body) throws Exception {
+        return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void oauthTokensAndVideoConnections() throws Exception {
+        assertEquals(401, form("/oauth/token", "grant_type=password&username=alice&password=wrong").statusCode());
+        HttpResponse<String> t = form("/oauth/token", "grant_type=password&username=alice&password=alicepass1");
+        assertEquals(200, t.statusCode(), t.body());
+        Map<String, Object> m = Json.parseObject(t.body());
+        String access = Json.str(m, "access_token", "");
+        String refresh = Json.str(m, "refresh_token", "");
+        assertEquals(200, call("GET", "/api/status", "Bearer " + access, null).statusCode());
+        assertEquals(401, call("GET", "/api/status", "Bearer " + refresh, null).statusCode());
+        HttpResponse<String> r2 = form("/oauth/token", "grant_type=refresh_token&refresh_token=" + refresh);
+        assertEquals(200, r2.statusCode(), r2.body());
+        assertEquals(401, form("/oauth/token", "grant_type=refresh_token&refresh_token=" + refresh).statusCode());
+        String jti = Json.str(m, "jti", "");
+        assertEquals(200, call("DELETE", "/Marti/api/token/" + jti, basic("root", "rootpass1"), null).statusCode());
+        assertEquals(401, call("GET", "/api/status", "Bearer " + access, null).statusCode());
+        String tampered = access.substring(0, access.length() - 2) + (access.endsWith("AA") ? "BB" : "AA");
+        assertEquals(401, call("GET", "/api/status", "Bearer " + tampered, null).statusCode());
+
+        assertEquals(400, call("POST", "/Marti/api/video", alice(), "{\"alias\":\"Cam\",\"feeds\":[{\"url\":\"file:///etc/passwd\"}]}").statusCode());
+        assertEquals(200, call("POST", "/Marti/api/video", alice(), "{\"uuid\":\"cam-1\",\"alias\":\"Cam\",\"feeds\":[{\"alias\":\"f\",\"url\":\"rtsp://10.0.0.5:554/s\"}]}").statusCode());
+        assertTrue(call("GET", "/Marti/api/video", alice(), null).body().contains("cam-1"));
+        int bob = call("DELETE", "/Marti/api/video/cam-1", basic("bob", "bobpass12"), null).statusCode();
+        assertTrue(bob == 403 || bob == 404, "bob deleted alice's video connection: " + bob);
+        assertEquals(200, call("DELETE", "/Marti/api/video/cam-1", alice(), null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/video/cam-1", alice(), null).statusCode());
+    }
+
     static String alice() {
         return basic("alice", "alicepass1");
     }

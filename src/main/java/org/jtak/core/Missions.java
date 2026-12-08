@@ -71,7 +71,8 @@ public final class Missions {
         void apply(Map<String, Object> m);
     }
 
-    private static byte[] loadKey(Path p) throws IOException {
+    /** Reads a 32-byte secret key, creating it readable by the owner only when missing. */
+    public static byte[] loadKey(Path p) throws IOException {
         if (Files.exists(p)) {
             byte[] b = Files.readAllBytes(p);
             if (b.length >= 32) {

@@ -271,7 +271,7 @@ public final class Installer {
     public static String windowsTaskXml(Layout l) {
         String args = ("run --data \"" + l.data + "\" --log \"" + l.log + "\"").replace("&", "&amp;")
                 .replace("<", "&lt;").replace("\"", "&quot;");
-        String cmd = l.launcher.toString().replace("&", "&amp;").replace("<", "&lt;");
+        String cmd = ("\"" + l.launcher.normalize() + "\"").replace("&", "&amp;").replace("<", "&lt;");
         return """
                 <?xml version="1.0" encoding="UTF-16"?>
                 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
