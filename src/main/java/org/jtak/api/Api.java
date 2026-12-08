@@ -46,6 +46,7 @@ public final class Api {
         new InputRoutes(this).register(router);
         new AccountRoutes(this).register(router);
         new ConfigRoutes(this).register(router);
+        new ExtraRoutes(this).register(router);
         profiles.register(router);
         new RetentionRoutes(this).register(router);
         new ControlRoutes(this).register(router);

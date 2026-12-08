@@ -530,6 +530,51 @@ class ServerTest {
         assertEquals("2", call("GET", "/Marti/api/sync/sequence/k1", alice(), null).body());
     }
 
+    @Test
+    void mapLayersInjectorsIconsetsAndTransfers() throws Exception {
+        String root = basic("root", "rootpass1");
+        HttpResponse<String> made = call("POST", "/Marti/api/maplayers", root, "{\"name\":\"Topo\",\"url\":\"https://tiles.example/{z}/{x}/{y}.png\",\"defaultLayer\":true}");
+        assertEquals(200, made.statusCode(), made.body());
+        String uid = between(made.body(), "\"uid\":\"", "\"");
+        assertTrue(call("GET", "/Marti/api/maplayers/all", alice(), null).body().contains("Topo"));
+        assertEquals(400, call("POST", "/Marti/api/maplayers", root, "{\"name\":\"Bad\",\"url\":\"file:///etc/passwd\"}").statusCode());
+        assertEquals(403, call("POST", "/Marti/api/maplayers", alice(), "{\"name\":\"X\"}").statusCode());
+        assertEquals(200, call("DELETE", "/Marti/api/maplayers/" + uid, root, null).statusCode());
+
+        assertEquals(200, call("POST", "/Marti/api/injectors/cot/uid", root, "{\"uid\":\"INJ-UID\",\"toInject\":\"<color argb='-1'/>\"}").statusCode());
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            Thread.sleep(300);
+            a.send(sa("INJ-UID", "INJ"));
+            CotEvent got = b.next("a-f-G-U-C", 5000);
+            assertNotNull(got);
+            assertNotNull(got.detail.child("color"), "the injected element is missing");
+        } finally {
+            call("DELETE", "/Marti/api/injectors/cot/uid?uid=INJ-UID", root, null);
+        }
+
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(buf)) {
+            z.putNextEntry(new java.util.zip.ZipEntry("iconset.xml"));
+            z.write("<iconset uid='set1' name='Set One' version='1'/>".getBytes(StandardCharsets.UTF_8));
+            z.putNextEntry(new java.util.zip.ZipEntry("grp/a.png"));
+            z.write(new byte[] {(byte) 0x89, 'P', 'N', 'G'});
+            z.putNextEntry(new java.util.zip.ZipEntry("../escape.png"));
+            z.write(new byte[] {1});
+        }
+        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/Marti/api/iconset"))
+                .header("Authorization", root).POST(HttpRequest.BodyPublishers.ofByteArray(buf.toByteArray())).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, up.statusCode(), up.body());
+        assertEquals(200, call("GET", "/Marti/api/icon/set1/grp/a.png", alice(), null).statusCode());
+        assertEquals(200, call("GET", "/Marti/api/iconimage?iconsetpath=set1/grp/a.png", alice(), null).statusCode());
+        assertFalse(Files.exists(server.dataDir.resolve("escape.png")));
+        assertEquals(400, call("GET", "/Marti/api/icon/set1/%2e%2e/a.png", alice(), null).statusCode());
+
+        assertEquals(200, call("PUT", "/Marti/api/xmpp/transfer/ANDROID-x/note.txt", alice(), "hello").statusCode());
+        assertEquals("hello", call("GET", "/Marti/api/xmpp/transfer/ANDROID-x/note.txt", alice(), null).body());
+        assertEquals(400, call("PUT", "/Marti/api/xmpp/transfer/%2e%2e/evil.txt", alice(), "x").statusCode());
+        assertTrue(call("GET", "/files/api/config", alice(), null).body().contains("uploadSizeLimit"));
+    }
+
     static String alice() {
         return basic("alice", "alicepass1");
     }

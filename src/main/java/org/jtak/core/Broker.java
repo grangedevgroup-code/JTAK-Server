@@ -37,6 +37,7 @@ public final class Broker {
             Thread.ofPlatform().name("broker-timer").daemon().factory());
     private volatile int repeaterSeconds = 10;
     private volatile Qos qos;
+    private final List<Consumer<CotEvent>> preprocessors = new CopyOnWriteArrayList<>();
     private volatile long lastRepeat = System.nanoTime();
     private final java.util.concurrent.atomic.AtomicLong routed = new java.util.concurrent.atomic.AtomicLong();
 
@@ -222,9 +223,17 @@ public final class Broker {
             c.dropped.incrementAndGet();
             return;
         }
+        for (Consumer<CotEvent> p : preprocessors) {
+            p.accept(e);
+        }
         Message m = new Message(e, c, c.identity().inGroups());
         identify(c, e);
         publish(m);
+    }
+
+    /** Adds a step that may change each client event before it is routed. */
+    public void addPreprocessor(Consumer<CotEvent> p) {
+        preprocessors.add(p);
     }
 
     public void qos(Qos q) {
