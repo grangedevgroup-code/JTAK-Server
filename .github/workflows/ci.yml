@@ -63,6 +63,98 @@ jobs:
           path: dist
       - run: docker run --rm -v "$PWD:/t:ro" "${{ matrix.image }}" sh /t/scripts/ci/container-install.sh
 
+  init-systems:
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        init: [openrc, sysvinit, runit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: sudo modprobe ip_tables && sudo modprobe ip6_tables
+      - run: sudo env REQUIRE_FIREWALL=${{ matrix.init == 'sysvinit' && '1' || '0' }} sh scripts/ci/init-test.sh ${{ matrix.init }}
+
+  firewall-install:
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        firewall: [firewalld, ufw]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: sudo sh scripts/ci/firewall-test.sh ${{ matrix.firewall }}
+
+  atomic-install:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: docker run --rm --mount type=tmpfs,destination=/opt,readonly -v "$PWD:/t:ro" fedora:latest sh -c 'sh /t/scripts/ci/container-install.sh && test -x /var/opt/jtak/bin/jtak'
+
+  bsd-install:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: freebsd, version: '15.1' }
+          - { name: openbsd, version: '8.0' }
+          - { name: netbsd, version: '11.0' }
+          - { name: dragonflybsd, version: '6.4.2' }
+    defaults:
+      run:
+        shell: cpa.sh {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os.name }}
+          version: ${{ matrix.os.version }}
+          memory: 4G
+      - run: sh scripts/ci/bsd-install.sh
+
+  cpu-install:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/arm64, image: 'debian:stable-slim' }
+          - { platform: linux/arm64, image: 'alpine:latest' }
+          - { platform: linux/riscv64, image: 'ubuntu:latest' }
+          - { platform: linux/ppc64le, image: 'debian:stable-slim' }
+          - { platform: linux/s390x, image: 'debian:stable-slim' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - run: docker run --rm --platform ${{ matrix.platform }} -e JTAK_WAIT=600 -v "$PWD:/t:ro" "${{ matrix.image }}" sh /t/scripts/ci/container-install.sh
+
   systemd-install:
     needs: package
     runs-on: ubuntu-latest

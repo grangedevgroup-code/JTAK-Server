@@ -1,0 +1,17 @@
+#!/bin/sh
+# Installs JTAK on a BSD virtual machine with Java from the system packages and checks the service end to end.
+set -eu
+fail() { echo "FAIL: $*" >&2; sudo tail -40 /var/log/jtak.log 2>/dev/null || true; exit 1; }
+sudo env JTAK_ARCHIVE="$PWD/dist/jtak-ci-portable.tar.gz" sh scripts/install.sh >/tmp/install.log 2>&1 || { cat /tmp/install.log; fail install; }
+grep 'is installed' /tmp/install.log
+i=0
+until curl -fs http://127.0.0.1:8080/Marti/api/version >/dev/null 2>&1 || ftp -o - http://127.0.0.1:8080/Marti/api/version >/dev/null 2>&1; do
+	i=$((i + 1)); [ $i -lt 180 ] || fail "the server did not answer"; sleep 1
+done
+echo "server answers"
+ps -axo user,command | grep '[j]tak-server.jar run' | grep -q '^jtak ' || { ps -axo user,command | grep '[j]ava'; fail "the server does not run as jtak"; }
+ps -axo user,command | grep -q '[j]tak-server.jar agent' || fail "the control agent is not running"
+sudo jtak uninstall
+sleep 8
+! ps -axo command | grep -q '[j]tak-server.jar' || fail "JTAK still runs after uninstall"
+echo "PASS: $(uname -sr)"

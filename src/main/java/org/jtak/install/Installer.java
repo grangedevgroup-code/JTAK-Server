@@ -21,7 +21,7 @@ public final class Installer {
     }
 
     private final Layout layout;
-    private final boolean dryRun;
+    final boolean dryRun;
     private final List<String> actions = new ArrayList<>();
 
     public Installer(Layout layout, boolean dryRun) {
@@ -41,8 +41,10 @@ public final class Installer {
         if (n.contains("mac") || n.contains("darwin")) {
             return "macos";
         }
-        if (n.contains("freebsd")) {
-            return "freebsd";
+        for (String bsd : List.of("freebsd", "openbsd", "netbsd", "dragonfly")) {
+            if (n.contains(bsd)) {
+                return bsd;
+            }
         }
         return "linux";
     }
@@ -55,7 +57,7 @@ public final class Installer {
         Path data = switch (os) {
             case "windows" -> Path.of(env("ProgramData", "C:\\ProgramData"), "JTAK");
             case "macos" -> Path.of("/Library/Application Support/JTAK");
-            case "freebsd" -> Path.of("/var/db/jtak");
+            case "freebsd", "openbsd", "netbsd", "dragonfly" -> Path.of("/var/db/jtak");
             default -> Path.of("/var/lib/jtak");
         };
         Path log = win ? data.resolve("jtak.log") : Path.of("/var/log/jtak.log");
@@ -133,7 +135,27 @@ public final class Installer {
     }
 
     /** The service managers this installer knows. */
-    public enum Manager { SYSTEMD, OPENRC, RUNIT, LAUNCHD, RCD, WINDOWS, NONE }
+    public enum Manager { SYSTEMD, OPENRC, RUNIT, SYSVINIT, LAUNCHD, RCD, OPENBSD_RC, NETBSD_RC, WINDOWS, NONE }
+
+    /** The TCP and UDP ports the saved configuration listens on, for the firewall. */
+    public static int[][] ports(org.jtak.Config c) {
+        List<Integer> tcp = new ArrayList<>();
+        for (int p : new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}) {
+            if (p > 0 && !tcp.contains(p)) {
+                tcp.add(p);
+            }
+        }
+        if (c.federationEnabled && c.federationPort > 0 && !tcp.contains(c.federationPort)) {
+            tcp.add(c.federationPort);
+        }
+        int[] udp = c.udpPort > 0 ? new int[] {c.udpPort} : new int[0];
+        return new int[][] {tcp.stream().mapToInt(Integer::intValue).toArray(), udp};
+    }
+
+    /** The ports of the configuration in this layout's data folder, read without writing anything. */
+    int[][] ports() throws IOException {
+        return ports(org.jtak.Config.load(layout.data.resolve("config.json")));
+    }
 
     public Manager detect() {
         switch (layout.os) {
@@ -141,8 +163,12 @@ public final class Installer {
                 return Manager.WINDOWS;
             case "macos":
                 return Manager.LAUNCHD;
-            case "freebsd":
+            case "freebsd", "dragonfly":
                 return Manager.RCD;
+            case "openbsd":
+                return Manager.OPENBSD_RC;
+            case "netbsd":
+                return Manager.NETBSD_RC;
             default:
                 break;
         }
@@ -155,6 +181,10 @@ public final class Installer {
         }
         if (pid1.equals("runit") || pid1.equals("runsvdir") || exists("/run/runit")) {
             return Manager.RUNIT;
+        }
+        if (pid1.equals("init") && exists("/etc/init.d") && (have("update-rc.d") || have("chkconfig")
+                || exists("/etc/rc.d/rc3.d") || exists("/etc/rc3.d"))) {
+            return Manager.SYSVINIT;
         }
         return Manager.NONE;
     }
@@ -187,6 +217,7 @@ public final class Installer {
                 Type=simple
                 User=jtak
                 Group=jtak
+                ExecStartPre=-+%s firewall --data %s
                 ExecStart=%s run --data %s
                 Restart=always
                 SuccessExitStatus=143
@@ -200,7 +231,7 @@ public final class Installer {
 
                 [Install]
                 WantedBy=multi-user.target
-                """.formatted(u(l.launcher), u(l.data), u(l.data));
+                """.formatted(u(l.launcher), u(l.data), u(l.launcher), u(l.data), u(l.data));
     }
 
     /** The systemd unit for the root agent that restarts, updates and joins VPNs for the server. */
@@ -269,7 +300,13 @@ public final class Installer {
 
     /** A Windows scheduled task that starts at boot as SYSTEM and restarts the server after a crash. */
     public static String windowsTaskXml(Layout l) {
-        String args = ("run --data \"" + l.data + "\" --log \"" + l.log + "\"").replace("&", "&amp;")
+        return windowsTaskXml(l, "run");
+    }
+
+    /** A Windows startup task for one JTAK command, run as SYSTEM. */
+    public static String windowsTaskXml(Layout l, String command) {
+        Path log = command.equals("run") ? l.log : l.data.resolve("jtak-agent.log");
+        String args = (command + " --data \"" + l.data + "\" --log \"" + log + "\"").replace("&", "&amp;")
                 .replace("<", "&lt;").replace("\"", "&quot;");
         String cmd = ("\"" + l.launcher.normalize() + "\"").replace("&", "&amp;").replace("<", "&lt;");
         return """
@@ -320,15 +357,29 @@ public final class Installer {
                 \tneed net
                 \tafter firewall
                 }
-                """.formatted(u(l.launcher), u(l.data), u(l.log), u(l.log));
+
+                start_pre() {
+                \t"%s" firewall --data "%s" >/dev/null 2>&1 || true
+                }
+                """.formatted(u(l.launcher), u(l.data), u(l.log), u(l.log), u(l.launcher), u(l.data));
     }
 
     public static String runitScript(Layout l) {
         return """
                 #!/bin/sh
                 exec 2>&1
+                %s firewall --data %s >/dev/null 2>&1 || true
                 exec chpst -u jtak:jtak %s run --data %s
-                """.formatted(u(l.launcher), u(l.data));
+                """.formatted(u(l.launcher), u(l.data), u(l.launcher), u(l.data));
+    }
+
+    /** The runit log service that keeps a service's output in /var/log with rotation. */
+    public static String runitLogScript(String svc) {
+        return """
+                #!/bin/sh
+                mkdir -p /var/log/%s
+                exec svlogd -tt /var/log/%s
+                """.formatted(svc, svc);
     }
 
     public static String rcdScript(Layout l) {
@@ -343,36 +394,165 @@ public final class Installer {
                 pidfile=/var/run/jtak.pid
                 command=/usr/sbin/daemon
                 command_args="-r -R 5 -u jtak -P ${pidfile} -o %s %s run --data %s"
+                start_precmd=jtak_precmd
+                jtak_precmd() {
+                	%s firewall --data %s >/dev/null 2>&1 || true
+                }
                 load_rc_config $name
                 : ${jtak_enable:=NO}
                 run_rc_command "$1"
-                """.formatted(u(l.log), u(l.launcher), u(l.data));
+                """.formatted(u(l.log), u(l.launcher), u(l.data), u(l.launcher), u(l.data));
+    }
+
+    /** A shell loop that runs one JTAK command and starts it again five seconds after it stops. */
+    public static String superviseScript(Layout l, String command) {
+        return """
+                #!/bin/sh
+                # Keeps a JTAK service running for init systems that do not restart services themselves.
+                child=""
+                stopping=0
+                trap 'stopping=1; [ -n "$child" ] && kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT HUP
+                while [ "$stopping" = 0 ]; do
+                	%s %s --data %s >>%s 2>&1 &
+                	child=$!
+                	wait "$child"
+                	[ "$stopping" = 0 ] && sleep 5
+                done
+                """.formatted(quote(u(l.launcher)), command, quote(u(l.data)), quote(u(l.log)));
+    }
+
+    /** Where the supervise loop for a command is installed. */
+    static Path supervisePath(Layout l, String command) {
+        return l.home.resolve("bin").resolve(command.equals("run") ? "jtak-supervise" : "jtak-agent-supervise");
+    }
+
+    /** Start, stop and status functions for plain init scripts, which run as root. */
+    static String plainInitFunctions(Layout l, String command, String su) {
+        String sup = quote(u(supervisePath(l, command)));
+        String pid = quote(u(l.data.resolve(command.equals("run") ? "jtak.pid" : "jtak-agent.pid")));
+        String launch = command.equals("run")
+                ? "\t%s firewall --data %s >/dev/null 2>&1 || true\n\t%s \"nohup /bin/sh %s >/dev/null 2>&1 & echo \\$!\" >\"$PIDFILE\""
+                        .formatted(quote(u(l.launcher)), quote(u(l.data)), su, sup)
+                : "\tnohup /bin/sh %s >/dev/null 2>&1 &\n\techo $! >\"$PIDFILE\"".formatted(sup);
+        return """
+                PIDFILE=%s
+                do_start() {
+                	if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+                		return 0
+                	fi
+                %s
+                }
+                do_stop() {
+                	if [ -f "$PIDFILE" ]; then
+                		kill "$(cat "$PIDFILE")" 2>/dev/null || true
+                		rm -f "$PIDFILE"
+                	fi
+                }
+                do_status() {
+                	if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+                		echo "running"
+                		return 0
+                	fi
+                	echo "not running"
+                	return 3
+                }
+                """.formatted(pid, launch);
+    }
+
+    public static String sysvinitScript(Layout l, String command) {
+        String name = command.equals("run") ? "jtak" : "jtak-agent";
+        return """
+                #!/bin/sh
+                ### BEGIN INIT INFO
+                # Provides:          %s
+                # Required-Start:    $network $remote_fs
+                # Required-Stop:     $network $remote_fs
+                # Default-Start:     2 3 4 5
+                # Default-Stop:      0 1 6
+                # Short-Description: JTAK Server%s
+                ### END INIT INFO
+                # chkconfig: 2345 90 10
+                # description: JTAK Server%s
+                %s
+                case "$1" in
+                	start) do_start ;;
+                	stop) do_stop ;;
+                	restart|force-reload) do_stop; sleep 2; do_start ;;
+                	status) do_status ;;
+                	*) echo "usage: $0 {start|stop|restart|status}"; exit 2 ;;
+                esac
+                """.formatted(name, command.equals("run") ? "" : " control", command.equals("run") ? "" : " control",
+                plainInitFunctions(l, command, "su -s /bin/sh jtak -c"));
+    }
+
+    public static String netbsdRcScript(Layout l, String command) {
+        String name = command.equals("run") ? "jtak" : "jtak_agent";
+        return """
+                #!/bin/sh
+                # PROVIDE: %s
+                # REQUIRE: NETWORKING DAEMON
+                # KEYWORD: shutdown
+                $_rc_subr_loaded . /etc/rc.subr
+                name="%s"
+                rcvar=$name
+                %s
+                start_cmd="do_start"
+                stop_cmd="do_stop"
+                status_cmd="do_status"
+                extra_commands="status"
+                load_rc_config $name
+                run_rc_command "$1"
+                """.formatted(name, name, plainInitFunctions(l, command, "su -m jtak -c"));
+    }
+
+    public static String openbsdRcScript(Layout l, String command) {
+        String sup = u(supervisePath(l, command));
+        return """
+                #!/bin/ksh
+                daemon="/bin/sh %s"
+                %s
+                . /etc/rc.d/rc.subr
+                pexp="/bin/sh %s"
+                rc_bg=YES
+                rc_reload=NO
+                rc_cmd $1
+                """.formatted(sup, command.equals("run") ? "daemon_user=\"jtak\"" : "", sup);
     }
 
     public static String launchdPlist(Layout l) {
+        return launchdPlist(l, "run");
+    }
+
+    /** A launchd job for one JTAK command, run as root at boot and kept alive. */
+    public static String launchdPlist(Layout l, String command) {
+        String label = command.equals("run") ? "org.jtak.server" : "org.jtak.agent";
         return """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
                 <plist version="1.0">
                 <dict>
-                  <key>Label</key><string>org.jtak.server</string>
+                  <key>Label</key><string>%s</string>
                   <key>ProgramArguments</key>
-                  <array><string>%s</string><string>run</string><string>--data</string><string>%s</string></array>
+                  <array><string>%s</string><string>%s</string><string>--data</string><string>%s</string></array>
                   <key>RunAtLoad</key><true/>
                   <key>KeepAlive</key><true/>
                   <key>StandardOutPath</key><string>%s</string>
                   <key>StandardErrorPath</key><string>%s</string>
                 </dict>
                 </plist>
-                """.formatted(u(l.launcher), u(l.data), u(l.log), u(l.log));
+                """.formatted(label, u(l.launcher), command, u(l.data), u(l.log), u(l.log));
     }
 
     private void ensureUser() throws IOException, InterruptedException {
         if (output("id", "jtak").contains("uid=")) {
             return;
         }
-        if (layout.os.equals("freebsd")) {
+        if (layout.os.equals("freebsd") || layout.os.equals("dragonfly")) {
             run("pw", "useradd", "jtak", "-d", layout.data.toString(), "-s", "/usr/sbin/nologin", "-c", "JTAK Server");
+            return;
+        }
+        if (layout.os.equals("openbsd") || layout.os.equals("netbsd")) {
+            run("useradd", "-g", "=uid", "-d", layout.data.toString(), "-s", "/sbin/nologin", "-c", "JTAK Server", "jtak");
             return;
         }
         String nologin = exists("/usr/sbin/nologin") ? "/usr/sbin/nologin" : "/sbin/nologin";
@@ -383,7 +563,47 @@ public final class Installer {
             run("addgroup", "-S", "jtak");
             run("adduser", "-S", "-D", "-H", "-h", layout.data.toString(), "-s", nologin, "-G", "jtak", "jtak");
         } else {
-            throw new IOException("no useradd or adduser command to create the jtak user");
+            addUserByHand(nologin);
+        }
+    }
+
+    /** Creates the jtak system user and group in the account files when no account tool is installed. */
+    private void addUserByHand(String nologin) throws IOException {
+        Path passwd = Path.of("/etc/passwd");
+        Path group = Path.of("/etc/group");
+        actions.add("add the jtak user to /etc/passwd and /etc/group");
+        if (dryRun) {
+            return;
+        }
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        for (Path f : List.of(passwd, group)) {
+            if (Files.exists(f)) {
+                for (String line : Files.readAllLines(f)) {
+                    String[] p = line.split(":");
+                    if (p.length > 2) {
+                        try {
+                            used.add(Integer.parseInt(p[2]));
+                        } catch (NumberFormatException e) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        int id = 999;
+        while (id >= 100 && used.contains(id)) {
+            id--;
+        }
+        if (id < 100) {
+            throw new IOException("no free system user id for the jtak user");
+        }
+        Files.writeString(group, "jtak:x:" + id + ":\n", java.nio.file.StandardOpenOption.APPEND);
+        Files.writeString(passwd, "jtak:x:" + id + ":" + id + ":JTAK Server:" + layout.data + ":" + nologin + "\n",
+                java.nio.file.StandardOpenOption.APPEND);
+        Path shadow = Path.of("/etc/shadow");
+        if (Files.exists(shadow)) {
+            Files.writeString(shadow, "jtak:!:" + (System.currentTimeMillis() / 86_400_000L) + "::::::\n",
+                    java.nio.file.StandardOpenOption.APPEND);
         }
     }
 
@@ -404,6 +624,9 @@ public final class Installer {
             }
         }
     }
+
+    /** A step the administrator still has to take by hand after installing, or null. */
+    public String followUp;
 
     /** Installs and starts the service and returns the manager used. */
     public Manager install(int[] tcpPorts, int[] udpPorts) throws IOException, InterruptedException {
@@ -438,6 +661,9 @@ public final class Installer {
                 write(svRoot.resolve("jtak-agent").resolve("run"), agentRunitScript(layout), "rwxr-xr-x");
                 write(svRoot.resolve("jtak").resolve("run"), runitScript(layout), "rwxr-xr-x");
                 for (String svc : List.of("jtak-agent", "jtak")) {
+                    write(svRoot.resolve(svc).resolve("log").resolve("run"), runitLogScript(svc), "rwxr-xr-x");
+                }
+                for (String svc : List.of("jtak-agent", "jtak")) {
                     Path enabled = enabledRoot.resolve(svc);
                     if (!Files.exists(enabled)) {
                         run("ln", "-s", svRoot.resolve(svc).toString(), enabled.toString());
@@ -454,24 +680,68 @@ public final class Installer {
                 run("service", "jtak_agent", "restart");
                 run("service", "jtak", "restart");
             }
+            case SYSVINIT -> {
+                for (String cmd : List.of("agent", "run")) {
+                    String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
+                    write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+                    write(Path.of("/etc/init.d/" + svc), sysvinitScript(layout, cmd), "rwxr-xr-x");
+                    if (have("update-rc.d")) {
+                        run("update-rc.d", svc, "defaults");
+                    } else if (have("chkconfig")) {
+                        run("chkconfig", "--add", svc);
+                        run("chkconfig", svc, "on");
+                    } else {
+                        for (String lvl : List.of("2", "3", "4", "5")) {
+                            Path dir = exists("/etc/rc.d/rc" + lvl + ".d") ? Path.of("/etc/rc.d/rc" + lvl + ".d")
+                                    : Path.of("/etc/rc" + lvl + ".d");
+                            run("ln", "-sf", "/etc/init.d/" + svc, dir.resolve("S90" + svc).toString());
+                        }
+                    }
+                    run("/etc/init.d/" + svc, "restart");
+                }
+            }
+            case OPENBSD_RC -> {
+                for (String cmd : List.of("agent", "run")) {
+                    String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
+                    write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+                    write(Path.of("/etc/rc.d/" + svc), openbsdRcScript(layout, cmd), "rwxr-xr-x");
+                    run("rcctl", "enable", svc);
+                    run("rcctl", "restart", svc);
+                }
+            }
+            case NETBSD_RC -> {
+                for (String cmd : List.of("agent", "run")) {
+                    String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
+                    write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+                    write(Path.of("/etc/rc.d/" + svc), netbsdRcScript(layout, cmd), "rwxr-xr-x");
+                    enableInRcConf(Path.of("/etc/rc.conf"), svc + "=YES");
+                    run("/etc/rc.d/" + svc, "restart");
+                }
+            }
             case LAUNCHD -> {
-                Path plist = Path.of("/Library/LaunchDaemons/org.jtak.server.plist");
-                write(plist, launchdPlist(layout), "rw-r--r--");
-                run("launchctl", "bootout", "system/org.jtak.server");
-                run("launchctl", "bootstrap", "system", plist.toString());
+                for (String cmd : List.of("agent", "run")) {
+                    String label = cmd.equals("run") ? "org.jtak.server" : "org.jtak.agent";
+                    Path plist = Path.of("/Library/LaunchDaemons/" + label + ".plist");
+                    write(plist, launchdPlist(layout, cmd), "rw-r--r--");
+                    run("launchctl", "bootout", "system/" + label);
+                    run("launchctl", "bootstrap", "system", plist.toString());
+                }
             }
             case WINDOWS -> {
-                run("schtasks", "/End", "/TN", "JTAK Server");
-                Path xml = layout.data.resolve("jtak-task.xml");
-                actions.add("write " + xml);
-                if (!dryRun) {
-                    Files.createDirectories(layout.data);
-                    Files.write(xml, taskXmlBytes(windowsTaskXml(layout)));
+                for (String cmd : List.of("agent", "run")) {
+                    String task = cmd.equals("run") ? "JTAK Server" : "JTAK Server Control";
+                    run("schtasks", "/End", "/TN", task);
+                    Path xml = layout.data.resolve(cmd.equals("run") ? "jtak-task.xml" : "jtak-agent-task.xml");
+                    actions.add("write " + xml);
+                    if (!dryRun) {
+                        Files.createDirectories(layout.data);
+                        Files.write(xml, taskXmlBytes(windowsTaskXml(layout, cmd)));
+                    }
+                    if (run("schtasks", "/Create", "/F", "/TN", task, "/XML", xml.toString()) != 0) {
+                        throw new IOException("could not create the startup task " + task);
+                    }
+                    run("schtasks", "/Run", "/TN", task);
                 }
-                if (run("schtasks", "/Create", "/F", "/TN", "JTAK Server", "/XML", xml.toString()) != 0) {
-                    throw new IOException("could not create the startup task");
-                }
-                run("schtasks", "/Run", "/TN", "JTAK Server");
             }
             case NONE -> {
                 actions.add("start in background: " + command());
@@ -484,8 +754,35 @@ public final class Installer {
             }
             default -> throw new IllegalStateException();
         }
-        Firewall.open(this, layout.os, tcpPorts, udpPorts);
+        followUp = Firewall.open(this, layout.os, tcpPorts, udpPorts);
         return m;
+    }
+
+    /** Adds a line to an rc.conf style file once. */
+    private void enableInRcConf(Path conf, String line) throws IOException {
+        actions.add("add " + line + " to " + conf);
+        if (dryRun) {
+            return;
+        }
+        String s = Files.exists(conf) ? Files.readString(conf) : "";
+        if (!s.lines().anyMatch(x -> x.strip().equals(line))) {
+            Files.writeString(conf, s + (s.isEmpty() || s.endsWith("\n") ? "" : "\n") + line + "\n");
+        }
+    }
+
+    /** Removes a line from an rc.conf style file. */
+    private void disableInRcConf(Path conf, String line) throws IOException {
+        actions.add("remove " + line + " from " + conf);
+        if (dryRun || !Files.exists(conf)) {
+            return;
+        }
+        StringBuilder b = new StringBuilder();
+        for (String x : Files.readAllLines(conf)) {
+            if (!x.strip().equals(line)) {
+                b.append(x).append('\n');
+            }
+        }
+        Files.writeString(conf, b.toString());
     }
 
     /** Stops and removes the service, keeping the data folder. */
@@ -518,6 +815,14 @@ public final class Installer {
                         Files.deleteIfExists(Path.of(p));
                     }
                 }
+                for (String root : List.of("/etc/sv", "/etc/runit/sv")) {
+                    for (String svc : List.of("jtak", "jtak-agent")) {
+                        Path dir = Path.of(root, svc);
+                        if (Files.isDirectory(dir)) {
+                            run("rm", "-rf", dir.toString());
+                        }
+                    }
+                }
             }
             case RCD -> {
                 run("service", "jtak", "stop");
@@ -529,15 +834,55 @@ public final class Installer {
                     Files.deleteIfExists(Path.of("/usr/local/etc/rc.d/jtak_agent"));
                 }
             }
+            case SYSVINIT -> {
+                for (String cmd : List.of("run", "agent")) {
+                    String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
+                    run("/etc/init.d/" + svc, "stop");
+                    if (have("update-rc.d")) {
+                        run("update-rc.d", "-f", svc, "remove");
+                    } else if (have("chkconfig")) {
+                        run("chkconfig", "--del", svc);
+                    }
+                    if (!dryRun) {
+                        for (String lvl : List.of("2", "3", "4", "5")) {
+                            Files.deleteIfExists(Path.of("/etc/rc.d/rc" + lvl + ".d", "S90" + svc));
+                            Files.deleteIfExists(Path.of("/etc/rc" + lvl + ".d", "S90" + svc));
+                        }
+                        Files.deleteIfExists(Path.of("/etc/init.d/" + svc));
+                        Files.deleteIfExists(supervisePath(layout, cmd));
+                    }
+                }
+            }
+            case OPENBSD_RC, NETBSD_RC -> {
+                boolean open = detect() == Manager.OPENBSD_RC;
+                for (String cmd : List.of("run", "agent")) {
+                    String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
+                    if (open) {
+                        run("rcctl", "stop", svc);
+                        run("rcctl", "disable", svc);
+                    } else {
+                        run("/etc/rc.d/" + svc, "stop");
+                        disableInRcConf(Path.of("/etc/rc.conf"), svc + "=YES");
+                    }
+                    if (!dryRun) {
+                        Files.deleteIfExists(Path.of("/etc/rc.d/" + svc));
+                        Files.deleteIfExists(supervisePath(layout, cmd));
+                    }
+                }
+            }
             case LAUNCHD -> {
-                run("launchctl", "bootout", "system/org.jtak.server");
-                if (!dryRun) {
-                    Files.deleteIfExists(Path.of("/Library/LaunchDaemons/org.jtak.server.plist"));
+                for (String label : List.of("org.jtak.server", "org.jtak.agent")) {
+                    run("launchctl", "bootout", "system/" + label);
+                    if (!dryRun) {
+                        Files.deleteIfExists(Path.of("/Library/LaunchDaemons/" + label + ".plist"));
+                    }
                 }
             }
             case WINDOWS -> {
-                run("schtasks", "/End", "/TN", "JTAK Server");
-                run("schtasks", "/Delete", "/F", "/TN", "JTAK Server");
+                for (String task : List.of("JTAK Server", "JTAK Server Control")) {
+                    run("schtasks", "/End", "/TN", task);
+                    run("schtasks", "/Delete", "/F", "/TN", task);
+                }
             }
             case NONE -> actions.add("no service manager, stop the background process by hand");
             default -> throw new IllegalStateException();

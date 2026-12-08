@@ -289,6 +289,9 @@ public final class Agent implements Runnable {
             case OPENRC -> new String[] {"rc-service", "jtak", "restart"};
             case RUNIT -> new String[] {"sv", "restart", "jtak"};
             case RCD -> new String[] {"service", "jtak", "restart"};
+            case SYSVINIT -> new String[] {"/etc/init.d/jtak", "restart"};
+            case OPENBSD_RC -> new String[] {"rcctl", "restart", "jtak"};
+            case NETBSD_RC -> new String[] {"/etc/rc.d/jtak", "restart"};
             case LAUNCHD -> new String[] {"launchctl", "kickstart", "-k", "system/org.jtak.server"};
             case WINDOWS -> new String[] {"cmd", "/c",
                     "schtasks /End /TN \"JTAK Server\" & timeout /t 3 /nobreak & schtasks /Run /TN \"JTAK Server\""};
@@ -308,7 +311,7 @@ public final class Agent implements Runnable {
     private Outcome reboot() throws IOException, InterruptedException {
         String[] cmd = switch (layout.os()) {
             case "windows" -> new String[] {"shutdown", "/r", "/t", "10", "/c", "JTAK Server administrator reboot"};
-            case "macos", "freebsd" -> new String[] {"shutdown", "-r", "+1"};
+            case "macos", "freebsd", "openbsd", "netbsd", "dragonfly" -> new String[] {"shutdown", "-r", "+1"};
             default -> which("systemctl") != null ? new String[] {"systemctl", "reboot"}
                     : new String[] {"shutdown", "-r", "+1"};
         };

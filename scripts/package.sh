@@ -101,7 +101,7 @@ done
 
 portable="jtak-$VERSION-portable"
 stage "$OUT/$portable"
-(cd "$OUT" && "$CACHE/host-jdk/bin/jar" -cfM "$portable.zip" "$portable" && rm -rf "$portable")
+(cd "$OUT" && "$CACHE/host-jdk/bin/jar" -cfM "$portable.zip" "$portable" && tar czf "$portable.tar.gz" "$portable" && rm -rf "$portable")
 cp "$JAR" "$OUT/jtak-server-$VERSION.jar"
 
 (cd "$OUT" && sha256sum ./*.tar.gz ./*.zip ./*.jar | sed 's| \./| |' > SHA256SUMS)

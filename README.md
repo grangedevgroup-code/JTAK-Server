@@ -6,7 +6,7 @@ It has no third-party runtime dependencies. Release archives include a trimmed J
 
 ## Install
 
-Linux, macOS and FreeBSD:
+Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly BSD:
 
 ```sh
 curl -fsSL https://github.com/grangedevgroup-code/JTAK-Server/releases/latest/download/install.sh | sh
@@ -18,9 +18,9 @@ Windows, from an administrator PowerShell:
 irm https://github.com/grangedevgroup-code/JTAK-Server/releases/latest/download/install.ps1 | iex
 ```
 
-The installer downloads the archive for your system, checks its SHA-256, installs it, creates the certificate authority and an `admin` user, sets up a service (systemd, OpenRC, runit, rc.d, launchd or a Windows startup task) and opens the firewall. Run it again to upgrade. The admin password is printed at the end and saved in the data folder.
+The installer downloads the archive for your system, checks its SHA-256, installs it, creates the certificate authority and an `admin` user, sets up a service (systemd, OpenRC, runit, sysvinit, the BSD rc.d systems, launchd or a Windows startup task) and opens the firewall (firewalld, ufw, nftables, iptables, pf, ipfw, Windows Firewall or the macOS application firewall). On atomic distributions where /opt is read-only it installs into /var/opt/jtak. Run it again to upgrade. The admin password is printed at the end and saved in the data folder.
 
-Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64, ppc64le, s390x and riscv64, macOS on Intel and Apple silicon, and Windows x64. On other systems the installer uses Java 25 from the system packages.
+Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-bit Raspberry Pi OS), ppc64le, s390x and riscv64, macOS on Intel and Apple silicon, and Windows x64 (which also runs on Windows on Arm). On other systems, such as the BSDs or Linux on mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none.
 
 ## Ports
 

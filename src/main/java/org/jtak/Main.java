@@ -129,6 +129,7 @@ public final class Main {
             case "package" -> pkg(data, rest, opts);
             case "install" -> install(opts, flags);
             case "uninstall" -> uninstall(flags);
+            case "firewall" -> firewall(data);
             case "agent" -> agent(data);
             case "restart", "reboot", "update", "tailscale", "zerotier" -> control(data, rest, opts);
             case "version" -> {
@@ -486,14 +487,8 @@ public final class Main {
             host = vpnHost;
         }
         org.jtak.install.Installer in = new org.jtak.install.Installer(l, dry);
-        List<Integer> tcp = new ArrayList<>();
-        for (int p : new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}) {
-            if (p > 0) {
-                tcp.add(p);
-            }
-        }
-        int[] udp = c.udpPort > 0 ? new int[] {c.udpPort} : new int[0];
-        org.jtak.install.Installer.Manager m = in.install(tcp.stream().mapToInt(Integer::intValue).toArray(), udp);
+        int[][] ports = org.jtak.install.Installer.ports(c);
+        org.jtak.install.Installer.Manager m = in.install(ports[0], ports[1]);
         if (dry) {
             in.actions().forEach(a -> OUT.println("would run: " + a));
             return 0;
@@ -510,7 +505,21 @@ public final class Main {
         OUT.println("  admin user:      admin");
         OUT.println("  admin password:  " + (password != null ? password + "   (also in " : "unchanged (see ")
                 + l.data().resolve("admin-password.txt") + ")");
+        if (in.followUp != null) {
+            OUT.println();
+            OUT.println("One step is left: " + in.followUp);
+        }
         printQrCodes(c, host);
+        return 0;
+    }
+
+    /** Opens the server's ports in firewalls that forget them at reboot; services run this as root before starting. */
+    static int firewall(Path data) throws Exception {
+        org.jtak.install.Installer.Layout l = org.jtak.install.Installer.defaults(home());
+        org.jtak.install.Installer.Layout at = new org.jtak.install.Installer.Layout(l.home(), l.launcher(), data,
+                l.log(), l.os());
+        int[][] ports = org.jtak.install.Installer.ports(Config.load(data.resolve("config.json")));
+        org.jtak.install.Firewall.apply(new org.jtak.install.Installer(at, false), l.os(), ports[0], ports[1]);
         return 0;
     }
 

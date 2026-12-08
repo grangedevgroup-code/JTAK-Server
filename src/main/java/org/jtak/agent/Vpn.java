@@ -148,12 +148,22 @@ final class Vpn {
                     cleanup(script);
                 }
             }
-            case "freebsd" -> {
+            case "freebsd", "dragonfly" -> {
                 Agent.Run last = null;
                 for (String[] c : freebsd) {
                     last = Agent.exec(600, c);
                 }
                 return last;
+            }
+            case "openbsd", "netbsd" -> {
+                String pkg = freebsd[0][freebsd[0].length - 1];
+                String daemon = pkg.equals("tailscale") ? "tailscaled" : pkg;
+                String script = os.equals("openbsd")
+                        ? "pkg_add -I " + pkg + " && rcctl enable " + daemon + " && rcctl start " + daemon
+                        : "pkgin -y install " + pkg + " && cp /usr/pkg/share/examples/rc.d/" + daemon + " /etc/rc.d/"
+                                + " && (grep -q '^" + daemon + "=YES' /etc/rc.conf || echo " + daemon
+                                + "=YES >> /etc/rc.conf) && /etc/rc.d/" + daemon + " start";
+                return Agent.exec(600, "sh", "-c", script);
             }
             case "windows" -> {
                 if (Agent.which("winget") != null) {

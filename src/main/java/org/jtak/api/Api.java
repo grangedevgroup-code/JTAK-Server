@@ -92,7 +92,7 @@ public final class Api {
             return m.route().handler().handle(r);
         } catch (HttpException e) {
             return Response.text(e.status, e.getMessage());
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | org.jtak.util.Json.ParseException e) {
             return Response.text(400, e.getMessage());
         } catch (Exception e) {
             LOG.log(Level.WARNING, "request failed: " + r.method + " " + r.path, e);

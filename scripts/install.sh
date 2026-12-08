@@ -27,6 +27,9 @@ detect_os() {
 		Linux) echo linux ;;
 		Darwin) echo macos ;;
 		FreeBSD) echo freebsd ;;
+		OpenBSD) echo openbsd ;;
+		NetBSD) echo netbsd ;;
+		DragonFly) echo dragonfly ;;
 		*) die "unsupported operating system: $(uname -s)" ;;
 	esac
 }
@@ -38,6 +41,8 @@ detect_arch() {
 		ppc64le) echo ppc64le ;;
 		s390x) echo s390x ;;
 		riscv64) echo riscv64 ;;
+		mips64 | mips64el) echo mips64 ;;
+		loongarch64) echo loongarch64 ;;
 		*) uname -m ;;
 	esac
 }
@@ -59,6 +64,8 @@ download() {
 		wget -q -T 30 -t 3 -O "$2" "$1"
 	elif have fetch; then
 		command fetch -q -o "$2" "$1"
+	elif [ "$(uname -s)" = OpenBSD ] || [ "$(uname -s)" = NetBSD ]; then
+		ftp -V -o "$2" "$1"
 	else
 		die "curl or wget is required"
 	fi
@@ -97,38 +104,88 @@ java_major() {
 	"$j" -version 2>&1 | head -n 1 | sed -n 's/.*version "\([0-9]*\).*/\1/p'
 }
 
+MIN_JAVA=21
+
+# Prints the newest Java runtime on this system that is version 21 or later.
 system_java() {
-	for j in "${JAVA_HOME:-}/bin/java" java /usr/lib/jvm/*/bin/java /usr/local/openjdk*/bin/java; do
+	best=""
+	bestv=0
+	for j in "${JAVA_HOME:-}/bin/java" java /usr/lib/jvm/*/bin/java /usr/lib64/jvm/*/bin/java /usr/local/openjdk*/bin/java \
+		/usr/local/jdk-*/bin/java /usr/pkg/java/openjdk*/bin/java /opt/java/*/bin/java; do
 		if [ -x "$j" ] || have "$j"; then
 			v="$(java_major "$j" 2>/dev/null || true)"
-			if [ -n "$v" ] && [ "$v" -ge 25 ]; then
-				echo "$j"
-				return 0
+			if [ -n "$v" ] && [ "$v" -ge "$MIN_JAVA" ] && [ "$v" -gt "$bestv" ]; then
+				best="$j"
+				bestv="$v"
 			fi
 		fi
 	done
+	[ -n "$best" ] && echo "$best"
+}
+
+# Installs Java 25 from the system packages, or Java 21 where 25 is not packaged.
+install_java() {
+	say "Installing a Java runtime from the system packages"
+	if have apt-get; then
+		as_root apt-get update -qq
+		for v in 25 21; do
+			as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "openjdk-$v-jre-headless" && return 0
+		done
+	elif have dnf; then
+		for p in java-25-openjdk-headless java-latest-openjdk-headless java-21-openjdk-headless; do
+			as_root dnf install -y -q "$p" && return 0
+		done
+	elif have yum; then
+		as_root yum install -y -q java-21-openjdk-headless && return 0
+	elif have zypper; then
+		for v in 25 21; do
+			as_root zypper --non-interactive install "java-$v-openjdk-headless" && return 0
+		done
+	elif have pacman; then
+		as_root pacman -S --noconfirm --needed jre-openjdk-headless && return 0
+	elif have apk; then
+		for v in 25 21; do
+			as_root apk add --no-cache "openjdk$v-jre-headless" && return 0
+		done
+	elif have xbps-install; then
+		for p in openjdk25-jre openjdk21-jre openjdk-jre; do
+			as_root xbps-install -Sy "$p" && return 0
+		done
+	elif have emerge; then
+		for p in dev-java/openjdk-bin:25 dev-java/openjdk-jre-bin:21 dev-java/openjdk-bin:21; do
+			as_root emerge --quiet --noreplace "$p" && return 0
+		done
+	elif have pkg_add; then
+		for v in 25 21; do
+			as_root pkg_add -I "jdk%$v" && return 0
+		done
+	elif have pkgin; then
+		as_root pkgin -y update
+		for v in 25 21; do
+			as_root pkgin -y install "openjdk$v" && return 0
+		done
+	elif have pkg; then
+		for v in 25 21; do
+			as_root pkg install -y "openjdk$v" && return 0
+		done
+	fi
 	return 1
 }
 
-install_java() {
-	say "Installing a Java 25 runtime from the system packages"
-	if have apt-get; then
-		as_root apt-get update -qq && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-25-jre-headless
-	elif have dnf; then
-		as_root dnf install -y -q java-25-openjdk-headless || as_root dnf install -y -q java-latest-openjdk-headless
-	elif have zypper; then
-		as_root zypper --non-interactive install java-25-openjdk-headless
-	elif have pacman; then
-		as_root pacman -S --noconfirm --needed jre-openjdk-headless
-	elif have apk; then
-		as_root apk add --no-cache openjdk25-jre-headless
-	elif have xbps-install; then
-		as_root xbps-install -Sy openjdk25-jre || as_root xbps-install -Sy openjdk-jre
-	elif have pkg && [ "$OS" = freebsd ]; then
-		as_root pkg install -y openjdk25
-	else
-		return 1
+# Labels the program for SELinux when it lives outside /opt, as on atomic distributions, so services may run it.
+label_selinux() {
+	have selinuxenabled && selinuxenabled || return 0
+	case "$PREFIX" in
+		/opt/*) return 0 ;;
+	esac
+	if have semanage; then
+		as_root semanage fcontext -a -t usr_t "$PREFIX(/.*)?" 2>/dev/null || as_root semanage fcontext -m -t usr_t "$PREFIX(/.*)?" 2>/dev/null || true
+		as_root semanage fcontext -a -t bin_t "$PREFIX/(bin|runtime/bin)(/.*)?" 2>/dev/null || as_root semanage fcontext -m -t bin_t "$PREFIX/(bin|runtime/bin)(/.*)?" 2>/dev/null || true
+		as_root restorecon -R "$PREFIX" 2>/dev/null && return 0
 	fi
+	as_root chcon -R -t usr_t "$PREFIX" 2>/dev/null || true
+	as_root chcon -R -t bin_t "$PREFIX/bin" 2>/dev/null || true
+	[ -d "$PREFIX/runtime/bin" ] && as_root chcon -R -t bin_t "$PREFIX/runtime/bin" 2>/dev/null || true
 }
 
 # Installs the small tools the installer uses when a minimal system lacks them.
@@ -158,6 +215,14 @@ need_tools() {
 		as_root apk add --no-cache $missing
 	elif have xbps-install; then
 		as_root xbps-install -Sy $missing
+	elif have emerge; then
+		as_root emerge --quiet --noreplace $missing
+	elif have pkg_add; then
+		as_root pkg_add -I $missing
+	elif have pkgin; then
+		as_root pkgin -y install $missing
+	elif have pkg; then
+		as_root pkg install -y $missing
 	else
 		die "please install$missing and run this again"
 	fi
@@ -192,6 +257,7 @@ main() {
 		[ -f "$JTAK_ARCHIVE" ] || die "JTAK_ARCHIVE does not exist: $JTAK_ARCHIVE"
 		cp "$JTAK_ARCHIVE" "$archive"
 		case "$JTAK_ARCHIVE" in
+			*portable*.tar.gz) bundled=0; tarball=1 ;;
 			*portable*) bundled=0 ;;
 			*) bundled=1 ;;
 		esac
@@ -203,15 +269,18 @@ main() {
 		fi
 		[ -n "$TAG" ] || die "could not find a JTAK Server release at https://github.com/$REPO/releases"
 		version="${TAG#"$TAG_PREFIX"}"
+		base="https://github.com/$REPO/releases/download/$TAG"
+		download "$base/SHA256SUMS" "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
 		if [ "$bundled" = 1 ]; then
 			asset="jtak-$version-$target.tar.gz"
+		elif grep -q "jtak-$version-portable.tar.gz" "$WORK/SHA256SUMS"; then
+			asset="jtak-$version-portable.tar.gz"
+			tarball=1
 		else
 			asset="jtak-$version-portable.zip"
 		fi
-		base="https://github.com/$REPO/releases/download/$TAG"
 		say "Downloading JTAK Server $version for $target"
 		download "$base/$asset" "$archive" || die "download failed: $base/$asset"
-		download "$base/SHA256SUMS" "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
 		need_tools awk
 		want="$(awk -v a="$asset" '{n = $2; sub(/^\*/, "", n); if (n == a) { print $1; exit } }' "$WORK/SHA256SUMS")"
 		[ -n "$want" ] || die "no checksum published for $asset"
@@ -221,7 +290,7 @@ main() {
 	fi
 
 	mkdir -p "$WORK/x"
-	if [ "$bundled" = 1 ]; then
+	if [ "$bundled" = 1 ] || [ "${tarball:-0}" = 1 ]; then
 		need_tools tar gzip
 		tar xzf "$archive" -C "$WORK/x"
 	elif have unzip; then
@@ -242,9 +311,9 @@ main() {
 
 	if [ "$bundled" = 0 ]; then
 		if ! system_java >/dev/null; then
-			install_java || die "Java 25 or newer is needed on $target; install it and run this again"
+			install_java || die "Java $MIN_JAVA or newer is needed on $target and none could be installed automatically; install it and run this again"
 		fi
-		j="$(system_java)" || die "Java 25 or newer is needed on $target; install it and run this again"
+		j="$(system_java)" || die "Java $MIN_JAVA or newer is needed on $target; install it and run this again"
 		say "Using $("$j" -version 2>&1 | head -n 1)"
 		mkdir -p "$src/runtime/bin"
 		ln -s "$j" "$src/runtime/bin/java"
@@ -265,6 +334,7 @@ main() {
 	fi
 	as_root mv "$PREFIX.new" "$PREFIX"
 	as_root rm -rf "$PREFIX.old"
+	label_selinux
 	for bindir in /usr/local/bin /usr/bin; do
 		if as_root ln -sf "$PREFIX/bin/jtak" "$bindir/jtak" 2>/dev/null; then
 			break

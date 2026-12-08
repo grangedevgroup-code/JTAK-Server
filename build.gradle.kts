@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.23")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.24")
 
 repositories {
     mavenCentral()
@@ -28,11 +28,12 @@ application {
 
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
-    options.release = 25
+    options.release = 21
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Xlint:-serial", "-Werror"))
 }
 
 tasks.processResources {
+    inputs.property("version", project.version)
     filesMatching("jtak-version.properties") {
         expand("version" to project.version)
     }
