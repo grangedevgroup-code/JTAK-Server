@@ -1,0 +1,106 @@
+#!/bin/sh
+# Builds release archives with a trimmed Java runtime for each platform, given a version and optional targets.
+set -eu
+
+VERSION="${1:?version required}"
+shift || true
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/dist"
+CACHE="${JTAK_JDK_CACHE:-$ROOT/build/jdks}"
+FEATURE=25
+MODULES="java.base,java.logging,java.naming"
+ALL_TARGETS="linux-x64 linux-aarch64 linux-ppc64le linux-s390x linux-riscv64 linux-musl-x64 linux-musl-aarch64 macos-x64 macos-aarch64 windows-x64"
+TARGETS="${*:-$ALL_TARGETS}"
+API="https://api.adoptium.net/v3/binary/latest/$FEATURE/ga"
+
+die() { printf 'package: %s\n' "$*" >&2; exit 1; }
+
+host_target() {
+	case "$(uname -m)" in
+		x86_64 | amd64) echo x64 ;;
+		aarch64 | arm64) echo aarch64 ;;
+		*) die "unsupported build host $(uname -m)" ;;
+	esac
+}
+
+adoptium() {
+	case "$1" in
+		linux-musl-*) echo "alpine-linux ${1#linux-musl-}" ;;
+		linux-*) echo "linux ${1#linux-}" ;;
+		macos-*) echo "mac ${1#macos-}" ;;
+		windows-*) echo "windows ${1#windows-}" ;;
+		*) die "unknown target $1" ;;
+	esac
+}
+
+fetch() {
+	os="$1"; arch="$2"; kind="$3"; dest="$4"
+	if [ -d "$dest" ]; then
+		return
+	fi
+	mkdir -p "$CACHE"
+	tmp="$CACHE/download.$$"
+	rm -rf "$tmp"
+	mkdir -p "$tmp"
+	curl -fsSL --retry 3 -o "$tmp/archive" "$API/$os/$arch/$kind/hotspot/normal/eclipse"
+	if unzip -tq "$tmp/archive" >/dev/null 2>&1; then
+		(cd "$tmp" && unzip -q archive)
+	else
+		(cd "$tmp" && tar xzf archive)
+	fi
+	rm -f "$tmp/archive"
+	inner="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+	mv "$inner" "$dest"
+	rm -rf "$tmp"
+}
+
+cd "$ROOT"
+./gradlew --console=plain -q -PjtakVersion="$VERSION" jar
+JAR="$ROOT/build/libs/jtak-server.jar"
+[ -f "$JAR" ] || die "jar not built"
+
+fetch linux "$(host_target)" jdk "$CACHE/host-jdk"
+JLINK="$CACHE/host-jdk/bin/jlink"
+printf 'Using %s\n' "$("$CACHE/host-jdk/bin/java" -version 2>&1 | head -n 1)"
+
+rm -rf "$OUT"
+mkdir -p "$OUT"
+
+stage() {
+	dir="$1"
+	mkdir -p "$dir/bin" "$dir/lib"
+	cp "$JAR" "$dir/lib/jtak-server.jar"
+	cp "$ROOT/src/dist/bin/jtak" "$ROOT/src/dist/bin/jtak.cmd" "$dir/bin/"
+	chmod 755 "$dir/bin/jtak"
+	cp "$ROOT/LICENSE" "$dir/"
+	[ -f "$ROOT/README.md" ] && cp "$ROOT/README.md" "$dir/"
+	printf '%s\n' "$VERSION" > "$dir/VERSION"
+}
+
+for t in $TARGETS; do
+	set -- $(adoptium "$t")
+	jm="$CACHE/jmods-$t"
+	fetch "$1" "$2" jmods "$jm"
+	name="jtak-$VERSION-$t"
+	dir="$OUT/$name"
+	stage "$dir"
+	"$JLINK" --module-path "$jm" --add-modules "$MODULES" --strip-debug --no-header-files --no-man-pages \
+		--compress=zip-6 --output "$dir/runtime"
+	if [ "${t#windows}" != "$t" ]; then
+		rm -f "$dir/bin/jtak"
+		(cd "$OUT" && "$CACHE/host-jdk/bin/jar" -cfM "$name.zip" "$name")
+	else
+		rm -f "$dir/bin/jtak.cmd"
+		(cd "$OUT" && tar czf "$name.tar.gz" "$name")
+	fi
+	rm -rf "$dir"
+	printf 'built %s\n' "$name"
+done
+
+portable="jtak-$VERSION-portable"
+stage "$OUT/$portable"
+(cd "$OUT" && "$CACHE/host-jdk/bin/jar" -cfM "$portable.zip" "$portable" && rm -rf "$portable")
+cp "$JAR" "$OUT/jtak-server-$VERSION.jar"
+
+(cd "$OUT" && sha256sum ./*.tar.gz ./*.zip ./*.jar | sed 's| \./| |' > SHA256SUMS)
+cat "$OUT/SHA256SUMS"

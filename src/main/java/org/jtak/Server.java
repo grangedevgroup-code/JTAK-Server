@@ -1,0 +1,279 @@
+package org.jtak;
+
+import org.jtak.api.Api;
+import org.jtak.auth.Directory;
+import org.jtak.core.Broker;
+import org.jtak.http.HttpServer;
+import org.jtak.net.StreamServer;
+import org.jtak.net.Tls;
+import org.jtak.net.UdpServer;
+import org.jtak.pki.CertAuthority;
+import org.jtak.pki.Pem;
+import org.jtak.store.Files;
+import org.jtak.store.History;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import javax.net.ssl.SSLContext;
+
+/** Wires storage, certificates, the broker and every listener together. */
+public final class Server implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(Server.class.getName());
+
+    public final Path dataDir;
+    public final String version;
+    private volatile Config config;
+    public final CertAuthority ca;
+    public final Directory directory;
+    public final Broker broker;
+    public final Files files;
+    public final History history;
+    private X509Certificate serverCert;
+    private PrivateKey serverKey;
+    private SSLContext sslContext;
+    private final List<AutoCloseable> listeners = new ArrayList<>();
+    private final Instant started = Instant.now();
+    private Api api;
+
+    public Server(Path dataDir, String version) throws IOException, GeneralSecurityException {
+        this.dataDir = dataDir;
+        this.version = version;
+        java.nio.file.Files.createDirectories(dataDir);
+        Path cfgFile = dataDir.resolve("config.json");
+        this.config = Config.load(cfgFile);
+        if (!java.nio.file.Files.exists(cfgFile)) {
+            config.save(cfgFile);
+        }
+        CertAuthority.useCompatiblePkcs12(config.legacyPkcs12);
+        org.jtak.http.Response.ApiInfo.nodeId(config.nodeId);
+        this.ca = CertAuthority.loadOrCreate(dataDir.resolve("certs"), config.certOrg, config.certUnit,
+                config.keyBits);
+        this.directory = new Directory(dataDir.resolve("db"), this::config);
+        this.broker = new Broker(this::config);
+        this.files = new Files(dataDir.resolve("files"));
+        this.history = new History(dataDir.resolve("db"), this::config);
+        broker.addListener(history::record);
+        loadServerCert();
+    }
+
+    public Config config() {
+        return config;
+    }
+
+    /** Saves new settings, which take effect for listeners on the next restart. */
+    public void updateConfig(Config c) throws IOException {
+        c.save(dataDir.resolve("config.json"));
+        config = c;
+    }
+
+    public Instant started() {
+        return started;
+    }
+
+    public X509Certificate serverCert() {
+        return serverCert;
+    }
+
+    public SSLContext sslContext() {
+        return sslContext;
+    }
+
+    /** Host names and addresses that clients may use to reach this server. */
+    public Set<String> hostNames() {
+        Set<String> hosts = new LinkedHashSet<>();
+        if (!config.address.isBlank()) {
+            hosts.add(config.address.trim());
+        }
+        try {
+            hosts.add(InetAddress.getLocalHost().getHostName());
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "no local host name", e);
+        }
+        hosts.add("localhost");
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp()) {
+                    continue;
+                }
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (!a.isLinkLocalAddress()) {
+                        String h = a.getHostAddress();
+                        int pct = h.indexOf('%');
+                        hosts.add(pct < 0 ? h : h.substring(0, pct));
+                    }
+                }
+            }
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "could not list network interfaces", e);
+        }
+        return hosts;
+    }
+
+    /** The address to put in packages and links when the request does not say. */
+    public String publicHost() {
+        if (!config.address.isBlank()) {
+            return config.address.trim();
+        }
+        for (String h : hostNames()) {
+            if (h.matches("[0-9.]+") && !h.startsWith("127.")) {
+                return h;
+            }
+        }
+        return "localhost";
+    }
+
+    private void loadServerCert() throws IOException, GeneralSecurityException {
+        Path dir = dataDir.resolve("certs");
+        Path certFile = dir.resolve("server.pem");
+        Path keyFile = dir.resolve("server-key.pem");
+        Set<String> hosts = hostNames();
+        boolean reissue = true;
+        if (java.nio.file.Files.exists(certFile) && java.nio.file.Files.exists(keyFile)) {
+            X509Certificate c = Pem.readCertificates(java.nio.file.Files.readString(certFile)).getFirst();
+            boolean fresh = c.getNotAfter().toInstant().isAfter(Instant.now().plus(Duration.ofDays(30)));
+            boolean sameCa = c.getIssuerX500Principal().equals(ca.cert().getSubjectX500Principal());
+            boolean covers = !config.address.isBlank() && sanContains(c, config.address.trim())
+                    || config.address.isBlank();
+            if (fresh && sameCa && covers) {
+                serverCert = c;
+                serverKey = Pem.readPrivateKey(java.nio.file.Files.readString(keyFile));
+                reissue = false;
+            }
+        }
+        if (reissue) {
+            CertAuthority.Issued is = ca.issueServer("takserver", new ArrayList<>(hosts),
+                    Duration.ofDays(config.serverDays));
+            serverCert = is.cert();
+            serverKey = is.key();
+            java.nio.file.Files.writeString(certFile, Pem.certificate(serverCert));
+            java.nio.file.Files.writeString(keyFile, Pem.privateKey(serverKey));
+            try {
+                java.nio.file.Files.setPosixFilePermissions(keyFile,
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException e) {
+                LOG.fine("file system has no POSIX permissions");
+            }
+            LOG.info("issued server certificate for " + hosts);
+        }
+        sslContext = Tls.context(serverKey, new X509Certificate[] {serverCert, ca.cert()}, List.of(ca.cert()));
+    }
+
+    private static boolean sanContains(X509Certificate c, String host) {
+        try {
+            var sans = c.getSubjectAlternativeNames();
+            if (sans == null) {
+                return false;
+            }
+            for (List<?> san : sans) {
+                if (san.size() > 1 && host.equalsIgnoreCase(String.valueOf(san.get(1)))) {
+                    return true;
+                }
+            }
+        } catch (java.security.cert.CertificateParsingException e) {
+            return false;
+        }
+        return false;
+    }
+
+    /** Opens every configured listener. */
+    public void start() throws IOException {
+        Config c = config;
+        api = new Api(this);
+        long maxBody = (long) c.maxUploadMB << 20;
+        if (c.tcpPort > 0) {
+            start(StreamServer.tcp(c.bind, c.tcpPort, broker, directory, this::config, version));
+        }
+        if (c.tlsPort > 0) {
+            start(StreamServer.tls(c.bind, c.tlsPort, sslContext, broker, directory, this::config, version));
+        }
+        if (c.udpPort > 0) {
+            UdpServer u = UdpServer.unicast(c.bind, c.udpPort, broker, this::config);
+            u.start();
+            listeners.add(u);
+        }
+        if (c.multicastEnabled) {
+            try {
+                UdpServer m = UdpServer.multicast(c.multicastGroup, c.multicastPort, broker, this::config);
+                m.start();
+                listeners.add(m);
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "could not join multicast group " + c.multicastGroup, e);
+            }
+        }
+        if (c.httpPort > 0) {
+            HttpServer h = HttpServer.plain(c.bind, c.httpPort, api::handle, () -> maxBody);
+            h.start();
+            listeners.add(h);
+        }
+        if (c.httpsPort > 0) {
+            HttpServer h = HttpServer.tls(c.bind, c.httpsPort, sslContext, HttpServer.ClientAuth.WANT, api::handle,
+                    () -> maxBody);
+            h.start();
+            listeners.add(h);
+        }
+        if (c.enrollPort > 0) {
+            HttpServer h = HttpServer.tls(c.bind, c.enrollPort, sslContext, HttpServer.ClientAuth.NONE, api::handle,
+                    () -> maxBody);
+            h.start();
+            listeners.add(h);
+        }
+        LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
+                + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
+    }
+
+    private void start(StreamServer s) {
+        s.start();
+        listeners.add(s);
+    }
+
+    /** Ports the listeners actually bound, useful when a port was set to pick any free one. */
+    public List<Integer> boundPorts() {
+        List<Integer> out = new ArrayList<>();
+        for (AutoCloseable l : listeners) {
+            if (l instanceof StreamServer s) {
+                out.add(s.port());
+            } else if (l instanceof HttpServer h) {
+                out.add(h.port());
+            } else if (l instanceof UdpServer u) {
+                out.add(u.port());
+            }
+        }
+        return out;
+    }
+
+    public List<AutoCloseable> listeners() {
+        return listeners;
+    }
+
+    @Override
+    public void close() {
+        for (AutoCloseable l : listeners) {
+            try {
+                l.close();
+            } catch (Exception e) {
+                LOG.log(Level.FINE, "listener close failed", e);
+            }
+        }
+        broker.shutdown();
+        try {
+            files.close();
+            history.close();
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "store close failed", e);
+        }
+    }
+}

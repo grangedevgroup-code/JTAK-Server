@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - run: ./gradlew test --console=plain
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: sh scripts/package.sh ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  linux-install:
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - fedora:latest
+          - debian:stable-slim
+          - ubuntu:latest
+          - archlinux:latest
+          - alpine:latest
+          - opensuse/tumbleweed:latest
+          - rockylinux/rockylinux:10
+          - amazonlinux:2023
+          - ghcr.io/void-linux/void-glibc:latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: docker run --rm -v "$PWD:/t:ro" "${{ matrix.image }}" sh /t/scripts/ci/container-install.sh
+
+  systemd-install:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Install under systemd
+        run: |
+          printf 'FROM fedora:latest\nRUN dnf -y -q install systemd procps-ng curl\nCMD ["/sbin/init"]\n' > Containerfile
+          podman build -q -t jtak-systemd .
+          podman run -d --name sd --systemd=always -v "$PWD:/t:ro" jtak-systemd
+          sleep 5
+          podman exec sd sh -c 'JTAK_ARCHIVE=/t/dist/jtak-ci-linux-x64.tar.gz sh /t/scripts/install.sh'
+          podman exec sd sh -c 'for i in $(seq 30); do curl -fs http://127.0.0.1:8080/Marti/api/version && exit 0; sleep 1; done; journalctl -u jtak --no-pager; exit 1'
+          podman exec sd sh -c 'ps -o user= -C java | grep -qx jtak'
+          podman exec sd sh -c 'JTAK_ARCHIVE=/t/dist/jtak-ci-linux-x64.tar.gz sh /t/scripts/install.sh'
+          podman exec sd sh -c 'for i in $(seq 30); do curl -fs http://127.0.0.1:8080/Marti/api/version && exit 0; sleep 1; done; exit 1'
+          podman exec sd jtak uninstall
+
+  macos-install:
+    needs: package
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: sudo env JTAK_ARCHIVE="$PWD/dist/jtak-ci-macos-aarch64.tar.gz" sh scripts/install.sh
+      - run: for i in $(seq 30); do curl -fs http://127.0.0.1:8080/Marti/api/version && exit 0; sleep 1; done; sudo cat /var/log/jtak.log; exit 1
+      - run: sudo jtak uninstall
+
+  windows-install:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - shell: pwsh
+        run: |
+          $env:JTAK_ARCHIVE = "$PWD\dist\jtak-ci-windows-x64.zip"
+          .\scripts\install.ps1
+      - shell: pwsh
+        run: |
+          for ($i = 0; $i -lt 60; $i++) {
+            try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/Marti/api/version).Content; exit 0 } catch { Start-Sleep 1 }
+          }
+          Get-Content "$env:ProgramData\JTAK\jtak.log" -ErrorAction SilentlyContinue
+          exit 1

@@ -1,0 +1,237 @@
+package org.jtak.api;
+
+import org.jtak.Config;
+import org.jtak.Server;
+import org.jtak.auth.Identity;
+import org.jtak.http.HttpException;
+import org.jtak.http.Request;
+import org.jtak.http.Response;
+import org.jtak.http.Router;
+
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/** Authenticates HTTP requests, checks access levels and dispatches to the route handlers. */
+public final class Api {
+    private static final Logger LOG = Logger.getLogger(Api.class.getName());
+    public static final String PUBLIC = "public";
+    public static final String USER = "user";
+    public static final String SIGNED_IN = "signed-in";
+    public static final String ADMIN = "admin";
+    static final String SESSION_COOKIE = "JTAKSESSION";
+    private static final SecureRandom RNG = new SecureRandom();
+    private static final long SESSION_SECONDS = 12 * 3600;
+
+    final Server server;
+    final Router router = new Router();
+    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+
+    record Session(Identity identity, Instant expires) {
+    }
+
+    public Api(Server server) {
+        this.server = server;
+        new MartiRoutes(this).register(router);
+        new SyncRoutes(this).register(router);
+        new TlsRoutes(this).register(router);
+        new AdminRoutes(this).register(router);
+        new WebRoutes(this).register(router);
+    }
+
+    public Router router() {
+        return router;
+    }
+
+    Config config() {
+        return server.config();
+    }
+
+    public Response handle(Request r) {
+        Router.Match m = router.match(r.method, r.path);
+        if (m.route() == null) {
+            if (!m.allowed().isEmpty()) {
+                return Response.text(405, "method not allowed").header("Allow", String.join(", ", m.allowed()));
+            }
+            return Response.text(404, "not found");
+        }
+        r.params.putAll(m.params());
+        String access = m.route().access();
+        Identity id = null;
+        if (!access.equals(PUBLIC)) {
+            id = identify(r);
+            if (id == null) {
+                return challenge();
+            }
+            if (!access.equals(USER) && id.anonymous()) {
+                return challenge();
+            }
+            if (access.equals(ADMIN) && !id.admin()) {
+                return Response.text(403, "administrator access is required");
+            }
+            if (!r.method.equals("GET") && !r.method.equals("HEAD") && "session".equals(r.attrs.get("via"))
+                    && !sameOrigin(r)) {
+                return Response.text(403, "cross-site request refused");
+            }
+        }
+        r.attrs.put("identity", id);
+        try {
+            return m.route().handler().handle(r);
+        } catch (HttpException e) {
+            return Response.text(e.status, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return Response.text(400, e.getMessage());
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "request failed: " + r.method + " " + r.path, e);
+            return Response.text(500, "internal server error");
+        }
+    }
+
+    static Response challenge() {
+        return Response.text(401, "sign in required").header("WWW-Authenticate", "Basic realm=\"JTAK\"");
+    }
+
+    private static boolean sameOrigin(Request r) {
+        String origin = r.header("origin");
+        String host = r.header("host");
+        if (origin == null) {
+            String ref = r.header("referer");
+            if (ref == null) {
+                return r.header("x-requested-with") != null;
+            }
+            origin = ref;
+        }
+        if (host == null) {
+            return false;
+        }
+        String o = origin.replaceFirst("^https?://", "");
+        int slash = o.indexOf('/');
+        if (slash >= 0) {
+            o = o.substring(0, slash);
+        }
+        return o.equalsIgnoreCase(host);
+    }
+
+    /** Works out who sent a request from its certificate, credentials or session, or null when unknown. */
+    Identity identify(Request r) {
+        if (r.clientCert != null) {
+            Identity id = server.directory.identityFor(r.clientCert);
+            if (id != null) {
+                r.attrs.put("via", "certificate");
+                return id;
+            }
+            return null;
+        }
+        String auth = r.header("authorization");
+        if (auth != null && auth.regionMatches(true, 0, "Basic ", 0, 6)) {
+            try {
+                String dec = new String(Base64.getDecoder().decode(auth.substring(6).trim()), StandardCharsets.UTF_8);
+                int c = dec.indexOf(':');
+                if (c > 0) {
+                    Identity id = server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1));
+                    if (id != null) {
+                        r.attrs.put("via", "basic");
+                        return id;
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+            return null;
+        }
+        String sid = r.cookies().get(SESSION_COOKIE);
+        if (sid != null) {
+            Session s = sessions.get(sid);
+            if (s != null && s.expires.isAfter(Instant.now())) {
+                r.attrs.put("via", "session");
+                return s.identity;
+            }
+            sessions.remove(sid);
+        }
+        Config c = config();
+        if (c.allowAnonymous && !r.secure && r.localPort == c.httpPort) {
+            r.attrs.put("via", "anonymous");
+            return Identity.anonymous(c.anonymousGroup);
+        }
+        return null;
+    }
+
+    String newSession(Identity id) {
+        byte[] b = new byte[32];
+        RNG.nextBytes(b);
+        String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(b);
+        Instant now = Instant.now();
+        sessions.values().removeIf(s -> s.expires.isBefore(now));
+        sessions.put(sid, new Session(id, now.plusSeconds(SESSION_SECONDS)));
+        return sid;
+    }
+
+    void endSession(Request r) {
+        String sid = r.cookies().get(SESSION_COOKIE);
+        if (sid != null) {
+            sessions.remove(sid);
+        }
+    }
+
+    String sessionCookie(Request r, String sid, long maxAge) {
+        return SESSION_COOKIE + "=" + sid + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + maxAge
+                + (r.secure ? "; Secure" : "");
+    }
+
+    static Identity who(Request r) {
+        return (Identity) r.attrs.get("identity");
+    }
+
+    /** The host name the client used, for building links back to this server. */
+    String hostOf(Request r) {
+        String h = r.header("host");
+        if (h == null || h.isBlank()) {
+            return server.publicHost();
+        }
+        if (h.startsWith("[")) {
+            int end = h.indexOf(']');
+            return end > 0 ? h.substring(1, end) : server.publicHost();
+        }
+        int colon = h.lastIndexOf(':');
+        String host = colon > 0 ? h.substring(0, colon) : h;
+        return host.matches("[A-Za-z0-9.\\-]{1,253}") ? host : server.publicHost();
+    }
+
+    String baseUrl(Request r) {
+        String h = r.header("host");
+        if (h == null || !h.matches("[A-Za-z0-9.\\-:\\[\\]]{1,260}")) {
+            h = server.publicHost() + ":" + (r.secure ? r.localPort : config().httpPort);
+        }
+        return (r.secure ? "https://" : "http://") + h;
+    }
+
+    /** Groups a request may write to, falling back to the anonymous group. */
+    List<String> writeGroups(Identity id) {
+        if (id == null || id.inGroups().isEmpty()) {
+            return List.of(config().anonymousGroup);
+        }
+        return List.copyOf(id.inGroups());
+    }
+
+    /** True when the identity may see something stored with these groups. */
+    static boolean visible(Identity id, List<String> groups, String owner) {
+        if (id == null) {
+            return false;
+        }
+        if (id.admin() || groups.isEmpty() || (!id.anonymous() && id.name().equals(owner))) {
+            return true;
+        }
+        for (String g : groups) {
+            if (id.outGroups().contains(g) || id.inGroups().contains(g)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

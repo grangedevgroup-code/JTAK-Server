@@ -1,0 +1,136 @@
+package org.jtak.http;
+
+import org.jtak.util.Json;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** An HTTP response with a byte body, a file body or a streaming writer. */
+public final class Response {
+    /** Writes a streamed body. */
+    public interface BodyWriter {
+        void write(OutputStream out) throws IOException;
+    }
+
+    public int status;
+    public final Map<String, String> headers = new LinkedHashMap<>();
+    public final List<String> cookies = new ArrayList<>();
+    public byte[] body = new byte[0];
+    public Path file;
+    public BodyWriter writer;
+    /** Called after the response is written, with the raw socket streams, for protocol upgrades. */
+    public Upgrade upgrade;
+
+    /** Takes over a connection after a 101 response. */
+    public interface Upgrade {
+        void run(InputStream in, OutputStream out) throws IOException;
+    }
+
+    public Response(int status) {
+        this.status = status;
+    }
+
+    public Response header(String k, String v) {
+        headers.put(k, v);
+        return this;
+    }
+
+    public Response type(String ct) {
+        return header("Content-Type", ct);
+    }
+
+    public static Response bytes(int status, String type, byte[] body) {
+        Response r = new Response(status);
+        r.body = body;
+        r.type(type);
+        return r;
+    }
+
+    public static Response text(int status, String text) {
+        return bytes(status, "text/plain; charset=utf-8", text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static Response ok(String text) {
+        return text(200, text);
+    }
+
+    public static Response json(Object v) {
+        return json(200, v);
+    }
+
+    public static Response json(int status, Object v) {
+        return bytes(status, "application/json", Json.write(v).getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static Response xml(String xml) {
+        return bytes(200, "application/xml", xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static Response html(String html) {
+        return bytes(200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static Response empty(int status) {
+        return new Response(status);
+    }
+
+    public static Response file(Path p, String type) {
+        Response r = new Response(200);
+        r.file = p;
+        r.type(type);
+        return r;
+    }
+
+    public static Response redirect(String location) {
+        return new Response(302).header("Location", location);
+    }
+
+    /** Wraps data in the TAK API result envelope that clients expect. */
+    public static Response apiResult(String type, Object data) {
+        return json(Json.map("version", "3", "type", type, "data", data, "nodeId", ApiInfo.nodeId()));
+    }
+
+    public Response attachment(String filename) {
+        String safe = filename.replaceAll("[^A-Za-z0-9._ -]", "_");
+        return header("Content-Disposition", "attachment; filename=\"" + safe + "\"");
+    }
+
+    public Response cookie(String c) {
+        cookies.add(c);
+        return this;
+    }
+
+    long length() throws IOException {
+        if (writer != null) {
+            return -1;
+        }
+        if (file != null) {
+            return Files.size(file);
+        }
+        return body.length;
+    }
+
+    /** Holder for the node id shown in API envelopes. */
+    public static final class ApiInfo {
+        private static volatile String node = "";
+
+        private ApiInfo() {
+        }
+
+        public static String nodeId() {
+            return node;
+        }
+
+        public static void nodeId(String id) {
+            node = id;
+        }
+    }
+}

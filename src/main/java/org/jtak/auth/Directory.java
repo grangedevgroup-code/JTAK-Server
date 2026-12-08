@@ -1,0 +1,359 @@
+package org.jtak.auth;
+
+import org.jtak.Config;
+import org.jtak.store.Collection;
+import org.jtak.util.Json;
+import org.jtak.util.Xml;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
+
+/** Users, groups and issued certificates. */
+public final class Directory {
+    private static final String DUMMY_HASH = Bcrypt.hash("not a real password", 10);
+    private static final int FREE_ATTEMPTS = 5;
+
+    private final Collection users;
+    private final Collection groups;
+    private final Collection certs;
+    private final Supplier<Config> config;
+    private final Ldap ldap;
+    private final Map<String, Lockout> lockouts = new ConcurrentHashMap<>();
+
+    private record Lockout(int failures, long until) {
+    }
+
+    public Directory(Path dir, Supplier<Config> config) throws IOException {
+        this.users = new Collection(dir.resolve("users.jsonl"));
+        this.groups = new Collection(dir.resolve("groups.jsonl"));
+        this.certs = new Collection(dir.resolve("certificates.jsonl"));
+        this.config = config;
+        this.ldap = new Ldap(config);
+    }
+
+    /** A stored user. */
+    public record User(String name, String hash, boolean admin, List<String> inGroups, List<String> outGroups,
+                       boolean disabled, String created) {
+        public Map<String, Object> toJson(boolean withHash) {
+            Map<String, Object> m = Json.map("name", name, "admin", admin, "inGroups", inGroups,
+                    "outGroups", outGroups, "disabled", disabled, "created", created);
+            if (withHash) {
+                m.put("hash", hash);
+            }
+            return m;
+        }
+
+        static User from(Map<String, Object> m) {
+            return new User(Json.str(m, "name", ""), Json.str(m, "hash", ""), Json.bool(m, "admin", false),
+                    Json.strings(m, "inGroups"), Json.strings(m, "outGroups"), Json.bool(m, "disabled", false),
+                    Json.str(m, "created", ""));
+        }
+    }
+
+    static String key(String name) {
+        return name.trim().toLowerCase(Locale.ROOT);
+    }
+
+    public static boolean validName(String name) {
+        return name != null && name.matches("[A-Za-z0-9._@\\-]{1,64}");
+    }
+
+    public static boolean validGroup(String name) {
+        return name != null && !name.isBlank() && name.length() <= 128 && name.chars().noneMatch(c -> c < 0x20);
+    }
+
+    public User user(String name) {
+        if (name == null) {
+            return null;
+        }
+        Map<String, Object> m = users.get(key(name));
+        return m == null ? null : User.from(m);
+    }
+
+    public List<User> users() {
+        List<User> out = new ArrayList<>();
+        for (Map<String, Object> m : users.values()) {
+            out.add(User.from(m));
+        }
+        out.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
+        return out;
+    }
+
+    public int userCount() {
+        return users.size();
+    }
+
+    /** Creates or replaces a user, hashing the password unless it is already a bcrypt hash. */
+    public User putUser(String name, String password, boolean admin, List<String> in, List<String> out) {
+        if (!validName(name)) {
+            throw new IllegalArgumentException("user names use letters, digits and . _ @ - only (1 to 64)");
+        }
+        User old = user(name);
+        String hash;
+        if (password == null || password.isEmpty()) {
+            if (old == null) {
+                throw new IllegalArgumentException("a new user needs a password");
+            }
+            hash = old.hash;
+        } else if (Bcrypt.isHash(password)) {
+            hash = password;
+        } else {
+            checkPassword(password);
+            hash = Bcrypt.hash(password);
+        }
+        List<String> ins = clean(in);
+        List<String> outs = clean(out);
+        if (ins.isEmpty() && outs.isEmpty()) {
+            ins = new ArrayList<>(config.get().defaultGroups);
+            outs = new ArrayList<>(config.get().defaultGroups);
+        }
+        for (String g : ins) {
+            ensureGroup(g);
+        }
+        for (String g : outs) {
+            ensureGroup(g);
+        }
+        User u = new User(old != null ? old.name : name, hash, admin, ins, outs, old != null && old.disabled,
+                old != null ? old.created : Instant.now().toString());
+        users.put(key(name), u.toJson(true));
+        return u;
+    }
+
+    public void setDisabled(String name, boolean disabled) {
+        User u = user(name);
+        if (u == null) {
+            throw new IllegalArgumentException("no such user");
+        }
+        users.put(key(name), new User(u.name, u.hash, u.admin, u.inGroups, u.outGroups, disabled, u.created)
+                .toJson(true));
+    }
+
+    public boolean deleteUser(String name) {
+        return users.delete(key(name));
+    }
+
+    public static void checkPassword(String password) {
+        if (password.length() < 8) {
+            throw new IllegalArgumentException("passwords need at least 8 characters");
+        }
+        if (password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+            throw new IllegalArgumentException("passwords can be at most 72 bytes");
+        }
+    }
+
+    private static List<String> clean(List<String> l) {
+        Set<String> s = new LinkedHashSet<>();
+        if (l != null) {
+            for (String g : l) {
+                if (validGroup(g)) {
+                    s.add(g.trim());
+                }
+            }
+        }
+        return new ArrayList<>(s);
+    }
+
+    public void ensureGroup(String name) {
+        if (validGroup(name) && !groups.has(name)) {
+            groups.put(name, Json.map("name", name, "description", "", "created", Instant.now().toString()));
+        }
+    }
+
+    public boolean deleteGroup(String name) {
+        return groups.delete(name);
+    }
+
+    /** All group names known from the group list and user memberships. */
+    public List<String> groupNames() {
+        Set<String> s = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        s.addAll(groups.keys());
+        for (User u : users()) {
+            s.addAll(u.inGroups);
+            s.addAll(u.outGroups);
+        }
+        s.addAll(config.get().defaultGroups);
+        s.add(config.get().anonymousGroup);
+        return new ArrayList<>(s);
+    }
+
+    public Map<String, Object> group(String name) {
+        return groups.get(name);
+    }
+
+    public void putGroup(String name, String description) {
+        if (!validGroup(name)) {
+            throw new IllegalArgumentException("bad group name");
+        }
+        Map<String, Object> g = groups.get(name);
+        if (g == null) {
+            g = Json.map("name", name, "created", Instant.now().toString());
+        }
+        g.put("description", description == null ? "" : description);
+        groups.put(name, g);
+    }
+
+    public Identity identity(User u, String via) {
+        return new Identity(u.name, u.admin, new LinkedHashSet<>(u.inGroups), new LinkedHashSet<>(u.outGroups), via);
+    }
+
+    /** Checks a user name and password against local users and then LDAP, returning null on failure. */
+    public Identity authenticate(String name, String password) {
+        if (name == null || password == null || name.isEmpty() || password.isEmpty() || name.length() > 256) {
+            return null;
+        }
+        String k = key(name);
+        Lockout lock = lockouts.get(k);
+        if (lock != null && lock.until > System.currentTimeMillis()) {
+            Bcrypt.verify(password, DUMMY_HASH);
+            return null;
+        }
+        User u = user(name);
+        Identity id = null;
+        if (u != null) {
+            if (Bcrypt.verify(password, u.hash) && !u.disabled) {
+                id = identity(u, "password");
+            }
+        } else {
+            id = ldap.authenticate(name, password);
+            if (id == null) {
+                Bcrypt.verify(password, DUMMY_HASH);
+            }
+        }
+        if (id != null) {
+            lockouts.remove(k);
+            return id;
+        }
+        lockouts.compute(k, (key, old) -> {
+            int n = old == null ? 1 : old.failures + 1;
+            long until = n >= FREE_ATTEMPTS ? System.currentTimeMillis() + 60_000L * Math.min(15, n - FREE_ATTEMPTS + 1)
+                    : 0;
+            return new Lockout(n, until);
+        });
+        if (lockouts.size() > 100_000) {
+            lockouts.clear();
+        }
+        return null;
+    }
+
+    /** Resolves the identity of a client certificate by its common name. */
+    public Identity identityFor(X509Certificate cert) {
+        if (isRevoked(cert)) {
+            return null;
+        }
+        String cn = org.jtak.pki.CertAuthority.commonName(cert);
+        User u = user(cn);
+        if (u != null) {
+            return u.disabled ? null : identity(u, "certificate");
+        }
+        Identity viaLdap = ldap.lookup(cn);
+        if (viaLdap != null) {
+            return viaLdap;
+        }
+        Config c = config.get();
+        return new Identity(cn.isEmpty() ? "unknown" : cn, false, new LinkedHashSet<>(c.defaultGroups),
+                new LinkedHashSet<>(c.defaultGroups), "certificate");
+    }
+
+    public void recordCert(X509Certificate cert, String user, String clientUid, String how) {
+        certs.put(cert.getSerialNumber().toString(16), Json.map(
+                "serial", cert.getSerialNumber().toString(16),
+                "user", user,
+                "subject", cert.getSubjectX500Principal().getName(),
+                "fingerprint", org.jtak.pki.CertAuthority.fingerprint(cert),
+                "issued", cert.getNotBefore().toInstant().toString(),
+                "expires", cert.getNotAfter().toInstant().toString(),
+                "clientUid", clientUid == null ? "" : clientUid,
+                "how", how,
+                "revoked", false));
+    }
+
+    public List<Map<String, Object>> certificates() {
+        return certs.values();
+    }
+
+    public boolean revoke(String serial) {
+        Map<String, Object> rec = certs.get(serial);
+        if (rec == null) {
+            return false;
+        }
+        rec.put("revoked", true);
+        rec.put("revokedAt", Instant.now().toString());
+        certs.put(serial, rec);
+        return true;
+    }
+
+    public boolean isRevoked(X509Certificate cert) {
+        Map<String, Object> rec = certs.get(cert.getSerialNumber().toString(16));
+        return rec != null && Json.bool(rec, "revoked", false);
+    }
+
+    /** Imports users from an official UserAuthenticationFile.xml and returns how many were read. */
+    public int importUserFile(String xml) {
+        Xml root = Xml.parse(xml);
+        int n = 0;
+        for (Xml u : root.all("User")) {
+            String name = u.attr("identifier");
+            if (!validName(name)) {
+                continue;
+            }
+            String pw = u.attr("password");
+            List<String> in = new ArrayList<>();
+            List<String> out = new ArrayList<>();
+            for (Xml g : u.children) {
+                String local = Xml.localName(g.name);
+                switch (local) {
+                    case "groupList" -> {
+                        in.add(g.text.trim());
+                        out.add(g.text.trim());
+                    }
+                    case "groupListIN" -> in.add(g.text.trim());
+                    case "groupListOUT" -> out.add(g.text.trim());
+                    default -> {
+                    }
+                }
+            }
+            boolean admin = u.attr("role").equals("ROLE_ADMIN");
+            if (pw.isEmpty()) {
+                pw = user(name) != null ? null : Bcrypt.hash(java.util.UUID.randomUUID().toString());
+            } else if (!Bcrypt.isHash(pw) && pw.length() < 8) {
+                continue;
+            }
+            putUser(name, pw, admin, in, out);
+            n++;
+        }
+        return n;
+    }
+
+    /** Writes users in the official UserAuthenticationFile.xml layout. */
+    public String exportUserFile() {
+        Xml root = new Xml("UserAuthenticationFile").attr("xmlns", "http://bbn.com/marti/xml/bindings");
+        for (User u : users()) {
+            Xml x = root.add("User").attr("identifier", u.name).attr("password", u.hash)
+                    .attr("passwordHashed", "true").attr("role", u.admin ? "ROLE_ADMIN" : "ROLE_ANONYMOUS");
+            for (String g : u.inGroups) {
+                x.add(u.outGroups.contains(g) ? "groupList" : "groupListIN").text = g;
+            }
+            for (String g : u.outGroups) {
+                if (!u.inGroups.contains(g)) {
+                    x.add("groupListOUT").text = g;
+                }
+            }
+        }
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" + root;
+    }
+
+    public Ldap ldap() {
+        return ldap;
+    }
+}

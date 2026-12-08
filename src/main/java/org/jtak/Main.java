@@ -1,0 +1,431 @@
+package org.jtak;
+
+import org.jtak.api.Packages;
+import org.jtak.auth.Directory;
+import org.jtak.pki.CertAuthority;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.logging.ConsoleHandler;
+import java.util.logging.Formatter;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+
+/** Command line entry point. */
+public final class Main {
+    private static final PrintStream OUT = System.out;
+
+    private Main() {
+    }
+
+    public static String version() {
+        try (InputStream in = Main.class.getResourceAsStream("/jtak-version.properties")) {
+            Properties p = new Properties();
+            if (in != null) {
+                p.load(in);
+            }
+            return p.getProperty("version", "dev");
+        } catch (IOException e) {
+            return "dev";
+        }
+    }
+
+    private static final String USAGE = """
+            usage: jtak <command> [options]
+
+            commands:
+              run                          start the server (default)
+              init                         create the configuration, certificates and an admin user
+              user add NAME [--admin] [--groups A,B] [--password P]
+              user passwd NAME [--password P]
+              user list
+              user del NAME
+              users import FILE            import an official UserAuthenticationFile.xml
+              package tcp|enroll|cert [--user NAME] [--host HOST] --out FILE.zip
+              install [--address HOST]     install as a system service and open the firewall (run as root)
+              uninstall                    remove the service, keeping the data folder
+              version
+
+            options:
+              --data DIR                   data folder (default: JTAK_DATA or ./data)
+              --log FILE                   also write the log to FILE, rotated at 10 MB
+            """;
+
+    public static void main(String[] args) throws Exception {
+        List<String> rest = new ArrayList<>(Arrays.asList(args));
+        Map<String, String> opts = new HashMap<>();
+        List<String> flags = new ArrayList<>();
+        for (int k = 0; k < rest.size(); k++) {
+            String a = rest.get(k);
+            if (a.startsWith("--")) {
+                String name = a.substring(2);
+                int eq = name.indexOf('=');
+                if (eq > 0) {
+                    opts.put(name.substring(0, eq), name.substring(eq + 1));
+                } else if (k + 1 < rest.size() && !rest.get(k + 1).startsWith("--") && !name.equals("admin")) {
+                    opts.put(name, rest.get(k + 1));
+                    rest.remove(k + 1);
+                } else {
+                    flags.add(name);
+                }
+                rest.remove(k);
+                k--;
+            }
+        }
+        if (flags.contains("help") || !rest.isEmpty() && rest.getFirst().equals("help")) {
+            OUT.print(USAGE);
+            return;
+        }
+        String env = System.getenv("JTAK_DATA");
+        Path data = Path.of(opts.getOrDefault("data", env != null && !env.isBlank() ? env : "data"))
+                .toAbsolutePath();
+        String cmd = rest.isEmpty() ? "run" : rest.getFirst();
+        setupLogging(opts.get("log"));
+        int code = switch (cmd) {
+            case "run" -> run(data);
+            case "init" -> init(data);
+            case "user" -> user(data, rest, opts, flags);
+            case "users" -> importUsers(data, rest);
+            case "package" -> pkg(data, rest, opts);
+            case "install" -> install(opts, flags);
+            case "uninstall" -> uninstall(flags);
+            case "version" -> {
+                OUT.println("JTAK Server " + version());
+                yield 0;
+            }
+            default -> {
+                System.err.print(USAGE);
+                yield 2;
+            }
+        };
+        if (code != 0) {
+            System.exit(code);
+        }
+    }
+
+    static void setupLogging(String logFile) throws IOException {
+        Logger root = Logger.getLogger("");
+        for (var h : root.getHandlers()) {
+            root.removeHandler(h);
+        }
+        ConsoleHandler h = new ConsoleHandler() {
+            {
+                setOutputStream(System.out);
+            }
+        };
+        String level = System.getenv("JTAK_LOG");
+        Level lv = Level.INFO;
+        if ("debug".equalsIgnoreCase(level)) {
+            lv = Level.FINE;
+        }
+        h.setLevel(lv);
+        root.setLevel(lv);
+        DateTimeFormatter f = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC);
+        h.setFormatter(new Formatter() {
+            @Override
+            public String format(LogRecord r) {
+                StringBuilder b = new StringBuilder();
+                b.append(f.format(r.getInstant())).append(' ').append(r.getLevel().getName()).append(' ')
+                        .append(formatMessage(r)).append('\n');
+                if (r.getThrown() != null && r.getLevel().intValue() >= Level.WARNING.intValue()) {
+                    b.append("  ").append(r.getThrown()).append('\n');
+                }
+                return b.toString();
+            }
+        });
+        root.addHandler(h);
+        if (logFile != null && !logFile.isBlank()) {
+            java.util.logging.FileHandler fh = new java.util.logging.FileHandler(logFile, 10 << 20, 3, true);
+            fh.setLevel(lv);
+            fh.setFormatter(h.getFormatter());
+            root.addHandler(fh);
+        }
+    }
+
+    static int run(Path data) throws Exception {
+        boolean fresh = !Files.exists(data.resolve("db").resolve("users.jsonl"));
+        Server s = new Server(data, version());
+        if (fresh && s.directory.userCount() == 0) {
+            createAdmin(s.directory, data);
+        }
+        s.start();
+        CountDownLatch done = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            s.close();
+            done.countDown();
+        }));
+        done.await();
+        return 0;
+    }
+
+    private static String createAdmin(Directory dir, Path data) throws IOException {
+        String pw = randomPassword();
+        dir.putUser("admin", pw, true, List.of(), List.of());
+        Path f = data.resolve("admin-password.txt");
+        Files.writeString(f, "admin\n" + pw + "\n");
+        try {
+            Files.setPosixFilePermissions(f, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException e) {
+            Logger.getLogger(Main.class.getName()).fine("no POSIX permissions on " + f);
+        }
+        Logger.getLogger(Main.class.getName()).info("created user admin, password saved in " + f);
+        return pw;
+    }
+
+    static String randomPassword() {
+        String chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+        SecureRandom r = new SecureRandom();
+        StringBuilder b = new StringBuilder();
+        for (int k = 0; k < 16; k++) {
+            b.append(chars.charAt(r.nextInt(chars.length())));
+        }
+        return b.toString();
+    }
+
+    static int init(Path data) throws Exception {
+        try (Server s = new Server(data, version())) {
+            if (s.directory.userCount() == 0) {
+                createAdmin(s.directory, data);
+            }
+            OUT.println("data folder:    " + data);
+            OUT.println("CA fingerprint: " + CertAuthority.fingerprint(s.ca.cert()));
+            OUT.println("server address: " + s.publicHost());
+        }
+        return 0;
+    }
+
+    private static String readPassword(Map<String, String> opts) throws IOException {
+        if (opts.containsKey("password")) {
+            return opts.get("password");
+        }
+        if (System.console() != null) {
+            char[] pw = System.console().readPassword("password: ");
+            return pw == null ? "" : new String(pw);
+        }
+        String line = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).strip();
+        return line.isEmpty() ? randomPassword() : line;
+    }
+
+    static int user(Path data, List<String> rest, Map<String, String> opts, List<String> flags) throws Exception {
+        if (rest.size() < 2) {
+            System.err.print(USAGE);
+            return 2;
+        }
+        try (Server s = new Server(data, version())) {
+            Directory d = s.directory;
+            switch (rest.get(1)) {
+                case "add" -> {
+                    if (rest.size() < 3) {
+                        System.err.println("user add needs a name");
+                        return 2;
+                    }
+                    String pw = readPassword(opts);
+                    List<String> groups = opts.containsKey("groups")
+                            ? Arrays.stream(opts.get("groups").split(",")).map(String::trim).toList() : List.of();
+                    d.putUser(rest.get(2), pw, flags.contains("admin"), groups, groups);
+                    OUT.println("saved user " + rest.get(2));
+                    if (!opts.containsKey("password") && System.console() == null) {
+                        OUT.println("password: " + pw);
+                    }
+                }
+                case "passwd" -> {
+                    Directory.User u = d.user(rest.size() > 2 ? rest.get(2) : "");
+                    if (u == null) {
+                        System.err.println("no such user");
+                        return 1;
+                    }
+                    d.putUser(u.name(), readPassword(opts), u.admin(), u.inGroups(), u.outGroups());
+                    OUT.println("password changed for " + u.name());
+                }
+                case "list" -> {
+                    for (Directory.User u : d.users()) {
+                        OUT.println(u.name() + (u.admin() ? " (admin)" : "") + (u.disabled() ? " (disabled)" : "")
+                                + " in=" + u.inGroups() + " out=" + u.outGroups());
+                    }
+                }
+                case "del" -> {
+                    if (rest.size() < 3 || !d.deleteUser(rest.get(2))) {
+                        System.err.println("no such user");
+                        return 1;
+                    }
+                    OUT.println("deleted " + rest.get(2));
+                }
+                default -> {
+                    System.err.print(USAGE);
+                    return 2;
+                }
+            }
+        }
+        return 0;
+    }
+
+    static int importUsers(Path data, List<String> rest) throws Exception {
+        if (rest.size() < 3 || !rest.get(1).equals("import")) {
+            System.err.print(USAGE);
+            return 2;
+        }
+        try (Server s = new Server(data, version())) {
+            int n = s.directory.importUserFile(Files.readString(Path.of(rest.get(2))));
+            OUT.println("imported " + n + " users");
+        }
+        return 0;
+    }
+
+    /** The folder the program was installed into, from the launcher or the jar location. */
+    static Path home() {
+        String h = System.getProperty("jtak.home");
+        if (h != null && !h.isBlank()) {
+            return Path.of(h).toAbsolutePath();
+        }
+        try {
+            Path jar = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return jar.getParent().getParent();
+        } catch (java.net.URISyntaxException | SecurityException e) {
+            return Path.of(".").toAbsolutePath();
+        }
+    }
+
+    static boolean isAdmin() {
+        if (org.jtak.install.Installer.os().equals("windows")) {
+            try {
+                Process p = new ProcessBuilder("net", "session").redirectErrorStream(true).start();
+                p.getInputStream().readAllBytes();
+                return p.waitFor() == 0;
+            } catch (IOException e) {
+                return false;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return "root".equals(System.getProperty("user.name"));
+    }
+
+    static int install(Map<String, String> opts, List<String> flags) throws Exception {
+        boolean dry = flags.contains("dry-run");
+        if (!dry && !isAdmin()) {
+            System.err.println("install needs root or administrator rights");
+            return 1;
+        }
+        org.jtak.install.Installer.Layout l = org.jtak.install.Installer.defaults(home());
+        if (opts.containsKey("data")) {
+            l = new org.jtak.install.Installer.Layout(l.home(), l.launcher(), Path.of(opts.get("data")), l.log(),
+                    l.os());
+        }
+        if (!Files.isExecutable(l.launcher()) && !dry) {
+            System.err.println("launcher not found at " + l.launcher() + "; install from a release archive");
+            return 1;
+        }
+        Config c;
+        String password = null;
+        String fingerprint;
+        String host;
+        try (Server s = new Server(l.data(), version())) {
+            c = s.config();
+            if (opts.containsKey("address")) {
+                c.address = opts.get("address");
+                s.updateConfig(c);
+            }
+            if (s.directory.userCount() == 0) {
+                password = createAdmin(s.directory, l.data());
+            }
+            fingerprint = CertAuthority.fingerprint(s.ca.cert());
+            host = s.publicHost();
+        }
+        org.jtak.install.Installer in = new org.jtak.install.Installer(l, dry);
+        List<Integer> tcp = new ArrayList<>();
+        for (int p : new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}) {
+            if (p > 0) {
+                tcp.add(p);
+            }
+        }
+        int[] udp = c.udpPort > 0 ? new int[] {c.udpPort} : new int[0];
+        org.jtak.install.Installer.Manager m = in.install(tcp.stream().mapToInt(Integer::intValue).toArray(), udp);
+        if (dry) {
+            in.actions().forEach(a -> OUT.println("would run: " + a));
+            return 0;
+        }
+        OUT.println();
+        OUT.println("JTAK Server " + version() + " is installed (" + m.name().toLowerCase(java.util.Locale.ROOT)
+                + ").");
+        OUT.println("  data folder:     " + l.data());
+        OUT.println("  web dashboard:   https://" + host + ":" + c.httpsPort + "/  and  http://" + host + ":"
+                + c.httpPort + "/");
+        OUT.println("  TAK clients:     " + host + ":" + c.tlsPort + " (TLS), " + host + ":" + c.tcpPort + " (TCP)");
+        OUT.println("  enrollment:      " + host + ":" + c.enrollPort);
+        OUT.println("  CA fingerprint:  " + fingerprint);
+        if (password != null) {
+            OUT.println("  admin password:  " + password + "   (also in " + l.data().resolve("admin-password.txt")
+                    + ")");
+        }
+        return 0;
+    }
+
+    static int uninstall(List<String> flags) throws Exception {
+        boolean dry = flags.contains("dry-run");
+        if (!dry && !isAdmin()) {
+            System.err.println("uninstall needs root or administrator rights");
+            return 1;
+        }
+        org.jtak.install.Installer in = new org.jtak.install.Installer(
+                org.jtak.install.Installer.defaults(home()), dry);
+        in.uninstall();
+        if (dry) {
+            in.actions().forEach(a -> OUT.println("would run: " + a));
+        } else {
+            OUT.println("JTAK Server service removed. The data folder was kept.");
+        }
+        return 0;
+    }
+
+    static int pkg(Path data, List<String> rest, Map<String, String> opts) throws Exception {
+        if (rest.size() < 2 || !opts.containsKey("out")) {
+            System.err.print(USAGE);
+            return 2;
+        }
+        try (Server s = new Server(data, version())) {
+            Config c = s.config();
+            String host = opts.getOrDefault("host", s.publicHost());
+            String user = opts.getOrDefault("user", "");
+            byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), s.ca.cert());
+            byte[] zip = switch (rest.get(1)) {
+                case "tcp" -> Packages.connection(c, Packages.Kind.TCP, host, "", trust, null);
+                case "enroll" -> Packages.connection(c, Packages.Kind.ENROLL, host, user, trust, null);
+                case "cert" -> {
+                    if (s.directory.user(user) == null) {
+                        System.err.println("cert packages need an existing --user");
+                        yield null;
+                    }
+                    CertAuthority.Issued is = s.ca.issueClient(user, Duration.ofDays(c.clientDays));
+                    s.directory.recordCert(is.cert(), user, "", "package");
+                    byte[] p12 = CertAuthority.keyStore(user, is.key(), c.certPassword.toCharArray(), is.cert(),
+                            s.ca.cert());
+                    yield Packages.connection(c, Packages.Kind.CERT, host, user, trust, p12);
+                }
+                default -> null;
+            };
+            if (zip == null) {
+                return 1;
+            }
+            Files.write(Path.of(opts.get("out")), zip);
+            OUT.println("wrote " + opts.get("out"));
+        }
+        return 0;
+    }
+}

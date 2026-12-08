@@ -1,0 +1,185 @@
+package org.jtak.core;
+
+import org.jtak.auth.Identity;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/** One connected TAK client with a bounded send queue drained by its own writer thread. */
+public final class Client {
+    private static final Logger LOG = Logger.getLogger(Client.class.getName());
+    private static final AtomicLong IDS = new AtomicLong();
+    private static final Object SWITCH_TO_PROTO = new Object();
+
+    /** Where a client's bytes go. */
+    public interface Sink {
+        void write(byte[] data, boolean protobuf) throws IOException;
+
+        void flush() throws IOException;
+
+        void close();
+    }
+
+    /** A geographic subscription filter sent by the client. */
+    public record Box(double minLat, double minLon, double maxLat, double maxLon) {
+        boolean contains(double lat, double lon) {
+            return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon;
+        }
+    }
+
+    public final String id = Long.toString(IDS.incrementAndGet());
+    public final String kind;
+    public final String remote;
+    public final Instant connected = Instant.now();
+    private volatile Identity identity;
+    private final Sink sink;
+    private final BlockingQueue<Object> queue;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean writerStarted = new AtomicBoolean();
+    private volatile boolean protobuf;
+    private volatile Runnable onClose;
+
+    /** Serial of the client certificate, in hex, for connections that presented one. */
+    public volatile String certSerial = "";
+    public volatile String uid = "";
+    public volatile String callsign = "";
+    public volatile String type = "";
+    public volatile String team = "";
+    public volatile String role = "";
+    public volatile String takv = "";
+    public volatile String battery = "";
+    public volatile Instant lastSeen = Instant.now();
+    public volatile boolean incognito;
+    public volatile java.util.List<Box> geoFilter;
+    public final AtomicLong received = new AtomicLong();
+    public final AtomicLong sent = new AtomicLong();
+    public final AtomicLong dropped = new AtomicLong();
+    /** Other UIDs relayed through this connection, such as devices behind a mesh gateway. */
+    public final Map<String, String> relayed = new ConcurrentHashMap<>();
+
+    public Client(String kind, String remote, Identity identity, Sink sink, int queueLength) {
+        this.kind = kind;
+        this.remote = remote;
+        this.identity = identity;
+        this.sink = sink;
+        this.queue = new ArrayBlockingQueue<>(queueLength);
+    }
+
+    public Identity identity() {
+        return identity;
+    }
+
+    public void identity(Identity id) {
+        identity = id;
+    }
+
+    public boolean isProtobuf() {
+        return protobuf;
+    }
+
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    public void onClose(Runnable r) {
+        onClose = r;
+    }
+
+    /** Starts the writer thread. */
+    public void start() {
+        if (writerStarted.compareAndSet(false, true)) {
+            Thread.ofVirtual().name("client-writer-" + id).start(this::writeLoop);
+        }
+    }
+
+    /** Queues a message and returns false when it had to be dropped. */
+    public boolean send(Message m) {
+        if (closed.get()) {
+            return false;
+        }
+        if (!queue.offer(m)) {
+            dropped.incrementAndGet();
+            return false;
+        }
+        return true;
+    }
+
+    /** Queues a switch to TAK protocol framing after everything already queued. */
+    public void switchToProtobuf() {
+        try {
+            if (!queue.offer(SWITCH_TO_PROTO, 5, TimeUnit.SECONDS)) {
+                close();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            close();
+        }
+    }
+
+    private void writeLoop() {
+        try {
+            while (!closed.get()) {
+                Object item = queue.poll(30, TimeUnit.SECONDS);
+                if (item == null) {
+                    continue;
+                }
+                do {
+                    if (item == SWITCH_TO_PROTO) {
+                        sink.flush();
+                        protobuf = true;
+                    } else {
+                        Message m = (Message) item;
+                        sink.write(protobuf ? m.protoFrame() : m.xml(), protobuf);
+                        sent.incrementAndGet();
+                    }
+                    item = queue.poll();
+                } while (item != null);
+                sink.flush();
+            }
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "write to client " + id + " failed", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            close();
+        }
+    }
+
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            sink.close();
+            queue.clear();
+            Runnable r = onClose;
+            if (r != null) {
+                r.run();
+            }
+        }
+    }
+
+    /** True when the client's geographic filter lets this position through. */
+    public boolean wants(Message m) {
+        java.util.List<Box> boxes = geoFilter;
+        if (boxes == null || boxes.isEmpty() || !m.event.type.startsWith("a-")) {
+            return true;
+        }
+        for (Box b : boxes) {
+            if (b.contains(m.event.lat, m.event.lon)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public int queued() {
+        return queue.size();
+    }
+}

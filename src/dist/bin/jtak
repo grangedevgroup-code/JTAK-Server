@@ -1,0 +1,20 @@
+#!/bin/sh
+# Starts JTAK Server with the bundled Java runtime, or the system one when there is none.
+set -e
+self="$0"
+while [ -L "$self" ]; do
+	link="$(readlink "$self")"
+	case "$link" in
+		/*) self="$link" ;;
+		*) self="$(dirname "$self")/$link" ;;
+	esac
+done
+home="$(cd "$(dirname "$self")/.." && pwd)"
+if [ -x "$home/runtime/bin/java" ]; then
+	java="$home/runtime/bin/java"
+elif [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+	java="$JAVA_HOME/bin/java"
+else
+	java="java"
+fi
+exec "$java" ${JTAK_JAVA_OPTS:--XX:MaxRAMPercentage=50} -Djtak.home="$home" -jar "$home/lib/jtak-server.jar" "$@"

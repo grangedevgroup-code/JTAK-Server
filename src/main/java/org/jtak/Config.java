@@ -1,0 +1,168 @@
+package org.jtak;
+
+import org.jtak.util.Json;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/** Server settings stored as JSON in the data folder. */
+public final class Config {
+    public String name = "JTAK Server";
+    public String address = "";
+    public String nodeId = UUID.randomUUID().toString().replace("-", "");
+    public String bind = "0.0.0.0";
+
+    public int tcpPort = 8087;
+    public int udpPort = 8087;
+    public int tlsPort = 8089;
+    public int httpPort = 8080;
+    public int httpsPort = 8443;
+    public int enrollPort = 8446;
+    public int federationPort = 9001;
+    public boolean federationEnabled = false;
+
+    public boolean multicastEnabled = false;
+    public String multicastGroup = "239.2.3.1";
+    public int multicastPort = 6969;
+
+    public String certOrg = "JTAK";
+    public String certUnit = "JTAK";
+    public String certPassword = "atakatak";
+    public int keyBits = 2048;
+    public int clientDays = 365;
+    public int serverDays = 825;
+    public boolean legacyPkcs12 = true;
+
+    /** Plain TCP and UDP clients join this group when they are not authenticated. */
+    public String anonymousGroup = "__ANON__";
+    public boolean allowAnonymous = true;
+    public List<String> defaultGroups = new ArrayList<>(List.of("__ANON__"));
+
+    public int maxClients = 5000;
+    public int maxMessageBytes = 8 * 1024 * 1024;
+    public int maxUploadMB = 400;
+    public int queueLength = 2048;
+    public int idleTimeoutSec = 0;
+
+    public boolean protobuf = true;
+    public boolean sendLatestSa = true;
+    public int historyDays = 7;
+    public int fileDays = 0;
+
+    public List<String> ldapUrls = new ArrayList<>();
+    public String ldapBindDn = "";
+    public String ldapBindPassword = "";
+    public String ldapUserBase = "";
+    public String ldapUserFilter = "(sAMAccountName={username})";
+    public String ldapGroupPrefix = "";
+
+    public static Config load(Path file) throws IOException {
+        Config c = new Config();
+        if (Files.exists(file)) {
+            c.apply(Json.parseObject(Files.readString(file)));
+        }
+        return c;
+    }
+
+    public void save(Path file) throws IOException {
+        Files.createDirectories(file.getParent());
+        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+        Files.writeString(tmp, Json.pretty(toJson()));
+        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** Applies settings from a parsed JSON object, keeping defaults for anything missing. */
+    public void apply(Map<String, Object> m) {
+        name = Json.str(m, "name", name);
+        address = Json.str(m, "address", address);
+        nodeId = Json.str(m, "nodeId", nodeId);
+        bind = Json.str(m, "bind", bind);
+        Map<String, Object> ports = Json.obj(m, "ports");
+        tcpPort = port(ports, "tcp", tcpPort);
+        udpPort = port(ports, "udp", udpPort);
+        tlsPort = port(ports, "tls", tlsPort);
+        httpPort = port(ports, "http", httpPort);
+        httpsPort = port(ports, "https", httpsPort);
+        enrollPort = port(ports, "enroll", enrollPort);
+        federationPort = port(ports, "federation", federationPort);
+        federationEnabled = Json.bool(m, "federationEnabled", federationEnabled);
+        Map<String, Object> mc = Json.obj(m, "multicast");
+        multicastEnabled = Json.bool(mc, "enabled", multicastEnabled);
+        multicastGroup = Json.str(mc, "group", multicastGroup);
+        multicastPort = port(mc, "port", multicastPort);
+        Map<String, Object> certs = Json.obj(m, "certificates");
+        certOrg = Json.str(certs, "organization", certOrg);
+        certUnit = Json.str(certs, "unit", certUnit);
+        certPassword = Json.str(certs, "password", certPassword);
+        keyBits = (int) Math.max(2048, Json.num(certs, "keyBits", keyBits));
+        clientDays = (int) Math.max(1, Json.num(certs, "clientDays", clientDays));
+        serverDays = (int) Math.max(1, Json.num(certs, "serverDays", serverDays));
+        legacyPkcs12 = Json.bool(certs, "legacyPkcs12", legacyPkcs12);
+        Map<String, Object> auth = Json.obj(m, "auth");
+        anonymousGroup = Json.str(auth, "anonymousGroup", anonymousGroup);
+        allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
+        if (auth.containsKey("defaultGroups")) {
+            defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        Map<String, Object> ldap = Json.obj(auth, "ldap");
+        if (ldap.containsKey("urls")) {
+            ldapUrls = new ArrayList<>(Json.strings(ldap, "urls"));
+        }
+        ldapBindDn = Json.str(ldap, "bindDn", ldapBindDn);
+        ldapBindPassword = Json.str(ldap, "bindPassword", ldapBindPassword);
+        ldapUserBase = Json.str(ldap, "userBase", ldapUserBase);
+        ldapUserFilter = Json.str(ldap, "userFilter", ldapUserFilter);
+        ldapGroupPrefix = Json.str(ldap, "groupPrefix", ldapGroupPrefix);
+        Map<String, Object> lim = Json.obj(m, "limits");
+        maxClients = (int) Json.num(lim, "maxClients", maxClients);
+        maxMessageBytes = (int) Math.max(4096, Json.num(lim, "maxMessageBytes", maxMessageBytes));
+        maxUploadMB = (int) Math.max(1, Json.num(lim, "maxUploadMB", maxUploadMB));
+        queueLength = (int) Math.max(16, Json.num(lim, "queueLength", queueLength));
+        idleTimeoutSec = (int) Math.max(0, Json.num(lim, "idleTimeoutSec", idleTimeoutSec));
+        protobuf = Json.bool(m, "protobuf", protobuf);
+        sendLatestSa = Json.bool(m, "sendLatestSa", sendLatestSa);
+        Map<String, Object> ret = Json.obj(m, "retention");
+        historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
+        fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
+    }
+
+    private static int port(Map<String, Object> m, String k, int def) {
+        long v = Json.num(m, k, def);
+        return v < 0 || v > 65535 ? def : (int) v;
+    }
+
+    public Map<String, Object> toJson() {
+        return Json.map(
+                "name", name, "address", address, "nodeId", nodeId, "bind", bind,
+                "ports", Json.map("tcp", tcpPort, "udp", udpPort, "tls", tlsPort, "http", httpPort,
+                        "https", httpsPort, "enroll", enrollPort, "federation", federationPort),
+                "federationEnabled", federationEnabled,
+                "multicast", Json.map("enabled", multicastEnabled, "group", multicastGroup, "port", multicastPort),
+                "certificates", Json.map("organization", certOrg, "unit", certUnit, "password", certPassword,
+                        "keyBits", keyBits, "clientDays", clientDays, "serverDays", serverDays,
+                        "legacyPkcs12", legacyPkcs12),
+                "auth", Json.map("anonymousGroup", anonymousGroup, "allowAnonymous", allowAnonymous,
+                        "defaultGroups", defaultGroups,
+                        "ldap", Json.map("urls", ldapUrls, "bindDn", ldapBindDn, "bindPassword", ldapBindPassword,
+                                "userBase", ldapUserBase, "userFilter", ldapUserFilter,
+                                "groupPrefix", ldapGroupPrefix)),
+                "limits", Json.map("maxClients", maxClients, "maxMessageBytes", maxMessageBytes,
+                        "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec),
+                "protobuf", protobuf, "sendLatestSa", sendLatestSa,
+                "retention", Json.map("historyDays", historyDays, "fileDays", fileDays));
+    }
+
+    /** Settings safe to show to signed-in users, without passwords. */
+    public Map<String, Object> publicJson() {
+        Map<String, Object> m = toJson();
+        Json.obj(m, "certificates").remove("password");
+        Json.obj(Json.obj(m, "auth"), "ldap").remove("bindPassword");
+        return m;
+    }
+}

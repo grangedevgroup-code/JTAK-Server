@@ -1,0 +1,369 @@
+package org.jtak.core;
+
+import org.jtak.Config;
+import org.jtak.cot.CotEvent;
+import org.jtak.util.Xml;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
+
+/** Routes CoT between connected clients by group, destination and subscription. */
+public final class Broker {
+    private static final Logger LOG = Logger.getLogger(Broker.class.getName());
+    private static final Set<String> CONSUMED = Set.of("t-b", "t-b-a", "t-b-c", "t-b-q", "t-x-c-t-r", "t-x-takp-v",
+            "t-x-takp-r");
+
+    private final Supplier<Config> config;
+    private final Map<String, Client> clients = new ConcurrentHashMap<>();
+    private final Map<String, Client> byUid = new ConcurrentHashMap<>();
+    private final Map<String, Client> byCallsign = new ConcurrentHashMap<>();
+    private final Map<String, Message> latest = new ConcurrentHashMap<>();
+    private final Map<String, Message> repeating = new ConcurrentHashMap<>();
+    private final List<Consumer<Message>> listeners = new CopyOnWriteArrayList<>();
+    private final List<Consumer<Client>> connectListeners = new CopyOnWriteArrayList<>();
+    private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().name("broker-timer").daemon().factory());
+    private volatile int repeaterSeconds = 10;
+    private final java.util.concurrent.atomic.AtomicLong routed = new java.util.concurrent.atomic.AtomicLong();
+
+    public Broker(Supplier<Config> config) {
+        this.config = config;
+        timer.scheduleAtFixedRate(this::sweep, 5, 5, TimeUnit.SECONDS);
+        timer.scheduleWithFixedDelay(this::repeat, repeaterSeconds, repeaterSeconds, TimeUnit.SECONDS);
+    }
+
+    /** Adds a hook that sees every published message. */
+    public void addListener(Consumer<Message> l) {
+        listeners.add(l);
+    }
+
+    public void onConnect(Consumer<Client> l) {
+        connectListeners.add(l);
+    }
+
+    public Collection<Client> clients() {
+        return clients.values();
+    }
+
+    public Client byUid(String uid) {
+        return uid == null ? null : byUid.get(uid);
+    }
+
+    public Client byId(String id) {
+        return clients.get(id);
+    }
+
+    public long routedCount() {
+        return routed.get();
+    }
+
+    public List<Message> latest() {
+        return new ArrayList<>(latest.values());
+    }
+
+    public Message latest(String uid) {
+        return latest.get(uid);
+    }
+
+    public Collection<Message> repeating() {
+        return repeating.values();
+    }
+
+    public boolean cancelRepeat(String uid) {
+        return repeating.remove(uid) != null;
+    }
+
+    public void setRepeaterSeconds(int s) {
+        repeaterSeconds = Math.max(1, s);
+    }
+
+    /** Registers a connected client, starts its writer and replays the latest positions it may see. */
+    public boolean register(Client c) {
+        if (clients.size() >= config.get().maxClients) {
+            LOG.warning("client limit reached, refusing " + c.remote);
+            c.close();
+            return false;
+        }
+        clients.put(c.id, c);
+        c.onClose(() -> unregister(c));
+        c.start();
+        if (config.get().sendLatestSa) {
+            Instant now = Instant.now();
+            for (Message m : latest.values()) {
+                if (!m.event.isStale(now) && m.readableBy(c.identity()) && m.from != c) {
+                    c.send(m);
+                }
+            }
+        }
+        for (Consumer<Client> l : connectListeners) {
+            l.accept(c);
+        }
+        LOG.info("client connected kind=" + c.kind + " remote=" + c.remote + " user=" + c.identity().name());
+        return true;
+    }
+
+    private void unregister(Client c) {
+        if (clients.remove(c.id) == null) {
+            return;
+        }
+        List<String> gone = new ArrayList<>(c.relayed.keySet());
+        if (!c.uid.isEmpty()) {
+            gone.add(c.uid);
+        }
+        for (String uid : gone) {
+            byUid.remove(uid, c);
+            Message last = latest.remove(uid);
+            if (last != null) {
+                String cs = last.event.callsign();
+                if (!cs.isEmpty()) {
+                    byCallsign.remove(cs, c);
+                }
+                disconnectNotice(last);
+            }
+        }
+        if (!c.callsign.isEmpty()) {
+            byCallsign.remove(c.callsign, c);
+        }
+        LOG.info("client disconnected kind=" + c.kind + " remote=" + c.remote + " callsign=" + c.callsign);
+    }
+
+    private void disconnectNotice(Message last) {
+        CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", 20);
+        Xml link = e.detail.add("link").attr("uid", last.event.uid).attr("relation", "p-p");
+        if (!last.event.type.isEmpty()) {
+            link.attr("type", last.event.type);
+        }
+        Message m = new Message(e, last.from, last.groups);
+        m.noCache = true;
+        route(m);
+    }
+
+    /** Handles one event received from a client. */
+    public void receive(Client c, CotEvent e) {
+        c.lastSeen = Instant.now();
+        c.received.incrementAndGet();
+        switch (e.type) {
+            case "t-x-c-t" -> {
+                CotEvent pong = CotEvent.create("takPong", "t-x-c-t-r", 20);
+                pong.hae = 0;
+                c.send(Message.server(pong));
+                return;
+            }
+            case "t-x-c-f" -> {
+                c.geoFilter = geoFilter(e);
+                return;
+            }
+            case "t-x-c-m" -> {
+                Xml stats = e.detail.child("stats");
+                if (stats != null && !stats.attr("battery").isEmpty()) {
+                    c.battery = stats.attr("battery");
+                }
+                return;
+            }
+            case "t-x-c-i-e" -> {
+                c.incognito = true;
+                return;
+            }
+            case "t-x-c-i-d" -> {
+                c.incognito = false;
+                return;
+            }
+            default -> {
+            }
+        }
+        if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-takp")) {
+            return;
+        }
+        if (c.incognito && !e.type.startsWith("t-x-") && e.destinations().isEmpty()) {
+            return;
+        }
+        Message m = new Message(e, c, c.identity().inGroups());
+        identify(c, e);
+        publish(m);
+    }
+
+    private static List<Client.Box> geoFilter(CotEvent e) {
+        Xml sub = e.detail.child("subscription");
+        Xml gf = sub == null ? null : sub.child("geospatialFilter");
+        if (gf == null) {
+            return null;
+        }
+        List<Client.Box> boxes = new ArrayList<>();
+        for (Xml b : gf.all("boundingBox")) {
+            boxes.add(new Client.Box(num(b.attr("minLatitude")), num(b.attr("minLongitude")),
+                    num(b.attr("maxLatitude")), num(b.attr("maxLongitude"))));
+        }
+        return boxes.isEmpty() ? null : boxes;
+    }
+
+    private static double num(String s) {
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private void identify(Client c, CotEvent e) {
+        if (!isSa(e)) {
+            return;
+        }
+        String cs = e.callsign();
+        if (c.uid.isEmpty() || c.uid.equals(e.uid)) {
+            c.uid = e.uid;
+            if (!cs.isEmpty() && !cs.equals(c.callsign)) {
+                if (!c.callsign.isEmpty()) {
+                    byCallsign.remove(c.callsign, c);
+                }
+                c.callsign = cs;
+            }
+            c.type = e.type;
+            c.team = e.groupName();
+            c.role = e.groupRole();
+            Xml takv = e.detail.child("takv");
+            if (takv != null) {
+                c.takv = (takv.attr("platform") + " " + takv.attr("version")).trim();
+            }
+            Xml status = e.detail.child("status");
+            if (status != null && !status.attr("battery").isEmpty()) {
+                c.battery = status.attr("battery");
+            }
+        } else {
+            c.relayed.put(e.uid, cs);
+        }
+        byUid.put(e.uid, c);
+        if (!cs.isEmpty()) {
+            byCallsign.put(cs, c);
+        }
+    }
+
+    public static boolean isSa(CotEvent e) {
+        if (!e.type.startsWith("a-")) {
+            return false;
+        }
+        Xml contact = e.detail.child("contact");
+        return contact != null && (contact.attrs.containsKey("endpoint") || e.detail.child("takv") != null);
+    }
+
+    public static boolean isEmergency(CotEvent e) {
+        return e.type.startsWith("b-a-") && e.detail.child("emergency") != null;
+    }
+
+    public static boolean isEmergencyCancel(CotEvent e) {
+        Xml em = e.detail.child("emergency");
+        return e.type.equals("b-a-o-can") || em != null && em.attr("cancel").equalsIgnoreCase("true");
+    }
+
+    /** Publishes a message to listeners, caches and clients. */
+    public void publish(Message m) {
+        for (Consumer<Message> l : listeners) {
+            try {
+                l.accept(m);
+            } catch (RuntimeException ex) {
+                LOG.log(java.util.logging.Level.WARNING, "message listener failed", ex);
+            }
+        }
+        CotEvent e = m.event;
+        if (!m.noCache && isSa(e)) {
+            latest.put(e.uid, m);
+        }
+        if (isEmergency(e) || e.type.equals("b-a-o-can")) {
+            if (isEmergencyCancel(e)) {
+                repeating.remove(e.uid);
+                Xml link = e.detail.child("link");
+                if (link != null) {
+                    repeating.remove(link.attr("uid"));
+                }
+            } else {
+                repeating.put(e.uid, m);
+            }
+        }
+        route(m);
+    }
+
+    /** Delivers a message to the clients that may read it. */
+    public void route(Message m) {
+        List<CotEvent.Dest> dests = m.event.destinations();
+        boolean direct = false;
+        List<Client> targets = new ArrayList<>();
+        for (CotEvent.Dest d : dests) {
+            Client t = null;
+            if (!d.uid.isEmpty()) {
+                t = byUid.get(d.uid);
+                direct = true;
+            } else if (!d.callsign.isEmpty()) {
+                t = byCallsign.get(d.callsign);
+                direct = true;
+            }
+            if (t != null && !targets.contains(t)) {
+                targets.add(t);
+            }
+        }
+        if (direct) {
+            for (Client t : targets) {
+                if (t != m.from && m.readableBy(t.identity())) {
+                    deliver(t, m);
+                }
+            }
+            return;
+        }
+        for (Client t : clients.values()) {
+            if (t == m.from || !m.readableBy(t.identity()) || !t.wants(m)) {
+                continue;
+            }
+            deliver(t, m);
+        }
+    }
+
+    private void deliver(Client t, Message m) {
+        if (t.send(m)) {
+            routed.incrementAndGet();
+        }
+    }
+
+    /** Sends a message to everyone, as server notices do. */
+    public void broadcast(CotEvent e) {
+        route(Message.server(e));
+    }
+
+    private void sweep() {
+        Instant now = Instant.now();
+        latest.values().removeIf(m -> m.event.isStale(now) && (m.from == null || m.from.isClosed()));
+        repeating.values().removeIf(m -> m.from != null && m.from.isClosed() && m.event.isStale(now));
+        int idle = config.get().idleTimeoutSec;
+        if (idle > 0) {
+            Instant cut = now.minusSeconds(idle);
+            for (Client c : clients.values()) {
+                if (c.lastSeen.isBefore(cut)) {
+                    LOG.info("closing idle client " + c.remote);
+                    c.close();
+                }
+            }
+        }
+    }
+
+    private void repeat() {
+        for (Message m : repeating.values()) {
+            route(m);
+        }
+    }
+
+    public void shutdown() {
+        timer.shutdownNow();
+        for (Client c : clients.values()) {
+            c.close();
+        }
+    }
+}

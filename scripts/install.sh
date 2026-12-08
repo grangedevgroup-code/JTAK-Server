@@ -1,0 +1,241 @@
+#!/bin/sh
+# Installs or upgrades JTAK Server and starts it as a service.
+set -eu
+
+REPO="${JTAK_REPO:-grangedevgroup-code/JTAK-Server}"
+TAG_PREFIX="v"
+PREFIX="${JTAK_PREFIX:-/opt/jtak}"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'jtak installer: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+as_root() {
+	if [ "$(id -u)" -eq 0 ]; then
+		"$@"
+	elif have sudo; then
+		sudo "$@"
+	elif have doas; then
+		doas "$@"
+	else
+		die "run this installer as root"
+	fi
+}
+
+detect_os() {
+	case "$(uname -s)" in
+		Linux) echo linux ;;
+		Darwin) echo macos ;;
+		FreeBSD) echo freebsd ;;
+		*) die "unsupported operating system: $(uname -s)" ;;
+	esac
+}
+
+detect_arch() {
+	case "$(uname -m)" in
+		x86_64 | amd64) echo x64 ;;
+		aarch64 | arm64 | armv8*) echo aarch64 ;;
+		ppc64le) echo ppc64le ;;
+		s390x) echo s390x ;;
+		riscv64) echo riscv64 ;;
+		*) uname -m ;;
+	esac
+}
+
+is_musl() {
+	if ls /lib/ld-musl-* >/dev/null 2>&1; then
+		return 0
+	fi
+	if have ldd && ldd --version 2>&1 | grep -qi musl; then
+		return 0
+	fi
+	return 1
+}
+
+download() {
+	if have curl; then
+		curl -fsSL --retry 3 --connect-timeout 20 -o "$2" "$1"
+	elif have wget; then
+		wget -q -T 30 -t 3 -O "$2" "$1"
+	elif have fetch; then
+		command fetch -q -o "$2" "$1"
+	else
+		die "curl or wget is required"
+	fi
+}
+
+sha256() {
+	if have sha256sum; then
+		sha256sum "$1" | awk '{print $1}'
+	elif have shasum; then
+		shasum -a 256 "$1" | awk '{print $1}'
+	elif have sha256; then
+		sha256 -q "$1"
+	elif have openssl; then
+		openssl dgst -sha256 "$1" | awk '{print $NF}'
+	fi
+}
+
+latest_tag() {
+	if download "https://api.github.com/repos/$REPO/releases/latest" "$WORK/latest.json" 2>/dev/null; then
+		tag="$(grep -o '"tag_name": *"[^"]*"' "$WORK/latest.json" | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
+		if [ -n "$tag" ]; then
+			echo "$tag"
+			return
+		fi
+	fi
+	if have curl; then
+		loc="$(curl -fsSIL --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
+		case "$loc" in
+			*/tag/*) echo "${loc##*/tag/}" ;;
+		esac
+	fi
+}
+
+java_major() {
+	j="$1"
+	"$j" -version 2>&1 | head -n 1 | sed -n 's/.*version "\([0-9]*\).*/\1/p'
+}
+
+system_java() {
+	for j in "${JAVA_HOME:-}/bin/java" java /usr/lib/jvm/*/bin/java /usr/local/openjdk*/bin/java; do
+		if [ -x "$j" ] || have "$j"; then
+			v="$(java_major "$j" 2>/dev/null || true)"
+			if [ -n "$v" ] && [ "$v" -ge 25 ]; then
+				echo "$j"
+				return 0
+			fi
+		fi
+	done
+	return 1
+}
+
+install_java() {
+	say "Installing a Java 25 runtime from the system packages"
+	if have apt-get; then
+		as_root apt-get update -qq && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-25-jre-headless
+	elif have dnf; then
+		as_root dnf install -y -q java-25-openjdk-headless || as_root dnf install -y -q java-latest-openjdk-headless
+	elif have zypper; then
+		as_root zypper --non-interactive install java-25-openjdk-headless
+	elif have pacman; then
+		as_root pacman -S --noconfirm --needed jre-openjdk-headless
+	elif have apk; then
+		as_root apk add --no-cache openjdk25-jre-headless
+	elif have xbps-install; then
+		as_root xbps-install -Sy openjdk25-jre || as_root xbps-install -Sy openjdk-jre
+	elif have pkg && [ "$OS" = freebsd ]; then
+		as_root pkg install -y openjdk25
+	else
+		return 1
+	fi
+}
+
+make_workdir() {
+	for base in "${TMPDIR:-/tmp}" /var/tmp "$HOME"; do
+		if [ -d "$base" ] && [ -w "$base" ]; then
+			d="$(mktemp -d "$base/jtak-install.XXXXXX" 2>/dev/null)" && { echo "$d"; return; }
+		fi
+	done
+	die "no writable temporary folder found"
+}
+
+main() {
+	OS="$(detect_os)"
+	ARCH="$(detect_arch)"
+	WORK="$(make_workdir)"
+	trap 'rm -rf "$WORK"' EXIT INT TERM
+
+	target="$OS-$ARCH"
+	if [ "$OS" = linux ] && is_musl; then
+		target="linux-musl-$ARCH"
+	fi
+	case "$target" in
+		linux-x64 | linux-aarch64 | linux-ppc64le | linux-s390x | linux-riscv64 | linux-musl-x64 | linux-musl-aarch64 | macos-x64 | macos-aarch64) bundled=1 ;;
+		*) bundled=0 ;;
+	esac
+
+	archive="$WORK/jtak.archive"
+	if [ -n "${JTAK_ARCHIVE:-}" ]; then
+		[ -f "$JTAK_ARCHIVE" ] || die "JTAK_ARCHIVE does not exist: $JTAK_ARCHIVE"
+		cp "$JTAK_ARCHIVE" "$archive"
+		case "$JTAK_ARCHIVE" in
+			*portable*) bundled=0 ;;
+			*) bundled=1 ;;
+		esac
+	else
+		if [ -n "${JTAK_VERSION:-}" ] && [ "$JTAK_VERSION" != latest ]; then
+			TAG="$TAG_PREFIX${JTAK_VERSION#v}"
+		else
+			TAG="$(latest_tag || true)"
+		fi
+		[ -n "$TAG" ] || die "could not find a JTAK Server release at https://github.com/$REPO/releases"
+		version="${TAG#"$TAG_PREFIX"}"
+		if [ "$bundled" = 1 ]; then
+			asset="jtak-$version-$target.tar.gz"
+		else
+			asset="jtak-$version-portable.zip"
+		fi
+		base="https://github.com/$REPO/releases/download/$TAG"
+		say "Downloading JTAK Server $version for $target"
+		download "$base/$asset" "$archive" || die "download failed: $base/$asset"
+		download "$base/SHA256SUMS" "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
+		want="$(awk -v a="$asset" '{n = $2; sub(/^\*/, "", n); if (n == a) { print $1; exit } }' "$WORK/SHA256SUMS")"
+		[ -n "$want" ] || die "no checksum published for $asset"
+		got="$(sha256 "$archive")"
+		[ -n "$got" ] || die "no SHA-256 tool found to check the download"
+		[ "$got" = "$want" ] || die "checksum mismatch for $asset"
+	fi
+
+	mkdir -p "$WORK/x"
+	if [ "$bundled" = 1 ]; then
+		tar xzf "$archive" -C "$WORK/x"
+	elif have unzip; then
+		unzip -q "$archive" -d "$WORK/x"
+	elif have bsdtar; then
+		bsdtar xf "$archive" -C "$WORK/x"
+	elif have python3; then
+		python3 -I -m zipfile -e "$archive" "$WORK/x"
+	else
+		die "unzip is required on this platform"
+	fi
+	src="$(find "$WORK/x" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+	[ -n "$src" ] && [ -f "$src/lib/jtak-server.jar" ] || die "the archive does not contain JTAK Server"
+	chmod 755 "$src/bin/jtak"
+
+	if [ "$bundled" = 0 ]; then
+		if ! system_java >/dev/null; then
+			install_java || die "Java 25 or newer is needed on $target; install it and run this again"
+		fi
+		j="$(system_java)" || die "Java 25 or newer is needed on $target; install it and run this again"
+		say "Using $("$j" -version 2>&1 | head -n 1)"
+		mkdir -p "$src/runtime/bin"
+		ln -s "$j" "$src/runtime/bin/java"
+	fi
+
+	"$src/bin/jtak" version >/dev/null || die "the downloaded program does not run on this system ($target)"
+
+	parent="$(dirname "$PREFIX")"
+	if ! as_root mkdir -p "$parent" 2>/dev/null || ! as_root sh -c "touch '$parent/.jtak-probe' && rm -f '$parent/.jtak-probe'" 2>/dev/null; then
+		PREFIX="/var/opt/jtak"
+		parent="/var/opt"
+		as_root mkdir -p "$parent"
+	fi
+	as_root rm -rf "$PREFIX.new" "$PREFIX.old"
+	as_root cp -R "$src" "$PREFIX.new"
+	if [ -d "$PREFIX" ]; then
+		as_root mv "$PREFIX" "$PREFIX.old"
+	fi
+	as_root mv "$PREFIX.new" "$PREFIX"
+	as_root rm -rf "$PREFIX.old"
+	for bindir in /usr/local/bin /usr/bin; do
+		if as_root ln -sf "$PREFIX/bin/jtak" "$bindir/jtak" 2>/dev/null; then
+			break
+		fi
+	done
+
+	say "Installed JTAK Server $(cat "$PREFIX/VERSION") into $PREFIX"
+	as_root "$PREFIX/bin/jtak" install "$@"
+}
+
+main "$@"

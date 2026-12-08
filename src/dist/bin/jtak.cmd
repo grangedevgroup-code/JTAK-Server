@@ -1,0 +1,10 @@
+@echo off
+rem Starts JTAK Server with the bundled Java runtime, or the system one when there is none.
+setlocal
+set "HOME_DIR=%~dp0.."
+set "JAVA=%HOME_DIR%\runtime\bin\java.exe"
+if not exist "%JAVA%" (
+  if defined JAVA_HOME (set "JAVA=%JAVA_HOME%\bin\java.exe") else (set "JAVA=java")
+)
+if not defined JTAK_JAVA_OPTS set "JTAK_JAVA_OPTS=-XX:MaxRAMPercentage=50"
+"%JAVA%" %JTAK_JAVA_OPTS% -Djtak.home="%HOME_DIR%" -jar "%HOME_DIR%\lib\jtak-server.jar" %*

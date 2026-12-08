@@ -1,0 +1,286 @@
+package org.jtak.api;
+
+import org.jtak.Config;
+import org.jtak.auth.Directory;
+import org.jtak.auth.Identity;
+import org.jtak.core.Client;
+import org.jtak.http.Request;
+import org.jtak.http.Response;
+import org.jtak.http.Router;
+import org.jtak.pki.CertAuthority;
+import org.jtak.pki.Pem;
+import org.jtak.util.Json;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.jtak.api.Api.ADMIN;
+import static org.jtak.api.Api.PUBLIC;
+import static org.jtak.api.Api.SIGNED_IN;
+
+/** The JSON API behind the web dashboard, plus sign-in and sign-out. */
+final class AdminRoutes {
+    private final Api api;
+
+    AdminRoutes(Api api) {
+        this.api = api;
+    }
+
+    void register(Router r) {
+        r.add("POST", "/login", PUBLIC, this::login);
+        r.add("POST", "/logout", PUBLIC, this::logout);
+        r.add("GET", "/api/me", SIGNED_IN, this::me);
+        r.add("GET", "/api/status", SIGNED_IN, this::status);
+        r.add("GET", "/api/clients", ADMIN, this::clients);
+        r.add("DELETE", "/api/clients/{id}", ADMIN, this::kick);
+        r.add("GET", "/api/users", ADMIN, this::users);
+        r.add("POST", "/api/users", ADMIN, this::putUser);
+        r.add("DELETE", "/api/users/{name}", ADMIN, this::deleteUser);
+        r.add("POST", "/api/users/{name}/disabled", ADMIN, this::disableUser);
+        r.add("POST", "/api/me/password", SIGNED_IN, this::changePassword);
+        r.add("GET", "/api/users/export", ADMIN, q -> Response.xml(api.server.directory.exportUserFile())
+                .attachment("UserAuthenticationFile.xml"));
+        r.add("POST", "/api/users/import", ADMIN, q -> Response.json(Json.map("imported",
+                api.server.directory.importUserFile(q.bodyText()))));
+        r.add("GET", "/api/groups", ADMIN, this::groups);
+        r.add("POST", "/api/groups", ADMIN, this::putGroup);
+        r.add("DELETE", "/api/groups/{name}", ADMIN, q -> api.server.directory.deleteGroup(q.param("name"))
+                ? Response.empty(204) : Response.text(404, "no such group"));
+        r.add("GET", "/api/certificates", ADMIN, q -> Response.json(api.server.directory.certificates()));
+        r.add("POST", "/api/certificates/{serial}/revoke", ADMIN, this::revoke);
+        r.add("GET", "/api/ca.pem", SIGNED_IN, q -> Response.bytes(200, "application/x-pem-file",
+                Pem.certificate(api.server.ca.cert()).getBytes(StandardCharsets.US_ASCII)).attachment("ca.pem"));
+        r.add("GET", "/api/packages/{kind}", SIGNED_IN, this::connectionPackage);
+        r.add("GET", "/api/config", ADMIN, q -> Response.json(api.config().publicJson()));
+        r.add("PUT", "/api/config", ADMIN, this::putConfig);
+        r.add("GET", "/api/files", ADMIN, q -> {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Map<String, Object> f : api.server.files.all()) {
+                out.add(SyncRoutes.resource(f));
+            }
+            return Response.json(out);
+        });
+        r.add("DELETE", "/api/files/{uid}", ADMIN, q -> api.server.files.delete(q.param("uid"))
+                ? Response.empty(204) : Response.text(404, "no such file"));
+    }
+
+    private Response login(Request q) throws Exception {
+        String user;
+        String pass;
+        if (q.contentType().startsWith("application/json")) {
+            Map<String, Object> m = Json.parseObject(q.bodyText());
+            user = Json.str(m, "username", "");
+            pass = Json.str(m, "password", "");
+        } else {
+            Map<String, List<String>> f = q.form();
+            user = f.getOrDefault("username", List.of("")).getFirst();
+            pass = f.getOrDefault("password", List.of("")).getFirst();
+        }
+        Identity id = api.server.directory.authenticate(user, pass);
+        if (id == null) {
+            return Response.json(401, Json.map("error", "wrong user name or password"));
+        }
+        String sid = api.newSession(id);
+        return Response.json(Json.map("name", id.name(), "admin", id.admin()))
+                .cookie(api.sessionCookie(q, sid, 12 * 3600));
+    }
+
+    private Response logout(Request q) {
+        api.endSession(q);
+        return Response.empty(204).cookie(api.sessionCookie(q, "", 0));
+    }
+
+    private Response me(Request q) {
+        Identity id = Api.who(q);
+        return Response.json(Json.map("name", id.name(), "admin", id.admin(), "via", id.via(),
+                "inGroups", new ArrayList<>(id.inGroups()), "outGroups", new ArrayList<>(id.outGroups())));
+    }
+
+    private Response status(Request q) {
+        Config c = api.config();
+        int connected = 0;
+        for (Client cl : api.server.broker.clients()) {
+            if (!cl.uid.isEmpty()) {
+                connected++;
+            }
+        }
+        return Response.json(Json.map(
+                "name", c.name, "version", api.server.version, "nodeId", c.nodeId,
+                "started", api.server.started().toString(),
+                "uptimeSeconds", Duration.between(api.server.started(), Instant.now()).toSeconds(),
+                "connections", api.server.broker.clients().size(), "clients", connected,
+                "routed", api.server.broker.routedCount(), "users", api.server.directory.userCount(),
+                "files", api.server.files.all().size(), "host", api.server.publicHost(),
+                "caFingerprint", CertAuthority.fingerprint(api.server.ca.cert()),
+                "caExpires", api.server.ca.cert().getNotAfter().toInstant().toString(),
+                "ports", Json.map("tcp", c.tcpPort, "udp", c.udpPort, "tls", c.tlsPort, "http", c.httpPort,
+                        "https", c.httpsPort, "enroll", c.enrollPort),
+                "java", Runtime.version().toString(),
+                "memoryMB", (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) >> 20));
+    }
+
+    private Response clients(Request q) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Client c : api.server.broker.clients()) {
+            out.add(Json.map("id", c.id, "kind", c.kind, "remote", c.remote, "user", c.identity().name(),
+                    "uid", c.uid, "callsign", c.callsign, "team", c.team, "role", c.role, "takv", c.takv,
+                    "battery", c.battery, "protobuf", c.isProtobuf(), "connected", c.connected.toString(),
+                    "lastSeen", c.lastSeen.toString(), "received", c.received.get(), "sent", c.sent.get(),
+                    "dropped", c.dropped.get(), "groups", new ArrayList<>(c.identity().allGroups())));
+        }
+        return Response.json(out);
+    }
+
+    private Response kick(Request q) {
+        Client c = api.server.broker.byId(q.param("id"));
+        if (c == null) {
+            return Response.text(404, "no such connection");
+        }
+        c.close();
+        return Response.empty(204);
+    }
+
+    private Response users(Request q) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Directory.User u : api.server.directory.users()) {
+            out.add(u.toJson(false));
+        }
+        return Response.json(out);
+    }
+
+    private Response putUser(Request q) throws Exception {
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        List<String> groups = Json.strings(m, "groups");
+        List<String> in = m.containsKey("inGroups") ? Json.strings(m, "inGroups") : groups;
+        List<String> out = m.containsKey("outGroups") ? Json.strings(m, "outGroups") : groups;
+        Directory.User u = api.server.directory.putUser(Json.str(m, "name", ""), Json.str(m, "password", ""),
+                Json.bool(m, "admin", false), in, out);
+        return Response.json(u.toJson(false));
+    }
+
+    private Response deleteUser(Request q) {
+        if (Api.who(q).name().equalsIgnoreCase(q.param("name"))) {
+            return Response.text(400, "you cannot delete your own account");
+        }
+        return api.server.directory.deleteUser(q.param("name")) ? Response.empty(204)
+                : Response.text(404, "no such user");
+    }
+
+    private Response disableUser(Request q) throws Exception {
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        api.server.directory.setDisabled(q.param("name"), Json.bool(m, "disabled", true));
+        return Response.empty(204);
+    }
+
+    private Response changePassword(Request q) throws Exception {
+        Identity id = Api.who(q);
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        if (api.server.directory.authenticate(id.name(), Json.str(m, "current", "")) == null) {
+            return Response.text(403, "the current password is wrong");
+        }
+        Directory.User u = api.server.directory.user(id.name());
+        if (u == null) {
+            return Response.text(400, "this account is not stored on this server");
+        }
+        api.server.directory.putUser(u.name(), Json.str(m, "password", ""), u.admin(), u.inGroups(), u.outGroups());
+        return Response.empty(204);
+    }
+
+    private Response groups(Request q) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (String g : api.server.directory.groupNames()) {
+            Map<String, Object> rec = api.server.directory.group(g);
+            int members = 0;
+            for (Directory.User u : api.server.directory.users()) {
+                if (u.inGroups().contains(g) || u.outGroups().contains(g)) {
+                    members++;
+                }
+            }
+            out.add(Json.map("name", g, "description", rec == null ? "" : Json.str(rec, "description", ""),
+                    "members", members));
+        }
+        return Response.json(out);
+    }
+
+    private Response putGroup(Request q) throws Exception {
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        api.server.directory.putGroup(Json.str(m, "name", ""), Json.str(m, "description", ""));
+        return Response.empty(204);
+    }
+
+    private Response revoke(Request q) {
+        if (!api.server.directory.revoke(q.param("serial"))) {
+            return Response.text(404, "no such certificate");
+        }
+        for (Client c : api.server.broker.clients()) {
+            if (c.certSerial.equalsIgnoreCase(q.param("serial"))) {
+                c.close();
+            }
+        }
+        return Response.empty(204);
+    }
+
+    private Response connectionPackage(Request q) throws Exception {
+        Identity id = Api.who(q);
+        Config c = api.config();
+        String kind = q.param("kind");
+        String user = q.query("user", id.name());
+        if (!user.equalsIgnoreCase(id.name()) && !id.admin()) {
+            return Response.text(403, "you may only download your own package");
+        }
+        String host = q.query("host", api.hostOf(q));
+        if (!host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
+            return Response.text(400, "bad host name");
+        }
+        byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), api.server.ca.cert());
+        byte[] zip;
+        String file = c.name.replaceAll("[^A-Za-z0-9._-]", "-");
+        switch (kind) {
+            case "tcp" -> {
+                zip = Packages.connection(c, Packages.Kind.TCP, host, "", trust, null);
+                file += "-tcp";
+            }
+            case "enroll" -> {
+                zip = Packages.connection(c, Packages.Kind.ENROLL, host, user, trust, null);
+                file += "-" + user + "-enroll";
+            }
+            case "cert" -> {
+                if (api.server.directory.user(user) == null) {
+                    return Response.text(404, "no such user");
+                }
+                CertAuthority.Issued is = api.server.ca.issueClient(user, Duration.ofDays(c.clientDays));
+                api.server.directory.recordCert(is.cert(), user, "", "package");
+                byte[] p12 = CertAuthority.keyStore(user, is.key(), c.certPassword.toCharArray(), is.cert(),
+                        api.server.ca.cert());
+                zip = Packages.connection(c, Packages.Kind.CERT, host, user, trust, p12);
+                file += "-" + user;
+            }
+            default -> {
+                return Response.text(404, "package kinds are tcp, enroll and cert");
+            }
+        }
+        return Response.bytes(200, "application/zip", zip).attachment(file + ".zip");
+    }
+
+    private Response putConfig(Request q) throws Exception {
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        Config c = Config.load(api.server.dataDir.resolve("config.json"));
+        Map<String, Object> certs = Json.obj(m, "certificates");
+        if (!certs.containsKey("password")) {
+            certs.put("password", c.certPassword);
+            m.put("certificates", certs);
+        }
+        Map<String, Object> ldap = Json.obj(Json.obj(m, "auth"), "ldap");
+        if (!ldap.containsKey("bindPassword") && m.containsKey("auth")) {
+            ldap.put("bindPassword", c.ldapBindPassword);
+            Json.obj(m, "auth").put("ldap", ldap);
+        }
+        c.apply(m);
+        api.server.updateConfig(c);
+        return Response.json(Json.map("saved", true, "restartNeeded", true));
+    }
+}

@@ -1,0 +1,126 @@
+package org.jtak.net;
+
+import org.jtak.Config;
+import org.jtak.auth.Identity;
+import org.jtak.core.Broker;
+import org.jtak.core.Client;
+import org.jtak.cot.CotEvent;
+import org.jtak.proto.TakProto;
+
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/** Receives CoT datagrams in XML or TAK protocol mesh form, on unicast UDP or a multicast group. */
+public final class UdpServer implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(UdpServer.class.getName());
+
+    private final DatagramSocket socket;
+    private final Broker broker;
+    private final Client client;
+    private volatile boolean running = true;
+
+    private UdpServer(DatagramSocket socket, Broker broker, Supplier<Config> config, String kind) {
+        this.socket = socket;
+        this.broker = broker;
+        Config c = config.get();
+        Client.Sink none = new Client.Sink() {
+            @Override
+            public void write(byte[] data, boolean protobuf) {
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        this.client = new Client(kind, "udp:" + socket.getLocalPort(), Identity.anonymous(c.anonymousGroup), none,
+                16);
+    }
+
+    public static UdpServer unicast(String bind, int port, Broker broker, Supplier<Config> config)
+            throws IOException {
+        DatagramSocket s = new DatagramSocket(null);
+        s.setReuseAddress(true);
+        s.bind(new InetSocketAddress(bind, port));
+        return new UdpServer(s, broker, config, "udp");
+    }
+
+    public static UdpServer multicast(String group, int port, Broker broker, Supplier<Config> config)
+            throws IOException {
+        MulticastSocket s = new MulticastSocket(null);
+        s.setReuseAddress(true);
+        s.bind(new InetSocketAddress(port));
+        InetAddress g = InetAddress.getByName(group);
+        int joined = 0;
+        for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+            try {
+                if (ni.isUp() && ni.supportsMulticast() && !ni.isLoopback()) {
+                    s.joinGroup(new InetSocketAddress(g, port), ni);
+                    joined++;
+                }
+            } catch (IOException e) {
+                LOG.log(Level.FINE, "could not join multicast on " + ni.getName(), e);
+            }
+        }
+        if (joined == 0) {
+            s.joinGroup(new InetSocketAddress(g, port), null);
+        }
+        return new UdpServer(s, broker, config, "multicast");
+    }
+
+    public int port() {
+        return socket.getLocalPort();
+    }
+
+    public void start() {
+        Thread.ofVirtual().name("udp-" + port()).start(this::loop);
+    }
+
+    private void loop() {
+        byte[] buf = new byte[65536];
+        DatagramPacket p = new DatagramPacket(buf, buf.length);
+        while (running) {
+            try {
+                p.setLength(buf.length);
+                socket.receive(p);
+                CotEvent e = decode(buf, p.getLength());
+                if (e != null) {
+                    broker.receive(client, e);
+                }
+            } catch (IOException e) {
+                if (running) {
+                    LOG.log(Level.WARNING, "UDP receive failed", e);
+                }
+            } catch (RuntimeException e) {
+                LOG.fine("dropped malformed datagram: " + e.getMessage());
+            }
+        }
+    }
+
+    static CotEvent decode(byte[] buf, int len) {
+        byte[] mesh = TakProto.meshPayload(buf, len);
+        if (mesh != null) {
+            return TakProto.decode(mesh).event();
+        }
+        return CotEvent.parse(Arrays.copyOf(buf, len));
+    }
+
+    @Override
+    public void close() {
+        running = false;
+        socket.close();
+    }
+}

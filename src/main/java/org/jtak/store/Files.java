@@ -1,0 +1,188 @@
+package org.jtak.store;
+
+import org.jtak.util.Json;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Enterprise sync files: content stored once by SHA-256 with metadata records keyed by uid. */
+public final class Files {
+    private final Path blobs;
+    private final Collection meta;
+    private final AtomicLong nextKey = new AtomicLong();
+
+    public Files(Path dir) throws IOException {
+        this.blobs = dir.resolve("blobs");
+        java.nio.file.Files.createDirectories(blobs);
+        this.meta = new Collection(dir.resolve("files.jsonl"));
+        long max = 0;
+        for (Map<String, Object> m : meta.values()) {
+            max = Math.max(max, Json.num(m, "primaryKey", 0));
+        }
+        nextKey.set(max);
+    }
+
+    /** Thrown when an upload exceeds the size limit. */
+    public static final class TooLargeException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        TooLargeException() {
+            super("upload larger than the limit");
+        }
+    }
+
+    public static boolean validHash(String h) {
+        return h != null && h.matches("[0-9a-f]{64}");
+    }
+
+    public Path blob(String hash) {
+        if (!validHash(hash)) {
+            throw new IllegalArgumentException("bad hash");
+        }
+        return blobs.resolve(hash.substring(0, 2)).resolve(hash);
+    }
+
+    public boolean exists(String hash) {
+        return validHash(hash) && java.nio.file.Files.exists(blob(hash));
+    }
+
+    /** Stored content's hash and size. */
+    public record Stored(String hash, long size) {
+    }
+
+    /** Streams content into the blob store and returns its hash. */
+    public Stored put(InputStream in, long limit) throws IOException {
+        Path tmp = blobs.resolve("upload-" + UUID.randomUUID() + ".tmp");
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+        long size = 0;
+        try {
+            try (OutputStream out = java.nio.file.Files.newOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    size += n;
+                    if (size > limit) {
+                        throw new TooLargeException();
+                    }
+                    md.update(buf, 0, n);
+                    out.write(buf, 0, n);
+                }
+            }
+            String hash = HexFormat.of().formatHex(md.digest());
+            Path dest = blob(hash);
+            java.nio.file.Files.createDirectories(dest.getParent());
+            if (java.nio.file.Files.exists(dest)) {
+                java.nio.file.Files.delete(tmp);
+            } else {
+                java.nio.file.Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
+            }
+            return new Stored(hash, size);
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmp);
+        }
+    }
+
+    public Stored put(byte[] data) throws IOException {
+        return put(new java.io.ByteArrayInputStream(data), Long.MAX_VALUE);
+    }
+
+    /** Saves metadata for content, assigning a primary key and submission time when missing. */
+    public Map<String, Object> record(Map<String, Object> m) {
+        String uid = Json.str(m, "uid", "");
+        if (uid.isEmpty()) {
+            uid = Json.str(m, "hash", "");
+            m.put("uid", uid);
+        }
+        Map<String, Object> old = meta.get(uid);
+        m.put("primaryKey", old != null ? Json.num(old, "primaryKey", 0) : nextKey.incrementAndGet());
+        if (!m.containsKey("submitted")) {
+            m.put("submitted", Instant.now().toString());
+        }
+        if (!m.containsKey("expiration")) {
+            m.put("expiration", -1L);
+        }
+        meta.put(uid, m);
+        return meta.get(uid);
+    }
+
+    /** Finds a record by uid or, failing that, by content hash. */
+    public Map<String, Object> get(String key) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> m = meta.get(key);
+        if (m != null) {
+            return m;
+        }
+        for (Map<String, Object> v : meta.values()) {
+            if (key.equalsIgnoreCase(Json.str(v, "hash", ""))) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    public List<Map<String, Object>> all() {
+        return meta.values();
+    }
+
+    public void update(String uid, Map<String, Object> m) {
+        meta.put(uid, m);
+    }
+
+    /** Deletes a record and its content when nothing else refers to it. */
+    public boolean delete(String uid) throws IOException {
+        Map<String, Object> m = meta.get(uid);
+        if (m == null || !meta.delete(uid)) {
+            return false;
+        }
+        String hash = Json.str(m, "hash", "");
+        boolean used = false;
+        for (Map<String, Object> v : meta.values()) {
+            if (hash.equals(Json.str(v, "hash", ""))) {
+                used = true;
+                break;
+            }
+        }
+        if (!used && validHash(hash)) {
+            java.nio.file.Files.deleteIfExists(blob(hash));
+        }
+        return true;
+    }
+
+    /** Removes records whose expiration time has passed and returns how many went. */
+    public int expire(Instant now) throws IOException {
+        List<String> gone = new ArrayList<>();
+        for (Map<String, Object> m : meta.values()) {
+            long exp = Json.num(m, "expiration", -1);
+            if (exp > 0 && exp * 1000 < now.toEpochMilli()) {
+                gone.add(Json.str(m, "uid", ""));
+            }
+        }
+        for (String uid : gone) {
+            delete(uid);
+        }
+        return gone.size();
+    }
+
+    public void close() throws IOException {
+        meta.close();
+    }
+}

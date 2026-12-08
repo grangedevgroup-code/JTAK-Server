@@ -1,0 +1,428 @@
+package org.jtak;
+
+import org.jtak.cot.CotEvent;
+import org.jtak.cot.StreamReader;
+import org.jtak.net.Tls;
+import org.jtak.pki.CertAuthority;
+import org.jtak.proto.TakProto;
+import org.jtak.util.Json;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.zip.ZipInputStream;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Timeout(120)
+class ServerTest {
+    static Path dir;
+    static Server server;
+    static int tcp;
+    static int udp;
+    static int tls;
+    static int http;
+    static int https;
+    static int enroll;
+
+    static int freePort() throws IOException {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
+        }
+    }
+
+    @BeforeAll
+    static void start() throws Exception {
+        dir = Files.createTempDirectory("jtak-test");
+        tcp = freePort();
+        udp = freePort();
+        tls = freePort();
+        http = freePort();
+        https = freePort();
+        enroll = freePort();
+        Config c = new Config();
+        c.bind = "127.0.0.1";
+        c.address = "127.0.0.1";
+        c.tcpPort = tcp;
+        c.udpPort = udp;
+        c.tlsPort = tls;
+        c.httpPort = http;
+        c.httpsPort = https;
+        c.enrollPort = enroll;
+        c.historyDays = 1;
+        c.save(dir.resolve("config.json"));
+        server = new Server(dir, "test");
+        server.directory.putUser("alice", "alicepass1", false, List.of("Blue"), List.of("Blue"));
+        server.directory.putUser("bob", "bobpass12", false, List.of("Blue"), List.of("Blue"));
+        server.directory.putUser("carol", "carolpass", false, List.of("Red"), List.of("Red"));
+        server.directory.putUser("root", "rootpass1", true, List.of("Blue"), List.of("Blue"));
+        server.start();
+    }
+
+    @AfterAll
+    static void stop() {
+        server.close();
+    }
+
+    static SSLContext clientContext(String user) throws Exception {
+        CertAuthority.Issued is = server.ca.issueClient(user, Duration.ofDays(1));
+        return Tls.context(is.key(), new X509Certificate[] {is.cert()}, List.of(server.ca.cert()));
+    }
+
+    /** A test TAK client reading events on a background thread. */
+    static final class TakClient implements AutoCloseable {
+        final Socket socket;
+        final OutputStream out;
+        final StreamReader reader;
+        final BlockingQueue<CotEvent> events = new ArrayBlockingQueue<>(1000);
+
+        TakClient(Socket s) throws IOException {
+            socket = s;
+            out = s.getOutputStream();
+            reader = new StreamReader(s.getInputStream(), 1 << 20);
+            Thread.ofVirtual().start(() -> {
+                try {
+                    StreamReader.Frame f;
+                    while ((f = reader.next()) != null) {
+                        CotEvent e = f.protobuf() ? TakProto.decode(f.data()).event() : CotEvent.parse(f.data());
+                        if (e != null) {
+                            events.add(e);
+                        }
+                    }
+                } catch (IOException e) {
+                    events.add(CotEvent.create("closed", "closed", 1));
+                }
+            });
+        }
+
+        static TakClient tls(String user) throws Exception {
+            SSLSocket s = (SSLSocket) clientContext(user).getSocketFactory().createSocket("127.0.0.1", tls);
+            s.startHandshake();
+            return new TakClient(s);
+        }
+
+        static TakClient tcp() throws Exception {
+            return new TakClient(new Socket("127.0.0.1", tcp));
+        }
+
+        void send(String xml) throws IOException {
+            out.write(xml.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        }
+
+        CotEvent next(String type, long ms) throws InterruptedException {
+            long end = System.currentTimeMillis() + ms;
+            while (true) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) {
+                    return null;
+                }
+                CotEvent e = events.poll(left, TimeUnit.MILLISECONDS);
+                if (e == null) {
+                    return null;
+                }
+                if (e.type.equals(type)) {
+                    return e;
+                }
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+    }
+
+    static String sa(String uid, String callsign) {
+        CotEvent e = CotEvent.create(uid, "a-f-G-U-C", 300);
+        e.lat = 47;
+        e.lon = -122;
+        e.detail.add("contact").attr("callsign", callsign).attr("endpoint", "*:-1:stcp");
+        e.detail.add("takv").attr("platform", "ATAK-CIV").attr("version", "5.4");
+        e.detail.add("__group").attr("name", "Cyan").attr("role", "Team Member");
+        return e.toXmlString();
+    }
+
+    @Test
+    void tlsClientsShareByGroup() throws Exception {
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob");
+             TakClient c = TakClient.tls("carol")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            assertNotNull(b.next("t-x-takp-v", 5000));
+            a.send(sa("ALICE-UID", "ALICE"));
+            CotEvent got = b.next("a-f-G-U-C", 5000);
+            assertNotNull(got);
+            assertEquals("ALICE", got.callsign());
+            assertNull(c.next("a-f-G-U-C", 1000));
+
+            CotEvent direct = CotEvent.create("chat-1", "b-t-f", 60);
+            direct.detail.add("marti").add("dest").attr("callsign", "ALICE");
+            b.send(sa("BOB-UID", "BOB"));
+            assertNotNull(a.next("a-f-G-U-C", 5000));
+            b.send(direct.toXmlString());
+            assertNotNull(a.next("b-t-f", 5000));
+
+            b.send(CotEvent.create("ping", "t-x-c-t", 10).toXmlString());
+            assertNotNull(b.next("t-x-c-t-r", 5000));
+        }
+    }
+
+    @Test
+    void latestPositionIsReplayedToNewClients() throws Exception {
+        try (TakClient a = TakClient.tls("alice")) {
+            a.send(sa("REPLAY-UID", "REPLAY"));
+            Thread.sleep(300);
+            try (TakClient b = TakClient.tls("bob")) {
+                CotEvent e = b.next("a-f-G-U-C", 5000);
+                assertNotNull(e);
+            }
+        }
+    }
+
+    @Test
+    void protobufNegotiation() throws Exception {
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            CotEvent q = CotEvent.create("proto-q", "t-x-takp-q", 60);
+            q.detail.add("TakControl").add("TakRequest").attr("version", "1");
+            a.send(q.toXmlString());
+            CotEvent resp = a.next("t-x-takp-r", 5000);
+            assertNotNull(resp);
+            assertEquals("true", resp.detail.child("TakControl").child("TakResponse").attr("status"));
+            a.reader.useProtobuf();
+            a.out.write(TakProto.streamFrame(TakProto.encodeEvent(CotEvent.parse(sa("PB-UID", "PROTO")))));
+            a.out.flush();
+            CotEvent got = b.next("a-f-G-U-C", 5000);
+            assertNotNull(got);
+            assertEquals("PROTO", got.callsign());
+            b.send(sa("XML-UID", "XMLER"));
+            CotEvent back = a.next("a-f-G-U-C", 5000);
+            assertNotNull(back);
+            assertEquals("XMLER", back.callsign());
+        }
+    }
+
+    @Test
+    void anonymousTcpAndUdp() throws Exception {
+        try (TakClient a = TakClient.tcp(); TakClient b = TakClient.tcp()) {
+            a.send(sa("TCP-UID", "TCPA"));
+            assertNotNull(b.next("a-f-G-U-C", 5000));
+            byte[] dg = sa("UDP-UID", "UDPA").getBytes(StandardCharsets.UTF_8);
+            try (DatagramSocket ds = new DatagramSocket()) {
+                ds.send(new DatagramPacket(dg, dg.length, InetAddress.getLoopbackAddress(), udp));
+            }
+            CotEvent e = a.next("a-f-G-U-C", 5000);
+            assertNotNull(e);
+            assertEquals("UDPA", e.callsign());
+        }
+    }
+
+    static HttpClient httpClient(SSLContext ctx) {
+        return HttpClient.newBuilder().sslContext(ctx).connectTimeout(Duration.ofSeconds(5)).build();
+    }
+
+    static SSLContext trustOnly() throws Exception {
+        KeyStore ts = KeyStore.getInstance("PKCS12");
+        ts.load(null, null);
+        ts.setCertificateEntry("ca", server.ca.cert());
+        javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance("PKIX");
+        tmf.init(ts);
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, tmf.getTrustManagers(), null);
+        return ctx;
+    }
+
+    static String basic(String u, String p) {
+        return "Basic " + Base64.getEncoder().encodeToString((u + ":" + p).getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void enrollmentIssuesAWorkingCertificate() throws Exception {
+        HttpClient hc = httpClient(trustOnly());
+        String base = "https://127.0.0.1:" + enroll;
+        HttpResponse<String> noAuth = hc.send(HttpRequest.newBuilder(URI.create(base + "/Marti/api/tls/config"))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(401, noAuth.statusCode());
+        HttpResponse<String> cfg = hc.send(HttpRequest.newBuilder(URI.create(base + "/Marti/api/tls/config"))
+                .header("Authorization", basic("alice", "alicepass1")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, cfg.statusCode());
+        assertTrue(cfg.body().contains("nameEntry"));
+
+        Path ks = dir.resolve("enroll.p12");
+        String keytool = Path.of(System.getProperty("java.home"), "bin", "keytool").toString();
+        PkiTest.run(keytool, "-genkeypair", "-alias", "c", "-keyalg", "RSA", "-keysize", "2048", "-dname",
+                "CN=alice", "-keystore", ks.toString(), "-storepass", "changeit", "-storetype", "PKCS12");
+        Path csr = dir.resolve("enroll.csr");
+        PkiTest.run(keytool, "-certreq", "-alias", "c", "-keystore", ks.toString(), "-storepass", "changeit",
+                "-file", csr.toString());
+        String body = Files.readString(csr).replaceAll("-----[^-]+-----", "").replaceAll("\\s", "");
+        HttpResponse<String> signed = hc.send(HttpRequest.newBuilder(
+                        URI.create(base + "/Marti/api/tls/signClient/v2?clientUid=ANDROID-x&version=5.4"))
+                .header("Authorization", basic("alice", "alicepass1"))
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, signed.statusCode(), signed.body());
+        Map<String, Object> m = Json.parseObject(signed.body());
+        X509Certificate cert = CertAuthority.parse(Base64.getDecoder().decode(Json.str(m, "signedCert", "")));
+        assertEquals("alice", CertAuthority.commonName(cert));
+
+        KeyStore store = KeyStore.getInstance("PKCS12");
+        store.load(Files.newInputStream(ks), "changeit".toCharArray());
+        java.security.PrivateKey key = (java.security.PrivateKey) store.getKey("c", "changeit".toCharArray());
+        SSLContext ctx = Tls.context(key, new X509Certificate[] {cert}, List.of(server.ca.cert()));
+        try (SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket("127.0.0.1", tls)) {
+            s.startHandshake();
+            TakClient c = new TakClient(s);
+            assertNotNull(c.next("t-x-takp-v", 5000));
+        }
+
+        HttpResponse<byte[]> prof = hc.send(HttpRequest.newBuilder(
+                        URI.create(base + "/Marti/api/tls/profile/enrollment?clientUid=x"))
+                .header("Authorization", basic("alice", "alicepass1")).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, prof.statusCode());
+        assertTrue(zipNames(prof.body()).contains("MANIFEST/manifest.xml"));
+
+        HttpResponse<String> wrong = hc.send(HttpRequest.newBuilder(URI.create(base + "/Marti/api/tls/config"))
+                .header("Authorization", basic("alice", "nope")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(401, wrong.statusCode());
+    }
+
+    static List<String> zipNames(byte[] zip) throws IOException {
+        List<String> names = new java.util.ArrayList<>();
+        try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            java.util.zip.ZipEntry e;
+            while ((e = z.getNextEntry()) != null) {
+                names.add(e.getName());
+            }
+        }
+        return names;
+    }
+
+    @Test
+    void dataPackageUploadAndDownload() throws Exception {
+        HttpClient alice = httpClient(clientContext("alice"));
+        HttpClient carol = httpClient(clientContext("carol"));
+        String base = "https://127.0.0.1:" + https;
+        byte[] content = "PK fake package bytes \r\n--boundary-ish\r\n".repeat(5000).getBytes(StandardCharsets.UTF_8);
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(content));
+        String boundary = "XyZ123";
+        ByteArrayOutputStream mp = new ByteArrayOutputStream();
+        mp.writeBytes(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"assetfile\"; "
+                + "filename=\"pkg.zip\"\r\nContent-Type: application/zip\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        mp.writeBytes(content);
+        mp.writeBytes(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        HttpResponse<String> up = alice.send(HttpRequest.newBuilder(URI.create(base
+                        + "/Marti/sync/missionupload?hash=" + hash + "&filename=pkg&creatorUid=ANDROID-a"))
+                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(mp.toByteArray())).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, up.statusCode(), up.body());
+        assertTrue(up.body().endsWith("/Marti/sync/content?hash=" + hash), up.body());
+
+        HttpResponse<String> query = alice.send(HttpRequest.newBuilder(URI.create(base
+                + "/Marti/sync/missionquery?hash=" + hash)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, query.statusCode());
+        HttpResponse<byte[]> down = alice.send(HttpRequest.newBuilder(URI.create(base
+                + "/Marti/sync/content?hash=" + hash)).build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, down.statusCode());
+        assertTrue(java.util.Arrays.equals(content, down.body()));
+        HttpResponse<byte[]> other = carol.send(HttpRequest.newBuilder(URI.create(base
+                + "/Marti/sync/content?hash=" + hash)).build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(404, other.statusCode());
+
+        HttpResponse<String> search = alice.send(HttpRequest.newBuilder(URI.create(base
+                + "/Marti/sync/search?keywords=missionpackage")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(1L, Json.num(Json.parseObject(search.body()), "resultCount", 0));
+
+        HttpResponse<String> del = carol.send(HttpRequest.newBuilder(URI.create(base
+                + "/Marti/api/files/" + hash)).DELETE().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(404, del.statusCode());
+        HttpResponse<String> del2 = alice.send(HttpRequest.newBuilder(URI.create(base
+                + "/Marti/api/files/" + hash)).DELETE().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, del2.statusCode());
+    }
+
+    @Test
+    void apiBasics() throws Exception {
+        HttpClient plain = HttpClient.newHttpClient();
+        HttpResponse<String> v = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                + "/Marti/api/version")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals("JTAK Server test", v.body());
+        HttpResponse<String> admin = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                + "/api/users")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(401, admin.statusCode());
+        HttpResponse<String> notAdmin = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                + "/api/users")).header("Authorization", basic("alice", "alicepass1")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(403, notAdmin.statusCode());
+        HttpResponse<String> users = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                + "/api/users")).header("Authorization", basic("root", "rootpass1")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, users.statusCode());
+        assertTrue(users.body().contains("\"alice\""));
+        assertTrue(!users.body().contains("$2b$"));
+
+        HttpResponse<String> groups = httpClient(clientContext("alice")).send(HttpRequest.newBuilder(
+                URI.create("https://127.0.0.1:" + https + "/Marti/api/groups/all")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, groups.statusCode());
+        assertTrue(groups.body().contains("\"Blue\""));
+
+        HttpResponse<byte[]> pkg = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
+                + "/api/packages/cert?user=alice")).header("Authorization", basic("root", "rootpass1")).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, pkg.statusCode());
+        List<String> names = zipNames(pkg.body());
+        assertTrue(names.contains("MANIFEST/manifest.xml"));
+        assertTrue(names.stream().anyMatch(n -> n.endsWith(".pref")));
+        assertEquals(2, names.stream().filter(n -> n.endsWith(".p12")).count());
+    }
+
+    @Test
+    void malformedHttpIsRefused() throws Exception {
+        try (Socket s = new Socket("127.0.0.1", http)) {
+            s.getOutputStream().write("GARBAGE\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            String resp = new String(s.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+            assertTrue(resp.startsWith("HTTP/1.1 400"), resp);
+        }
+        try (Socket s = new Socket("127.0.0.1", http)) {
+            String big = "GET / HTTP/1.1\r\n" + ("X-A: " + "a".repeat(1000) + "\r\n").repeat(200) + "\r\n";
+            s.getOutputStream().write(big.getBytes(StandardCharsets.US_ASCII));
+            String resp = new String(s.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+            assertTrue(resp.startsWith("HTTP/1.1 431"), resp);
+        }
+    }
+}
