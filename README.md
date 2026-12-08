@@ -1,5 +1,7 @@
 # JTAK Server
 
+<img src="docs/logo.png" alt="JTAK logo" width="160">
+
 A TAK server written in Java. ATAK, iTAK, WinTAK and TAKX connect to it the same way they connect to the official TAK Server: streaming CoT over TLS, TCP and UDP, certificate enrollment, data packages and the Marti REST API.
 
 It has no third-party runtime dependencies. Release archives include a trimmed Java runtime, so nothing else needs to be installed.

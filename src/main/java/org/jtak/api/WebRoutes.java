@@ -28,7 +28,7 @@ final class WebRoutes {
 
     void register(Router r) {
         r.add("GET", "/", PUBLIC, q -> asset("index.html"));
-        r.add("GET", "/favicon.ico", PUBLIC, q -> Response.empty(204));
+        r.add("GET", "/favicon.ico", PUBLIC, q -> asset("favicon.ico"));
         r.add("GET", "/web/{path*}", PUBLIC, q -> asset(q.param("path")));
     }
 

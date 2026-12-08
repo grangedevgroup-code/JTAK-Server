@@ -19,7 +19,8 @@ a:hover { text-decoration: underline; }
   align-items: center;
   justify-content: space-between;
 }
-.masthead .title { font-size: 16px; font-weight: bold; letter-spacing: 0.3px; }
+.masthead .title { font-size: 16px; font-weight: bold; letter-spacing: 0.3px; display: flex; align-items: center; gap: 8px; }
+.masthead .title img { display: block; }
 .masthead .title small { font-weight: normal; font-size: 12px; color: #c9d3e0; margin-left: 8px; }
 .masthead .who { font-size: 11px; color: #dbe2ea; }
 .masthead .who a { color: #fff; margin-left: 10px; }
@@ -162,6 +163,8 @@ form.fields input[type=text], form.fields input[type=password], form.fields inpu
   border: 1px solid #9aa2ab;
 }
 .login .head { background: #1d3557; color: #fff; padding: 6px 10px; font-weight: bold; border-bottom: 3px solid #b8860b; }
+.login .crest { text-align: center; padding: 16px 0 0; }
+.login .crest img { display: inline-block; }
 .login form { padding: 14px; display: grid; gap: 8px; }
 .login input { width: 100%; box-sizing: border-box; }
 
@@ -185,5 +188,5 @@ pre.log .SEVERE { color: #a00; }
   input[type=checkbox] { width: 24px; height: 24px; margin: 10px 0; }
   .side a { padding-top: 14px; padding-bottom: 14px; }
   .masthead .who a { display: inline-block; padding: 14px 4px; }
-  .panel a, .stat a { display: inline-block; padding: 14px 0; }
+  .panel a, .stat a { display: inline-block; padding: 14px 0; min-width: 44px; }
 }

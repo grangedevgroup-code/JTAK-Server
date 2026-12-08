@@ -156,6 +156,7 @@
     app.replaceChildren(
       h("div", { class: "login" },
         h("div", { class: "head" }, "JTAK Server Administration"),
+        h("div", { class: "crest" }, h("img", { src: "/web/logo.png", alt: "JTAK", width: 160, height: 160 })),
         form),
       h("div", { class: "footer" }, "Authorized users only. Activity on this system is logged."));
     user.focus();
@@ -170,7 +171,8 @@
     const main = h("div", { class: "main", id: "main" });
     app.replaceChildren(
       h("div", { class: "masthead" },
-        h("div", { class: "title" }, status ? status.name : "JTAK Server", h("small", null, "Administration Console")),
+        h("div", { class: "title" }, h("img", { src: "/web/logo-96.png", alt: "", width: 34, height: 34 }),
+          status ? status.name : "JTAK Server", h("small", null, "Administration Console")),
         h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : "",
           h("a", { href: "#", onclick: logout }, "Sign out"))),
       h("div", { class: "toolbar", id: "toolbar" }, ""),
