@@ -8,7 +8,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
 CACHE="${JTAK_JDK_CACHE:-$ROOT/build/jdks}"
 FEATURE=25
-MODULES="java.base,java.logging,java.naming"
 ALL_TARGETS="linux-x64 linux-aarch64 linux-ppc64le linux-s390x linux-riscv64 linux-musl-x64 linux-musl-aarch64 macos-x64 macos-aarch64 windows-x64"
 TARGETS="${*:-$ALL_TARGETS}"
 API="https://api.adoptium.net/v3/binary/latest/$FEATURE/ga"
@@ -61,6 +60,9 @@ JAR="$ROOT/build/libs/jtak-server.jar"
 
 fetch linux "$(host_target)" jdk "$CACHE/host-jdk"
 JLINK="$CACHE/host-jdk/bin/jlink"
+# Asks jdeps which Java modules the server uses so the trimmed runtime always matches the code.
+MODULES="$("$CACHE/host-jdk/bin/jdeps" --multi-release 25 --print-module-deps --ignore-missing-deps "$JAR")"
+[ -n "$MODULES" ] || { echo "jdeps found no modules" >&2; exit 1; }
 printf 'Using %s\n' "$("$CACHE/host-jdk/bin/java" -version 2>&1 | head -n 1)"
 
 rm -rf "$OUT"

@@ -12,8 +12,6 @@
   const CYAN = "#5fd3e8";
   const GREEN = "#8fe06a";
   const YELLOW = "#ffd84a";
-  let seq = 0;
-
   function el(tag, attrs) {
     const e = document.createElementNS(NS, tag);
     for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
@@ -21,13 +19,8 @@
   }
 
   function tile(svg, kind) {
-    const [top, bottom, edge] = TILES[kind || "dark"];
-    const id = "jt" + ++seq;
-    const defs = el("defs", {});
-    const g = el("linearGradient", { id: id, x1: "0", y1: "0", x2: "0", y2: "1" });
-    g.append(el("stop", { offset: "0", "stop-color": top }), el("stop", { offset: "1", "stop-color": bottom }));
-    defs.append(g);
-    svg.append(defs, el("rect", { x: "0.5", y: "0.5", width: "15", height: "15", rx: "3", fill: "url(#" + id + ")", stroke: edge }));
+    const [, fill, edge] = TILES[kind || "dark"];
+    svg.append(el("rect", { x: "0.5", y: "0.5", width: "15", height: "15", rx: "3", fill: fill, stroke: edge }));
   }
 
   // Draws a glyph stroke in white or an accent color.

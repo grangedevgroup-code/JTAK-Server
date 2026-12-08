@@ -170,6 +170,11 @@ public final class Installer {
         return "'" + s.replace("'", "'\\''") + "'";
     }
 
+    /** A path written with forward slashes, as Unix service files need even when generated on Windows. */
+    private static String u(Path p) {
+        return p.toString().replace('\\', '/');
+    }
+
     public static String systemdUnit(Layout l) {
         return """
                 [Unit]
@@ -195,7 +200,7 @@ public final class Installer {
 
                 [Install]
                 WantedBy=multi-user.target
-                """.formatted(l.launcher, l.data, l.data);
+                """.formatted(u(l.launcher), u(l.data), u(l.data));
     }
 
     /** The systemd unit for the root agent that restarts, updates and joins VPNs for the server. */
@@ -214,7 +219,7 @@ public final class Installer {
 
                 [Install]
                 WantedBy=multi-user.target
-                """.formatted(l.launcher, l.data);
+                """.formatted(u(l.launcher), u(l.data));
     }
 
     public static String agentOpenrcScript(Layout l) {
@@ -233,7 +238,7 @@ public final class Installer {
                 depend() {
                 	need net
                 }
-                """.formatted(l.launcher, l.data, l.log, l.log);
+                """.formatted(u(l.launcher), u(l.data), u(l.log), u(l.log));
     }
 
     public static String agentRunitScript(Layout l) {
@@ -241,7 +246,7 @@ public final class Installer {
                 #!/bin/sh
                 exec 2>&1
                 exec %s agent --data %s
-                """.formatted(l.launcher, l.data);
+                """.formatted(u(l.launcher), u(l.data));
     }
 
     public static String agentRcdScript(Layout l) {
@@ -259,7 +264,7 @@ public final class Installer {
                 load_rc_config $name
                 : ${jtak_agent_enable:=NO}
                 run_rc_command "$1"
-                """.formatted(l.log, l.launcher, l.data);
+                """.formatted(u(l.log), u(l.launcher), u(l.data));
     }
 
     /** A Windows scheduled task that starts at boot as SYSTEM and restarts the server after a crash. */
@@ -305,7 +310,7 @@ public final class Installer {
                 \tneed net
                 \tafter firewall
                 }
-                """.formatted(l.launcher, l.data, l.log, l.log);
+                """.formatted(u(l.launcher), u(l.data), u(l.log), u(l.log));
     }
 
     public static String runitScript(Layout l) {
@@ -313,7 +318,7 @@ public final class Installer {
                 #!/bin/sh
                 exec 2>&1
                 exec chpst -u jtak:jtak %s run --data %s
-                """.formatted(l.launcher, l.data);
+                """.formatted(u(l.launcher), u(l.data));
     }
 
     public static String rcdScript(Layout l) {
@@ -331,7 +336,7 @@ public final class Installer {
                 load_rc_config $name
                 : ${jtak_enable:=NO}
                 run_rc_command "$1"
-                """.formatted(l.log, l.launcher, l.data);
+                """.formatted(u(l.log), u(l.launcher), u(l.data));
     }
 
     public static String launchdPlist(Layout l) {
@@ -349,7 +354,7 @@ public final class Installer {
                   <key>StandardErrorPath</key><string>%s</string>
                 </dict>
                 </plist>
-                """.formatted(l.launcher, l.data, l.log, l.log);
+                """.formatted(u(l.launcher), u(l.data), u(l.log), u(l.log));
     }
 
     private void ensureUser() throws IOException, InterruptedException {

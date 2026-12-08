@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
-import java.util.logging.ConsoleHandler;
 import java.util.logging.Formatter;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -138,9 +137,16 @@ public final class Main {
         for (var h : root.getHandlers()) {
             root.removeHandler(h);
         }
-        ConsoleHandler h = new ConsoleHandler() {
-            {
-                setOutputStream(System.out);
+        java.util.logging.StreamHandler h = new java.util.logging.StreamHandler(System.out, new java.util.logging.SimpleFormatter()) {
+            @Override
+            public synchronized void publish(LogRecord r) {
+                super.publish(r);
+                flush();
+            }
+
+            @Override
+            public synchronized void close() {
+                flush();
             }
         };
         String level = System.getenv("JTAK_LOG");
@@ -496,14 +502,18 @@ public final class Main {
 
     /** Prints QR codes for the dashboard and for iTAK so a phone can connect straight from the terminal. */
     static void printQrCodes(Config c, String host) {
+        OUT.flush();
         String h = host.indexOf(':') != host.lastIndexOf(':') ? "[" + host + "]" : host;
         OUT.println();
-        OUT.println("Scan to open the dashboard (https://" + h + ":" + c.httpsPort + "/):");
-        OUT.print(org.jtak.util.Qr.encode("https://" + h + ":" + c.httpsPort + "/").terminal());
+        PrintStream utf8 = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true,
+                java.nio.charset.StandardCharsets.UTF_8);
         String itak = org.jtak.api.Packages.itakString(c, host, false);
-        OUT.println("Scan in iTAK (Settings, Network, Servers, Add, Scan QR): " + itak);
-        OUT.print(org.jtak.util.Qr.encode(itak).terminal());
-        OUT.println("ATAK and TAKX codes for each user are on the dashboard under Connect a device.");
+        utf8.println("Scan to open the dashboard (https://" + h + ":" + c.httpsPort + "/):");
+        utf8.print(org.jtak.util.Qr.encode("https://" + h + ":" + c.httpsPort + "/").terminal());
+        utf8.println("Scan in iTAK (Settings, Network, Servers, Add, Scan QR): " + itak);
+        utf8.print(org.jtak.util.Qr.encode(itak).terminal());
+        utf8.println("ATAK and TAKX codes for each user are on the dashboard under Connect a device.");
+        utf8.flush();
     }
 
     /** Joins Tailscale or ZeroTier when the install asked for it and returns the best VPN address to show. */
