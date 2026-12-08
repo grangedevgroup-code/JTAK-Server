@@ -64,7 +64,19 @@ final class MartiRoutes {
         r.add("GET", "/Marti/api/repeater/list", USER, this::repeaterList);
         r.add("DELETE", "/Marti/api/repeater/remove/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
                 ? Response.empty(200) : Response.text(404, "not repeating"));
-        r.add("GET", "/Marti/api/repeater/period", USER, q -> Response.apiResult("java.lang.Integer", 10));
+        r.add("GET", "/Marti/api/repeater/period", USER,
+                q -> Response.apiResult("java.lang.Integer", api.server.broker.repeaterSeconds()));
+        r.add("POST", "/Marti/api/repeater/period", ADMIN, q -> {
+            int s = (int) parseLong(q.bodyText().strip(), -1);
+            if (s < 1 || s > 3600) {
+                return Response.text(400, "the period is 1 to 3600 seconds");
+            }
+            api.server.broker.setRepeaterSeconds(s);
+            org.jtak.Config c = org.jtak.Config.load(api.server.dataDir.resolve("config.json"));
+            c.repeaterSeconds = s;
+            api.server.updateConfig(c);
+            return Response.apiResult("java.lang.Integer", s);
+        });
     }
 
     private Response versionConfig(Request q) {

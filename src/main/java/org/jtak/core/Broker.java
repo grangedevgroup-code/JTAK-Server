@@ -36,12 +36,13 @@ public final class Broker {
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("broker-timer").daemon().factory());
     private volatile int repeaterSeconds = 10;
+    private volatile long lastRepeat = System.nanoTime();
     private final java.util.concurrent.atomic.AtomicLong routed = new java.util.concurrent.atomic.AtomicLong();
 
     public Broker(Supplier<Config> config) {
         this.config = config;
         timer.scheduleAtFixedRate(this::sweep, 5, 5, TimeUnit.SECONDS);
-        timer.scheduleWithFixedDelay(this::repeat, repeaterSeconds, repeaterSeconds, TimeUnit.SECONDS);
+        timer.scheduleWithFixedDelay(this::repeat, 1, 1, TimeUnit.SECONDS);
     }
 
     /** Adds a hook that sees every published message. */
@@ -86,7 +87,11 @@ public final class Broker {
     }
 
     public void setRepeaterSeconds(int s) {
-        repeaterSeconds = Math.max(1, s);
+        repeaterSeconds = Math.max(1, Math.min(3600, s));
+    }
+
+    public int repeaterSeconds() {
+        return repeaterSeconds;
     }
 
     /** Registers a connected client, starts its writer and replays the latest positions it may see. */
@@ -355,6 +360,11 @@ public final class Broker {
     }
 
     private void repeat() {
+        long now = System.nanoTime();
+        if (now - lastRepeat < TimeUnit.SECONDS.toNanos(repeaterSeconds)) {
+            return;
+        }
+        lastRepeat = now;
         for (Message m : repeating.values()) {
             route(m);
         }

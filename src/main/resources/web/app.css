@@ -33,6 +33,7 @@ a:hover { text-decoration: underline; }
   color: #555;
 }
 
+.menu-toggle { display: none; }
 .layout { display: flex; min-height: calc(100vh - 110px); }
 
 .side {
@@ -174,7 +175,9 @@ pre.log .SEVERE { color: #a00; }
 
 @media (max-width: 760px) {
   .layout { display: block; }
-  .side { width: auto; border-right: 0; border-bottom: 1px solid #b9bec5; padding: 0 0 6px; }
+  .side { display: none; width: auto; border-right: 0; border-bottom: 1px solid #b9bec5; padding: 0 0 6px; }
+  .side.open { display: block; }
+  .menu-toggle { display: inline-block; margin-right: 8px; }
   .side a { display: inline-block; padding: 4px 10px; }
   .main { padding: 10px 8px 20px; }
   .masthead { height: auto; padding: 6px 10px; flex-wrap: wrap; }
@@ -183,9 +186,35 @@ pre.log .SEVERE { color: #a00; }
   form.fields .actions { grid-column: 1; }
 }
 
+svg.icon { vertical-align: -3px; flex: none; }
+.main h1 svg.icon { vertical-align: -4px; }
+button svg.icon { vertical-align: -3px; margin-right: 1px; }
+.side .group svg.icon { margin-right: 2px; }
+.side a svg.icon { margin-right: 4px; }
+
+.map-layout { display: grid; grid-template-columns: 1fr 280px; gap: 12px; align-items: start; }
+.map-canvas { display: block; width: 100%; height: calc(100vh - 230px); min-height: 360px; background: #e7e7e5; touch-action: none; cursor: grab; }
+.map-list { max-height: 300px; overflow-y: auto; }
+.map-side .panel { margin-bottom: 12px; }
+
+canvas.chart { display: block; width: 100%; height: 120px; border: 1px solid #cfd3d8; }
+
+.chat-log { height: 380px; overflow-y: auto; background: #fbfbfb; padding: 4px 8px; }
+.chat-msg { border-bottom: 1px dotted #cfd3d8; padding: 4px 0; }
+.chat-meta { font-size: 11px; color: #555; }
+.chat-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chat-input { flex: 1; min-width: 200px; }
+input[type=datetime-local] { font: inherit; border: 1px solid #9aa2ab; padding: 1px 4px; background: #fff; }
+
+@media (max-width: 900px) {
+  .map-layout { grid-template-columns: 1fr; }
+  .map-canvas { height: 60vh; }
+}
+
 @media (pointer: coarse) {
-  button, .button, input[type=text], input[type=password], input[type=number], select { min-height: 44px; }
-  input[type=checkbox] { width: 24px; height: 24px; margin: 10px 0; }
+  button, .button, input[type=text], input[type=password], input[type=number], input[type=datetime-local], select { min-height: 44px; }
+  button, .button { min-width: 44px; }
+  input[type=checkbox] { width: 44px; height: 44px; margin: 0; }
   .side a { padding-top: 14px; padding-bottom: 14px; }
   .masthead .who a { display: inline-block; padding: 14px 4px; }
   .panel a, .stat a { display: inline-block; padding: 14px 0; min-width: 44px; }

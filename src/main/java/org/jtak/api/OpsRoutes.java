@@ -1,0 +1,274 @@
+package org.jtak.api;
+
+import org.jtak.auth.Identity;
+import org.jtak.cot.CotEvent;
+import org.jtak.http.Request;
+import org.jtak.http.Response;
+import org.jtak.http.Router;
+import org.jtak.store.History;
+import org.jtak.util.Json;
+import org.jtak.util.Xml;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import static org.jtak.api.Api.ADMIN;
+import static org.jtak.api.Api.SIGNED_IN;
+import static org.jtak.api.Api.USER;
+
+/** CoT search and export, retention, LDAP testing, backups, API tokens and metrics. */
+final class OpsRoutes {
+    private final Api api;
+
+    OpsRoutes(Api api) {
+        this.api = api;
+    }
+
+    void register(Router r) {
+        r.add("GET", "/api/cot/search", SIGNED_IN, this::search);
+        r.add("GET", "/api/cot/export", SIGNED_IN, this::export);
+        r.add("GET", "/Marti/KmlMasterSA", USER, this::kmlMasterSa);
+        r.add("POST", "/api/retention/run", ADMIN, q -> Response.json(api.server.runRetention()));
+        r.add("POST", "/api/ldap/test", ADMIN, this::ldapTest);
+        r.add("GET", "/api/backup", ADMIN, this::backup);
+        r.add("GET", "/api/tokens", SIGNED_IN, q -> {
+            Identity id = Api.who(q);
+            boolean all = id.admin() && "1".equals(q.query("all"));
+            return Response.json(api.server.tokens.list(all ? null : id.name()));
+        });
+        r.add("POST", "/api/tokens", SIGNED_IN, this::createToken);
+        r.add("DELETE", "/api/tokens/{id}", SIGNED_IN, this::deleteToken);
+        r.add("GET", "/api/metrics", ADMIN, q -> Response.json(Json.map("now", api.server.metrics.now(),
+                "series", api.server.metrics.series())));
+    }
+
+    private record Query(Instant from, Instant to, String type, String uid, String callsign, int limit) {
+    }
+
+    private static Query query(Request q) {
+        Instant to = MartiRoutes.parseTime(q.query("to"), Instant.now());
+        Instant from = MartiRoutes.parseTime(q.query("from"), to.minus(Duration.ofHours(24)));
+        if (from.isBefore(to.minus(Duration.ofDays(31)))) {
+            from = to.minus(Duration.ofDays(31));
+        }
+        int limit = (int) Math.max(1, Math.min(20000, MartiRoutes.parseLong(q.query("limit"), 1000)));
+        return new Query(from, to, q.query("type", "").strip(), q.query("uid", "").strip(),
+                q.query("callsign", "").strip().toLowerCase(Locale.ROOT), limit);
+    }
+
+    private List<History.Entry> find(Request q, Query s) throws IOException {
+        Identity id = Api.who(q);
+        Predicate<Map<String, Object>> f = rec -> (s.type.isEmpty() || Json.str(rec, "type", "").startsWith(s.type))
+                && (s.uid.isEmpty() || Json.str(rec, "uid", "").equals(s.uid));
+        List<History.Entry> out = new ArrayList<>();
+        for (History.Entry e : api.server.history.search(s.from, s.to, f, s.limit * 4)) {
+            if (!Api.visible(id, List.copyOf(e.groups()), null)) {
+                continue;
+            }
+            if (!s.callsign.isEmpty() && !e.event().callsign().toLowerCase(Locale.ROOT).contains(s.callsign)) {
+                continue;
+            }
+            out.add(e);
+            if (out.size() >= s.limit) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private Response search(Request q) throws IOException {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (History.Entry e : find(q, query(q))) {
+            CotEvent ev = e.event();
+            out.add(Json.map("uid", ev.uid, "type", ev.type, "callsign", ev.callsign(), "time", ev.time.toString(),
+                    "received", e.received().toString(), "lat", ev.lat, "lon", ev.lon, "how", ev.how,
+                    "groups", new ArrayList<>(e.groups())));
+        }
+        return Response.json(out);
+    }
+
+    private Response export(Request q) throws IOException {
+        String format = q.query("format", "kml").toLowerCase(Locale.ROOT);
+        List<History.Entry> hits = find(q, query(q));
+        String stamp = LocalDate.now(ZoneOffset.UTC).toString();
+        return switch (format) {
+            case "xml" -> {
+                StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<events>\n");
+                for (History.Entry e : hits) {
+                    b.append(e.event().toXmlString()).append('\n');
+                }
+                b.append("</events>\n");
+                yield Response.bytes(200, "application/xml", b.toString().getBytes(StandardCharsets.UTF_8))
+                        .attachment("cot-" + stamp + ".xml");
+            }
+            case "csv" -> {
+                StringBuilder b = new StringBuilder("time,uid,callsign,type,lat,lon,hae\n");
+                for (History.Entry e : hits) {
+                    CotEvent ev = e.event();
+                    b.append(ev.time).append(',').append(csv(ev.uid)).append(',').append(csv(ev.callsign()))
+                            .append(',').append(csv(ev.type)).append(',').append(ev.lat).append(',').append(ev.lon)
+                            .append(',').append(ev.hae == CotEvent.UNKNOWN ? "" : Double.toString(ev.hae)).append('\n');
+                }
+                yield Response.bytes(200, "text/csv; charset=utf-8", b.toString().getBytes(StandardCharsets.UTF_8))
+                        .attachment("cot-" + stamp + ".csv");
+            }
+            case "kml" -> Response.bytes(200, "application/vnd.google-earth.kml+xml",
+                    tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("tracks-" + stamp + ".kml");
+            default -> Response.text(400, "formats are kml, xml and csv");
+        };
+    }
+
+    private static String csv(String s) {
+        if (s == null) {
+            return "";
+        }
+        String v = s.replace("\"", "\"\"");
+        if (!v.isEmpty() && "=+-@\t\r".indexOf(v.charAt(0)) >= 0) {
+            v = "'" + v;
+        }
+        return v.contains(",") || v.contains("\"") || v.contains("\n") ? "\"" + v + "\"" : v;
+    }
+
+    private static String tracksKml(List<History.Entry> hits) {
+        Map<String, List<CotEvent>> byUid = new java.util.LinkedHashMap<>();
+        for (History.Entry e : hits) {
+            CotEvent ev = e.event();
+            if (Math.abs(ev.lat) <= 90 && !(ev.lat == 0 && ev.lon == 0)) {
+                byUid.computeIfAbsent(ev.uid, k -> new ArrayList<>()).add(ev);
+            }
+        }
+        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<kml xmlns=\"http://www.opengis.net/kml/2.2\" xmlns:gx=\"http://www.google.com/kml/ext/2.2\">\n"
+                + "<Document><name>JTAK tracks</name>\n");
+        for (List<CotEvent> list : byUid.values()) {
+            CotEvent last = list.getLast();
+            b.append("<Placemark><name>").append(Xml.escape(last.callsign().isEmpty() ? last.uid : last.callsign()))
+                    .append("</name><gx:Track>");
+            for (CotEvent ev : list) {
+                b.append("<when>").append(ev.time).append("</when>");
+            }
+            for (CotEvent ev : list) {
+                b.append("<gx:coord>").append(ev.lon).append(' ').append(ev.lat).append(' ')
+                        .append(ev.hae == CotEvent.UNKNOWN ? 0 : ev.hae).append("</gx:coord>");
+            }
+            b.append("</gx:Track></Placemark>\n");
+        }
+        return b.append("</Document></kml>\n").toString();
+    }
+
+    private Response kmlMasterSa(Request q) {
+        Identity id = Api.who(q);
+        long secago = Math.max(1, MartiRoutes.parseLong(q.query("secago"), 60));
+        Instant since = Instant.now().minusSeconds(secago);
+        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document><name>JTAK positions</name>\n");
+        for (History.Entry e : api.server.history.latestAll()) {
+            CotEvent ev = e.event();
+            if (ev.time.isBefore(since) || !Api.visible(id, List.copyOf(e.groups()), null)
+                    || Math.abs(ev.lat) > 90 || !org.jtak.core.Broker.isSa(ev)) {
+                continue;
+            }
+            b.append("<Placemark><name>").append(Xml.escape(ev.callsign().isEmpty() ? ev.uid : ev.callsign()))
+                    .append("</name><description>").append(Xml.escape(ev.type + " " + ev.time))
+                    .append("</description><Point><coordinates>").append(ev.lon).append(',').append(ev.lat)
+                    .append(',').append(ev.hae == CotEvent.UNKNOWN ? 0 : ev.hae)
+                    .append("</coordinates></Point></Placemark>\n");
+        }
+        b.append("</Document></kml>\n");
+        return Response.bytes(200, "application/vnd.google-earth.kml+xml", b.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private Response ldapTest(Request q) throws Exception {
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        org.jtak.auth.Ldap ldap = api.server.directory.ldap();
+        if (!ldap.enabled()) {
+            return Response.json(Json.map("ok", false, "message", "LDAP is not set up. Fill in a server address first."));
+        }
+        String user = Json.str(m, "username", "");
+        String pass = Json.str(m, "password", "");
+        Identity id = pass.isEmpty() ? ldap.lookup(user) : ldap.authenticate(user, pass);
+        if (id == null) {
+            return Response.json(Json.map("ok", false, "message",
+                    pass.isEmpty() ? "No such user in the directory." : "The directory refused that user name and password."));
+        }
+        return Response.json(Json.map("ok", true, "message", "Found " + id.name(), "admin", id.admin(),
+                "groups", new ArrayList<>(id.allGroups())));
+    }
+
+    private Response backup(Request q) {
+        boolean withFiles = "1".equals(q.query("files"));
+        Path data = api.server.dataDir;
+        Response r = new Response(200).type("application/zip")
+                .attachment("jtak-backup-" + LocalDate.now(ZoneOffset.UTC) + ".zip");
+        r.writer = out -> writeBackup(data, withFiles, out);
+        return r;
+    }
+
+    private static void writeBackup(Path data, boolean withFiles, OutputStream raw) throws IOException {
+        ZipOutputStream zip = new ZipOutputStream(raw);
+        List<Path> paths;
+        try (Stream<Path> s = Files.walk(data)) {
+            paths = s.filter(Files::isRegularFile).toList();
+        }
+        for (Path p : paths) {
+            String rel = data.relativize(p).toString().replace('\\', '/');
+            if (rel.startsWith("tiles/") || rel.endsWith(".tmp") || (!withFiles && rel.startsWith("files/blobs/"))) {
+                continue;
+            }
+            zip.putNextEntry(new ZipEntry(rel));
+            try {
+                Files.copy(p, zip);
+            } catch (java.nio.file.NoSuchFileException e) {
+                continue;
+            } finally {
+                zip.closeEntry();
+            }
+        }
+        zip.finish();
+    }
+
+    private Response createToken(Request q) throws Exception {
+        Identity id = Api.who(q);
+        if (!"session".equals(q.attrs.get("via")) && !"basic".equals(q.attrs.get("via"))) {
+            return Response.text(403, "sign in with a password to create tokens");
+        }
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        String name = Json.str(m, "name", "").strip();
+        if (name.isEmpty() || name.length() > 80) {
+            return Response.text(400, "give the token a name of up to 80 characters");
+        }
+        if (api.server.directory.user(id.name()) == null) {
+            return Response.text(400, "tokens need an account stored on this server");
+        }
+        int days = (int) Math.max(0, Math.min(3650, Json.num(m, "days", 90)));
+        org.jtak.auth.Tokens.Created c = api.server.tokens.create(id.name(), name, days);
+        Map<String, Object> out = new java.util.LinkedHashMap<>(c.info());
+        out.put("token", c.token());
+        return Response.json(out);
+    }
+
+    private Response deleteToken(Request q) {
+        Identity id = Api.who(q);
+        Map<String, Object> t = api.server.tokens.get(q.param("id"));
+        if (t == null || (!id.admin() && !id.name().equalsIgnoreCase(Json.str(t, "user", "")))) {
+            return Response.text(404, "no such token");
+        }
+        api.server.tokens.delete(q.param("id"));
+        return Response.empty(204);
+    }
+}

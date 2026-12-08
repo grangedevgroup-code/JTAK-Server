@@ -42,6 +42,11 @@ public final class Server implements AutoCloseable {
     public final Broker broker;
     public final Files files;
     public final History history;
+    public final org.jtak.auth.Tokens tokens;
+    public final org.jtak.core.Metrics metrics;
+    private final java.util.concurrent.ScheduledExecutorService jobs =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofPlatform().name("server-jobs").daemon().factory());
     private X509Certificate serverCert;
     private PrivateKey serverKey;
     private SSLContext sslContext;
@@ -64,8 +69,13 @@ public final class Server implements AutoCloseable {
                 config.keyBits);
         this.directory = new Directory(dataDir.resolve("db"), this::config);
         this.broker = new Broker(this::config);
+        broker.setRepeaterSeconds(config.repeaterSeconds);
         this.files = new Files(dataDir.resolve("files"));
         this.history = new History(dataDir.resolve("db"), this::config);
+        this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
+        this.metrics = new org.jtak.core.Metrics(broker, dataDir);
+        jobs.scheduleAtFixedRate(metrics::sample, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
+        jobs.scheduleAtFixedRate(this::retentionQuietly, 1, 60, java.util.concurrent.TimeUnit.MINUTES);
         broker.addListener(history::record);
         loadServerCert();
     }
@@ -78,6 +88,28 @@ public final class Server implements AutoCloseable {
     public void updateConfig(Config c) throws IOException {
         c.save(dataDir.resolve("config.json"));
         config = c;
+        broker.setRepeaterSeconds(c.repeaterSeconds);
+    }
+
+    /** Prunes history and removes expired or old files, returning what was removed. */
+    public synchronized java.util.Map<String, Object> runRetention() throws IOException {
+        Config c = config;
+        history.prune();
+        int expired = files.expire(Instant.now());
+        int old = c.fileDays > 0 ? files.expireOlderThan(Instant.now().minus(java.time.Duration.ofDays(c.fileDays))) : 0;
+        if (expired + old > 0) {
+            LOG.info("retention removed " + (expired + old) + " file(s)");
+        }
+        return org.jtak.util.Json.map("filesRemoved", expired + old, "historyDays", c.historyDays,
+                "fileDays", c.fileDays);
+    }
+
+    private void retentionQuietly() {
+        try {
+            runRetention();
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.WARNING, "retention run failed", e);
+        }
     }
 
     public Instant started() {
@@ -268,10 +300,12 @@ public final class Server implements AutoCloseable {
                 LOG.log(Level.FINE, "listener close failed", e);
             }
         }
+        jobs.shutdownNow();
         broker.shutdown();
         try {
             files.close();
             history.close();
+            tokens.close();
         } catch (IOException e) {
             LOG.log(Level.WARNING, "store close failed", e);
         }

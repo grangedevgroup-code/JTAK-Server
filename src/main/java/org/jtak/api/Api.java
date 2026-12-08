@@ -42,6 +42,9 @@ public final class Api {
         new SyncRoutes(this).register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
+        new MapRoutes(this).register(router);
+        new ChatRoutes(this).register(router);
+        new OpsRoutes(this).register(router);
         new WebRoutes(this).register(router);
     }
 
@@ -130,6 +133,15 @@ public final class Api {
             return null;
         }
         String auth = r.header("authorization");
+        if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            String user = server.tokens.userFor(auth.substring(7).strip());
+            org.jtak.auth.Directory.User u = user == null ? null : server.directory.user(user);
+            if (u == null || u.disabled()) {
+                return null;
+            }
+            r.attrs.put("via", "token");
+            return server.directory.identity(u, "token");
+        }
         if (auth != null && auth.regionMatches(true, 0, "Basic ", 0, 6)) {
             try {
                 String dec = new String(Base64.getDecoder().decode(auth.substring(6).trim()), StandardCharsets.UTF_8);

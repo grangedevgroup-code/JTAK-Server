@@ -425,4 +425,86 @@ class ServerTest {
             assertTrue(resp.startsWith("HTTP/1.1 431"), resp);
         }
     }
+
+    static HttpResponse<String> call(String method, String path, String auth, String body) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+        if (auth != null) {
+            b.header("Authorization", auth);
+        }
+        if (body != null) {
+            b.header("Content-Type", "application/json");
+        }
+        return HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void dashboardFeatures() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String carol = basic("carol", "carolpass");
+        String root = basic("root", "rootpass1");
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob");
+             TakClient c = TakClient.tls("carol")) {
+            a.send(sa("dash-alice", "DASH-A"));
+            CotEvent shape = CotEvent.create("dash-shape", "u-d-f", 600);
+            shape.lat = 47;
+            shape.lon = -122;
+            shape.detail.add("link").attr("point", "47.0,-122.0");
+            shape.detail.add("link").attr("point", "47.1,-122.1");
+            shape.detail.add("strokeColor").attr("value", "-65536");
+            a.send(shape.toXmlString());
+            assertNotNull(b.next("u-d-f", 3000));
+
+            HttpResponse<String> map = call("GET", "/api/map", alice, null);
+            assertEquals(200, map.statusCode());
+            assertTrue(map.body().contains("\"dash-alice\""));
+            assertTrue(map.body().contains("\"points\":[[47,-122],[47.1,-122.1]]"), map.body());
+            assertTrue(map.body().contains("rgba(255,0,0,1.00)"));
+            assertTrue(!call("GET", "/api/map", carol, null).body().contains("dash-alice"));
+
+            HttpResponse<String> sent = call("POST", "/api/chat", alice, "{\"text\":\"hello team\"}");
+            assertEquals(200, sent.statusCode());
+            CotEvent chat = b.next("b-t-f", 3000);
+            assertNotNull(chat);
+            assertEquals("hello team", chat.detail.child("remarks").text);
+            assertEquals("alice", chat.detail.child("__chat").attr("senderCallsign"));
+            assertNull(c.next("b-t-f", 500));
+            assertTrue(call("GET", "/api/chat", alice, null).body().contains("hello team"));
+            assertTrue(!call("GET", "/api/chat", carol, null).body().contains("hello team"));
+
+            HttpResponse<String> found = call("GET", "/api/cot/search?type=a-f&callsign=dash", alice, null);
+            assertTrue(found.body().contains("\"dash-alice\""));
+            HttpResponse<String> csv = call("GET", "/api/cot/export?format=csv&uid=dash-alice", alice, null);
+            assertTrue(csv.body().startsWith("time,uid,callsign,type,lat,lon,hae\n"));
+            assertTrue(csv.body().contains("DASH-A"));
+            assertTrue(call("GET", "/Marti/KmlMasterSA?secago=300", alice, null).body().contains("<name>DASH-A</name>"));
+        }
+
+        HttpResponse<String> made = call("POST", "/api/tokens", root, "{\"name\":\"script\",\"days\":1}");
+        assertEquals(200, made.statusCode());
+        java.util.Map<String, Object> tok = org.jtak.util.Json.parseObject(made.body());
+        String bearer = "Bearer " + tok.get("token");
+        assertEquals(200, call("GET", "/api/users", bearer, null).statusCode());
+        assertEquals(403, call("POST", "/api/tokens", bearer, "{\"name\":\"x\"}").statusCode());
+        assertEquals(204, call("DELETE", "/api/tokens/" + tok.get("id"), root, null).statusCode());
+        assertEquals(401, call("GET", "/api/users", bearer, null).statusCode());
+        assertEquals(401, call("GET", "/api/users", "Bearer jtak_nope", null).statusCode());
+
+        HttpRequest period = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/Marti/api/repeater/period"))
+                .header("Authorization", root).POST(HttpRequest.BodyPublishers.ofString("5")).build();
+        assertEquals(200, HttpClient.newHttpClient().send(period, HttpResponse.BodyHandlers.ofString()).statusCode());
+        assertTrue(call("GET", "/Marti/api/repeater/period", root, null).body().contains("\"data\":5"));
+        assertEquals(5, server.broker.repeaterSeconds());
+
+        assertEquals(200, call("POST", "/api/retention/run", root, null).statusCode());
+        assertEquals(200, call("GET", "/api/metrics", root, null).statusCode());
+        assertEquals(403, call("GET", "/api/backup", alice, null).statusCode());
+        HttpResponse<byte[]> backup = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(
+                "http://127.0.0.1:" + http + "/api/backup")).header("Authorization", root).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        List<String> entries = zipNames(backup.body());
+        assertTrue(entries.contains("config.json"));
+        assertTrue(entries.contains("certs/ca-key.pem"));
+        assertEquals(400, call("GET", "/api/tiles/30/0/0", alice, null).statusCode());
+    }
 }

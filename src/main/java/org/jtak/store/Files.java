@@ -182,6 +182,25 @@ public final class Files {
         return gone.size();
     }
 
+    /** Removes files submitted before the cutoff and returns how many went. */
+    public int expireOlderThan(Instant cutoff) throws IOException {
+        List<String> gone = new ArrayList<>();
+        for (Map<String, Object> m : meta.values()) {
+            String sub = Json.str(m, "submitted", "");
+            try {
+                if (!sub.isEmpty() && Instant.parse(sub).isBefore(cutoff)) {
+                    gone.add(Json.str(m, "uid", ""));
+                }
+            } catch (java.time.format.DateTimeParseException e) {
+                continue;
+            }
+        }
+        for (String uid : gone) {
+            delete(uid);
+        }
+        return gone.size();
+    }
+
     public void close() throws IOException {
         meta.close();
     }

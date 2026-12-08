@@ -109,21 +109,30 @@
   }
 
   const PAGES = [
-    { group: "Operations" },
-    { id: "overview", title: "Server status", render: pageOverview },
-    { id: "clients", title: "Connected clients", admin: true, render: pageClients },
-    { id: "devices", title: "Device history", render: pageDevices },
-    { id: "connect", title: "Connect a device", render: pageConnect },
-    { group: "Data" },
-    { id: "files", title: "Data packages", admin: true, render: pageFiles },
-    { group: "Administration", admin: true },
-    { id: "users", title: "User accounts", admin: true, render: pageUsers },
-    { id: "groups", title: "Groups", admin: true, render: pageGroups },
-    { id: "certificates", title: "Certificates", admin: true, render: pageCertificates },
-    { id: "settings", title: "Configuration", admin: true, render: pageSettings },
-    { id: "logs", title: "Event log", admin: true, render: pageLogs },
-    { group: "Account" },
-    { id: "account", title: "My account", render: pageAccount },
+    { group: "Operations", icon: "operations" },
+    { id: "map", title: "Situation map", icon: "map", render: pageMap },
+    { id: "overview", title: "Server status", icon: "status", render: pageOverview },
+    { id: "clients", title: "Connected clients", icon: "clients", admin: true, render: pageClients },
+    { id: "devices", title: "Device history", icon: "devices", render: pageDevices },
+    { id: "chat", title: "Chat", icon: "chat", render: pageChat },
+    { id: "emergency", title: "Emergency alerts", icon: "emergency", render: pageEmergency },
+    { id: "connect", title: "Connect a device", icon: "connect", render: pageConnect },
+    { group: "Data", icon: "data" },
+    { id: "files", title: "Data packages", icon: "packages", admin: true, render: pageFiles },
+    { id: "search", title: "Message search", icon: "search", render: pageSearch },
+    { group: "Administration", icon: "administration", admin: true },
+    { id: "users", title: "User accounts", icon: "users", admin: true, render: pageUsers },
+    { id: "groups", title: "Groups", icon: "groups", admin: true, render: pageGroups },
+    { id: "certificates", title: "Certificates", icon: "certificates", admin: true, render: pageCertificates },
+    { id: "security", title: "Security and LDAP", icon: "security", admin: true, render: pageSecurity },
+    { id: "settings", title: "Configuration", icon: "configuration", admin: true, render: pageSettings },
+    { id: "retention", title: "Data retention", icon: "retention", admin: true, render: pageRetention },
+    { id: "backup", title: "Backup", icon: "backup", admin: true, render: pageBackup },
+    { id: "performance", title: "Performance", icon: "performance", admin: true, render: pagePerformance },
+    { id: "logs", title: "Event log", icon: "logs", admin: true, render: pageLogs },
+    { group: "Account", icon: "account" },
+    { id: "account", title: "My account", icon: "profile", render: pageAccount },
+    { id: "tokens", title: "API tokens", icon: "tokens", render: pageTokens },
   ];
 
   function visiblePages() {
@@ -165,17 +174,22 @@
   function renderShell() {
     const nav = h("div", { class: "side" });
     for (const p of visiblePages()) {
-      if (p.group) nav.append(h("div", { class: "group" }, p.group));
-      else nav.append(h("a", { href: "#/" + p.id, "data-page": p.id }, p.title));
+      if (p.group) nav.append(h("div", { class: "group" }, Icon(p.icon), " ", p.group));
+      else nav.append(h("a", { href: "#/" + p.id, "data-page": p.id }, Icon(p.icon), " ", p.title));
     }
     const main = h("div", { class: "main", id: "main" });
+    nav.addEventListener("click", e => { if (e.target.closest("a")) nav.classList.remove("open"); });
+    const menu = h("button", { type: "button", class: "menu-toggle", "aria-expanded": "false", onclick: () => {
+      const open = nav.classList.toggle("open");
+      menu.setAttribute("aria-expanded", String(open));
+    } }, "Menu");
     app.replaceChildren(
       h("div", { class: "masthead" },
         h("div", { class: "title" }, h("img", { src: "/web/logo-96.png", alt: "", width: 34, height: 34 }),
           "JTAK Server", h("small", null, "Administration Console")),
         h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : "",
           h("a", { href: "#", onclick: logout }, "Sign out"))),
-      h("div", { class: "toolbar", id: "toolbar" }, ""),
+      h("div", { class: "toolbar" }, menu, h("span", { id: "toolbar" })),
       h("div", { class: "layout" }, nav, main),
       h("div", { class: "footer" }, "JTAK Server " + (status ? status.version : "") + " | Authorized users only. Activity on this system is logged."));
     updateToolbar();
@@ -198,16 +212,17 @@
   async function route() {
     if (!me) return;
     const id = (location.hash.replace(/^#\//, "") || "overview").split("/")[0];
-    const page = visiblePages().find(p => p.id === id) || PAGES[1];
+    const page = visiblePages().find(p => p.id === id) || PAGES.find(p => p.id === "overview");
     for (const a of document.querySelectorAll(".side a")) a.classList.toggle("active", a.dataset.page === page.id);
     const main = document.getElementById("main");
-    main.replaceChildren(h("h1", null, page.title), h("div", { class: "empty" }, "Loading..."));
+    const title = () => h("h1", null, Icon(page.icon, 20), " ", page.title);
+    main.replaceChildren(title(), h("div", { class: "empty" }, "Loading..."));
     document.title = page.title + " - JTAK Server";
     try {
       const body = await page.render();
-      main.replaceChildren(h("h1", null, page.title), body);
+      main.replaceChildren(title(), body);
     } catch (ex) {
-      if (ex.message !== "signed out") main.replaceChildren(h("h1", null, page.title), message("error", ex.message));
+      if (ex.message !== "signed out") main.replaceChildren(title(), message("error", ex.message));
     }
   }
 
@@ -588,6 +603,349 @@
           field("New password", nw, "At least 8 characters."),
           field("New password again", again),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Change password"))))));
+  }
+
+  function btn(iconName, label, attrs) {
+    return h("button", Object.assign({ type: "button" }, attrs || {}), Icon(iconName), " ", label);
+  }
+
+  async function pageMap() {
+    const canvas = h("canvas", { class: "map-canvas" });
+    const info = h("div", { class: "body" }, h("div", { class: "empty" }, "Select a marker or a name in the list."));
+    const list = h("div", { class: "map-list" });
+    const map = new SlippyMap(canvas, { tileUrl: "/api/tiles/{z}/{x}/{y}", lat: 39, lon: -98, zoom: 4 });
+    let markers = [];
+    let fitted = false;
+    const select = uid => {
+      map.selected = uid;
+      map.setTracks([]);
+      const m = markers.find(x => x.uid === uid);
+      if (!m) { info.replaceChildren(h("div", { class: "empty" }, "Select a marker or a name in the list.")); map.draw(); return; }
+      const d = m.v;
+      info.replaceChildren(kv([
+        ["Callsign", d.callsign || d.uid],
+        ["Type", h("span", { class: "mono" }, d.type)],
+        ["Team / Role", [d.team, d.role].filter(Boolean).join(" / ")],
+        ["Position", h("span", { class: "mono" }, fmtPos(d.lat, d.lon))],
+        d.hae !== undefined ? ["Altitude", Math.round(d.hae) + " m HAE"] : null,
+        d.speed !== undefined ? ["Speed / Course", (d.speed * 3.6).toFixed(1) + " km/h, " + Math.round(d.course || 0) + "°"] : null,
+        ["Last report", fmtTime(d.time) + (d.stale ? " (stale)" : "")],
+        d.remarks ? ["Remarks", d.remarks] : null,
+      ]), h("p", null, btn("map", "Show track (last 6 hours)", {
+        onclick: async () => {
+          const t = await api("GET", "/api/tracks/" + encodeURIComponent(uid) + "?hours=6");
+          map.setTracks([{ points: t.points.map(p => ({ lat: p[0], lon: p[1] })) }]);
+          map.draw();
+        },
+      })));
+      map.draw();
+    };
+    map.onselect = m => select(m ? m.uid : "");
+    const load = async () => {
+      const data = await api("GET", "/api/map");
+      markers = data.map(d => ({ uid: d.uid, lat: d.lat, lon: d.lon, label: d.callsign || "", kind: d.shape ? "shape" : SlippyMap.affiliation(d.type), shape: d.shape, type: d.type, course: d.course, speed: d.speed, v: d }));
+      map.setMarkers(markers);
+      if (!fitted && markers.length && document.body.contains(canvas)) {
+        map.resize();
+        fitted = map.fit(markers.filter(m => !m.shape), 15);
+      }
+      const units = data.filter(d => !d.shape).sort((a, b) => (a.callsign || a.uid).localeCompare(b.callsign || b.uid));
+      list.replaceChildren(units.length ? table([
+        ["Name", r => h("a", { href: "#/map", onclick: e => { e.preventDefault(); select(r.uid); map.setView(r.lat, r.lon, Math.max(map.zoom, 13)); } }, r.callsign || r.uid)],
+        ["Last report", r => r.stale ? h("span", { class: "status-off" }, fmtAgo(r.time)) : fmtAgo(r.time)],
+      ], units) : h("div", { class: "empty" }, "Nothing has reported a position in the last 24 hours."));
+      map.draw();
+    };
+    await load();
+    setTimeout(() => load().catch(() => {}), 0);
+    const poll = setInterval(() => {
+      if (!document.body.contains(canvas)) { clearInterval(poll); map.destroy(); return; }
+      load().catch(() => clearInterval(poll));
+    }, 5000);
+    return h("div", { class: "map-layout" },
+      panel("Situation map", h("div", { class: "body flush" }, canvas), h("span", { class: "hint" }, "Drag to pan, scroll to zoom. Base map © OpenStreetMap contributors.")),
+      h("div", { class: "map-side" }, panel("Units", h("div", { class: "body flush" }, list)), panel("Selected", info)));
+  }
+
+  async function pageChat() {
+    const log = h("div", { class: "chat-log" });
+    const seen = new Set();
+    const add = m => {
+      if (seen.has(m.uid)) return;
+      seen.add(m.uid);
+      const none = log.querySelector(".empty");
+      if (none) none.remove();
+      const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+      log.append(h("div", { class: "chat-msg" },
+        h("div", { class: "chat-meta" }, h("b", null, m.from || "Unknown"), " to ", m.to, ", ", fmtTime(m.time)),
+        h("div", null, m.text)));
+      if (atEnd) log.scrollTop = log.scrollHeight;
+    };
+    log.append(h("div", { class: "empty" }, "No messages in the last 24 hours."));
+    const load = async () => (await api("GET", "/api/chat?hours=24")).forEach(add);
+    await load();
+    const contacts = await api("GET", "/api/chat/contacts");
+    const to = h("select", null, h("option", { value: "" }, "All Chat Rooms"), contacts.map(c => h("option", { value: c.uid }, c.callsign)));
+    const text = h("input", { type: "text", maxlength: 4000, autocomplete: "off", class: "chat-input" });
+    const note = h("div");
+    const poll = setInterval(() => {
+      if (!document.body.contains(log)) { clearInterval(poll); return; }
+      load().catch(() => clearInterval(poll));
+    }, 4000);
+    setTimeout(() => { log.scrollTop = log.scrollHeight; }, 0);
+    return h("div", null,
+      panel("Messages", h("div", { class: "body flush" }, log)),
+      panel("Send a message", h("div", { class: "body" }, note,
+        h("form", {
+          class: "chat-form", onsubmit: async e => {
+            e.preventDefault();
+            if (!text.value.trim()) return;
+            try {
+              add(await api("POST", "/api/chat", { toUid: to.value, text: text.value }));
+              text.value = "";
+              note.replaceChildren();
+              log.scrollTop = log.scrollHeight;
+            } catch (ex) { flash(note, "error", ex.message); }
+          },
+        }, h("label", null, "To "), to, " ", text, " ", h("button", { class: "primary", type: "submit" }, Icon("send"), " Send")),
+        h("p", { class: "hint" }, "Messages go to TAK devices as GeoChat from " + me.name + "."))));
+  }
+
+  async function pageEmergency() {
+    const list = await api("GET", "/api/emergencies");
+    const period = await api("GET", "/Marti/api/repeater/period");
+    const secs = h("input", { type: "number", min: 1, max: 3600, value: period.data });
+    const note = h("div");
+    return h("div", null,
+      panel(list.length + " active alert(s)", h("div", { class: "body flush" }, table([
+        ["Callsign", r => h("span", { class: "status-alert" }, r.callsign || r.uid)],
+        ["Alert type", r => r.type, "mono"],
+        ["Since", r => fmtTime(r.time)],
+        ["Position", r => fmtPos(r.lat, r.lon), "mono"],
+        ["", r => me.admin ? btn("remove", "Stop repeating", {
+          class: "danger", onclick: async () => {
+            if (!confirm("Stop repeating the alert from " + (r.callsign || r.uid) + "?")) return;
+            await api("DELETE", "/api/emergencies/" + encodeURIComponent(r.uid));
+            route();
+          },
+        }) : ""],
+      ], list, "There are no active emergency alerts."))),
+      me.admin ? panel("Repeater", h("div", { class: "body" }, note,
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            const r = await fetch("/Marti/api/repeater/period", { method: "POST", credentials: "same-origin", body: secs.value });
+            if (r.ok) flash(note, "ok", "Alerts now repeat every " + secs.value + " seconds.");
+            else flash(note, "error", await r.text());
+          },
+        },
+          field("Repeat every (seconds)", secs, "Active alerts are sent again to every device at this interval until cancelled."),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save"))))) : "");
+  }
+
+  async function pageSearch() {
+    const pad = n => String(n).padStart(2, "0");
+    const local = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    const now = new Date();
+    const from = h("input", { type: "datetime-local", value: local(new Date(now - 86400000)) });
+    const to = h("input", { type: "datetime-local", value: local(now) });
+    const type = h("input", { type: "text", placeholder: "a-f, b-t-f, ..." });
+    const callsign = h("input", { type: "text" });
+    const uid = h("input", { type: "text" });
+    const results = h("div", null, h("div", { class: "empty" }, "Run a search to see results."));
+    const qs = () => {
+      const p = new URLSearchParams({ from: new Date(from.value).toISOString(), to: new Date(to.value).toISOString(), limit: "1000" });
+      if (type.value.trim()) p.set("type", type.value.trim());
+      if (callsign.value.trim()) p.set("callsign", callsign.value.trim());
+      if (uid.value.trim()) p.set("uid", uid.value.trim());
+      return p;
+    };
+    const exp = fmt => () => { const p = qs(); p.set("format", fmt); p.set("limit", "20000"); location.href = "/api/cot/export?" + p; };
+    return h("div", null,
+      panel("Search", h("div", { class: "body" },
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            const rows = await api("GET", "/api/cot/search?" + qs());
+            results.replaceChildren(table([
+              ["Time", r => fmtTime(r.time)],
+              ["Callsign", r => r.callsign],
+              ["Type", r => r.type, "mono"],
+              ["Position", r => fmtPos(r.lat, r.lon), "mono"],
+              ["UID", r => r.uid, "mono"],
+            ], rows, "No messages match."));
+          },
+        },
+          field("From", from), field("To", to),
+          field("Type starts with", type, "CoT type prefix. a-f is friendly units, b-t-f is chat."),
+          field("Callsign contains", callsign), field("UID", uid),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("search"), " Search"), " ",
+            btn("download", "KML tracks", { onclick: exp("kml") }), " ",
+            btn("download", "CoT XML", { onclick: exp("xml") }), " ",
+            btn("download", "CSV", { onclick: exp("csv") }))))),
+      panel("Results", h("div", { class: "body flush" }, results)));
+  }
+
+  async function pageSecurity() {
+    const cfg = await api("GET", "/api/config");
+    const l = cfg.auth.ldap;
+    const note = h("div");
+    const t = v => h("input", { type: "text", value: v || "" });
+    const f = {
+      urls: t((l.urls || []).join(" ")), bindDn: t(l.bindDn), bindPw: h("input", { type: "password", autocomplete: "new-password", placeholder: "unchanged" }),
+      userBase: t(l.userBase), userFilter: t(l.userFilter), prefix: t(l.groupPrefix),
+      anon: h("input", { type: "checkbox", checked: cfg.auth.allowAnonymous }), anonGroup: t(cfg.auth.anonymousGroup),
+    };
+    const tu = h("input", { type: "text", autocomplete: "off" });
+    const tp = h("input", { type: "password", autocomplete: "off" });
+    const tnote = h("div");
+    return h("div", null, note,
+      panel("Directory (LDAP or Active Directory)", h("div", { class: "body" },
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            const c = JSON.parse(JSON.stringify(cfg));
+            Object.assign(c.auth.ldap, { urls: f.urls.value.split(/[\s,]+/).filter(Boolean), bindDn: f.bindDn.value.trim(), userBase: f.userBase.value.trim(), userFilter: f.userFilter.value.trim(), groupPrefix: f.prefix.value.trim() });
+            if (f.bindPw.value) c.auth.ldap.bindPassword = f.bindPw.value;
+            c.auth.allowAnonymous = f.anon.checked;
+            c.auth.anonymousGroup = f.anonGroup.value.trim() || "__ANON__";
+            try { await api("PUT", "/api/config", c); flash(note, "ok", "Security settings saved."); } catch (ex) { flash(note, "error", ex.message); }
+          },
+        },
+          field("Server addresses", f.urls, "For example ldaps://dc1.example.org:636. Separate several with spaces."),
+          field("Bind DN", f.bindDn), field("Bind password", f.bindPw),
+          field("User search base", f.userBase), field("User filter", f.userFilter, "{0} is replaced by the user name."),
+          field("Group prefix", f.prefix, "Only directory groups starting with this become TAK groups."),
+          field("Anonymous access", f.anon, "Lets plain TCP and HTTP clients in without signing in."),
+          field("Anonymous group", f.anonGroup),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save security settings"))))),
+      panel("Test the directory", h("div", { class: "body" }, tnote,
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            const r = await api("POST", "/api/ldap/test", { username: tu.value, password: tp.value });
+            flash(tnote, r.ok ? "ok" : "error", r.message + (r.groups ? ". Groups: " + (r.groups.join(", ") || "none") : ""));
+          },
+        },
+          field("User name", tu), field("Password", tp, "Leave empty to only look the user up."),
+          h("div", { class: "actions" }, h("button", { type: "submit" }, "Test"))))));
+  }
+
+  async function pageRetention() {
+    const cfg = await api("GET", "/api/config");
+    const note = h("div");
+    const hd = h("input", { type: "number", min: 0, value: cfg.retention.historyDays });
+    const fd = h("input", { type: "number", min: 0, value: cfg.retention.fileDays });
+    return h("div", null, note,
+      panel("Retention policy", h("div", { class: "body" },
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            const c = JSON.parse(JSON.stringify(cfg));
+            c.retention.historyDays = Number(hd.value);
+            c.retention.fileDays = Number(fd.value);
+            try { await api("PUT", "/api/config", c); flash(note, "ok", "Retention policy saved. It runs every hour."); } catch (ex) { flash(note, "error", ex.message); }
+          },
+        },
+          field("Keep message history (days)", hd, "0 turns history off."),
+          field("Keep data packages (days)", fd, "0 keeps files until they expire or are deleted."),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save"), " ",
+            btn("retention", "Run now", { onclick: async () => { const r = await api("POST", "/api/retention/run"); flash(note, "ok", "Retention ran. " + r.filesRemoved + " file(s) removed."); } }))))));
+  }
+
+  async function pageBackup() {
+    return panel("Backup", h("div", { class: "body" },
+      h("p", null, "The backup holds the configuration, the certificate authority and its private key, user accounts, groups, API tokens and message history."),
+      h("div", { class: "notice" }, "Keep backups somewhere safe. Anyone holding one can issue certificates that this server trusts."),
+      h("p", null, btn("backup", "Download backup", { onclick: () => { location.href = "/api/backup"; } }), " ",
+        btn("backup", "Download backup with data packages", { onclick: () => { location.href = "/api/backup?files=1"; } })),
+      h("p", { class: "hint" }, "To restore, stop the service, unpack the backup into the data folder and start it again.")));
+  }
+
+  async function pageTokens() {
+    const list = await api("GET", "/api/tokens" + (me.admin ? "?all=1" : ""));
+    const note = h("div");
+    const name = h("input", { type: "text", maxlength: 80 });
+    const days = h("select", null, [["30", "30 days"], ["90", "90 days"], ["365", "1 year"], ["0", "Never"]].map(([v, t]) => h("option", { value: v, selected: v === "90" }, t)));
+    return h("div", null, note,
+      panel(list.length + " token(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => r.name],
+        me.admin ? ["User", r => r.user] : null,
+        ["Created", r => fmtTime(r.created)],
+        ["Expires", r => r.expires ? fmtTime(r.expires) : "Never"],
+        ["Last used", r => r.lastUsed ? fmtAgo(r.lastUsed) : "Never"],
+        ["", r => btn("remove", "Revoke", {
+          class: "danger", onclick: async () => {
+            if (!confirm("Revoke the token " + r.name + "?")) return;
+            await api("DELETE", "/api/tokens/" + encodeURIComponent(r.id));
+            route();
+          },
+        })],
+      ].filter(Boolean), list, "No API tokens."))),
+      panel("Create a token", h("div", { class: "body" },
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            try {
+              const t = await api("POST", "/api/tokens", { name: name.value.trim(), days: Number(days.value) });
+              note.replaceChildren(h("div", { class: "ok" }, "Copy this token now. It is not shown again.", h("br"), h("span", { class: "mono" }, t.token)));
+              name.value = "";
+            } catch (ex) { flash(note, "error", ex.message); }
+          },
+        },
+          field("Name", name, "What the token is for, such as a script name."),
+          field("Expires after", days),
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, Icon("add"), " Create token")))),
+        h("p", { class: "hint" }, "Send it as the header Authorization: Bearer TOKEN. It has the same rights as your account.")));
+  }
+
+  function chart(series, key, label, unit) {
+    const c = h("canvas", { class: "chart" });
+    const vals = series.map(s => Number(s[key]) || 0);
+    const draw = () => {
+      if (!document.body.contains(c)) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = c.clientWidth, ht = c.clientHeight;
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(ht * dpr);
+      const ctx = c.getContext("2d");
+      ctx.scale(dpr, dpr);
+      const max = Math.max(1, ...vals) * 1.15;
+      ctx.fillStyle = "#fbfbfb"; ctx.fillRect(0, 0, w, ht);
+      ctx.strokeStyle = "#e1e4e8"; ctx.lineWidth = 1;
+      for (let i = 1; i < 4; i++) { const y = Math.round(i * ht / 4) + 0.5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      if (vals.length > 1) {
+        ctx.beginPath();
+        vals.forEach((v, i) => { const x = (i / (vals.length - 1)) * (w - 2) + 1, y = ht - 2 - (v / max) * (ht - 8); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+        ctx.strokeStyle = "#2f5d8a"; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.lineTo(w - 1, ht - 1); ctx.lineTo(1, ht - 1); ctx.closePath(); ctx.fillStyle = "rgba(47,93,138,0.12)"; ctx.fill();
+      }
+      ctx.fillStyle = "#444"; ctx.font = "11px Tahoma, Verdana, sans-serif";
+      ctx.fillText("Peak " + Math.round(max / 1.15 * 10) / 10 + (unit ? " " + unit : ""), 6, 13);
+    };
+    setTimeout(draw, 0);
+    const now = vals.length ? vals[vals.length - 1] : 0;
+    return panel(label, h("div", { class: "body" }, c, h("div", { class: "hint" }, "Now: " + now + (unit ? " " + unit : "") + ". Last hour, one point every 10 seconds.")));
+  }
+
+  async function pagePerformance() {
+    const m = await api("GET", "/api/metrics");
+    const n = m.now;
+    return h("div", null,
+      panel("System", kv([
+        ["Operating system", n.os],
+        ["Java", n.java],
+        ["Processors", n.processors],
+        ["Load average", n.load >= 0 ? n.load.toFixed(2) : "Not available"],
+        ["Memory (heap)", n.heapUsedMB + " MB used of " + n.heapMaxMB + " MB"],
+        ["Disk (data folder)", Math.round(n.diskFreeMB / 1024) + " GB free of " + Math.round(n.diskTotalMB / 1024) + " GB"],
+      ])),
+      h("div", { class: "grid" },
+        chart(m.series, "clients", "Connected clients", ""),
+        chart(m.series, "messagesPerSecond", "Messages routed", "per second"),
+        chart(m.series, "heapMB", "Memory in use", "MB"),
+        chart(m.series, "load", "System load", "")),
+      h("p", null, btn("refresh", "Refresh", { onclick: route })));
   }
 
   async function start() {

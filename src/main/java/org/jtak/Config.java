@@ -14,6 +14,8 @@ import java.util.UUID;
 /** Server settings stored as JSON in the data folder. */
 public final class Config {
     public String name = "JTAK Server";
+    public int repeaterSeconds = 10;
+    public String tileUrl = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     public String address = "";
     public String nodeId = UUID.randomUUID().toString().replace("-", "");
     public String bind = "0.0.0.0";
@@ -127,6 +129,8 @@ public final class Config {
         idleTimeoutSec = (int) Math.max(0, Json.num(lim, "idleTimeoutSec", idleTimeoutSec));
         protobuf = Json.bool(m, "protobuf", protobuf);
         sendLatestSa = Json.bool(m, "sendLatestSa", sendLatestSa);
+        tileUrl = Json.str(m, "tileUrl", tileUrl);
+        repeaterSeconds = (int) Json.num(m, "repeaterSeconds", repeaterSeconds);
         Map<String, Object> ret = Json.obj(m, "retention");
         historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
         fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
@@ -154,7 +158,7 @@ public final class Config {
                                 "groupPrefix", ldapGroupPrefix)),
                 "limits", Json.map("maxClients", maxClients, "maxMessageBytes", maxMessageBytes,
                         "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec),
-                "protobuf", protobuf, "sendLatestSa", sendLatestSa,
+                "protobuf", protobuf, "sendLatestSa", sendLatestSa, "tileUrl", tileUrl, "repeaterSeconds", repeaterSeconds,
                 "retention", Json.map("historyDays", historyDays, "fileDays", fileDays));
     }
 
