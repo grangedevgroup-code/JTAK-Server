@@ -44,12 +44,14 @@ public final class Missions {
 
     private final Collection db;
     private final Collection cots;
+    private final Collection archive;
     private final byte[] tokenKey;
     private final java.util.concurrent.atomic.AtomicLong version = new java.util.concurrent.atomic.AtomicLong();
 
     public Missions(Path dbDir, Path certDir) throws IOException {
         this.db = new Collection(dbDir.resolve("missions.jsonl"));
         this.cots = new Collection(dbDir.resolve("mission-cot.jsonl"));
+        this.archive = new Collection(dbDir.resolve("mission-archive.jsonl"));
         this.tokenKey = loadKey(certDir.resolve("mission-token.key"));
     }
 
@@ -195,6 +197,92 @@ public final class Missions {
         deleteAllCot(k);
         version.incrementAndGet();
         return gone;
+    }
+
+    /** When a mission last saw activity, counting content changes, new subscriptions or both. */
+    public static Instant lastActivity(Map<String, Object> m, boolean contentOnly, boolean subscriptionsOnly) {
+        Instant last = parseTime(Json.str(m, "created", ""));
+        if (!subscriptionsOnly) {
+            List<Map<String, Object>> ch = list(m, "changes");
+            if (!ch.isEmpty()) {
+                Instant t = parseTime(Json.str(ch.getLast(), "timestamp", ""));
+                last = t.isAfter(last) ? t : last;
+            }
+        }
+        if (!contentOnly) {
+            for (Map<String, Object> s : list(m, "subs")) {
+                Instant t = parseTime(Json.str(s, "created", ""));
+                last = t.isAfter(last) ? t : last;
+            }
+        }
+        return last;
+    }
+
+    private static Instant parseTime(String s) {
+        try {
+            return Instant.parse(s);
+        } catch (java.time.format.DateTimeParseException e) {
+            return Instant.EPOCH;
+        }
+    }
+
+    /** Moves a mission and its map items into the archive and returns the archive id. */
+    public synchronized long archive(String name) {
+        Map<String, Object> m = get(name);
+        if (m == null) {
+            throw new MissionException(404, "mission not found");
+        }
+        String prefix = key(name) + "\u0000";
+        Map<String, Object> items = new java.util.LinkedHashMap<>();
+        for (String k : cots.keys()) {
+            if (k.startsWith(prefix)) {
+                Map<String, Object> v = cots.get(k);
+                items.put(k.substring(prefix.length()), Json.str(v, "xml", ""));
+            }
+        }
+        long id = 1;
+        for (Map<String, Object> a : archive.values()) {
+            id = Math.max(id, Json.num(a, "id", 0) + 1);
+        }
+        archive.put(Long.toString(id), Json.map("id", id, "name", Json.str(m, "name", ""), "guid", Json.str(m, "guid", ""),
+                "created", Json.str(m, "created", ""), "archived", Instant.now().toString(), "mission", m, "cot", items));
+        delete(name);
+        return id;
+    }
+
+    /** Puts an archived mission back and returns it. */
+    public synchronized Map<String, Object> restore(long id) {
+        Map<String, Object> a = archive.get(Long.toString(id));
+        if (a == null) {
+            throw new MissionException(404, "no archived mission with that id");
+        }
+        Map<String, Object> m = Json.obj(a, "mission");
+        if (exists(Json.str(m, "name", ""))) {
+            throw new MissionException(409, "a mission named " + Json.str(m, "name", "") + " already exists");
+        }
+        addChange(m, change("CHANGE", "JTAK-Server", null));
+        m = put(m);
+        for (Map.Entry<String, Object> e : Json.obj(a, "cot").entrySet()) {
+            setCot(key(Json.str(m, "name", "")), e.getKey(), String.valueOf(e.getValue()));
+        }
+        archive.delete(Long.toString(id));
+        return m;
+    }
+
+    public synchronized List<Map<String, Object>> archived() {
+        return archive.values();
+    }
+
+    /** Deletes archived missions archived before the cutoff and returns how many went. */
+    public synchronized int dropArchivedBefore(Instant cutoff) {
+        int n = 0;
+        for (Map<String, Object> a : archive.values()) {
+            if (parseTime(Json.str(a, "archived", "")).isBefore(cutoff)) {
+                archive.delete(Long.toString(Json.num(a, "id", 0)));
+                n++;
+            }
+        }
+        return n;
     }
 
     private static String cotKey(String mission, String uid) {

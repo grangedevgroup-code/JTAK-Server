@@ -84,7 +84,8 @@ public final class Server implements AutoCloseable {
                 this::sslContext, version);
         this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
         jobs.scheduleAtFixedRate(metrics::sample, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
-        jobs.scheduleAtFixedRate(this::retentionQuietly, 1, 60, java.util.concurrent.TimeUnit.MINUTES);
+        jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
+                java.util.concurrent.TimeUnit.SECONDS);
         broker.addListener(history::record);
         loadServerCert();
     }
@@ -109,8 +110,19 @@ public final class Server implements AutoCloseable {
     public synchronized java.util.Map<String, Object> runRetention() throws IOException {
         Config c = config;
         history.prune();
+        int chats = history.purgeChat(c.geochatDays);
         int expired = files.expire(Instant.now());
-        int old = c.fileDays > 0 ? files.expireOlderThan(Instant.now().minus(java.time.Duration.ofDays(c.fileDays))) : 0;
+        java.util.Set<String> archivedHashes = new java.util.HashSet<>();
+        for (java.util.Map<String, Object> a : missions.archived()) {
+            for (java.util.Map<String, Object> ct : org.jtak.core.Missions.list(org.jtak.util.Json.obj(a, "mission"), "contents")) {
+                archivedHashes.add(org.jtak.util.Json.str(ct, "hash", ""));
+            }
+        }
+        Instant now = Instant.now();
+        int old = files.expireOlderThan(c.fileDays > 0 ? now.minus(java.time.Duration.ofDays(c.fileDays)) : null,
+                c.packageDays > 0 ? now.minus(java.time.Duration.ofDays(c.packageDays))
+                        : c.fileDays > 0 ? now.minus(java.time.Duration.ofDays(c.fileDays)) : null,
+                c.exemptKeywords, archivedHashes::contains);
         if (expired + old > 0) {
             LOG.info("retention removed " + (expired + old) + " file(s)");
         }
@@ -119,14 +131,52 @@ public final class Server implements AutoCloseable {
             LOG.info("retention removed mission(s) " + missionsGone);
         }
         return org.jtak.util.Json.map("filesRemoved", expired + old, "missionsRemoved", missionsGone.size(),
-                "historyDays", c.historyDays, "fileDays", c.fileDays, "missionDays", c.missionDays);
+                "chatsRemoved", chats, "historyDays", c.historyDays, "fileDays", c.fileDays,
+                "missionDays", c.missionDays);
     }
 
-    private void retentionQuietly() {
+    /** Archives missions with no activity for the configured time and drops old archive entries. */
+    public synchronized java.util.Map<String, Object> runMissionArchive() {
+        Config c = config;
+        java.util.List<String> archived = new java.util.ArrayList<>();
+        if (c.archiveAfterDays > 0) {
+            Instant cut = Instant.now().minusSeconds((long) (c.archiveAfterDays * 86400));
+            boolean contentOnly = c.archiveByContent && !c.archiveBySubscription;
+            boolean subsOnly = c.archiveBySubscription && !c.archiveByContent;
+            for (java.util.Map<String, Object> m : missions.all()) {
+                String tool = org.jtak.util.Json.str(m, "tool", "");
+                String name = org.jtak.util.Json.str(m, "name", "");
+                if (tool.equalsIgnoreCase("citrap") || name.equalsIgnoreCase("exchecktemplates")) {
+                    continue;
+                }
+                if (org.jtak.core.Missions.lastActivity(m, contentOnly, subsOnly).isBefore(cut)) {
+                    missions.archive(name);
+                    archived.add(name);
+                }
+            }
+        }
+        int dropped = c.archiveRemoveDays > 0
+                ? missions.dropArchivedBefore(Instant.now().minusSeconds((long) (c.archiveRemoveDays * 86400))) : 0;
+        if (!archived.isEmpty() || dropped > 0) {
+            LOG.info("mission archive moved " + archived + " and removed " + dropped + " old archive entries");
+        }
+        return org.jtak.util.Json.map("archived", archived, "removed", dropped);
+    }
+
+    private void scheduledJobs() {
+        java.time.ZonedDateTime now = java.time.ZonedDateTime.now();
+        Config c = config;
+        boolean retention = org.jtak.util.Cron.off(c.retentionSchedule) ? now.getMinute() == 0
+                : org.jtak.util.Cron.due(c.retentionSchedule, now);
         try {
-            runRetention();
+            if (retention) {
+                runRetention();
+            }
+            if (org.jtak.util.Cron.due(c.archiveSchedule, now)) {
+                runMissionArchive();
+            }
         } catch (IOException | RuntimeException e) {
-            LOG.log(Level.WARNING, "retention run failed", e);
+            LOG.log(Level.WARNING, "scheduled retention failed", e);
         }
     }
 

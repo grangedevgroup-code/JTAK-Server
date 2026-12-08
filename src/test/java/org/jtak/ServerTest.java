@@ -649,6 +649,40 @@ class ServerTest {
         assertEquals(404, call("GET", b + "Gps%20tool", root, null).statusCode());
     }
 
+    @Test
+    void retentionApiAndMissionArchive() throws Exception {
+        String root = basic("root", "rootpass1");
+        String alice = basic("alice", "alicepass1");
+        String b = "/Marti/api/retention/";
+        assertEquals(403, call("GET", b + "policy", alice, null).statusCode());
+        HttpResponse<String> put = call("PUT", b + "policy", root, "{\"files\":48,\"geochat\":null,\"missionpackages\":25}");
+        assertEquals(200, put.statusCode(), put.body());
+        assertTrue(put.body().contains("\"files\":48"), put.body());
+        assertTrue(put.body().contains("\"missionpackages\":48"), put.body());
+        assertEquals(400, call("PUT", b + "policy", root, "{\"bogus\":1}").statusCode());
+        assertEquals(400, call("PUT", b + "service/schedule", root, "\"0 99 * * *\"").statusCode());
+        assertTrue(call("PUT", b + "service/schedule", root, "\"0 30 2 * * *\"").body().contains("0 30 2 * * *"));
+        assertTrue(call("PUT", b + "missionarchiveconfig", root, "{\"timeToArchiveAfterNoActivityDays\":3}").body()
+                .contains("\"timeToArchiveAfterNoActivityDays\":3"));
+
+        assertEquals(201, call("PUT", "/Marti/api/missions/Old%20Op?creatorUid=ret-a", alice, null).statusCode());
+        assertEquals(200, call("PUT", b + "mission/Old%20Op/expiry/4102444800", root, null).statusCode());
+        assertTrue(call("GET", "/Marti/api/missions/Old%20Op", alice, null).body().contains("4102444800"));
+        assertEquals(404, call("PUT", b + "mission/Nope/expiry/1", root, null).statusCode());
+        server.missions.archive("Old Op");
+        assertEquals(404, call("GET", "/Marti/api/missions/Old%20Op", alice, null).statusCode());
+        String list = call("GET", b + "missionarchive", root, null).body();
+        assertTrue(list.contains("Old Op"), list);
+        String id = between(list, "\\\"id\\\":", ",");
+        HttpResponse<String> back = call("POST", b + "restoremission", root, id);
+        assertEquals(200, back.statusCode(), back.body());
+        assertEquals(200, call("GET", "/Marti/api/missions/Old%20Op", alice, null).statusCode());
+        call("DELETE", "/Marti/api/missions/Old%20Op", root, null);
+        call("PUT", b + "policy", root, "{\"files\":null,\"missionpackages\":null}");
+        call("PUT", b + "service/schedule", root, "\"-\"");
+        call("PUT", b + "missionarchiveconfig", root, "{\"timeToArchiveAfterNoActivityDays\":0}");
+    }
+
     static String between(String s, String a, String b) {
         int i = s.indexOf(a);
         assertTrue(i >= 0, s);

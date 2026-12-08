@@ -58,6 +58,15 @@ public final class Config {
     public int historyDays = 7;
     public int fileDays = 0;
     public int missionDays = 0;
+    public int packageDays = 0;
+    public int geochatDays = 0;
+    public List<String> exemptKeywords = new ArrayList<>();
+    public String retentionSchedule = "";
+    public String archiveSchedule = "";
+    public double archiveAfterDays = 0;
+    public double archiveRemoveDays = 0;
+    public boolean archiveByContent = false;
+    public boolean archiveBySubscription = false;
     public boolean storeForwardChat = false;
     public String missionCreateGroupsRegex = "";
     public boolean missionDeleteRequiresOwner = false;
@@ -153,6 +162,18 @@ public final class Config {
         historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
         fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
         missionDays = (int) Math.max(0, Json.num(ret, "missionDays", missionDays));
+        packageDays = (int) Math.max(0, Json.num(ret, "packageDays", packageDays));
+        geochatDays = (int) Math.max(0, Json.num(ret, "geochatDays", geochatDays));
+        if (ret.get("exemptKeywords") instanceof List<?>) {
+            exemptKeywords = new ArrayList<>(Json.strings(ret, "exemptKeywords"));
+        }
+        retentionSchedule = Json.str(ret, "schedule", retentionSchedule);
+        Map<String, Object> arc = Json.obj(ret, "missionArchive");
+        archiveSchedule = Json.str(arc, "schedule", archiveSchedule);
+        archiveAfterDays = Math.max(0, Json.dbl(arc, "afterNoActivityDays", archiveAfterDays));
+        archiveRemoveDays = Math.max(0, Json.dbl(arc, "removeAfterDays", archiveRemoveDays));
+        archiveByContent = Json.bool(arc, "byNoContentActivity", archiveByContent);
+        archiveBySubscription = Json.bool(arc, "byNoSubscriptionActivity", archiveBySubscription);
         storeForwardChat = Json.bool(m, "storeForwardChat", storeForwardChat);
         Map<String, Object> mp = Json.obj(m, "missionPolicy");
         missionCreateGroupsRegex = Json.str(mp, "createGroupsRegex", missionCreateGroupsRegex);
@@ -184,7 +205,12 @@ public final class Config {
                 "limits", Json.map("maxClients", maxClients, "maxMessageBytes", maxMessageBytes,
                         "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec),
                 "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "storeForwardChat", storeForwardChat, "repeaterSeconds", repeaterSeconds,
-                "retention", Json.map("historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays),
+                "retention", Json.map("historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays,
+                        "packageDays", packageDays, "geochatDays", geochatDays, "exemptKeywords", exemptKeywords,
+                        "schedule", retentionSchedule, "missionArchive", Json.map("schedule", archiveSchedule,
+                                "afterNoActivityDays", archiveAfterDays, "removeAfterDays", archiveRemoveDays,
+                                "byNoContentActivity", archiveByContent,
+                                "byNoSubscriptionActivity", archiveBySubscription)),
                 "missionPolicy", Json.map("createGroupsRegex", missionCreateGroupsRegex,
                         "deleteRequiresOwner", missionDeleteRequiresOwner, "allowGroupChange", missionAllowGroupChange,
                         "strictUidMembership", missionStrictUidMembership));

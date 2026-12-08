@@ -32,6 +32,7 @@ public final class History {
     private final Path logDir;
     private final Supplier<Config> config;
     private LocalDate day;
+    private final Set<String> chatPurged = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private BufferedWriter out;
 
     public History(Path dir, Supplier<Config> config) throws IOException {
@@ -154,6 +155,47 @@ public final class History {
                 }
             }
         }
+    }
+
+    /** Removes GeoChat lines from daily logs older than the given days and returns how many went. */
+    public int purgeChat(int days) throws IOException {
+        if (days <= 0) {
+            return 0;
+        }
+        LocalDate cut = LocalDate.now(ZoneOffset.UTC).minusDays(days);
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        int removed = 0;
+        try (DirectoryStream<Path> ds = java.nio.file.Files.newDirectoryStream(logDir, "*.jsonl")) {
+            for (Path p : ds) {
+                LocalDate d;
+                try {
+                    d = LocalDate.parse(p.getFileName().toString().replace(".jsonl", ""));
+                } catch (java.time.format.DateTimeParseException e) {
+                    continue;
+                }
+                if (!d.isBefore(cut) || d.equals(today) || chatPurged.contains(p.getFileName().toString())) {
+                    continue;
+                }
+                List<String> keep = new ArrayList<>();
+                int n = 0;
+                for (String line : java.nio.file.Files.readAllLines(p, StandardCharsets.UTF_8)) {
+                    if (line.contains("\"type\":\"b-t-f")) {
+                        n++;
+                    } else {
+                        keep.add(line);
+                    }
+                }
+                if (n > 0) {
+                    Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
+                    java.nio.file.Files.write(tmp, keep, StandardCharsets.UTF_8);
+                    java.nio.file.Files.move(tmp, p, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                }
+                chatPurged.add(p.getFileName().toString());
+                removed += n;
+            }
+        }
+        return removed;
     }
 
     public synchronized void close() throws IOException {

@@ -73,11 +73,6 @@ final class InputRoutes {
         return Response.json(status, Json.map("version", "3", "type", "error", "data", msg));
     }
 
-    private Config editableConfig() {
-        Config c = new Config();
-        c.apply(api.config().toJson());
-        return c;
-    }
 
     // Inputs.
 
@@ -249,7 +244,7 @@ final class InputRoutes {
             if (b == null) {
                 return error(400, "expected messaging settings");
             }
-            Config c = editableConfig();
+            Config c = api.editableConfig();
             if (b.get("latestSA") instanceof Boolean v) {
                 c.sendLatestSa = v;
             }
@@ -265,7 +260,7 @@ final class InputRoutes {
     }
 
     private Response storeForward(boolean on) throws IOException {
-        Config c = editableConfig();
+        Config c = api.editableConfig();
         c.storeForwardChat = on;
         api.server.updateConfig(c);
         return Response.apiResult("java.lang.Boolean", on);

@@ -45,6 +45,7 @@ public final class Api {
         new MissionRoutes(this).register(router);
         new InputRoutes(this).register(router);
         profiles.register(router);
+        new RetentionRoutes(this).register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
         new MapRoutes(this).register(router);
@@ -228,6 +229,13 @@ public final class Api {
             h = server.publicHost() + ":" + (r.secure ? r.localPort : config().httpPort);
         }
         return (r.secure ? "https://" : "http://") + h;
+    }
+
+    /** A copy of the live configuration that can be changed and saved with updateConfig. */
+    Config editableConfig() {
+        Config c = new Config();
+        c.apply(config().toJson());
+        return c;
     }
 
     /** Groups a request may write to, falling back to the anonymous group. */

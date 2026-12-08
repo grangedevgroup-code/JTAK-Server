@@ -197,8 +197,35 @@ public final class Files {
 
     /** Removes files submitted before the cutoff and returns how many went. */
     public int expireOlderThan(Instant cutoff) throws IOException {
+        return expireOlderThan(cutoff, cutoff, List.of(), h -> false);
+    }
+
+    /** True for data packages, which can be kept for a different time than other files. */
+    public static boolean isPackage(Map<String, Object> m) {
+        return Json.bool(m, "package", false) || Json.strings(m, "keywords").contains("missionpackage");
+    }
+
+    /**
+     * Removes files and data packages submitted before their cutoffs, skipping exempt keywords and
+     * content something still needs, and returns how many went.
+     */
+    public int expireOlderThan(Instant files, Instant packages, List<String> exemptKeywords,
+            java.util.function.Predicate<String> keepHash) throws IOException {
         List<String> gone = new ArrayList<>();
         for (Map<String, Object> m : meta.values()) {
+            Instant cutoff = isPackage(m) ? packages : files;
+            if (cutoff == null || keepHash.test(Json.str(m, "hash", ""))) {
+                continue;
+            }
+            boolean exempt = false;
+            for (String k : Json.strings(m, "keywords")) {
+                for (String e : exemptKeywords) {
+                    exempt |= k.equalsIgnoreCase(e);
+                }
+            }
+            if (exempt) {
+                continue;
+            }
             String sub = Json.str(m, "submitted", "");
             try {
                 if (!sub.isEmpty() && Instant.parse(sub).isBefore(cutoff)) {
