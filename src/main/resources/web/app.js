@@ -5,7 +5,7 @@
   const THEME_KEY = "jtak-theme";
 
   function theme() {
-    return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+    return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
   }
 
   function applyTheme(t) {
@@ -213,13 +213,35 @@
   }
 
   function renderShell() {
-    const nav = h("nav", { class: "navmenu", id: "navmenu", hidden: true });
+    const nav = h("nav", { class: "navmenu", id: "navmenu", hidden: true, "aria-label": "Tools" });
+    const views = { grid: null, list: null };
+    const setView = v => {
+      nav.classList.toggle("grid", v === "grid");
+      nav.classList.toggle("list", v === "list");
+      for (const k in views) views[k].setAttribute("aria-pressed", String(k === v));
+      try { localStorage.setItem("jtak-menu-view", v); } catch (ex) { }
+    };
+    views.grid = h("button", { type: "button", title: "Grid", "aria-label": "Show tools as a grid", onclick: e => { e.stopPropagation(); setView("grid"); } }, Icon("viewgrid"));
+    views.list = h("button", { type: "button", title: "List", "aria-label": "Show tools as a list", onclick: e => { e.stopPropagation(); setView("list"); } }, Icon("viewlist"));
+    nav.append(h("div", { class: "menuhead" }, h("b", null, "Tools"), h("div", { class: "viewswitch" }, views.grid, views.list)));
+    let items = null;
     for (const p of visiblePages()) {
-      if (p.group) nav.append(h("div", { class: "group" }, p.group));
-      else nav.append(h("a", { href: "#/" + p.id, "data-page": p.id }, Icon(p.icon), " ", p.title));
+      if (p.group) {
+        nav.append(h("div", { class: "group" }, p.group));
+        items = null;
+        continue;
+      }
+      if (!items) {
+        items = h("div", { class: "items" });
+        nav.append(items);
+      }
+      items.append(h("a", { href: "#/" + p.id, "data-page": p.id, title: p.title }, Icon(p.icon, 24), h("span", null, p.title)));
     }
     nav.append(h("div", { class: "who" }, "Signed in as ", h("b", null, me.name), me.admin ? " (administrator)" : ""),
-      h("a", { href: "#", onclick: logout }, Icon("account"), " Sign out"));
+      h("a", { class: "signout", href: "#", onclick: logout }, Icon("account", 24), h("span", null, "Sign out")));
+    let saved = "grid";
+    try { saved = localStorage.getItem("jtak-menu-view") || "grid"; } catch (ex) { }
+    setView(saved === "list" ? "list" : "grid");
     const main = h("div", { class: "main", id: "main" });
     const toggle = h("button", { type: "button", class: "navtoggle", "aria-label": "Menu", "aria-expanded": "false", "aria-controls": "navmenu" },
       h("span"), h("span"), h("span"));
@@ -1603,7 +1625,7 @@
       if (vals.length > 1) {
         ctx.beginPath();
         vals.forEach((v, i) => { const x = (i / (vals.length - 1)) * (w - 2) + 1, y = ht - 2 - (v / max) * (ht - 8); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
-        ctx.strokeStyle = dark ? "#6ea8e0" : "#337ab7"; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.strokeStyle = dark ? "#ffffff" : "#000000"; ctx.lineWidth = 1.5; ctx.stroke();
         ctx.lineTo(w - 1, ht - 1); ctx.lineTo(1, ht - 1); ctx.closePath(); ctx.fillStyle = dark ? "rgba(110,168,224,0.15)" : "rgba(51,122,183,0.12)"; ctx.fill();
       }
       ctx.fillStyle = dark ? "#c4c9cf" : "#444"; ctx.font = "11px 'Helvetica Neue', Helvetica, Arial, sans-serif";

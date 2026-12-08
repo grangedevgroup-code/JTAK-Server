@@ -2,25 +2,19 @@
 
 (() => {
   const NS = "http://www.w3.org/2000/svg";
-  const TILES = {
-    dark: ["#4a525b", "#22272c", "#111416"],
-    red: ["#e0534a", "#a3231b", "#5e100b"],
-    green: ["#5fae4a", "#2f6e22", "#163a0f"],
-    blue: ["#4f86c0", "#1f4d80", "#0f2a48"],
-  };
-  const INK = "#ffffff";
-  const CYAN = "#5fd3e8";
-  const GREEN = "#8fe06a";
-  const YELLOW = "#ffd84a";
+  const INK = "currentColor";
+  const CYAN = "currentColor";
+  const GREEN = "#99cc00";
+  const YELLOW = "#ffbb33";
   function el(tag, attrs) {
     const e = document.createElementNS(NS, tag);
     for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
     return e;
   }
 
+  // Marks action icons with a tone so the glyph takes the tone's color instead of sitting on a tile.
   function tile(svg, kind) {
-    const [, fill, edge] = TILES[kind || "dark"];
-    svg.append(el("rect", { x: "0.5", y: "0.5", width: "15", height: "15", rx: "3", fill: fill, stroke: edge }));
+    if (kind) svg.setAttribute("data-tone", kind);
   }
 
   // Draws a glyph stroke in white or an accent color.
@@ -43,6 +37,15 @@
   }
 
   const DRAW = {
+    viewgrid(v) {
+      for (const x of [2.5, 6.5, 10.5]) for (const y of [2.5, 6.5, 10.5]) v.append(el("rect", { x: x, y: y, width: "3", height: "3", fill: INK }));
+    },
+    viewlist(v) {
+      for (const y of [3, 7, 11]) {
+        v.append(el("rect", { x: "2.5", y: y, width: "2", height: "2", fill: INK }));
+        v.append(el("rect", { x: "6", y: y + 0.4, width: "7.5", height: "1.2", fill: INK }));
+      }
+    },
     operations(v) {
       tile(v);
       s(v, "M8 2.8v2.4M8 10.8v2.4M2.8 8h2.4M10.8 8h2.4");

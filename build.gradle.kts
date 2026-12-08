@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.14")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.15")
 
 repositories {
     mavenCentral()
