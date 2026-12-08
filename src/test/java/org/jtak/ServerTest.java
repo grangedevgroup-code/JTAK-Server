@@ -505,6 +505,8 @@ class ServerTest {
         List<String> entries = zipNames(backup.body());
         assertTrue(entries.contains("config.json"));
         assertTrue(entries.contains("certs/ca-key.pem"));
-        assertEquals(400, call("GET", "/api/tiles/30/0/0", alice, null).statusCode());
+        assertEquals(400, call("GET", "/api/tiles/google-satellite/30/0/0", alice, null).statusCode());
+        assertEquals(404, call("GET", "/api/tiles/elsewhere/1/0/0", alice, null).statusCode());
+        assertTrue(call("GET", "/api/basemaps", alice, null).body().contains("\"default\":\"google-satellite\""));
     }
 }

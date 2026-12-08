@@ -194,6 +194,7 @@ button svg.icon { vertical-align: -3px; margin-right: 1px; }
 
 .map-layout { display: grid; grid-template-columns: 1fr 280px; gap: 12px; align-items: start; }
 .map-canvas { display: block; width: 100%; height: calc(100vh - 230px); min-height: 360px; background: #e7e7e5; touch-action: none; cursor: grab; }
+.map-credit { padding: 3px 8px; border-top: 1px solid #cfd3d8; background: #f4f5f6; }
 .map-list { max-height: 300px; overflow-y: auto; }
 .map-side .panel { margin-bottom: 12px; }
 

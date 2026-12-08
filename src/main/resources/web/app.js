@@ -613,7 +613,22 @@
     const canvas = h("canvas", { class: "map-canvas" });
     const info = h("div", { class: "body" }, h("div", { class: "empty" }, "Select a marker or a name in the list."));
     const list = h("div", { class: "map-list" });
-    const map = new SlippyMap(canvas, { tileUrl: "/api/tiles/{z}/{x}/{y}", lat: 39, lon: -98, zoom: 4 });
+    const bm = await api("GET", "/api/basemaps");
+    let layer = localStorage.getItem("jtak-basemap") || bm.default;
+    if (!bm.basemaps.some(b => b.id === layer)) layer = bm.default;
+    const credit = h("span", { class: "hint" });
+    const picker = h("select", { "aria-label": "Base map", onchange: () => setLayer(picker.value) },
+      bm.basemaps.map(b => h("option", { value: b.id, selected: b.id === layer }, b.name)));
+    const map = new SlippyMap(canvas, { tileUrl: "/api/tiles/" + layer + "/{z}/{x}/{y}", lat: 39, lon: -98, zoom: 4, dark: true });
+    const setLayer = id => {
+      layer = id;
+      localStorage.setItem("jtak-basemap", id);
+      map.setTileUrl("/api/tiles/" + id + "/{z}/{x}/{y}");
+      const b = bm.basemaps.find(x => x.id === id);
+      credit.textContent = (b && b.attribution) || "";
+      map.setStyle("none", id !== "osm");
+    };
+    setLayer(layer);
     let markers = [];
     let fitted = false;
     const select = uid => {
@@ -663,7 +678,7 @@
       load().catch(() => clearInterval(poll));
     }, 5000);
     return h("div", { class: "map-layout" },
-      panel("Situation map", h("div", { class: "body flush" }, canvas), h("span", { class: "hint" }, "Drag to pan, scroll to zoom. Base map © OpenStreetMap contributors.")),
+      panel("Situation map", h("div", { class: "body flush" }, canvas, h("div", { class: "map-credit" }, "Drag to pan, scroll to zoom. ", credit)), h("span", null, h("label", null, "Base map "), picker)),
       h("div", { class: "map-side" }, panel("Units", h("div", { class: "body flush" }, list)), panel("Selected", info)));
   }
 

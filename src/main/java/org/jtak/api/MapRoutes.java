@@ -41,7 +41,49 @@ final class MapRoutes {
     void register(Router r) {
         r.add("GET", "/api/map", SIGNED_IN, this::markers);
         r.add("GET", "/api/tracks/{uid}", SIGNED_IN, this::track);
-        r.add("GET", "/api/tiles/{z}/{x}/{y}", SIGNED_IN, this::tile);
+        r.add("GET", "/api/basemaps", SIGNED_IN, this::basemaps);
+        r.add("GET", "/api/tiles/{layer}/{z}/{x}/{y}", SIGNED_IN, this::tile);
+    }
+
+    record Basemap(String id, String name, String url, String attribution) {
+    }
+
+    static final List<Basemap> BASEMAPS = List.of(
+            new Basemap("google-satellite", "Google satellite",
+                    "https://mt{g}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", "Imagery \u00a9 Google"),
+            new Basemap("google-hybrid", "Google hybrid",
+                    "https://mt{g}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", "Imagery and labels \u00a9 Google"),
+            new Basemap("esri-imagery", "Esri World Imagery",
+                    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                    "Imagery \u00a9 Esri, Maxar, Earthstar Geographics"),
+            new Basemap("osm", "OpenStreetMap", "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+                    "\u00a9 OpenStreetMap contributors"));
+
+    private Basemap basemap(String id) {
+        if ("custom".equals(id)) {
+            String url = api.config().tileUrl;
+            return url == null || url.isBlank() ? null : new Basemap("custom", "Custom", url, "");
+        }
+        for (Basemap b : BASEMAPS) {
+            if (b.id().equals(id)) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    private Response basemaps(Request q) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        List<Basemap> all = new ArrayList<>(BASEMAPS);
+        Basemap custom = basemap("custom");
+        if (custom != null) {
+            all.add(custom);
+        }
+        for (Basemap b : all) {
+            out.add(Json.map("id", b.id(), "name", b.name(), "attribution", b.attribution()));
+        }
+        String def = basemap(api.config().basemap) == null ? BASEMAPS.getFirst().id() : api.config().basemap;
+        return Response.json(Json.map("default", def, "basemaps", out));
     }
 
     private Response markers(Request q) {
@@ -131,11 +173,12 @@ final class MapRoutes {
         if (z < 0 || z > 19 || x < 0 || y < 0 || x >= n || y >= n) {
             return Response.text(400, "bad tile address");
         }
-        String template = api.config().tileUrl;
-        if (template == null || template.isBlank()) {
-            return Response.text(404, "no base map is set");
+        Basemap layer = basemap(q.param("layer"));
+        if (layer == null) {
+            return Response.text(404, "no such base map");
         }
-        Path dir = api.server.dataDir.resolve("tiles").resolve(Integer.toString(Math.abs(template.hashCode())));
+        String template = layer.url();
+        Path dir = api.server.dataDir.resolve("tiles").resolve(layer.id() + "-" + Integer.toHexString(template.hashCode()));
         Path file = dir.resolve(z + "/" + x + "/" + y);
         if (Files.exists(file)
                 && Files.getLastModifiedTime(file).toInstant().isAfter(Instant.now().minus(TILE_MAX_AGE))) {
@@ -145,7 +188,8 @@ final class MapRoutes {
         try {
             data = fetch(template.replace("{z}", Integer.toString(z)).replace("{x}", Long.toString(x))
                     .replace("{y}", Long.toString(y)).replace("{-y}", Long.toString(n - 1 - y))
-                    .replace("{s}", "abc".substring((int) ((x + y) % 3), (int) ((x + y) % 3) + 1)));
+                    .replace("{s}", "abc".substring((int) ((x + y) % 3), (int) ((x + y) % 3) + 1))
+                    .replace("{g}", Long.toString((x + y) % 4)));
         } catch (IOException e) {
             LOG.log(Level.FINE, "tile fetch failed", e);
             if (Files.exists(file)) {
