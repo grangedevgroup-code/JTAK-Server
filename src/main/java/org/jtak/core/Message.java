@@ -22,6 +22,8 @@ public final class Message {
     public String feed = "";
     /** Kept out of history while still cached and routed, for feeds that do not archive. */
     public boolean noHistory;
+    /** Federation hops the message has already made, zero for local messages. */
+    public long hops;
 
     private volatile byte[] xml;
     private volatile byte[] proto;

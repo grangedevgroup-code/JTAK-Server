@@ -107,7 +107,20 @@ public final class Main {
                 .toAbsolutePath();
         String cmd = rest.isEmpty() ? "run" : rest.getFirst();
         setupLogging(opts.get("log"));
-        int code = switch (cmd) {
+        int code;
+        try {
+            code = command(cmd, data, rest, opts, flags);
+        } catch (Exception | Error e) {
+            Logger.getLogger(Main.class.getName()).log(Level.SEVERE, "JTAK Server stopped: " + e, e);
+            code = 1;
+        }
+        if (code != 0) {
+            System.exit(code);
+        }
+    }
+
+    private static int command(String cmd, Path data, List<String> rest, Map<String, String> opts, List<String> flags) throws Exception {
+        return switch (cmd) {
             case "run" -> run(data);
             case "init" -> init(data);
             case "qr" -> qr(data, opts);
@@ -127,9 +140,6 @@ public final class Main {
                 yield 2;
             }
         };
-        if (code != 0) {
-            System.exit(code);
-        }
     }
 
     static void setupLogging(String logFile) throws IOException {
@@ -163,7 +173,11 @@ public final class Main {
                 StringBuilder b = new StringBuilder();
                 b.append(f.format(r.getInstant())).append(' ').append(r.getLevel().getName()).append(' ')
                         .append(formatMessage(r)).append('\n');
-                if (r.getThrown() != null && r.getLevel().intValue() >= Level.WARNING.intValue()) {
+                if (r.getThrown() != null && r.getLevel().intValue() >= Level.SEVERE.intValue()) {
+                    java.io.StringWriter sw = new java.io.StringWriter();
+                    r.getThrown().printStackTrace(new java.io.PrintWriter(sw));
+                    b.append(sw);
+                } else if (r.getThrown() != null && r.getLevel().intValue() >= Level.WARNING.intValue()) {
                     b.append("  ").append(r.getThrown()).append('\n');
                 }
                 return b.toString();
@@ -172,7 +186,7 @@ public final class Main {
         root.addHandler(h);
         org.jtak.util.LogBuffer.install();
         if (logFile != null && !logFile.isBlank()) {
-            java.util.logging.FileHandler fh = new java.util.logging.FileHandler(logFile, 10 << 20, 3, true);
+            org.jtak.util.LogFile fh = new org.jtak.util.LogFile(Path.of(logFile), 10L << 20, 3);
             fh.setLevel(lv);
             fh.setFormatter(h.getFormatter());
             root.addHandler(fh);

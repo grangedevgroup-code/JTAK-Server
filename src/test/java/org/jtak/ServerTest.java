@@ -1,5 +1,6 @@
 package org.jtak;
 
+import org.jtak.pki.Pem;
 import org.jtak.cot.CotEvent;
 import org.jtak.cot.StreamReader;
 import org.jtak.net.Tls;
@@ -607,6 +608,44 @@ class ServerTest {
         assertTrue(bob == 403 || bob == 404, "bob deleted alice's video connection: " + bob);
         assertEquals(200, call("DELETE", "/Marti/api/video/cam-1", alice(), null).statusCode());
         assertEquals(404, call("GET", "/Marti/api/video/cam-1", alice(), null).statusCode());
+    }
+
+    @Test
+    void federationManagementApi() throws Exception {
+        String root = basic("root", "rootpass1");
+        assertEquals(403, call("GET", "/Marti/api/federates", alice(), null).statusCode());
+        assertTrue(call("GET", "/Marti/api/federationconfig", root, null).body().contains("\"serverPortv1\":9000"));
+        assertEquals(400, call("PUT", "/Marti/api/federationconfig", root, "{\"maxHops\":0}").statusCode());
+        assertTrue(call("PUT", "/Marti/api/federationconfig", root, "{\"maxHops\":3}").body().contains("\"maxHops\":3"));
+
+        assertEquals(200, call("POST", "/Marti/api/outgoingconnections", root,
+                "{\"displayName\":\"peer1\",\"address\":\"127.0.0.1\",\"port\":1,\"protocolVersion\":1,\"enabled\":false}").statusCode());
+        assertEquals(409, call("POST", "/Marti/api/outgoingconnections", root, "{\"displayName\":\"peer1\",\"address\":\"x\"}").statusCode());
+        assertEquals(400, call("POST", "/Marti/api/outgoingconnections", root, "{\"displayName\":\"bad/name\",\"address\":\"x\"}").statusCode());
+        assertTrue(call("GET", "/Marti/api/outgoingconnections/peer1", root, null).body().contains("\"connectionStatusValue\":\"DISABLED\""));
+        assertEquals("DISABLED", Json.parseObject(call("GET", "/Marti/api/outgoingconnectionstatus/peer1", root, null).body()).get("data"));
+        assertEquals(200, call("DELETE", "/Marti/api/outgoingconnections/peer1", root, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/outgoingconnections/peer1", root, null).statusCode());
+
+        assertEquals(200, call("POST", "/Marti/api/federategroups", root, "{\"federateId\":\"AB:CD\",\"group\":\"Blue\",\"direction\":\"BOTH\"}").statusCode());
+        assertTrue(call("GET", "/Marti/api/federategroups/AB:CD", root, null).body().contains("OUTBOUND"));
+        assertEquals(200, call("POST", "/Marti/api/federategroupsmap/AB:CD?remoteGroup=TheirBlue&localGroup=Blue", root, null).statusCode());
+        assertTrue(call("GET", "/Marti/api/federategroupsmap/AB:CD", root, null).body().contains("TheirBlue"));
+        assertEquals(200, call("POST", "/Marti/api/federate-outbound-groups-hop-limit/AB:CD", root, "{\"groupName\":\"Blue\",\"hopLimit\":2}").statusCode());
+        assertTrue(call("GET", "/Marti/api/federatedetails/AB:CD", root, null).body().contains("\"useGroupHopLimiting\":true"));
+        assertEquals(200, call("DELETE", "/Marti/api/federatedetails/AB:CD", root, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/federatedetails/AB:CD", root, null).statusCode());
+
+        CertAuthority other = CertAuthority.loadOrCreate(Files.createTempDirectory("jtak-other-ca"), "O", "U", 2048);
+        HttpResponse<String> up = call("POST", "/Marti/api/federatecertificates", root, Pem.certificate(other.cert()));
+        assertEquals(200, up.statusCode(), up.body());
+        String fp = CertAuthority.fingerprint(other.cert());
+        assertTrue(call("GET", "/Marti/api/federatecertificates", root, null).body().contains(fp.toUpperCase(java.util.Locale.ROOT)));
+        assertEquals(200, call("POST", "/Marti/api/federatecagroups", root, "{\"caId\":\"" + fp + "\",\"group\":\"Blue\",\"direction\":\"IN\"}").statusCode());
+        assertTrue(call("GET", "/Marti/api/federatecagroups/" + fp, root, null).body().contains("INBOUND"));
+        assertEquals(200, call("DELETE", "/Marti/api/federatecertificates/" + fp, root, null).statusCode());
+        assertEquals(404, call("DELETE", "/Marti/api/federatecertificates/" + fp, root, null).statusCode());
+        assertEquals("0", Json.parseObject(call("GET", "/Marti/api/fednum", root, null).body()).get("data").toString());
     }
 
     static String alice() {

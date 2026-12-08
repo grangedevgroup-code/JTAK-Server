@@ -24,6 +24,11 @@ public final class Client {
     public interface Sink {
         void write(byte[] data, boolean protobuf) throws IOException;
 
+        /** Writes one routed message, which a federate link encodes its own way. */
+        default void write(Message m, boolean protobuf) throws IOException {
+            write(protobuf ? m.protoFrame() : m.xml(), protobuf);
+        }
+
         void flush() throws IOException;
 
         void close();
@@ -139,7 +144,7 @@ public final class Client {
                         protobuf = true;
                     } else {
                         Message m = (Message) item;
-                        sink.write(protobuf ? m.protoFrame() : m.xml(), protobuf);
+                        sink.write(m, protobuf);
                         sent.incrementAndGet();
                     }
                     item = queue.poll();

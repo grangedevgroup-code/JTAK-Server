@@ -91,6 +91,12 @@ public final class Collection {
         append(Json.map("k", key, "v", v));
     }
 
+    /** Reads, changes and writes back one record in a single step, starting from an empty record when missing. */
+    public synchronized void update(String key, java.util.function.UnaryOperator<Map<String, Object>> change) {
+        Map<String, Object> cur = get(key);
+        put(key, change.apply(cur == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(cur)));
+    }
+
     public synchronized boolean delete(String key) {
         if (data.remove(key) == null) {
             return false;

@@ -45,6 +45,7 @@ public final class Server implements AutoCloseable {
     public final History history;
     public final org.jtak.auth.Tokens tokens;
     public final org.jtak.auth.OAuth oauth;
+    public final org.jtak.fed.Federation federation;
     public final org.jtak.core.Metrics metrics;
     public final org.jtak.core.SystemMonitor system;
     public final org.jtak.agent.AgentFiles agentFiles;
@@ -84,6 +85,7 @@ public final class Server implements AutoCloseable {
         this.history = new History(dataDir.resolve("db"), this::config);
         this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
         this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
+        this.federation = new org.jtak.fed.Federation(this);
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
         this.system = new org.jtak.core.SystemMonitor(dataDir);
         this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
@@ -238,6 +240,14 @@ public final class Server implements AutoCloseable {
 
     public SSLContext sslContext() {
         return sslContext;
+    }
+
+    /** A TLS context with the server certificate that also trusts the given federation CAs. */
+    public SSLContext federationContext(List<X509Certificate> extraTrust) throws GeneralSecurityException, IOException {
+        List<X509Certificate> trust = new ArrayList<>();
+        trust.add(ca.cert());
+        trust.addAll(extraTrust);
+        return Tls.context(serverKey, new X509Certificate[] {serverCert, ca.cert()}, trust);
     }
 
     /** Host names and addresses that clients may use to reach this server. */
@@ -402,6 +412,7 @@ public final class Server implements AutoCloseable {
             listeners.add(h);
         }
         inputs.start();
+        federation.apply();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
@@ -441,6 +452,7 @@ public final class Server implements AutoCloseable {
         } catch (IOException e) {
             LOG.log(Level.WARNING, "inputs close failed", e);
         }
+        federation.close();
         for (AutoCloseable l : listeners) {
             try {
                 l.close();

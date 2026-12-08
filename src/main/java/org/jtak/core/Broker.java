@@ -231,6 +231,56 @@ public final class Broker {
         publish(m);
     }
 
+    /** Routes an event that arrived from a federated server, keeping its uid as a contact of that link. */
+    public void receiveFederated(Client c, CotEvent e, Set<String> groups, long hops, boolean noHistory) {
+        c.lastSeen = Instant.now();
+        c.received.incrementAndGet();
+        if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-c") || e.type.startsWith("t-x-takp")) {
+            return;
+        }
+        for (Consumer<CotEvent> p : preprocessors) {
+            p.accept(e);
+        }
+        Message m = new Message(e, c, groups);
+        m.hops = hops;
+        m.noHistory = noHistory;
+        if (isSa(e)) {
+            addRemote(c, e.uid, e.callsign());
+        }
+        publish(m);
+    }
+
+    /** Records a uid reachable through a relay or federate connection. */
+    public void addRemote(Client c, String uid, String callsign) {
+        if (uid.isEmpty()) {
+            return;
+        }
+        c.relayed.put(uid, callsign == null ? "" : callsign);
+        byUid.put(uid, c);
+        if (callsign != null && !callsign.isEmpty()) {
+            byCallsign.put(callsign, c);
+        }
+    }
+
+    /** Forgets a uid that a relay or federate connection said has left, and tells local clients. */
+    public void removeRemote(Client c, String uid, Set<String> groups) {
+        String cs = c.relayed.remove(uid);
+        byUid.remove(uid, c);
+        if (cs != null && !cs.isEmpty()) {
+            byCallsign.remove(cs, c);
+        }
+        Message last = latest.remove(uid);
+        if (last != null) {
+            disconnectNotice(last);
+        } else if (cs != null) {
+            CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", 20);
+            e.detail.add("link").attr("uid", uid).attr("relation", "p-p");
+            Message m = new Message(e, c, groups);
+            m.noCache = true;
+            route(m);
+        }
+    }
+
     /** Adds a step that may change each client event before it is routed. */
     public void addPreprocessor(Consumer<CotEvent> p) {
         preprocessors.add(p);
