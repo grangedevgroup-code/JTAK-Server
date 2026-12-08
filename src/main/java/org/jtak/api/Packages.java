@@ -137,6 +137,12 @@ public final class Packages {
     /** Builds the profile ATAK downloads right after enrollment or on connect. */
     public static byte[] profile(Config cfg, String host, boolean enrollment, byte[] trustStore, List<Pref> extra)
             throws IOException {
+        return profile(cfg, host, enrollment, trustStore, extra, List.of());
+    }
+
+    /** Builds a profile package with extra files from device profiles added after the built-in ones. */
+    public static byte[] profile(Config cfg, String host, boolean enrollment, byte[] trustStore, List<Pref> extra,
+            List<Entry> files) throws IOException {
         String sid = cfg.nodeId.length() > 6 ? cfg.nodeId.substring(0, 6) : cfg.nodeId;
         String folder = "profile-" + sid;
         String trustPath = folder + "/truststore-" + sid + ".p12";
@@ -146,9 +152,14 @@ public final class Packages {
         app.addAll(extra);
         Map<String, List<Pref>> sections = new LinkedHashMap<>();
         sections.put("com.atakmap.app_preferences", app);
-        List<Entry> entries = List.of(
+        List<Entry> entries = new ArrayList<>(List.of(
                 new Entry(folder + "/preference.pref", prefs(sections).getBytes(StandardCharsets.US_ASCII)),
-                new Entry(trustPath, trustStore));
+                new Entry(trustPath, trustStore)));
+        for (Entry f : files) {
+            if (entries.stream().noneMatch(e -> e.name().equals(f.name()))) {
+                entries.add(f);
+            }
+        }
         List<String> names = entries.stream().map(Entry::name).toList();
         List<Entry> all = new ArrayList<>();
         String label = enrollment ? " Enrollment Profile" : " Connection Profile";

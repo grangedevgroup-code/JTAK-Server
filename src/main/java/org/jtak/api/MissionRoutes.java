@@ -328,7 +328,7 @@ final class MissionRoutes {
         return "";
     }
 
-    private static List<String> splitList(String v) {
+    static List<String> splitList(String v) {
         List<String> out = new ArrayList<>();
         if (v != null) {
             for (String p : v.split(",")) {

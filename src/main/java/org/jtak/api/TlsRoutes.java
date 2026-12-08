@@ -113,11 +113,17 @@ final class TlsRoutes {
 
     private Response profile(Request q, boolean enrollment) throws Exception {
         Config c = api.config();
+        List<Packages.Entry> extra = api.profiles.entriesFor(enrollment, null,
+                api.profiles.clientGroups(q, q.query("clientUid", "")), DeviceProfileRoutes.cutoff(q));
         if (!enrollment) {
-            return Response.empty(204);
+            if (extra.isEmpty()) {
+                return Response.empty(204);
+            }
+            return Response.bytes(200, "application/zip",
+                    DeviceProfileRoutes.packageOf(c.name + " Connection Profile", extra));
         }
         byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), api.server.ca.cert());
-        byte[] zip = Packages.profile(c, api.hostOf(q), true, trust, List.of());
+        byte[] zip = Packages.profile(c, api.hostOf(q), true, trust, List.of(), extra);
         return Response.bytes(200, "application/zip", zip);
     }
 }

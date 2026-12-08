@@ -36,12 +36,15 @@ public final class Api {
     record Session(Identity identity, Instant expires) {
     }
 
+    final DeviceProfileRoutes profiles = new DeviceProfileRoutes(this);
+
     public Api(Server server) {
         this.server = server;
         new MartiRoutes(this).register(router);
         new SyncRoutes(this).register(router);
         new MissionRoutes(this).register(router);
         new InputRoutes(this).register(router);
+        profiles.register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
         new MapRoutes(this).register(router);

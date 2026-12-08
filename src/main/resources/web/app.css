@@ -93,6 +93,7 @@ a:hover { text-decoration: underline; }
 }
 .panel > .body { padding: 8px; }
 .panel > .body.flush { padding: 0; }
+.panel > .body.flush > .body { padding: 8px; border-top: 1px solid #b9bec5; }
 .scroll { overflow-x: auto; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }

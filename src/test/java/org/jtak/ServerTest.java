@@ -607,6 +607,48 @@ class ServerTest {
         assertEquals(404, call("GET", "/Marti/api/missions/rep-1", alice, null).statusCode());
     }
 
+    @Test
+    void deviceProfilesReachTheRightDevices() throws Exception {
+        String root = basic("root", "rootpass1");
+        String alice = basic("alice", "alicepass1");
+        String carol = basic("carol", "carolpass");
+        String b = "/Marti/api/device/profile/";
+        HttpResponse<String> made = call("POST", b + "Blue%20setup?type=connection&group=Blue", root, null);
+        assertEquals(200, made.statusCode(), made.body());
+        assertTrue(made.body().contains("\"applyOnConnect\":true"), made.body());
+        assertEquals(409, call("POST", b + "blue%20setup", root, null).statusCode());
+        assertEquals(403, call("GET", "/Marti/api/device/profile", alice, null).statusCode());
+        assertEquals(200, call("PUT", b + "Blue%20setup/file?filename=blue.pref", root, "<preferences/>").statusCode());
+        String list = call("GET", b + "Blue%20setup/files", root, null).body();
+        assertTrue(list.contains("blue.pref"), list);
+
+        HttpResponse<byte[]> got = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + http + "/Marti/api/device/profile/connection")).header("Authorization", alice).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, got.statusCode());
+        assertTrue(new String(got.body(), StandardCharsets.ISO_8859_1).contains("blue.pref"));
+        assertEquals(204, call("GET", "/Marti/api/device/profile/connection", carol, null).statusCode());
+        assertEquals(200, call("GET", "/Marti/api/device/profile/connection?syncSecago=3600", alice, null).statusCode());
+
+        assertEquals(200, call("PUT", b + "Blue%20setup", root, "{\"active\":false}").statusCode());
+        assertEquals(204, call("GET", "/Marti/api/device/profile/connection", alice, null).statusCode());
+        assertEquals(404, call("PUT", b + "Blue%20setup/directories/..%2Fetc", root, null).statusCode());
+        assertEquals(400, call("PUT", b + "Blue%20setup/directories/nosuchdir", root, null).statusCode());
+        assertEquals(200, call("GET", b + "Blue%20setup/missionpackage", root, null).statusCode());
+        assertEquals(403, call("GET", b + "Blue%20setup/missionpackage", alice, null).statusCode());
+
+        assertEquals(200, call("POST", b + "Gps%20tool?type=TOOL&tool=gps", root, null).statusCode());
+        assertEquals(200, call("PUT", b + "Gps%20tool/file?filename=gps.txt", root, "gps").statusCode());
+        assertEquals(200, call("GET", "/Marti/api/device/profile/tool/gps", alice, null).statusCode());
+        assertEquals(204, call("GET", "/Marti/api/device/profile/tool/other", alice, null).statusCode());
+
+        assertEquals(200, call("DELETE", b + "Blue%20setup/file/1", root, null).statusCode());
+        assertEquals(404, call("GET", b + "Blue%20setup/file/1", root, null).statusCode());
+        assertEquals(200, call("DELETE", b + "Blue%20setup", root, null).statusCode());
+        assertEquals(200, call("DELETE", b + "Gps%20tool", root, null).statusCode());
+        assertEquals(404, call("GET", b + "Gps%20tool", root, null).statusCode());
+    }
+
     static String between(String s, String a, String b) {
         int i = s.indexOf(a);
         assertTrue(i >= 0, s);

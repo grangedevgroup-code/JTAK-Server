@@ -76,6 +76,10 @@ public final class Broker {
         return uid == null ? null : byUid.get(uid);
     }
 
+    public Client byCallsign(String callsign) {
+        return callsign == null ? null : byCallsign.get(callsign);
+    }
+
     public Client byId(String id) {
         return clients.get(id);
     }

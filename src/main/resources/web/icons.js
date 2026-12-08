@@ -206,6 +206,11 @@
       f(v, "M8 2.6l5.6 10H2.4z", YELLOW);
       s(v, "M8 6.4v3.2M8 11.2v.4");
     },
+    profiles(v) {
+      tile(v);
+      f(v, "M5 2.4h6v11.2H5z", CYAN);
+      s(v, "M6.6 5h2.8M6.6 7.4h2.8M6.6 9.8h1.6");
+    },
     refresh(v) {
       tile(v, "blue");
       s(v, "M12 8a4 4 0 1 1-1.2-2.9", INK, 1.5);
