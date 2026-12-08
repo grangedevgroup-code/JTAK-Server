@@ -66,6 +66,7 @@ class ServerTest {
 
     @BeforeAll
     static void start() throws Exception {
+        System.setProperty("jtak.localAgent", "false");
         dir = Files.createTempDirectory("jtak-test");
         tcp = freePort();
         udp = freePort();

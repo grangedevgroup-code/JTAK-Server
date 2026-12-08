@@ -116,6 +116,7 @@ public final class HttpServer implements AutoCloseable {
             String remote = s.getInetAddress().getHostAddress();
             while (running) {
                 if (!handleOne(in, out, remote, cert, s.getLocalPort())) {
+                    lingerClose(s, in, out);
                     return;
                 }
             }
@@ -123,6 +124,26 @@ public final class HttpServer implements AutoCloseable {
             LOG.log(Level.FINEST, "HTTP connection closed", e);
         } catch (IOException e) {
             LOG.log(Level.FINE, "HTTP connection failed", e);
+        }
+    }
+
+    /** Sends what is buffered, then reads and drops the rest of the request briefly so the client sees the reply instead of a reset. */
+    private static void lingerClose(Socket s, InputStream in, OutputStream out) {
+        if (s instanceof SSLSocket) {
+            return;
+        }
+        try {
+            out.flush();
+            s.shutdownOutput();
+            s.setSoTimeout(2000);
+            byte[] buf = new byte[8192];
+            long left = 1 << 20;
+            int n;
+            while (left > 0 && (n = in.read(buf)) > 0) {
+                left -= n;
+            }
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "HTTP linger ended", e);
         }
     }
 

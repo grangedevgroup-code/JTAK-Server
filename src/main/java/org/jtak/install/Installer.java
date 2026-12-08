@@ -292,6 +292,16 @@ public final class Installer {
                 """.formatted(cmd, args);
     }
 
+    /** Encodes task XML as UTF-16 little endian with a byte order mark, the form schtasks reads. */
+    public static byte[] taskXmlBytes(String xml) {
+        byte[] body = xml.getBytes(StandardCharsets.UTF_16LE);
+        byte[] out = new byte[body.length + 2];
+        out[0] = (byte) 0xFF;
+        out[1] = (byte) 0xFE;
+        System.arraycopy(body, 0, out, 2, body.length);
+        return out;
+    }
+
     public static String openrcScript(Layout l) {
         return """
                 #!/sbin/openrc-run
@@ -456,7 +466,7 @@ public final class Installer {
                 actions.add("write " + xml);
                 if (!dryRun) {
                     Files.createDirectories(layout.data);
-                    Files.writeString(xml, windowsTaskXml(layout), StandardCharsets.UTF_16);
+                    Files.write(xml, taskXmlBytes(windowsTaskXml(layout)));
                 }
                 if (run("schtasks", "/Create", "/F", "/TN", "JTAK Server", "/XML", xml.toString()) != 0) {
                     throw new IOException("could not create the startup task");

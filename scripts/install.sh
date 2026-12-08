@@ -131,6 +131,38 @@ install_java() {
 	fi
 }
 
+# Installs the small tools the installer uses when a minimal system lacks them.
+need_tools() {
+	missing=""
+	for t in "$@"; do
+		if ! have "$t"; then
+			case "$t" in
+				awk) missing="$missing gawk" ;;
+				*) missing="$missing $t" ;;
+			esac
+		fi
+	done
+	[ -z "$missing" ] && return 0
+	say "Installing$missing"
+	if have apt-get; then
+		as_root apt-get update -qq && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing
+	elif have dnf; then
+		as_root dnf install -y -q $missing
+	elif have yum; then
+		as_root yum install -y -q $missing
+	elif have zypper; then
+		as_root zypper --non-interactive install $missing
+	elif have pacman; then
+		as_root pacman -S --noconfirm --needed $missing
+	elif have apk; then
+		as_root apk add --no-cache $missing
+	elif have xbps-install; then
+		as_root xbps-install -Sy $missing
+	else
+		die "please install$missing and run this again"
+	fi
+}
+
 make_workdir() {
 	for base in "${TMPDIR:-/tmp}" /var/tmp "$HOME"; do
 		if [ -d "$base" ] && [ -w "$base" ]; then
@@ -180,6 +212,7 @@ main() {
 		say "Downloading JTAK Server $version for $target"
 		download "$base/$asset" "$archive" || die "download failed: $base/$asset"
 		download "$base/SHA256SUMS" "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
+		need_tools awk
 		want="$(awk -v a="$asset" '{n = $2; sub(/^\*/, "", n); if (n == a) { print $1; exit } }' "$WORK/SHA256SUMS")"
 		[ -n "$want" ] || die "no checksum published for $asset"
 		got="$(sha256 "$archive")"
@@ -189,6 +222,7 @@ main() {
 
 	mkdir -p "$WORK/x"
 	if [ "$bundled" = 1 ]; then
+		need_tools tar gzip
 		tar xzf "$archive" -C "$WORK/x"
 	elif have unzip; then
 		unzip -q "$archive" -d "$WORK/x"
@@ -199,7 +233,10 @@ main() {
 	else
 		die "unzip is required on this platform"
 	fi
-	src="$(find "$WORK/x" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+	src=""
+	for d in "$WORK/x"/*/; do
+		[ -d "$d" ] && src="${d%/}" && break
+	done
 	[ -n "$src" ] && [ -f "$src/lib/jtak-server.jar" ] || die "the archive does not contain JTAK Server"
 	chmod 755 "$src/bin/jtak"
 

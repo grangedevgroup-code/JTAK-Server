@@ -168,7 +168,8 @@ public final class Server implements AutoCloseable {
 
     /** Runs server control inside this process when it already has root or administrator rights. */
     public void startLocalAgentIfPrivileged() {
-        if (localAgent != null || !Main.isAdmin() || "false".equals(System.getenv("JTAK_LOCAL_AGENT"))) {
+        if (localAgent != null || !Main.isAdmin() || "false".equals(System.getenv("JTAK_LOCAL_AGENT"))
+                || "false".equals(System.getProperty("jtak.localAgent"))) {
             return;
         }
         localAgent = new org.jtak.agent.Agent(dataDir, Main.home());
