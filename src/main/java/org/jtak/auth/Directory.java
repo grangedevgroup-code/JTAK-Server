@@ -266,7 +266,20 @@ public final class Directory {
     }
 
     public void recordCert(X509Certificate cert, String user, String clientUid, String how) {
+        String der;
+        String hash;
+        try {
+            byte[] enc = cert.getEncoded();
+            der = java.util.Base64.getEncoder().encodeToString(enc);
+            hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(enc));
+        } catch (java.security.cert.CertificateEncodingException | java.security.NoSuchAlgorithmException e) {
+            der = "";
+            hash = "";
+        }
         certs.put(cert.getSerialNumber().toString(16), Json.map(
+                "der", der,
+                "hash", hash,
+                "issuer", cert.getIssuerX500Principal().getName(),
                 "serial", cert.getSerialNumber().toString(16),
                 "user", user,
                 "subject", cert.getSubjectX500Principal().getName(),
@@ -279,7 +292,13 @@ public final class Directory {
     }
 
     public List<Map<String, Object>> certificates() {
-        return certs.values();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> rec : certs.values()) {
+            if (!Json.bool(rec, "deleted", false)) {
+                out.add(rec);
+            }
+        }
+        return out;
     }
 
     public boolean revoke(String serial) {
@@ -289,6 +308,17 @@ public final class Directory {
         }
         rec.put("revoked", true);
         rec.put("revokedAt", Instant.now().toString());
+        certs.put(serial, rec);
+        return true;
+    }
+
+    /** Revokes a certificate and hides it from lists while keeping the revocation on record. */
+    public boolean deleteCert(String serial) {
+        if (!revoke(serial)) {
+            return false;
+        }
+        Map<String, Object> rec = certs.get(serial);
+        rec.put("deleted", true);
         certs.put(serial, rec);
         return true;
     }

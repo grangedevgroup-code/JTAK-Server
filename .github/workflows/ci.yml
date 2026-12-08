@@ -117,4 +117,8 @@ jobs:
             try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/Marti/api/version).Content; exit 0 } catch { Start-Sleep 1 }
           }
           Get-Content "$env:ProgramData\JTAK\jtak.log" -ErrorAction SilentlyContinue
+          schtasks /Query /TN "JTAK Server" /V /FO LIST
+          Get-ScheduledTaskInfo -TaskName "JTAK Server" | Format-List
+          Get-Content "$env:ProgramData\JTAK\jtak-task.xml" -ErrorAction SilentlyContinue
+          Get-Process java -ErrorAction SilentlyContinue | Format-List
           exit 1

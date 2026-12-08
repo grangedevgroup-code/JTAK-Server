@@ -36,6 +36,7 @@ public final class Broker {
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("broker-timer").daemon().factory());
     private volatile int repeaterSeconds = 10;
+    private volatile Qos qos;
     private volatile long lastRepeat = System.nanoTime();
     private final java.util.concurrent.atomic.AtomicLong routed = new java.util.concurrent.atomic.AtomicLong();
 
@@ -138,6 +139,10 @@ public final class Broker {
     }
 
     private void unregister(Client c) {
+        Qos q0 = qos;
+        if (q0 != null) {
+            q0.forget(c);
+        }
         if (clients.remove(c.id) == null) {
             return;
         }
@@ -212,9 +217,18 @@ public final class Broker {
         if (c.incognito && !e.type.startsWith("t-x-") && e.destinations().isEmpty()) {
             return;
         }
+        Qos q = qos;
+        if (q != null && !q.allowRead(c, e, clients.size())) {
+            c.dropped.incrementAndGet();
+            return;
+        }
         Message m = new Message(e, c, c.identity().inGroups());
         identify(c, e);
         publish(m);
+    }
+
+    public void qos(Qos q) {
+        this.qos = q;
     }
 
     private static List<Client.Box> geoFilter(CotEvent e) {
@@ -371,6 +385,10 @@ public final class Broker {
     }
 
     private void deliver(Client t, Message m) {
+        Qos q = qos;
+        if (q != null && m.from != null && !q.allowDelivery(t, m.event, clients.size())) {
+            return;
+        }
         if (t.send(m)) {
             routed.incrementAndGet();
         }

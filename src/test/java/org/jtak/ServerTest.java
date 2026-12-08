@@ -465,6 +465,76 @@ class ServerTest {
     }
 
     @Test
+    void accountCertificatePropertyAndTokenApis() throws Exception {
+        String root = basic("root", "rootpass1");
+        assertEquals(403, call("GET", "/user-management/api/list-users", basic("alice", "alicepass1"), null).statusCode());
+        assertEquals(200, call("POST", "/user-management/api/new-user", root,
+                "{\"username\":\"umtest\",\"password\":\"Umtest-pass-123\",\"groupList\":[\"blue\"],\"groupListIN\":[\"intel\"]}").statusCode());
+        assertTrue(call("GET", "/user-management/api/list-users", root, null).body().contains("\"umtest\""));
+        String groups = call("GET", "/user-management/api/get-groups-for-user/umtest", root, null).body();
+        assertTrue(groups.contains("\"groupList\":[\"blue\"]") && groups.contains("\"groupListIN\":[\"intel\"]"), groups);
+        assertTrue(call("GET", "/user-management/api/users-in-group/intel", root, null).body().contains("umtest"));
+        assertEquals(200, call("PUT", "/user-management/api/change-user-password", root,
+                "{\"username\":\"umtest\",\"password\":\"Umtest-pass-456\"}").statusCode());
+        assertEquals(200, call("GET", "/api/status", basic("umtest", "Umtest-pass-456"), null).statusCode());
+        HttpResponse<String> bulk = call("POST", "/user-management/api/new-users", root,
+                "{\"usernameExpression\":\"bulk[N]\",\"startN\":1,\"endN\":3,\"groupList\":[\"blue\"]}");
+        assertEquals(200, bulk.statusCode(), bulk.body());
+        assertEquals(3, Json.parse(bulk.body()) instanceof List<?> l ? l.size() : 0);
+        assertEquals(200, call("DELETE", "/user-management/api/delete-user/umtest", root, null).statusCode());
+        assertEquals(404, call("GET", "/user-management/api/get-groups-for-user/umtest", root, null).statusCode());
+
+        HttpResponse<String> certs = call("GET", "/Marti/api/certadmin/cert", root, null);
+        assertEquals(200, certs.statusCode());
+        assertTrue(certs.body().contains("\"type\":\"com.bbn.marti.remote.groups.Certificate\""));
+        assertEquals(200, call("GET", "/Marti/api/certadmin/cert/active", root, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/certadmin/cert/nosuchhash", root, null).statusCode());
+
+        assertEquals(200, call("PUT", "/Marti/api/properties/ANDROID-p", alice(), "{\"key\":\"color\",\"value\":\"red\"}").statusCode());
+        assertTrue(call("GET", "/Marti/api/properties/ANDROID-p/color", alice(), null).body().contains("red"));
+        assertTrue(call("GET", "/Marti/api/properties/uids", alice(), null).body().contains("ANDROID-p"));
+        assertEquals(200, call("DELETE", "/Marti/api/properties/ANDROID-p/all", alice(), null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/properties/ANDROID-p/color", alice(), null).statusCode());
+
+        HttpResponse<String> made = call("POST", "/api/tokens", root, "{\"name\":\"probe\",\"days\":1}");
+        String id = between(made.body(), "\"id\":\"", "\"");
+        assertTrue(call("GET", "/Marti/api/token", root, null).body().contains(id));
+        assertEquals(200, call("DELETE", "/Marti/api/token/" + id, root, null).statusCode());
+        assertTrue(call("GET", "/Marti/api/subscriptions/all", root, null).body().contains("SubscriptionInfo"));
+    }
+
+    @Test
+    void qosReadLimitDropsFastPositionReports() throws Exception {
+        String root = basic("root", "rootpass1");
+        assertEquals(200, call("PUT", "/Marti/api/qos/read/set", root, "[{\"clientThresholdCount\":0,\"reportingRateLimitSeconds\":60}]").statusCode());
+        assertEquals(200, call("PUT", "/Marti/api/qos/read/enable", root, "true").statusCode());
+        try {
+            assertTrue(call("GET", "/Marti/api/qos/ratelimit/read/active", root, null).body().contains("\"data\":60"));
+            try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+                Thread.sleep(300);
+                a.send(sa("QOS-UID", "QOS"));
+                assertNotNull(b.next("a-f-G-U-C", 5000));
+                a.send(sa("QOS-UID", "QOS"));
+                assertNull(b.next("a-f-G-U-C", 1500), "a second report within the limit got through");
+            }
+        } finally {
+            call("PUT", "/Marti/api/qos/read/enable", root, "false");
+        }
+        assertTrue(call("GET", "/Marti/api/qos/conf", root, null).body().contains("\"readRateLimiter\""));
+        assertEquals(400, call("PUT", "/Marti/api/qos/read/set", root, "[{\"clientThresholdCount\":-1,\"reportingRateLimitSeconds\":5}]").statusCode());
+        assertTrue(call("GET", "/Marti/api/security/config", root, null).body().contains("validityDays"));
+        assertEquals(200, call("GET", "/Marti/api/security/isSecure", null, null).statusCode());
+        String cfg = call("GET", "/Marti/api/config", root, null).body();
+        assertTrue(cfg.contains("Configuration") && !cfg.contains("atakatak"), "config leaks the certificate password");
+        assertEquals("1", call("GET", "/Marti/api/sync/sequence/k1", alice(), null).body());
+        assertEquals("2", call("GET", "/Marti/api/sync/sequence/k1", alice(), null).body());
+    }
+
+    static String alice() {
+        return basic("alice", "alicepass1");
+    }
+
+    @Test
     void missionsSyncBetweenSubscribers() throws Exception {
         String alice = basic("alice", "alicepass1");
         String bob = basic("bob", "bobpass12");

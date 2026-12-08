@@ -209,7 +209,7 @@ public final class Main {
         return pw;
     }
 
-    static String randomPassword() {
+    public static String randomPassword() {
         String chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
         SecureRandom r = new SecureRandom();
         StringBuilder b = new StringBuilder();

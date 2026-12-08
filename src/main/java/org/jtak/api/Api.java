@@ -44,6 +44,8 @@ public final class Api {
         new SyncRoutes(this).register(router);
         new MissionRoutes(this).register(router);
         new InputRoutes(this).register(router);
+        new AccountRoutes(this).register(router);
+        new ConfigRoutes(this).register(router);
         profiles.register(router);
         new RetentionRoutes(this).register(router);
         new ControlRoutes(this).register(router);

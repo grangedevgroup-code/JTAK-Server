@@ -40,6 +40,7 @@ public final class Server implements AutoCloseable {
     public final CertAuthority ca;
     public final Directory directory;
     public final Broker broker;
+    public final org.jtak.core.Qos qos;
     public final Files files;
     public final History history;
     public final org.jtak.auth.Tokens tokens;
@@ -75,6 +76,8 @@ public final class Server implements AutoCloseable {
                 config.keyBits);
         this.directory = new Directory(dataDir.resolve("db"), this::config);
         this.broker = new Broker(this::config);
+        this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
+        this.broker.qos(qos);
         broker.setRepeaterSeconds(config.repeaterSeconds);
         this.files = new Files(dataDir.resolve("files"));
         this.history = new History(dataDir.resolve("db"), this::config);
