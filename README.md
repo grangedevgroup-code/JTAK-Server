@@ -55,7 +55,3 @@ Needs JDK 25.
 ./gradlew test jar
 sh scripts/package.sh 0.1.0
 ```
-
-## License
-
-BSD Zero Clause. See LICENSE.
