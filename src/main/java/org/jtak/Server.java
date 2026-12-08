@@ -2,6 +2,7 @@ package org.jtak;
 
 import org.jtak.api.Api;
 import org.jtak.auth.Directory;
+import org.jtak.auth.Identity;
 import org.jtak.core.Broker;
 import org.jtak.http.HttpServer;
 import org.jtak.net.StreamServer;
@@ -46,6 +47,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.auth.Tokens tokens;
     public final org.jtak.auth.OAuth oauth;
     public final org.jtak.fed.Federation federation;
+    public final org.jtak.core.Subscriptions subscriptions;
     public final org.jtak.core.Metrics metrics;
     public final org.jtak.core.SystemMonitor system;
     public final org.jtak.agent.AgentFiles agentFiles;
@@ -79,6 +81,7 @@ public final class Server implements AutoCloseable {
                 config.keyBits);
         this.directory = new Directory(dataDir.resolve("db"), this::config);
         this.broker = new Broker(this::config);
+        directory.onUserChanged(this::refreshUser);
         this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
         this.broker.qos(qos);
         broker.setRepeaterSeconds(config.repeaterSeconds);
@@ -87,6 +90,7 @@ public final class Server implements AutoCloseable {
         this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
         this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
         this.federation = new org.jtak.fed.Federation(this);
+        this.subscriptions = new org.jtak.core.Subscriptions(this);
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
         this.system = new org.jtak.core.SystemMonitor(dataDir);
         this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
@@ -414,6 +418,7 @@ public final class Server implements AutoCloseable {
         }
         inputs.start();
         federation.apply();
+        subscriptions.start();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
@@ -443,6 +448,32 @@ public final class Server implements AutoCloseable {
         return listeners;
     }
 
+    /** Gives a user's live connections their current groups, or closes them when the user is gone or disabled. */
+    public void refreshUser(String name) {
+        Directory.User u = directory.user(name);
+        for (org.jtak.core.Client c : broker.clients()) {
+            Identity id = c.identity();
+            if (!id.name().equalsIgnoreCase(name) || c.kind.equals("federate") || c.kind.equals("subscription")) {
+                continue;
+            }
+            if (u != null && !u.disabled()) {
+                c.identity(directory.identity(u, id.via()));
+            } else if (u != null || !directory.ldap().enabled()) {
+                LOG.info("closing connections of " + name + " because the account was removed or disabled");
+                c.close();
+            } else {
+                Thread.ofVirtual().start(() -> {
+                    Identity fresh = directory.effective(directory.ldap().lookup(name));
+                    if (fresh == null) {
+                        c.close();
+                    } else {
+                        c.identity(new Identity(fresh.name(), fresh.admin(), fresh.inGroups(), fresh.outGroups(), id.via()));
+                    }
+                });
+            }
+        }
+    }
+
     /** Opens a store in the database folder that closes with the server. */
     public synchronized org.jtak.store.Collection store(String name) throws IOException {
         org.jtak.store.Collection c = new org.jtak.store.Collection(dataDir.resolve("db").resolve(name));
@@ -461,6 +492,7 @@ public final class Server implements AutoCloseable {
             LOG.log(Level.WARNING, "inputs close failed", e);
         }
         federation.close();
+        subscriptions.close();
         for (AutoCloseable l : listeners) {
             try {
                 l.close();

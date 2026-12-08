@@ -67,6 +67,7 @@ final class AccountRoutes {
             r.add("POST", base + "/new-user", ADMIN, this::newUser);
             r.add("POST", base + "/new-users", ADMIN, this::newUsers);
             r.add("PUT", base + "/update-groups", ADMIN, this::updateGroups);
+            r.add("PUT", base + "/update-group-users", ADMIN, this::updateGroupUsers);
             r.add("PUT", base + "/change-user-password", ADMIN, this::changePassword);
             r.add("DELETE", base + "/delete-user/{username}", ADMIN, this::deleteUser);
         }
@@ -86,6 +87,12 @@ final class AccountRoutes {
         r.add("DELETE", "/Marti/api/subscriptions/delete/{uid}", ADMIN, this::dropSubscription);
         r.add("POST", "/Marti/api/subscriptions/incognito/{uid}", USER, this::incognito);
         r.add("GET", "/Marti/api/groups/update/{username}", ADMIN, this::groupsUpdated);
+        r.add("POST", "/Marti/api/groups/update", ADMIN, q -> {
+            for (String name : Json.strings(Json.map("u", Json.parse(q.bodyText())), "u")) {
+                api.server.refreshUser(name);
+            }
+            return Response.apiResult("java.lang.Boolean", true);
+        });
     }
 
     private boolean revoked(Map<String, Object> c) {
@@ -525,6 +532,9 @@ final class AccountRoutes {
     }
 
     private Response dropSubscription(Request q) {
+        if (api.server.subscriptions.remove(q.param("uid"))) {
+            return Response.empty(200);
+        }
         Client c = byUidOrId(q.param("uid"));
         if (c == null) {
             return Response.text(404, "no such subscription");
@@ -546,17 +556,44 @@ final class AccountRoutes {
         return Response.empty(200);
     }
 
+    /** Sets which users belong to one group, in both directions or only IN or OUT. */
+    private Response updateGroupUsers(Request q) throws IOException {
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        String group = Json.str(m, "groupname", "");
+        if (!Directory.validGroup(group)) {
+            return Response.text(400, "expected groupname and user lists");
+        }
+        List<String> both = Json.strings(m, "usersInGroup");
+        List<String> ins = Json.strings(m, "usersInGroupIN");
+        List<String> outs = Json.strings(m, "usersInGroupOUT");
+        api.server.directory.ensureGroup(group);
+        for (Directory.User u : api.server.directory.users()) {
+            boolean wantIn = both.contains(u.name()) || ins.contains(u.name());
+            boolean wantOut = both.contains(u.name()) || outs.contains(u.name());
+            if (wantIn == u.inGroups().contains(group) && wantOut == u.outGroups().contains(group)) {
+                continue;
+            }
+            List<String> in = new ArrayList<>(u.inGroups());
+            List<String> out = new ArrayList<>(u.outGroups());
+            in.remove(group);
+            out.remove(group);
+            if (wantIn) {
+                in.add(group);
+            }
+            if (wantOut) {
+                out.add(group);
+            }
+            api.server.directory.putUser(u.name(), "", u.admin(), in, out);
+        }
+        return Response.empty(200);
+    }
+
     private Response groupsUpdated(Request q) {
         Directory.User u = api.server.directory.user(q.param("username"));
         if (u == null) {
             return Response.text(404, "user not found");
         }
-        Identity fresh = api.server.directory.identity(u, "update");
-        for (Client c : api.server.broker.clients()) {
-            if (c.identity() != null && c.identity().name().equalsIgnoreCase(u.name())) {
-                c.identity(new Identity(c.identity().name(), fresh.admin(), fresh.inGroups(), fresh.outGroups(), c.identity().via()));
-            }
-        }
+        api.server.refreshUser(u.name());
         return Response.empty(200);
     }
 }

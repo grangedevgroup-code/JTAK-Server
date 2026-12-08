@@ -70,6 +70,8 @@ final class ExtraRoutes {
         r.add("GET", "/Marti/api/injectors/cot/uid/{uid}", USER, q -> injectorList(q.param("uid")));
         r.add("POST", "/Marti/api/injectors/cot/uid", ADMIN, this::addInjector);
         r.add("DELETE", "/Marti/api/injectors/cot/uid", ADMIN, this::deleteInjector);
+        r.add("PUT", "/Marti/api/injectors/cot/uid", ADMIN, this::addInjector);
+        r.add("DELETE", "/Marti/api/injectors/cot/uid/{uid}", ADMIN, this::deleteInjector);
 
         r.add("POST", "/Marti/api/iconset", ADMIN, this::uploadIconset);
         r.add("GET", "/Marti/api/iconset/all/uid", USER, q -> Response.json(iconsets.keys()));
@@ -86,8 +88,11 @@ final class ExtraRoutes {
         r.add("GET", "/Marti/api/missioncount", USER, q -> Response.apiResult("java.lang.Integer", api.server.missions.all().size()));
 
         r.add("GET", "/vbm/api/config", USER, q -> Response.json(vbmConfig()));
+        r.add("GET", "/Marti/vbm/api/config", USER, q -> Response.json(vbmConfig()));
         r.add("POST", "/vbm/api/config", ADMIN, this::setVbm);
+        r.add("POST", "/Marti/vbm/api/config", ADMIN, this::setVbm);
         r.add("GET", "/vbm/api/classification", USER, q -> Response.json(Json.strings(vbmConfig(), "classifications")));
+        r.add("GET", "/Marti/vbm/api/classification", USER, q -> Response.json(Json.strings(vbmConfig(), "classifications")));
 
         r.add("GET", "/Marti/api/cops", USER, this::cops);
         r.add("GET", "/Marti/api/cops/hierarchy", USER, this::copHierarchy);
@@ -193,7 +198,7 @@ final class ExtraRoutes {
     }
 
     private Response deleteInjector(Request q) {
-        String uid = q.query("uid", "");
+        String uid = q.params.containsKey("uid") ? q.param("uid") : q.query("uid", "");
         String x = q.query("toInject", "");
         int n = 0;
         for (Map<String, Object> in : injectors.values()) {

@@ -27,6 +27,8 @@ public final class Directory {
     private final Collection users;
     private final Collection groups;
     private final Collection certs;
+    private final List<java.util.function.Consumer<String>> userListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final Collection inactive;
     private final Supplier<Config> config;
     private final Ldap ldap;
     private final Map<String, Lockout> lockouts = new ConcurrentHashMap<>();
@@ -38,6 +40,7 @@ public final class Directory {
         this.users = new Collection(dir.resolve("users.jsonl"));
         this.groups = new Collection(dir.resolve("groups.jsonl"));
         this.certs = new Collection(dir.resolve("certificates.jsonl"));
+        this.inactive = new Collection(dir.resolve("inactive-groups.jsonl"));
         this.config = config;
         this.ldap = new Ldap(config);
     }
@@ -47,6 +50,7 @@ public final class Directory {
         users.close();
         groups.close();
         certs.close();
+        inactive.close();
     }
 
     /** A stored user. */
@@ -134,6 +138,7 @@ public final class Directory {
         User u = new User(old != null ? old.name : name, hash, admin, ins, outs, old != null && old.disabled,
                 old != null ? old.created : Instant.now().toString());
         users.put(key(name), u.toJson(true));
+        changed(u.name);
         return u;
     }
 
@@ -144,10 +149,27 @@ public final class Directory {
         }
         users.put(key(name), new User(u.name, u.hash, u.admin, u.inGroups, u.outGroups, disabled, u.created)
                 .toJson(true));
+        changed(u.name);
     }
 
     public boolean deleteUser(String name) {
-        return users.delete(key(name));
+        inactive.delete(key(name));
+        boolean had = users.delete(key(name));
+        if (had) {
+            changed(name);
+        }
+        return had;
+    }
+
+    /** Adds a callback that runs with the user name after a user is changed, disabled or deleted. */
+    public void onUserChanged(java.util.function.Consumer<String> l) {
+        userListeners.add(l);
+    }
+
+    private void changed(String name) {
+        for (java.util.function.Consumer<String> l : userListeners) {
+            l.accept(name);
+        }
     }
 
     public static void checkPassword(String password) {
@@ -211,7 +233,52 @@ public final class Directory {
     }
 
     public Identity identity(User u, String via) {
-        return new Identity(u.name, u.admin, new LinkedHashSet<>(u.inGroups), new LinkedHashSet<>(u.outGroups), via);
+        return effective(new Identity(u.name, u.admin, new LinkedHashSet<>(u.inGroups),
+                new LinkedHashSet<>(u.outGroups), via));
+    }
+
+    /** Removes the groups a user switched off from an identity. */
+    public Identity effective(Identity id) {
+        if (id == null) {
+            return null;
+        }
+        Map<String, Object> rec = inactive.get(key(id.name()));
+        List<String> off = rec == null ? List.of() : Json.strings(rec, "off");
+        if (off.isEmpty()) {
+            return id;
+        }
+        LinkedHashSet<String> in = new LinkedHashSet<>(id.inGroups());
+        LinkedHashSet<String> out = new LinkedHashSet<>(id.outGroups());
+        for (String k : off) {
+            int bar = k.lastIndexOf('|');
+            if (bar > 0) {
+                (k.endsWith("|IN") ? in : out).remove(k.substring(0, bar));
+            }
+        }
+        return new Identity(id.name(), id.admin(), in, out, id.via());
+    }
+
+    /** Groups a user switched off, as name|IN or name|OUT. */
+    public List<String> inactiveGroups(String user) {
+        Map<String, Object> rec = inactive.get(key(user));
+        return rec == null ? List.of() : Json.strings(rec, "off");
+    }
+
+    /** Switches a user's groups on or off; keys are name|IN or name|OUT. */
+    public void setActive(String user, Map<String, Boolean> changes) {
+        inactive.update(key(user), m -> {
+            java.util.TreeSet<String> off = new java.util.TreeSet<>(Json.strings(m, "off"));
+            changes.forEach((k, on) -> {
+                if (on) {
+                    off.remove(k);
+                } else {
+                    off.add(k);
+                }
+            });
+            m.put("off", new java.util.ArrayList<>(off));
+            return m;
+        });
+        changed(user);
     }
 
     /** Checks a user name and password against local users and then LDAP, returning null on failure. */
@@ -232,7 +299,7 @@ public final class Directory {
                 id = identity(u, "password");
             }
         } else {
-            id = ldap.authenticate(name, password);
+            id = effective(ldap.authenticate(name, password));
             if (id == null) {
                 Bcrypt.verify(password, DUMMY_HASH);
             }
@@ -263,7 +330,7 @@ public final class Directory {
         if (u != null) {
             return u.disabled ? null : identity(u, "certificate");
         }
-        Identity viaLdap = ldap.lookup(cn);
+        Identity viaLdap = effective(ldap.lookup(cn));
         if (viaLdap != null) {
             return viaLdap;
         }

@@ -56,6 +56,7 @@ public final class Api {
         new AdminRoutes(this).register(router);
         new MapRoutes(this).register(router);
         new ChatRoutes(this).register(router);
+        new LegacyRoutes(this).register(router);
         new OpsRoutes(this).register(router);
         new WebRoutes(this).register(router);
     }
@@ -229,6 +230,16 @@ public final class Api {
     String sessionCookie(Request r, String sid, long maxAge) {
         return SESSION_COOKIE + "=" + sid + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + maxAge
                 + (r.secure ? "; Secure" : "");
+    }
+
+    /** Wraps a handler so urlencoded form fields also count as query parameters. */
+    static org.jtak.http.Router.Handler formAsQuery(org.jtak.http.Router.Handler h) {
+        return q -> {
+            for (Map.Entry<String, List<String>> e : q.form().entrySet()) {
+                q.query.computeIfAbsent(e.getKey(), k -> new java.util.ArrayList<>()).addAll(e.getValue());
+            }
+            return h.handle(q);
+        };
     }
 
     static Identity who(Request r) {

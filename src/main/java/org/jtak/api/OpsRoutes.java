@@ -43,6 +43,7 @@ final class OpsRoutes {
         r.add("GET", "/api/cot/search", SIGNED_IN, this::search);
         r.add("GET", "/api/cot/export", SIGNED_IN, this::export);
         r.add("GET", "/Marti/KmlMasterSA", USER, this::kmlMasterSa);
+        r.add("POST", "/Marti/KmlMasterSA", USER, this::kmlMasterSa);
         r.add("POST", "/api/retention/run", ADMIN, q -> Response.json(api.server.runRetention()));
         r.add("POST", "/api/ldap/test", ADMIN, this::ldapTest);
         r.add("GET", "/api/backup", ADMIN, this::backup);
@@ -144,7 +145,7 @@ final class OpsRoutes {
         return v.contains(",") || v.contains("\"") || v.contains("\n") ? "\"" + v + "\"" : v;
     }
 
-    private static String tracksKml(List<History.Entry> hits) {
+    static String tracksKml(List<History.Entry> hits) {
         Map<String, List<CotEvent>> byUid = new java.util.LinkedHashMap<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();

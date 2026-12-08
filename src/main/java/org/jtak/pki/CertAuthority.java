@@ -394,4 +394,10 @@ public final class CertAuthority {
             throw new IllegalStateException(e);
         }
     }
+
+    /** Encodes a certificate as PEM text. */
+    public static String pem(java.security.cert.X509Certificate cert) throws java.security.cert.CertificateEncodingException {
+        return "-----BEGIN CERTIFICATE-----\n" + java.util.Base64.getMimeEncoder(64, new byte[] {'\n'})
+                .encodeToString(cert.getEncoded()) + "\n-----END CERTIFICATE-----\n";
+    }
 }

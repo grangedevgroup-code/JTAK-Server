@@ -45,13 +45,15 @@ final class MartiRoutes {
         r.add("GET", "/Marti/api/util/isAdmin", USER, q -> Response.json(Api.who(q).admin()));
         r.add("GET", "/Marti/api/clientEndPoints", USER, this::clientEndpoints);
         r.add("GET", "/Marti/api/contacts/all", USER, this::contacts);
+        r.add("GET", "/Marti/api/contacts/all/full", USER, this::contacts);
+        r.add("GET", "/Marti/api/contacts/all/lite", USER, this::contacts);
         r.add("GET", "/Marti/api/groups/all", USER, this::groups);
+        r.add("GET", "/Marti/api/groups/user", USER, this::groups);
         r.add("GET", "/Marti/api/groups", USER, this::groups);
         r.add("GET", "/Marti/api/groups/groupCacheEnabled", USER,
                 q -> Response.apiResult("java.lang.Boolean", false));
         r.add("GET", "/Marti/api/groups/members", USER, this::groupMembers);
         r.add("GET", "/Marti/api/groups/{name}/{direction}", USER, this::group);
-        r.add("PUT", "/Marti/api/groups/active", USER, q -> Response.empty(200));
         r.add("GET", "/Marti/api/users/all", SIGNED_IN, this::usersAll);
         r.add("GET", "/Marti/api/users/{connectionId}", ADMIN, this::userByConnection);
         r.add("GET", "/Marti/api/home", USER, q -> Response.apiResult("String", "home"));

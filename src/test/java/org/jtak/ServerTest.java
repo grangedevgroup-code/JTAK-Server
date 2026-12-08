@@ -648,6 +648,136 @@ class ServerTest {
         assertEquals("0", Json.parseObject(call("GET", "/Marti/api/fednum", root, null).body()).get("data").toString());
     }
 
+    @Test
+    void switchedOffGroupsStopDeliveryAtOnce() throws Exception {
+        String bobAuth = basic("bob", "bobpass12");
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            assertNotNull(b.next("t-x-takp-v", 5000));
+            assertEquals(200, call("PUT", "/Marti/api/groups/active", bobAuth,
+                    "[{\"name\":\"Blue\",\"direction\":\"OUT\",\"active\":false}]").statusCode());
+            a.send(sa("ACTIVE-A", "ACTIVEA"));
+            assertNull(b.next("a-f-G-U-C", 1500), "bob still received Blue after switching it off");
+            assertEquals(403, call("PUT", "/Marti/api/groups/active", bobAuth,
+                    "[{\"name\":\"Red\",\"direction\":\"OUT\",\"active\":false}]").statusCode());
+            assertEquals(200, call("PUT", "/Marti/api/groups/active", bobAuth,
+                    "[{\"name\":\"Blue\",\"direction\":\"OUT\",\"active\":true}]").statusCode());
+            a.send(sa("ACTIVE-A", "ACTIVEA"));
+            assertNotNull(b.next("a-f-G-U-C", 5000));
+        } finally {
+            server.directory.setActive("bob", Map.of("Blue|OUT", true));
+        }
+    }
+
+    @Test
+    void outgoingSubscriptionStreamsGroupTraffic() throws Exception {
+        String root = basic("root", "rootpass1");
+        try (ServerSocket sink = new ServerSocket(0, 5, InetAddress.getLoopbackAddress());
+             TakClient a = TakClient.tls("alice")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            String body = "{\"uid\":\"out-sub-1\",\"protocol\":\"tcp\",\"subaddr\":\"127.0.0.1\",\"subport\":\""
+                    + sink.getLocalPort() + "\",\"filterGroups\":\"Blue\"}";
+            assertEquals(201, call("POST", "/Marti/api/subscriptions/add", root, body).statusCode());
+            assertEquals(409, call("POST", "/Marti/api/subscriptions/add", root, body).statusCode());
+            sink.setSoTimeout(10_000);
+            try (Socket in = sink.accept()) {
+                in.setSoTimeout(500);
+                StringBuilder got = new StringBuilder();
+                byte[] buf = new byte[8192];
+                long end = System.currentTimeMillis() + 10_000;
+                while (!got.toString().contains("SUB-ALICE") && System.currentTimeMillis() < end) {
+                    a.send(sa("SUB-ALICE", "SUBALICE"));
+                    try {
+                        int n = in.getInputStream().read(buf);
+                        if (n > 0) {
+                            got.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        }
+                    } catch (java.net.SocketTimeoutException e) {
+                        continue;
+                    }
+                }
+                assertTrue(got.toString().contains("SUB-ALICE"), "the subscription did not receive Blue traffic");
+            }
+            assertEquals(200, call("DELETE", "/Marti/api/subscriptions/delete/out-sub-1", root, null).statusCode());
+            assertFalse(server.subscriptions.has("out-sub-1"));
+        }
+    }
+
+    @Test
+    void legacyServletsWork() throws Exception {
+        String root = basic("root", "rootpass1");
+        HttpResponse<String> made = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + http + "/Marti/vcu"))
+                .header("Authorization", root).header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("alias=Gate+Cam&protocol=rtsp&address=10.0.0.5&port=554&path=/live"))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, made.statusCode(), made.body());
+        String uuid = made.body().strip();
+        String vcm = call("GET", "/Marti/vcm", root, null).body();
+        assertTrue(vcm.contains("<alias>Gate Cam</alias>") && vcm.contains("<port>554</port>"), vcm);
+        assertTrue(call("GET", "/Marti/api/video", root, null).body().contains("rtsp://10.0.0.5:554/live"));
+        assertEquals(200, call("DELETE", "/Marti/vcm?id=" + uuid, root, null).statusCode());
+        assertFalse(call("GET", "/Marti/vcm", root, null).body().contains("Gate Cam"));
+
+        assertTrue(call("GET", "/Marti/GetTime", root, null).body().contains("\"iso\""));
+        try (TakClient a = TakClient.tls("alice")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            a.send(sa("KML-ALICE", "KMLALICE"));
+            long end = System.currentTimeMillis() + 5000;
+            while (server.broker.latest("KML-ALICE") == null && System.currentTimeMillis() < end) {
+                Thread.sleep(50);
+            }
+            String kml = call("GET", "/Marti/LatestKML?cotType=a-f", root, null).body();
+            assertTrue(kml.contains("KMLALICE"), kml);
+            assertTrue(call("GET", "/Marti/GetCotData?uid=KML-ALICE", root, null).body().contains("\"uid\":\"KML-ALICE\""));
+
+            assertEquals(200, call("PUT", "/Marti/api/subscriptions/" + server.broker.latest("KML-ALICE").from.uid + "/filter", root,
+                    "<filter><geospatialFilter><boundingBox minLatitude=\"0\" minLongitude=\"0\" maxLatitude=\"1\" maxLongitude=\"1\"/></geospatialFilter></filter>").statusCode());
+            assertNotNull(server.broker.latest("KML-ALICE").from.geoFilter);
+            assertEquals(200, call("DELETE", "/Marti/api/subscriptions/KML-ALICE/filter", root, null).statusCode());
+        }
+
+        try (ServerSocket sink = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            HttpResponse<String> q = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                            URI.create("http://127.0.0.1:" + http + "/Marti/CotQueryServlet"))
+                    .header("Authorization", root).header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString("hostName=127.0.0.1&port=" + sink.getLocalPort() + "&uid=KML-ALICE"))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, q.statusCode(), q.body());
+            sink.setSoTimeout(10_000);
+            try (Socket in = sink.accept()) {
+                String sent = new String(in.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(sent.contains("KML-ALICE"), sent);
+            }
+            assertTrue(call("GET", "/Marti/api/cot/search", root, null).body().contains(q.body().strip()));
+        }
+
+        ByteArrayOutputStream zip = new ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(zip)) {
+            z.putNextEntry(new java.util.zip.ZipEntry("logs/atak.log"));
+            z.write("line one\n".getBytes(StandardCharsets.UTF_8));
+            z.closeEntry();
+        }
+        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + http + "/Marti/ErrorLog?uid=ANDROID-1&callsign=ALPHA&platform=ATAK"))
+                .header("Authorization", alice())
+                .POST(HttpRequest.BodyPublishers.ofString(Base64.getEncoder().encodeToString(zip.toByteArray()))).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, up.statusCode(), up.body());
+        String logs = call("GET", "/api/client-logs", root, null).body();
+        assertTrue(logs.contains("atak.log") && logs.contains("ALPHA"), logs);
+        String id = between(logs, "\"id\":", ",");
+        assertEquals("line one\n", call("GET", "/api/client-logs/" + id, root, null).body());
+        assertEquals(403, call("GET", "/api/client-logs", alice(), null).statusCode());
+
+        String bundle = "{\"deviceId\":1,\"registrationId\":7,\"identityKey\":\"IK\",\"preKeys\":[{\"keyId\":1,\"publicKey\":\"A\"},{\"keyId\":2,\"publicKey\":\"B\"}]}";
+        assertEquals(200, call("POST", "/Marti/api/signal/identity?clientUid=SIG-1", alice(), bundle).statusCode());
+        assertEquals("2", call("GET", "/Marti/api/signal/identity/preKeyCount?clientUid=SIG-1", alice(), null).body());
+        assertTrue(call("GET", "/Marti/api/signal/identity?clientUid=SIG-1", basic("bob", "bobpass12"), null).body().contains("\"keyId\":1"));
+        assertEquals("1", call("GET", "/Marti/api/signal/identity/preKeyCount?clientUid=SIG-1", alice(), null).body());
+        assertEquals(403, call("POST", "/Marti/api/signal/identity?clientUid=SIG-1", basic("bob", "bobpass12"), bundle).statusCode());
+    }
+
     static String alice() {
         return basic("alice", "alicepass1");
     }

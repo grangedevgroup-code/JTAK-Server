@@ -41,6 +41,10 @@ final class SyncRoutes {
         r.add("GET", "/Marti/sync/search", USER, this::legacySearch);
         r.add("GET", "/Marti/sync/{hash}/metadata", USER, this::metadata);
         r.add("DELETE", "/Marti/sync/delete", USER, this::delete);
+        r.add("GET", "/Marti/sync/delete", USER, this::delete);
+        r.add("POST", "/Marti/sync/delete", USER, Api.formAsQuery(this::delete));
+        r.add("POST", "/Marti/sync/search", USER, Api.formAsQuery(this::legacySearch));
+        r.add("POST", "/Marti/sync/missionquery", USER, Api.formAsQuery(this::missionQuery));
         r.add("GET", "/Marti/api/sync/search", USER, this::apiSearch);
         r.add("GET", "/Marti/api/sync/metadata/{hash}/tool", USER, this::getTool);
         r.add("PUT", "/Marti/api/sync/metadata/{hash}/tool", USER, this::setTool);
