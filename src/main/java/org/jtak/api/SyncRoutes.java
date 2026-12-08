@@ -58,10 +58,10 @@ final class SyncRoutes {
     }
 
     /** An uploaded file's stream with the name and type the client sent. */
-    private record Upload(InputStream in, String filename, String contentType) {
+    record Upload(InputStream in, String filename, String contentType) {
     }
 
-    private static Upload openUpload(Request q) throws IOException {
+    static Upload openUpload(Request q) throws IOException {
         String boundary = Multipart.boundary(q.contentType());
         if (boundary != null) {
             Multipart mp = new Multipart(q.bodyStream(), boundary);

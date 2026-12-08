@@ -227,4 +227,5 @@ form.inline textarea { flex: 1; min-width: 220px; }
 @media (pointer: coarse) {
   .back a { display: inline-block; padding: 14px 0; }
   form.inline textarea { min-height: 44px; }
+  input[type=file] { min-height: 44px; }
 }

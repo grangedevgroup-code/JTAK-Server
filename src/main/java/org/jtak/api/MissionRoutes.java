@@ -41,15 +41,19 @@ final class MissionRoutes {
     private static final List<String> LAYER_TYPES = List.of("GROUP", "UID", "CONTENTS", "MAPLAYER", "ITEM");
     private static final List<String> INVITE_TYPES = List.of("clientuid", "callsign", "username", "group", "team");
     private final Api api;
+    private final ExCheckRoutes excheck;
 
     MissionRoutes(Api api) {
         this.api = api;
+        this.excheck = new ExCheckRoutes(api, this);
         api.server.broker.addListener(this::onMessage);
     }
 
     void register(Router r) {
         r.add("*", "/Marti/api/missions/{path*}", USER, this::dispatch);
         r.add("GET", "/Marti/api/pagedmissions", USER, this::paged);
+        excheck.register(r);
+        new CiTrapRoutes(api, this).register(r);
     }
 
     private Missions ms() {
@@ -57,7 +61,7 @@ final class MissionRoutes {
     }
 
     /** The mission a request names, by name or by guid. */
-    private record Target(String name, String guid) {
+    record Target(String name, String guid) {
     }
 
     private Response dispatch(Request q) throws Exception {
@@ -97,6 +101,10 @@ final class MissionRoutes {
                 case "logs" -> allLogs(q);
                 default -> unknown();
             };
+        }
+        if (seg.size() == 1 && s0.equalsIgnoreCase(ExCheckRoutes.TEMPLATES) && read) {
+            excheck.ensureTemplates();
+            return get(q, new Target(ExCheckRoutes.TEMPLATES, null));
         }
         if (seg.size() >= 2 && s0.equals("logs") && seg.get(1).equals("entries")) {
             if (seg.size() == 2 && write) {
@@ -361,7 +369,7 @@ final class MissionRoutes {
         return null;
     }
 
-    private String callerUid(Request q) {
+    String callerUid(Request q) {
         Map<String, Object> tok = missionToken(q);
         if (tok != null && !Json.str(tok, "sub", "").isEmpty()) {
             return Json.str(tok, "sub", "");
@@ -383,7 +391,7 @@ final class MissionRoutes {
     }
 
     /** The caller's role in a mission, or an empty string when the caller has none. */
-    private String callerRole(Request q, Map<String, Object> m) {
+    String callerRole(Request q, Map<String, Object> m) {
         Identity id = Api.who(q);
         if (id != null && id.admin()) {
             return Missions.OWNER;
@@ -412,17 +420,17 @@ final class MissionRoutes {
         return Missions.normalizeRole(Json.str(m, "defaultRole", ""));
     }
 
-    private void require(Request q, Map<String, Object> m, String permission) {
+    void require(Request q, Map<String, Object> m, String permission) {
         if (!Missions.allows(callerRole(q, m), permission)) {
             throw new HttpException(403, "your mission role does not allow " + permission);
         }
     }
 
-    private static boolean visible(Identity id, Map<String, Object> m) {
+    static boolean visible(Identity id, Map<String, Object> m) {
         return Api.visible(id, Json.strings(m, "groups"), Json.str(m, "creatorUser", ""));
     }
 
-    private Map<String, Object> load(Request q, Target t) {
+    Map<String, Object> load(Request q, Target t) {
         Map<String, Object> m = t.guid() != null ? ms().byGuid(t.guid()) : ms().get(t.name());
         if (m == null && t.guid() == null) {
             m = ms().byGuid(t.name());
@@ -436,7 +444,7 @@ final class MissionRoutes {
         return m;
     }
 
-    private static String name(Map<String, Object> m) {
+    static String name(Map<String, Object> m) {
         return Json.str(m, "name", "");
     }
 
@@ -444,7 +452,7 @@ final class MissionRoutes {
         return api.config().missionPolicy();
     }
 
-    private List<String> identityGroups(Identity id) {
+    List<String> identityGroups(Identity id) {
         return api.writeGroups(id);
     }
 
@@ -831,7 +839,7 @@ final class MissionRoutes {
         return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
     }
 
-    private boolean missionUsesHash(String hash) {
+    boolean missionUsesHash(String hash) {
         for (Map<String, Object> m : ms().all()) {
             if (Missions.find(Missions.list(m, "contents"), "hash", hash) != null) {
                 return true;
@@ -1236,6 +1244,42 @@ final class MissionRoutes {
             notifyChange(m, "REMOVE_CONTENT", creator, removed[0], null);
         }
         return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
+    }
+
+    /** Adds or replaces a file in a mission by uid and tells subscribers. */
+    Map<String, Object> putContent(String mission, Map<String, Object> res, String creator) {
+        Map<String, Object> m = ms().update(mission, x -> {
+            List<Map<String, Object>> contents = Missions.list(x, "contents");
+            contents.removeIf(c -> Json.str(res, "uid", "").equals(Json.str(c, "uid", "")));
+            contents.add(Json.map("uid", Json.str(res, "uid", ""), "hash", Json.str(res, "hash", ""),
+                    "creatorUid", creator, "added", Instant.now().toString()));
+            Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, Json.str(res, "uid", ""));
+            ch.put("resource", res);
+            Missions.addChange(x, ch);
+        });
+        notifyChange(m, "ADD_CONTENT", creator, res, null);
+        return m;
+    }
+
+    /** Removes a file from a mission by uid, returning false when it was not there. */
+    boolean dropContent(String mission, String uid, String creator) {
+        Map<String, Object>[] removed = newPair();
+        Map<String, Object> m = ms().update(mission, x -> {
+            List<Map<String, Object>> contents = Missions.list(x, "contents");
+            Map<String, Object> c = Missions.find(contents, "uid", uid);
+            if (c != null) {
+                contents.remove(c);
+                Map<String, Object> res = resourceOf(uid, Json.str(c, "hash", ""));
+                removed[0] = res;
+                Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, uid);
+                ch.put("resource", res);
+                Missions.addChange(x, ch);
+            }
+        });
+        if (removed[0] != null) {
+            notifyChange(m, "REMOVE_CONTENT", creator, removed[0], null);
+        }
+        return removed[0] != null;
     }
 
     @SuppressWarnings("unchecked")
@@ -2446,14 +2490,14 @@ final class MissionRoutes {
         return mc;
     }
 
-    private void notifyChange(Map<String, Object> m, String typ, String author, Map<String, Object> res,
+    void notifyChange(Map<String, Object> m, String typ, String author, Map<String, Object> res,
                               Map<String, Object> it) {
         CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
         e.detail.child("mission").add("MissionChanges").add(changeXml(m, typ, author, res, it));
         sendToSubscribers(m, e, null);
     }
 
-    private void notifyAll(Map<String, Object> m, String cotType, String msgType, String author) {
+    void notifyAll(Map<String, Object> m, String cotType, String msgType, String author) {
         CotEvent e = missionEvent(m, cotType, msgType, author);
         List<String> groups = Json.strings(m, "groups");
         Message msg = new Message(e, null, new LinkedHashSet<>(groups));
@@ -2469,7 +2513,7 @@ final class MissionRoutes {
         }
     }
 
-    private void sendToSubscribers(Map<String, Object> m, CotEvent e, String exceptUid) {
+    void sendToSubscribers(Map<String, Object> m, CotEvent e, String exceptUid) {
         deliverToSubscribers(m, Message.server(e), exceptUid);
     }
 

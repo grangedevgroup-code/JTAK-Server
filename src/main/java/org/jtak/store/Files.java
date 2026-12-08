@@ -167,6 +167,19 @@ public final class Files {
         return true;
     }
 
+    /** Deletes stored content when no record refers to its hash any more. */
+    public void dropIfUnused(String hash) throws IOException {
+        if (!validHash(hash)) {
+            return;
+        }
+        for (Map<String, Object> v : meta.values()) {
+            if (hash.equals(Json.str(v, "hash", ""))) {
+                return;
+            }
+        }
+        java.nio.file.Files.deleteIfExists(blob(hash));
+    }
+
     /** Removes records whose expiration time has passed and returns how many went. */
     public int expire(Instant now) throws IOException {
         List<String> gone = new ArrayList<>();

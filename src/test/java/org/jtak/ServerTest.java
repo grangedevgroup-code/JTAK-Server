@@ -41,6 +41,8 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -526,6 +528,89 @@ class ServerTest {
         e.detail.add("remarks").text = text;
         e.detail.add("marti").add("dest").attr("uid", toUid);
         return e.toXmlString();
+    }
+
+    @Test
+    void excheckChecklistRuns() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String carol = basic("carol", "carolpass");
+        String csv = "Options,Task,Owner,Notes\nformat,type=ShortString|width=200,type=ShortString,\n,Check radios,Team 1,spare batteries\n,Fuel vehicles,\"Team 2, motor pool\",\n";
+        HttpResponse<String> tpl = call("POST", "/Marti/api/excheck/template?clientUid=ex-a&name=Convoy%20prep", alice, csv);
+        assertEquals(200, tpl.statusCode(), tpl.body());
+        String tplUid = tpl.body().strip();
+        String tplXml = call("GET", "/Marti/api/excheck/template/" + tplUid, alice, null).body();
+        assertTrue(tplXml.contains("<templateName>Convoy prep</templateName>"), tplXml);
+        assertTrue(tplXml.contains("Team 2, motor pool"), tplXml);
+        assertTrue(tplXml.contains("<notes>spare batteries</notes>"), tplXml);
+        assertTrue(call("GET", "/Marti/api/missions/ExCheckTemplates", alice, null).body().contains(tplUid));
+
+        HttpResponse<String> started = call("POST", "/Marti/api/excheck/" + tplUid + "/start?clientUid=ex-a&name=Convoy%201", alice, null);
+        assertEquals(200, started.statusCode(), started.body());
+        String clUid = between(started.body(), "<checklistDetails><uid>", "</uid>");
+        assertNotEquals(tplUid, clUid);
+        String taskUid = between(started.body(), "<checklistTask><uid>", "</uid>");
+        assertTrue(call("GET", "/Marti/api/excheck/checklist/active", alice, null).body().contains(clUid));
+        assertFalse(call("GET", "/Marti/api/excheck/checklist/active", carol, null).body().contains(clUid));
+        assertEquals(403, call("GET", "/Marti/api/excheck/checklist/" + clUid, carol, null).statusCode());
+
+        assertEquals(201, call("PUT", "/Marti/api/missions/Convoy%20Ops?creatorUid=ex-a", alice, null).statusCode());
+        assertEquals(200, call("PUT", "/Marti/api/excheck/checklist/" + clUid + "/mission/Convoy%20Ops?clientUid=ex-a", alice, null).statusCode());
+        assertTrue(call("GET", "/Marti/api/missions/Convoy%20Ops", alice, null).body().contains("/Marti/api/excheck/checklist/" + clUid));
+
+        String task = call("GET", "/Marti/api/excheck/checklist/" + clUid + "/task/" + taskUid, alice, null).body();
+        assertTrue(task.contains("<status>Pending</status>"), task);
+        String done = task.substring(task.indexOf("<checklistTask")).replace("<status>Pending</status>", "<status>Complete</status>");
+        assertEquals(200, call("PUT", "/Marti/api/excheck/checklist/" + clUid + "/task/" + taskUid + "?clientUid=ex-a", alice, done).statusCode());
+        assertTrue(call("GET", "/Marti/api/excheck/checklist/" + clUid + "/status", alice, null).body().contains("Progress : 1/2"));
+        assertTrue(call("GET", "/Marti/api/missions/Convoy%20Ops", alice, null).body().contains("completed Convoy 1"));
+        assertEquals(400, call("PUT", "/Marti/api/excheck/checklist/" + clUid + "/task/other", alice, done).statusCode());
+
+        assertEquals(200, call("POST", "/Marti/api/excheck/" + clUid + "/stop?clientUid=ex-a", alice, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/excheck/checklist/" + clUid, alice, null).statusCode());
+        assertEquals(403, call("DELETE", "/Marti/api/excheck/template/" + tplUid, carol, null).statusCode());
+        assertEquals(200, call("DELETE", "/Marti/api/excheck/template/" + tplUid, alice, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/excheck/template/" + tplUid, alice, null).statusCode());
+        call("DELETE", "/Marti/api/missions/Convoy%20Ops", alice, null);
+    }
+
+    @Test
+    void citrapReportsStoreAndFilter() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String carol = basic("carol", "carolpass");
+        java.io.ByteArrayOutputStream zb = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(zb)) {
+            z.putNextEntry(new java.util.zip.ZipEntry("rep-1/report.xml"));
+            z.write(("<report id=\"rep-1\" type=\"SPOT\" title=\"Bridge damage\" userCallsign=\"ALPHA\" "
+                    + "dateTime=\"2026-12-01T10:00:00Z\" location=\"POINT (-122.3 47.2)\" importance=\"HIGH\" "
+                    + "userDescription=\"east span cracked\"/>").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            z.closeEntry();
+        }
+        HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/Marti/api/citrap?clientUid=ct-a"))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(zb.toByteArray()))
+                .header("Authorization", alice).header("Content-Type", "application/zip").build();
+        HttpResponse<String> made = HttpClient.newHttpClient().send(req, HttpResponse.BodyHandlers.ofString());
+        assertEquals(201, made.statusCode(), made.body());
+        assertTrue(made.body().contains("rep-1"));
+        String list = call("GET", "/Marti/api/citrap?type=spot&bbox=-123,47,-122,48", alice, null).body();
+        assertTrue(list.contains("Bridge damage"), list);
+        assertFalse(call("GET", "/Marti/api/citrap?bbox=0,0,1,1", alice, null).body().contains("rep-1"));
+        assertFalse(call("GET", "/Marti/api/citrap", carol, null).body().contains("rep-1"));
+        assertEquals(404, call("GET", "/Marti/api/citrap/rep-1", carol, null).statusCode());
+        HttpResponse<byte[]> zip = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + http + "/Marti/api/citrap/rep-1")).header("Authorization", alice).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, zip.statusCode());
+        assertEquals(zb.size(), zip.body().length);
+        assertTrue(call("GET", "/Marti/api/missions/rep-1", alice, null).body().contains("citrap"));
+        assertEquals(400, call("POST", "/Marti/api/citrap", alice, "not a zip").statusCode());
+        assertEquals(200, call("DELETE", "/Marti/api/citrap/rep-1", alice, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/missions/rep-1", alice, null).statusCode());
+    }
+
+    static String between(String s, String a, String b) {
+        int i = s.indexOf(a);
+        assertTrue(i >= 0, s);
+        return s.substring(i + a.length(), s.indexOf(b, i + a.length()));
     }
 
     @Test
