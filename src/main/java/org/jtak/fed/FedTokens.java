@@ -80,6 +80,21 @@ public final class FedTokens {
         return body + "." + b64(mac(body));
     }
 
+    /** Signs a federation hub token for a token group, expiring at the given epoch second or never when 0. */
+    public String signGroup(String name, String group, String jti, long expires) {
+        Map<String, Object> c = new LinkedHashMap<>();
+        c.put("name", name);
+        c.put("aud", AUDIENCE);
+        c.put("iat", Instant.now().getEpochSecond());
+        if (expires > 0) {
+            c.put("exp", expires);
+        }
+        c.put("jti", jti);
+        c.put("grp", group);
+        String body = HEADER + "." + b64(Json.write(c).getBytes(StandardCharsets.UTF_8));
+        return body + "." + b64(mac(body));
+    }
+
     /** The claims of a token this server signed, or null when it is forged, malformed or expired. */
     public Map<String, Object> verify(String token) {
         String[] p = token.split("\\.", -1);

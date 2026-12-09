@@ -68,6 +68,7 @@
     if (r.status === 401 && !PUBLIC_API.includes(path)) {
       const wasSignedIn = me !== null;
       me = null;
+      stopCalls();
       renderLogin(wasSignedIn ? "Your session has ended. Log in again." : null);
       throw new Error("signed out");
     }
@@ -149,6 +150,8 @@
     { id: "clients", title: "Connected clients", icon: "clients", admin: true, render: pageClients },
     { id: "devices", title: "Device history", icon: "devices", render: pageDevices },
     { id: "chat", title: "Chat", icon: "chat", render: pageChat },
+    { id: "calls", title: "Calls", icon: "phone", render: pageCalls },
+    { id: "voice", title: "Voice", icon: "headset", render: pageVoice },
     { id: "video", title: "Live video", icon: "video", render: pageVideo },
     { id: "videofeeds", title: "Video feeds", icon: "video", render: pageVideoFeeds },
     { id: "emergency", title: "Emergency alerts", icon: "emergency", render: pageEmergency },
@@ -438,6 +441,7 @@
   async function logout(e) {
     e.preventDefault();
     try { await api("POST", "/logout"); } catch (ex) { }
+    stopCalls();
     me = null;
     renderLogin("You have signed out.");
   }
@@ -844,7 +848,60 @@
         field("Name", jName, "Optional. Defaults to the other server's name."),
         field("Groups", jGroups, "Groups to share over this link, separated by commas."),
         h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")))));
-    return h("div", null, note, settings, live, serverLinks, await clusterPanel(), outgoing, trust, tokens);
+    return h("div", null, note, settings, live, serverLinks, await fedHubPanel(), await clusterPanel(), outgoing, trust, tokens);
+  }
+
+  async function fedHubPanel() {
+    const [pol, conns] = await Promise.all([api("GET", "/api/fedhub/policy"), api("GET", "/api/fedhub/connections")]);
+    const note = h("div");
+    const check = v => h("input", { type: "checkbox", checked: !!v });
+    const on = check(pol.enabled), brokerOnly = check(pol.brokerOnly), deny = check(pol.denyUnlisted);
+    const body = { rules: pol.rules, nodes: (pol.nodes || []).map(n => { const c = Object.assign({}, n); delete c.tokens; return c; }), edges: pol.edges, groupSets: pol.groupSets };
+    const text = h("textarea", { class: "mono", rows: 12, spellcheck: "false", "aria-label": "Hub rules, nodes and edges as JSON" });
+    text.value = JSON.stringify(body, null, 2);
+    const save = async e => {
+      e.preventDefault();
+      let more;
+      try { more = JSON.parse(text.value || "{}"); } catch (ex) { flash(note, "error", "The rules are not valid JSON: " + ex.message); return; }
+      try {
+        await api("PUT", "/api/fedhub/policy", Object.assign({}, more, { enabled: on.checked, brokerOnly: brokerOnly.checked, denyUnlisted: deny.checked }));
+        route();
+      } catch (ex) { flash(note, "error", ex.message); }
+    };
+    const nodeNames = new Map((pol.nodes || []).map(n => [n.id, n.name || n.id]));
+    const tokenNodes = (pol.nodes || []).filter(n => n.type === "token");
+    const tokenArea = h("div");
+    const newToken = node => async () => {
+      const name = prompt("Name for the new token in " + (node.name || node.id));
+      if (!name) return;
+      try {
+        const t = await api("POST", "/api/fedhub/nodes/" + encodeURIComponent(node.id) + "/tokens", { name });
+        tokenArea.replaceChildren(message("ok", "Give this token to the partner server. It is shown only once."), h("pre", { class: "mono" }, t.token));
+      } catch (ex) { flash(note, "error", ex.message); }
+    };
+    return panel("Federation hub", h("div", { class: "body" }, note,
+      h("p", null, "Hub mode controls what this server relays between federates and server links. Name rules match a link name, where * matches anything. For finer control, list nodes (a CA, a token group, or one federate by name or certificate fingerprint) and edges between them, with optional group filters."),
+      table([
+        ["Connection", r => h("b", null, r.name)],
+        ["Kind", r => r.kind + (r.direction ? ", " + r.direction : "")],
+        ["Address", r => r.remote, "mono"],
+        ["Matches nodes", r => r.nodes.length ? r.nodes.map(id => nodeNames.get(id) || id).join(", ") : "None"],
+      ], conns, "No federates or server links are connected."),
+      h("form", { class: "fields", onsubmit: save },
+        field("Hub mode", h("label", { class: "check" }, on, " Turned on"), "When on, traffic between federates and links passes only where a rule or edge allows it."),
+        field("Broker only", h("label", { class: "check" }, brokerOnly, " Relay only"), "Federated traffic is not shown to this server's own devices."),
+        field("Unlisted federates", h("label", { class: "check" }, deny, " Refuse"), "Refuse inbound federates that match no node."),
+        field("Rules, nodes and edges", text, "JSON with rules [{from, to, types}], nodes [{id, type, name, caFingerprint, federate, interconnected, allowTokenAuth}], edges [{from, to, filter, allowedGroups, disallowedGroups, types}] and groupSets {name: [groups]}."),
+        h("div", { class: "actions" }, h("button", { class: "primary" }, "Save hub policy"))),
+      tokenNodes.length ? h("div", null, h("h3", null, "Hub tokens"), tokenArea, table([
+        ["Token group", r => h("b", null, r.node.name || r.node.id)],
+        ["Token", r => r.t ? r.t.name : h("span", { class: "hint" }, "No tokens yet")],
+        ["Expires", r => r.t ? (r.t.expires ? fmtTime(new Date(r.t.expires * 1000).toISOString()) : "Never") : ""],
+        ["", r => r.t ? h("button", { class: "danger", onclick: async () => {
+          if (!confirm("Revoke the token " + r.t.name + "? Servers using it are disconnected.")) return;
+          try { await api("DELETE", "/api/fedhub/nodes/" + encodeURIComponent(r.node.id) + "/tokens/" + encodeURIComponent(r.t.id)); route(); } catch (ex) { flash(note, "error", ex.message); }
+        } }, "Revoke") : h("button", { onclick: newToken(r.node) }, "New token")],
+      ], tokenNodes.flatMap(n => (n.tokens || []).length ? n.tokens.map(t => ({ node: n, t })).concat([{ node: n }]) : [{ node: n }]))) : null));
   }
 
   async function clusterPanel() {
@@ -1787,6 +1844,429 @@
         h("button", { class: "primary", type: "button", onclick: save }, "Save a copy")),
       files.length ? null : h("div", { class: "empty" }, "Upload an image on the data packages page to annotate it."),
       h("div", { class: "annotate-wrap" }, canvas)));
+  }
+
+  const CALL = { ws: null, id: "", ice: [], online: [], room: "", peers: new Map(), local: null, screen: null, video: true, ringing: null, overlay: null, grid: null, delay: 1000, tone: null };
+  const HTTPS_NOTE = "Calls need the HTTPS dashboard so the browser allows the camera and microphone.";
+
+  function callSend(msg) {
+    if (CALL.ws && CALL.ws.readyState === 1) CALL.ws.send(JSON.stringify(msg));
+  }
+
+  function connectCalls() {
+    if (CALL.ws || !me) return;
+    let ws;
+    try {
+      ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/api/calls/ws");
+    } catch (ex) {
+      return;
+    }
+    CALL.ws = ws;
+    ws.onopen = () => { CALL.delay = 1000; };
+    ws.onmessage = ev => {
+      try { onCallMessage(JSON.parse(ev.data)); } catch (ex) { }
+    };
+    ws.onclose = () => {
+      CALL.ws = null;
+      if (!me) return;
+      setTimeout(connectCalls, CALL.delay);
+      CALL.delay = Math.min(CALL.delay * 2, 30000);
+    };
+  }
+
+  function stopCalls() {
+    endCall();
+    if (CALL.ws) {
+      const ws = CALL.ws;
+      CALL.ws = null;
+      ws.onclose = null;
+      ws.close();
+    }
+  }
+
+  function ringTone(on) {
+    if (CALL.tone) {
+      clearInterval(CALL.tone.timer);
+      try { CALL.tone.ctx.close(); } catch (ex) { }
+      CALL.tone = null;
+    }
+    if (!on) return;
+    try {
+      const ctx = new AudioContext();
+      const beep = () => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = 660;
+        g.gain.value = 0.08;
+        o.connect(g).connect(ctx.destination);
+        o.start();
+        o.stop(ctx.currentTime + 0.4);
+      };
+      beep();
+      CALL.tone = { ctx, timer: setInterval(beep, 1500) };
+    } catch (ex) { }
+  }
+
+  function callNote(text) {
+    const n = h("div", { class: "call-note notice", role: "status" }, text);
+    document.body.append(n);
+    setTimeout(() => n.remove(), 5000);
+  }
+
+  function onCallMessage(m) {
+    switch (m.t) {
+      case "hello":
+        CALL.id = m.id;
+        CALL.ice = m.ice || [];
+        break;
+      case "presence":
+        CALL.online = m.users || [];
+        renderCallList();
+        break;
+      case "ring":
+        if (CALL.room) { callSend({ t: "decline", room: m.room }); return; }
+        incomingCall(m);
+        break;
+      case "peers":
+        for (const p of m.peers || []) startPeer(p.id, p.user, true);
+        break;
+      case "joined":
+        startPeer(m.peer, m.user, false);
+        break;
+      case "signal":
+        onSignal(m.from, m.user, m.data);
+        break;
+      case "left":
+        dropPeer(m.peer);
+        break;
+      case "declined":
+        callNote(m.user + " declined the call.");
+        break;
+      case "error":
+        callNote(m.error);
+        if (!CALL.peers.size) endCall();
+        break;
+    }
+  }
+
+  function incomingCall(m) {
+    if (CALL.ringing) CALL.ringing.close();
+    ringTone(true);
+    let timer = 0;
+    const box = h("div", { class: "call-ring", role: "alertdialog", "aria-label": "Incoming call" });
+    const close = () => {
+      ringTone(false);
+      box.remove();
+      clearTimeout(timer);
+      CALL.ringing = null;
+    };
+    timer = setTimeout(() => { callSend({ t: "decline", room: m.room }); close(); }, 45000);
+    box.append(
+      h("b", null, (m.video ? "Video call from " : "Voice call from ") + m.from),
+      h("div", { class: "actions" },
+        h("button", { type: "button", onclick: () => { callSend({ t: "decline", room: m.room }); close(); } }, "Decline"), " ",
+        h("button", { type: "button", class: "primary", onclick: () => { close(); joinCall(m.room, !!m.video); } }, "Answer")));
+    document.body.append(box);
+    CALL.ringing = { close };
+  }
+
+  async function getMedia(video) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: true, video: video ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false });
+    } catch (ex) {
+      if (!video) throw ex;
+      callNote("No camera, joining with the microphone only.");
+      return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
+  }
+
+  async function startCall(users, video) {
+    if (!users.length) return;
+    if (!window.isSecureContext) { callNote(HTTPS_NOTE); return; }
+    const b = new Uint8Array(12);
+    crypto.getRandomValues(b);
+    const room = Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+    callSend({ t: "ring", room, to: users, video });
+    await joinCall(room, video);
+  }
+
+  async function joinCall(room, video) {
+    if (CALL.room) endCall();
+    if (!window.isSecureContext) { callNote(HTTPS_NOTE); callSend({ t: "decline", room }); return; }
+    try {
+      CALL.local = await getMedia(video);
+    } catch (ex) {
+      callNote("The microphone is not available: " + ex.message);
+      callSend({ t: "decline", room });
+      return;
+    }
+    CALL.room = room;
+    CALL.video = video;
+    showCallOverlay();
+    callSend({ t: "join", room });
+  }
+
+  function endCall() {
+    if (!CALL.room && !CALL.local) return;
+    callSend({ t: "leave" });
+    for (const id of [...CALL.peers.keys()]) dropPeer(id);
+    for (const s of [CALL.local, CALL.screen]) if (s) for (const t of s.getTracks()) t.stop();
+    CALL.local = null;
+    CALL.screen = null;
+    CALL.room = "";
+    if (CALL.overlay) CALL.overlay.remove();
+    CALL.overlay = null;
+    CALL.grid = null;
+  }
+
+  function startPeer(id, user, offer) {
+    if (CALL.peers.has(id) || !CALL.local) return;
+    const pc = new RTCPeerConnection({ iceServers: CALL.ice });
+    const tile = callTile(user, false);
+    const peer = { pc, user, tile, polite: CALL.id > id, making: false, ignore: false, started: offer };
+    CALL.peers.set(id, peer);
+    for (const t of CALL.local.getTracks()) pc.addTrack(t, CALL.local);
+    if (CALL.screen) {
+      const sender = pc.getSenders().find(s => s.track && s.track.kind === "video");
+      if (sender) sender.replaceTrack(CALL.screen.getVideoTracks()[0]);
+    }
+    pc.ontrack = ev => { tile.video.srcObject = ev.streams[0]; };
+    pc.onicecandidate = ev => { if (ev.candidate) callSend({ t: "signal", to: id, data: { candidate: ev.candidate } }); };
+    pc.onconnectionstatechange = () => {
+      tile.el.classList.toggle("weak", pc.connectionState === "disconnected" || pc.connectionState === "failed");
+      if (pc.connectionState === "failed") pc.restartIce();
+    };
+    pc.onnegotiationneeded = async () => {
+      if (!peer.started) return;
+      try {
+        peer.making = true;
+        await pc.setLocalDescription();
+        callSend({ t: "signal", to: id, data: { description: pc.localDescription } });
+      } catch (ex) {
+      } finally {
+        peer.making = false;
+      }
+    };
+  }
+
+  async function onSignal(from, user, data) {
+    if (!CALL.peers.has(from)) startPeer(from, user, false);
+    const peer = CALL.peers.get(from);
+    if (!peer) return;
+    const pc = peer.pc;
+    peer.started = true;
+    try {
+      if (data.description) {
+        const collision = data.description.type === "offer" && (peer.making || pc.signalingState !== "stable");
+        peer.ignore = !peer.polite && collision;
+        if (peer.ignore) return;
+        await pc.setRemoteDescription(data.description);
+        if (data.description.type === "offer") {
+          await pc.setLocalDescription();
+          callSend({ t: "signal", to: from, data: { description: pc.localDescription } });
+        }
+      } else if (data.candidate) {
+        try { await pc.addIceCandidate(data.candidate); } catch (ex) { if (!peer.ignore) throw ex; }
+      }
+    } catch (ex) { }
+  }
+
+  function dropPeer(id) {
+    const peer = CALL.peers.get(id);
+    if (!peer) return;
+    peer.pc.close();
+    peer.tile.el.remove();
+    CALL.peers.delete(id);
+    layoutTiles();
+  }
+
+  function callTile(name, local) {
+    const video = h("video", { autoplay: true, playsinline: true });
+    video.muted = local;
+    const el = h("div", { class: "call-tile" + (local ? " me" : "") }, video, h("span", { class: "who" }, name));
+    if (CALL.grid) CALL.grid.append(el);
+    layoutTiles();
+    return { el, video };
+  }
+
+  function layoutTiles() {
+    if (!CALL.grid) return;
+    const n = CALL.grid.children.length;
+    CALL.grid.style.gridTemplateColumns = "repeat(" + (n <= 1 ? 1 : n <= 4 ? 2 : 3) + ", minmax(0, 1fr))";
+  }
+
+  function videoSender(p) {
+    return p.pc.getSenders().find(s => s.track && s.track.kind === "video");
+  }
+
+  function showCallOverlay() {
+    if (CALL.overlay) CALL.overlay.remove();
+    CALL.grid = h("div", { class: "call-grid" });
+    const me1 = callTile("You", true);
+    me1.video.srcObject = CALL.local;
+    let micOff = false, camOff = false;
+    const mic = h("button", { type: "button", onclick: () => {
+      micOff = !micOff;
+      for (const t of CALL.local.getAudioTracks()) t.enabled = !micOff;
+      mic.textContent = micOff ? "Unmute" : "Mute";
+    } }, "Mute");
+    const cam = h("button", { type: "button", disabled: !CALL.local.getVideoTracks().length, onclick: () => {
+      camOff = !camOff;
+      for (const t of CALL.local.getVideoTracks()) t.enabled = !camOff;
+      cam.textContent = camOff ? "Camera on" : "Camera off";
+    } }, "Camera off");
+    const stopShare = () => {
+      if (!CALL.screen) return;
+      for (const t of CALL.screen.getTracks()) t.stop();
+      CALL.screen = null;
+      const cameraTrack = CALL.local && CALL.local.getVideoTracks()[0];
+      for (const p of CALL.peers.values()) { const s = videoSender(p); if (s) s.replaceTrack(cameraTrack || null); }
+      me1.video.srcObject = CALL.local;
+      share.textContent = "Share screen";
+    };
+    const share = h("button", { type: "button", onclick: async () => {
+      if (CALL.screen) return stopShare();
+      if (!navigator.mediaDevices.getDisplayMedia) { callNote("This browser cannot share its screen."); return; }
+      try { CALL.screen = await navigator.mediaDevices.getDisplayMedia({ video: true }); } catch (ex) { return; }
+      const track = CALL.screen.getVideoTracks()[0];
+      track.onended = stopShare;
+      for (const p of CALL.peers.values()) { const s = videoSender(p); if (s) s.replaceTrack(track); else p.pc.addTrack(track, CALL.screen); }
+      me1.video.srcObject = CALL.screen;
+      share.textContent = "Stop sharing";
+    } }, "Share screen");
+    const pick = h("div", { class: "call-pick", hidden: true });
+    const add = h("button", { type: "button", onclick: () => {
+      const others = CALL.online.filter(u => ![...CALL.peers.values()].some(p => p.user === u));
+      pick.replaceChildren(...(others.length ? others.map(u => h("label", { class: "check" }, h("input", { type: "checkbox", value: u }), " ", u)) : [h("span", null, "No one else is online.")]),
+        others.length ? h("button", { type: "button", class: "primary", onclick: () => {
+          const to = [...pick.querySelectorAll("input:checked")].map(x => x.value);
+          if (to.length) callSend({ t: "ring", room: CALL.room, to, video: CALL.video });
+          pick.hidden = true;
+        } }, "Ring") : null);
+      pick.hidden = !pick.hidden;
+    } }, "Add people");
+    const hang = h("button", { type: "button", class: "danger", onclick: endCall }, "Hang up");
+    CALL.overlay = h("div", { class: "call-overlay", role: "dialog", "aria-label": "Call" }, CALL.grid, pick,
+      h("div", { class: "call-bar" }, mic, cam, share, add, hang));
+    CALL.grid.append(me1.el);
+    document.body.append(CALL.overlay);
+    layoutTiles();
+  }
+
+  function renderCallList(target) {
+    const box = target || document.getElementById("call_list");
+    if (!box) return;
+    if (!CALL.online.length) {
+      box.replaceChildren(h("div", { class: "empty" }, "No one you can call has the dashboard open right now. People in your groups show up here while they are signed in."));
+      return;
+    }
+    box.replaceChildren(...CALL.online.map(u => h("div", { class: "call-row" },
+      h("label", { class: "check" }, h("input", { type: "checkbox", value: u }), " ", h("b", null, u)),
+      h("span", { class: "spacer" }),
+      h("button", { type: "button", onclick: () => startCall([u], false) }, "Voice"), " ",
+      h("button", { type: "button", class: "primary", onclick: () => startCall([u], true) }, "Video"))));
+  }
+
+  async function callSettingsPanel() {
+    const cfg = await api("GET", "/api/config");
+    const c = cfg.calls || {};
+    const note = h("div");
+    const on = h("input", { type: "checkbox", checked: !c.disabled });
+    const port = h("input", { type: "number", min: -1, max: 65535, value: c.turnPort || 3478 });
+    const ports = h("input", { type: "text", value: c.relayPorts || "", placeholder: "49160-49200" });
+    const addr = h("input", { type: "text", value: c.relayAddress || "", placeholder: "Server address" });
+    return panel("Call settings", h("div", { class: "body" }, note,
+      h("form", { class: "fields", onsubmit: async e => {
+        e.preventDefault();
+        const next = JSON.parse(JSON.stringify(cfg));
+        next.calls = Object.assign({}, c, { disabled: !on.checked, turnPort: Number(port.value) || 0, relayPorts: ports.value.trim(), relayAddress: addr.value.trim() });
+        try { await api("PUT", "/api/config", next); route(); } catch (ex) { flash(note, "error", ex.message); }
+      } },
+        field("Calls", h("label", { class: "check" }, on, " Turned on")),
+        field("Relay port", port, "UDP port for STUN and TURN, so calls work through firewalls and NAT. -1 turns the relay off."),
+        field("Relayed ports", ports, "UDP port range the relay uses for call media. Open it in the firewall."),
+        field("Relay address", addr, "The public address devices use to reach the relay. Empty means the server address."),
+        h("div", { class: "actions" }, h("button", { class: "primary" }, "Save")))));
+  }
+
+  async function pageCalls() {
+    const info = await api("GET", "/api/calls");
+    const out = h("div");
+    out.append(h("p", null, "Encrypted voice and video calls with anyone in your groups who has this dashboard open, on computers and phones. Calls go directly between devices, or through this server's relay when networks block that."));
+    if (!info.enabled) out.append(message("notice", "Calls are turned off." + (me.admin ? " Turn them on below." : "")));
+    else if (!window.isSecureContext) out.append(message("notice", "Open the dashboard over HTTPS to make calls. Browsers only allow the camera and microphone on secure pages."));
+    if (info.enabled) {
+      const list = h("div", { id: "call_list", class: "call-list" });
+      renderCallList(list);
+      out.append(panel("Online now", list,
+        h("button", { type: "button", class: "primary", onclick: () => {
+          const to = [...document.querySelectorAll("#call_list input:checked")].map(x => x.value);
+          if (!to.length) { callNote("Tick the people to call first."); return; }
+          startCall(to, true);
+        } }, "Group call")));
+      connectCalls();
+    }
+    if (me.admin) {
+      out.append(panel("Relay", kv([
+        ["Status", info.relay ? h("span", { class: "status-on" }, "UDP port " + info.turnPort) : h("span", { class: "status-off" }, "Off")],
+        ["Relay addresses", info.ice.length ? h("span", { class: "mono" }, info.ice[1].urls.join(", ")) : "None for this address. Open the dashboard by its network address or set the relay address."],
+      ])), await callSettingsPanel());
+    }
+    return out;
+  }
+
+  async function voiceSettingsPanel() {
+    const cfg = await api("GET", "/api/config");
+    const v = cfg.voice || {};
+    const note = h("div");
+    const on = h("input", { type: "checkbox", checked: v.enabled === undefined ? true : !!v.enabled });
+    const port = h("input", { type: "number", min: 1, max: 65535, value: v.port || 64738 });
+    const guests = h("input", { type: "checkbox", checked: !!v.anonymous });
+    const max = h("input", { type: "number", min: 1, max: 5000, value: v.maxUsers || 200 });
+    const welcome = h("input", { type: "text", value: v.welcome || "", placeholder: "Welcome to " + (cfg.name || "JTAK Server") + " voice." });
+    return panel("Voice settings", h("div", { class: "body" }, note,
+      h("form", { class: "fields", onsubmit: async e => {
+        e.preventDefault();
+        const next = JSON.parse(JSON.stringify(cfg));
+        next.voice = Object.assign({}, v, { enabled: on.checked, port: Number(port.value) || 64738, anonymous: guests.checked, maxUsers: Number(max.value) || 200, welcome: welcome.value.trim() });
+        try { await api("PUT", "/api/config", next); route(); } catch (ex) { flash(note, "error", ex.message); }
+      } },
+        field("Voice server", h("label", { class: "check" }, on, " Turned on")),
+        field("Port", port, "TCP and UDP. Mumble's standard port is 64738."),
+        field("Guests", h("label", { class: "check" }, guests, " Let people without an account join with a name only"), "Guests get the anonymous group's channel."),
+        field("Most users", max),
+        field("Welcome message", welcome),
+        h("div", { class: "actions" }, h("button", { class: "primary" }, "Save")))));
+  }
+
+  async function pageVoice() {
+    const v = await api("GET", "/api/voice");
+    const out = h("div");
+    out.append(h("p", null, "Push-to-talk radio for TAK teams. Mumble on computers and Mumla on Android, including TAK voice plugins, sign in with the same user name and password as TAK. Each group has its own channel, and only its members can enter it."));
+    if (!v.enabled) {
+      out.append(message("notice", "The voice server is off." + (me.admin ? " Turn it on below." : " Ask an administrator to turn it on.")));
+    } else {
+      out.append(panel("Connect", kv([
+        ["Server", h("span", { class: "mono" }, v.address)],
+        ["Port", String(v.port)],
+        ["Sign in with", "Your TAK user name and password" + (v.anonymous ? ", or any name as a guest" : "")],
+        ["Link", h("a", { href: v.url }, v.url)],
+        ["Voice packets relayed", String(v.packets)],
+      ])));
+      out.append(panel("On voice now", table([
+        ["Name", r => h("b", null, r.name)],
+        ["Channel", r => r.channel || "Root"],
+        ["Muted", r => r.deafened ? "Deafened" : r.muted ? "Muted" : ""],
+        ["Since", r => fmtTime(r.since)],
+        ["Address", r => r.remote, "mono"],
+        ["", r => me.admin ? h("button", { class: "danger", onclick: async () => {
+          if (!confirm("Disconnect " + r.name + " from voice?")) return;
+          await api("DELETE", "/api/voice/users/" + r.session);
+          route();
+        } }, "Disconnect") : ""],
+      ], v.users, "Nobody is on voice."), btn("refresh", "Refresh", { onclick: route })));
+    }
+    if (me.admin) out.append(await voiceSettingsPanel());
+    return out;
   }
 
   async function pageHelp() {
@@ -3119,6 +3599,7 @@
     try { pluginPages = await api("GET", "/api/plugin-pages"); } catch (ex) { pluginPages = []; }
     renderShell();
     route();
+    connectCalls();
     const started = status ? status.started : null;
     clearInterval(timer);
     timer = setInterval(async () => {

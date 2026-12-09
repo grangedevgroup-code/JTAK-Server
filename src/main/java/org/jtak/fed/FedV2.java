@@ -313,10 +313,11 @@ final class FedV2 {
         if (!issuer.isEmpty()) {
             name += " (" + issuer + ")";
         }
-        return acquire(fp, fp, name, fed.caFingerprint(chain), peer, remote);
+        return acquire(fp, fp, name, fed.caFingerprint(chain), peer, remote, "", "");
     }
 
-    private Inbound acquire(String key, String fp, String name, String caFp, X509Certificate peer, String remote) {
+    private Inbound acquire(String key, String fp, String name, String caFp, X509Certificate peer, String remote,
+            String tokenGroup, String tokenId) {
         synchronized (inbound) {
             Inbound in = inbound.get(key);
             if (in != null && !in.closed.isDone()) {
@@ -325,7 +326,8 @@ final class FedV2 {
                 return in;
             }
             Federation.Policy p = fed.policy(fed.config.snapshot(), fp, name, caFp, List.of());
-            if (p.disabled() || !Json.bool(fed.config.snapshot(), "enabled", false)) {
+            if (p.disabled() || !Json.bool(fed.config.snapshot(), "enabled", false)
+                    || fed.hub().denies(new FedHub.Peer(name, fp, FedConfig.norm(caFp), tokenGroup))) {
                 return null;
             }
             in = new Inbound(key);
@@ -334,6 +336,8 @@ final class FedV2 {
             if (ses == null) {
                 return null;
             }
+            ses.tokenGroup = tokenGroup;
+            ses.tokenId = tokenId;
             in.session = ses;
             inbound.put(key, in);
             return in;
@@ -407,13 +411,17 @@ final class FedV2 {
                 c.finish(Grpc.UNAUTHENTICATED, "the token is not valid");
                 return;
             }
-            if (!FedTokens.allowed(fed.config.snapshot(), claims)) {
-                c.finish(Grpc.PERMISSION_DENIED, "the token is valid but its federate is not allowed to use tokens");
+            String grp = Json.str(claims, "grp", "");
+            boolean ok = grp.isEmpty() ? fed.hub().tokenAllowed(claims) || FedTokens.allowed(fed.config.snapshot(), claims)
+                    : fed.hub().tokenAllowed(claims);
+            if (!ok) {
+                c.finish(Grpc.PERMISSION_DENIED, grp.isEmpty() ? "the token is valid but its federate is not allowed to use tokens"
+                        : "this federation hub token has been revoked or has expired");
                 return;
             }
             String fp = Json.str(claims, "fingerprint", "");
             in = acquire("token:" + (fp.isEmpty() ? Json.str(claims, "jti", "") : fp), fp, Json.str(claims, "name", ""),
-                    Json.str(claims, "caFingerprint", ""), null, remote);
+                    Json.str(claims, "caFingerprint", ""), null, remote, grp, Json.str(claims, "jti", ""));
         } else if (chain == null) {
             c.finish(Grpc.UNAUTHENTICATED, "a client certificate or federation token is required");
             return;

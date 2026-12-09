@@ -472,6 +472,13 @@ public final class Broker {
         route(m);
     }
 
+    private volatile java.util.function.BiPredicate<Message, Client> deliveryFilter;
+
+    /** Sets a check every delivery must pass, such as the federation hub policy. */
+    public void setDeliveryFilter(java.util.function.BiPredicate<Message, Client> f) {
+        deliveryFilter = f;
+    }
+
     /** Delivers a message to the clients that may read it. */
     public void route(Message m) {
         if (!m.viaPublish) {
@@ -507,16 +514,17 @@ public final class Broker {
                 }
             }
         }
+        java.util.function.BiPredicate<Message, Client> gate = deliveryFilter;
         if (direct) {
             for (Client t : targets) {
-                if (t != m.from && m.readableBy(t.identity())) {
+                if (t != m.from && m.readableBy(t.identity()) && (gate == null || gate.test(m, t))) {
                     deliver(t, m);
                 }
             }
             return;
         }
         for (Client t : clients.values()) {
-            if (t == m.from || !m.readableBy(t.identity()) || !t.wants(m)) {
+            if (t == m.from || !m.readableBy(t.identity()) || !t.wants(m) || (gate != null && !gate.test(m, t))) {
                 continue;
             }
             deliver(t, m);

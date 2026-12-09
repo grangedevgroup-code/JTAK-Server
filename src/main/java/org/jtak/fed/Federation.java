@@ -54,6 +54,7 @@ public final class Federation implements AutoCloseable {
     private final FedV2 v2;
     private final FedTokens tokens;
     final Rol rol;
+    private final FedHub hub;
 
     public Federation(Server server) throws IOException {
         this.server = server;
@@ -62,6 +63,7 @@ public final class Federation implements AutoCloseable {
         this.tokens = new FedTokens(server.dataDir.resolve("federation-token.key"));
         this.rol = new Rol(this);
         this.v2 = new FedV2(this, server, tokens);
+        this.hub = new FedHub(this);
         server.broker.onIdentified(this::announce);
     }
 
@@ -84,6 +86,8 @@ public final class Federation implements AutoCloseable {
         final Out out;
         volatile Policy policy;
         volatile String node = "";
+        volatile String tokenGroup = "";
+        volatile String tokenId = "";
 
         Session(Client client, String direction, String version, Policy policy, Out out) {
             this.client = client;
@@ -370,7 +374,7 @@ public final class Federation implements AutoCloseable {
                 name += " (" + issuer + ")";
             }
             Policy p = policy(config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), name, caFingerprint(chain), List.of());
-            if (p.disabled()) {
+            if (p.disabled() || hub.denies(new FedHub.Peer(name, p.id(), p.caFingerprint(), ""))) {
                 LOG.info("refused disabled federate " + name + " from " + remote);
                 fresh.close();
                 return;
@@ -679,6 +683,58 @@ public final class Federation implements AutoCloseable {
     private static boolean isFileShare(Message m) {
         return m.event.type.equals("b-f-t-r") && m.event.detail.child("fileshare") != null
                 && (m.from == null || !m.from.kind.equals("federate"));
+    }
+
+    /** The federation hub policy. */
+    public FedHub hub() {
+        return hub;
+    }
+
+    /** Who a federate or link connection is, for the hub policy. */
+    FedHub.Peer peerOf(Client c) {
+        Session ses = sessions.get(c);
+        if (ses != null) {
+            Policy p = ses.policy;
+            return new FedHub.Peer(p.name(), p.id(), p.caFingerprint(), ses.tokenGroup);
+        }
+        return new FedHub.Peer(c.callsign.isEmpty() ? c.remote : c.callsign, "", "", "");
+    }
+
+    /** The direction of a federate connection, or null for anything else. */
+    String directionOf(Client c) {
+        Session ses = sessions.get(c);
+        return ses == null ? null : ses.direction;
+    }
+
+    /** Closes inbound federates that the hub policy no longer admits. */
+    void enforceHubAdmission() {
+        for (Session ses : sessionsList()) {
+            if (ses.direction.equalsIgnoreCase("INBOUND")
+                    && hub.denies(new FedHub.Peer(ses.policy.name(), ses.policy.id(), ses.policy.caFingerprint(), ses.tokenGroup))) {
+                ses.client.close();
+            }
+        }
+    }
+
+    /** Disconnects federates that signed in with a revoked hub token. */
+    void dropToken(String group, String jti) {
+        for (Session ses : sessionsList()) {
+            if (ses.tokenGroup.equals(group) && ses.tokenId.equals(jti)) {
+                ses.client.close();
+            }
+        }
+    }
+
+    /** Group names that federates have said they share. */
+    List<String> remoteGroupNames() {
+        java.util.Set<String> out = new java.util.TreeSet<>();
+        for (Map<String, Object> r : seen.values()) {
+            out.addAll(Json.strings(r, "remoteGroups"));
+        }
+        for (Session ses : sessionsList()) {
+            out.addAll(ses.remoteGroups);
+        }
+        return new ArrayList<>(out);
     }
 
     /** The live federate sessions. */

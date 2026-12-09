@@ -63,6 +63,7 @@ public final class Api {
         new ChatRoutes(this).register(router);
         new LegacyRoutes(this).register(router);
         new StreamSocketRoutes(this).register(router);
+        new CallRoutes(this).register(router);
         pluginRoutes.register(router);
         OpsRoutes ops = new OpsRoutes(this);
         ops.register(router);

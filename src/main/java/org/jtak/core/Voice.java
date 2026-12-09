@@ -1,0 +1,158 @@
+package org.jtak.core;
+
+import org.jtak.Config;
+import org.jtak.auth.Directory;
+import org.jtak.auth.Identity;
+import org.jtak.net.Tls;
+import org.jtak.util.Json;
+import org.jtak.voice.Mumble;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
+
+/** The built-in Mumble voice server: TAK accounts sign in and each TAK group is a channel. */
+public final class Voice implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(Voice.class.getName());
+
+    private final Supplier<Config> config;
+    private final Directory directory;
+    private final Supplier<SSLContext> tls;
+    private Mumble server;
+    private String key = "";
+    private int port;
+    private List<String> lastGroups = List.of();
+
+    public Voice(Supplier<Config> config, Directory directory, Supplier<SSLContext> tls) {
+        this.config = config;
+        this.directory = directory;
+        this.tls = tls;
+    }
+
+    private Map<String, Object> cfg() {
+        return config.get().voice;
+    }
+
+    public boolean enabled() {
+        return Json.bool(cfg(), "enabled", true);
+    }
+
+    int configuredPort() {
+        long p = Json.num(cfg(), "port", 64738);
+        return p > 0 && p <= 65535 ? (int) p : 0;
+    }
+
+    /** Starts, restarts or stops the voice server to match the settings. */
+    public synchronized void apply() {
+        Config c = config.get();
+        String next = enabled() + "|" + configuredPort() + "|" + c.bind + "|" + Json.bool(cfg(), "anonymous", false) + "|"
+                + Json.num(cfg(), "maxUsers", 200) + "|" + Json.str(cfg(), "welcome", "") + "|" + c.name + "|" + c.anonymousGroup;
+        if (next.equals(key)) {
+            refreshChannels();
+            return;
+        }
+        stop();
+        key = next;
+        if (!enabled() || configuredPort() == 0 || tls.get() == null) {
+            return;
+        }
+        try {
+            SSLServerSocket s = (SSLServerSocket) tls.get().getServerSocketFactory().createServerSocket();
+            s.setReuseAddress(true);
+            s.setEnabledProtocols(Tls.PROTOCOLS);
+            s.setNeedClientAuth(false);
+            s.setWantClientAuth(false);
+            s.bind(new InetSocketAddress(c.bind, configuredPort()), 128);
+            server = Mumble.start(c.name, this::check, (int) Json.num(cfg(), "maxUsers", 200), Json.str(cfg(), "welcome", ""),
+                    s, c.bind, configuredPort());
+            port = s.getLocalPort();
+            lastGroups = List.of();
+            refreshChannels();
+            LOG.info("voice server listening on " + port);
+        } catch (IOException e) {
+            LOG.warning("voice server could not start on port " + configuredPort() + ", change it under Configuration: " + e.getMessage());
+        }
+    }
+
+    private void stop() {
+        if (server != null) {
+            server.close();
+            server = null;
+        }
+        port = 0;
+    }
+
+    @Override
+    public synchronized void close() {
+        stop();
+        key = "";
+    }
+
+    /** Makes one channel per group, restricted to that group's members. */
+    public synchronized void refreshChannels() {
+        if (server == null) {
+            return;
+        }
+        List<String> groups = directory.groupNames();
+        if (groups.equals(lastGroups)) {
+            return;
+        }
+        lastGroups = new ArrayList<>(groups);
+        List<Mumble.Channel> list = new ArrayList<>();
+        int i = 0;
+        for (String g : groups) {
+            Object d = directory.group(g) == null ? null : directory.group(g).get("description");
+            list.add(new Mumble.Channel(g, d == null ? "" : d.toString(), g, i++));
+        }
+        server.setChannels(list);
+    }
+
+    private Mumble.Identity check(String user, String password, String remote) {
+        if (password == null || password.isEmpty()) {
+            if (!Json.bool(cfg(), "anonymous", false) || directory.user(user) != null) {
+                return null;
+            }
+            return new Mumble.Identity(user, Set.of(config.get().anonymousGroup), false);
+        }
+        Identity id = directory.authenticate(user, password);
+        if (id == null) {
+            return null;
+        }
+        return new Mumble.Identity(id.name(), new LinkedHashSet<>(id.allGroups()), id.admin());
+    }
+
+    /** What the dashboard shows about voice, using the host the browser reached. */
+    public synchronized Map<String, Object> status(String host) {
+        refreshChannels();
+        List<Map<String, Object>> users = new ArrayList<>();
+        long packets = 0;
+        if (server != null) {
+            for (Mumble.UserInfo u : server.users()) {
+                users.add(u.toJson());
+            }
+            packets = server.voicePackets.get();
+        }
+        int p = port > 0 ? port : configuredPort();
+        String h = host == null || host.isBlank() ? "localhost" : host;
+        String hh = h.contains(":") ? "[" + h + "]" : h;
+        return Json.map("enabled", server != null, "port", p, "address", h, "url", "mumble://" + hh + ":" + p + "/",
+                "anonymous", Json.bool(cfg(), "anonymous", false), "users", users, "packets", packets);
+    }
+
+    /** Disconnects a voice user, returning false when there is none with that session. */
+    public synchronized boolean kick(int session, String by) {
+        return server != null && server.kick(session, "disconnected by " + by);
+    }
+
+    public synchronized boolean running() {
+        return server != null;
+    }
+}

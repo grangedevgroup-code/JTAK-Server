@@ -69,6 +69,8 @@ public final class Server implements AutoCloseable {
     public org.jtak.core.Cluster cluster;
     public final org.jtak.core.CloudWatch cloudWatch;
     public final org.jtak.core.MeshBridge mesh;
+    public final org.jtak.core.Calls calls;
+    public final org.jtak.core.Voice voice;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -115,6 +117,7 @@ public final class Server implements AutoCloseable {
         this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
         this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
         this.federation = new org.jtak.fed.Federation(this);
+        broker.setDeliveryFilter(federation.hub()::allows);
         this.subscriptions = new org.jtak.core.Subscriptions(this);
         org.jtak.util.LogBuffer.install();
         this.plugins = new org.jtak.core.ServerPlugins(this);
@@ -130,6 +133,8 @@ public final class Server implements AutoCloseable {
         this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
         this.cloudWatch = new org.jtak.core.CloudWatch(this::config);
         this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config);
+        this.calls = new org.jtak.core.Calls(this::config, this::publicHost);
+        this.voice = new org.jtak.core.Voice(this::config, directory, this::sslContext);
         this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
         this.videoConnections = store("video-connections.jsonl");
         this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
@@ -176,6 +181,8 @@ public final class Server implements AutoCloseable {
         broker.setRepeaterSeconds(c.repeaterSeconds);
         telegram.apply();
         mesh.apply();
+        calls.apply();
+        voice.apply();
     }
 
     /** Prunes history and removes expired or old files, returning what was removed. */
@@ -504,6 +511,8 @@ public final class Server implements AutoCloseable {
         links.start();
         telegram.apply();
         mesh.apply();
+        calls.apply();
+        voice.apply();
         liveVideo.start();
         plugins.start();
         cluster.start();
@@ -585,6 +594,8 @@ public final class Server implements AutoCloseable {
         links.close();
         telegram.close();
         mesh.close();
+        calls.close();
+        voice.close();
         liveVideo.close();
         cluster.close();
         for (AutoCloseable l : listeners) {

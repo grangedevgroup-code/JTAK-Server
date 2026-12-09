@@ -122,6 +122,8 @@ public final class Config {
     public Map<String, Object> cluster = new java.util.LinkedHashMap<>();
     public Map<String, Object> cloudwatch = new java.util.LinkedHashMap<>();
     public Map<String, Object> meshtastic = new java.util.LinkedHashMap<>();
+    public Map<String, Object> calls = new java.util.LinkedHashMap<>();
+    public Map<String, Object> voice = new java.util.LinkedHashMap<>();
 
     public static Config load(Path file) throws IOException {
         Config c = new Config();
@@ -168,6 +170,12 @@ public final class Config {
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        if (m.get("voice") instanceof Map<?, ?>) {
+            voice = new java.util.LinkedHashMap<>(Json.obj(m, "voice"));
+        }
+        if (m.get("calls") instanceof Map<?, ?>) {
+            calls = new java.util.LinkedHashMap<>(Json.obj(m, "calls"));
         }
         if (m.get("meshtastic") instanceof Map<?, ?>) {
             meshtastic = new java.util.LinkedHashMap<>(Json.obj(m, "meshtastic"));
@@ -316,6 +324,8 @@ public final class Config {
                 "cluster", new java.util.LinkedHashMap<>(cluster),
                 "cloudwatch", new java.util.LinkedHashMap<>(cloudwatch),
                 "meshtastic", new java.util.LinkedHashMap<>(meshtastic),
+                "calls", new java.util.LinkedHashMap<>(calls),
+                "voice", new java.util.LinkedHashMap<>(voice),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,

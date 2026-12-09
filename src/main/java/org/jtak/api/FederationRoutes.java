@@ -30,6 +30,8 @@ import static org.jtak.api.Api.ADMIN;
 
 /** The official federation management API: federates, their groups and CAs, outgoing links and settings. */
 final class FederationRoutes {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(FederationRoutes.class.getName());
+
     private static final String FEDERATE = "com.bbn.marti.config.Federation$Federate";
     private static final String OUTGOING = "com.bbn.marti.network.OutgoingConnectionSummary";
 
@@ -44,6 +46,17 @@ final class FederationRoutes {
     }
 
     void register(Router r) {
+        r.add("GET", "/api/fedhub/policy", ADMIN, q -> Response.json(api.server.federation.hub().policy()));
+        r.add("PUT", "/api/fedhub/policy", ADMIN, this::putHubPolicy);
+        r.add("GET", "/api/fedhub/connections", ADMIN, q -> Response.json(api.server.federation.hub().connections()));
+        r.add("GET", "/api/fedhub/groups", ADMIN, q -> Response.json(api.server.federation.hub().groups()));
+        r.add("POST", "/api/fedhub/nodes/{id}/tokens", ADMIN, this::hubToken);
+        r.add("DELETE", "/api/fedhub/nodes/{id}/tokens/{token}", ADMIN, q -> {
+            if (!api.server.federation.hub().deleteToken(q.param("id"), q.param("token"))) {
+                return Response.json(404, Json.map("error", "No token with that id in that token group."));
+            }
+            return Response.json(Json.map("ok", true));
+        });
         r.add("GET", "/Marti/api/federates", ADMIN, q -> Response.apiResult(FEDERATE, allFederates().stream().map(FederationRoutes::federateJson).toList()));
         r.add("GET", "/Marti/api/federatedetails/{id}", ADMIN, q -> {
             Map<String, Object> f = record(q.param("id"));
@@ -840,4 +853,38 @@ final class FederationRoutes {
         Map<String, Object> c = fed().config.snapshot();
         return fed().trustedCas().size() == Json.strings(c, "trustedCAs").size();
     }
+    private Response putHubPolicy(Request q) throws java.io.IOException {
+        Map<String, Object> in;
+        try {
+            in = Json.parseObject(q.bodyText());
+        } catch (RuntimeException e) {
+            return Response.json(400, Json.map("error", "Send the federation hub policy as JSON."));
+        }
+        try {
+            Map<String, Object> next = api.server.federation.hub().setPolicy(in);
+            LOG.info("federation hub policy updated by " + Api.who(q).name());
+            return Response.json(next);
+        } catch (IllegalArgumentException e) {
+            return Response.json(400, Json.map("error", e.getMessage()));
+        }
+    }
+
+    private Response hubToken(Request q) throws java.io.IOException {
+        Map<String, Object> in;
+        try {
+            in = q.bodyText().isBlank() ? Map.of() : Json.parseObject(q.bodyText());
+        } catch (RuntimeException e) {
+            in = Map.of();
+        }
+        String name = Json.str(in, "name", "").strip();
+        if (name.isEmpty()) {
+            return Response.json(400, Json.map("error", "Give the token a name."));
+        }
+        Map<String, Object> out = api.server.federation.hub().createToken(q.param("id"), name, Json.num(in, "expiration", 0));
+        if (out == null) {
+            return Response.json(404, Json.map("error", "No token group with that id."));
+        }
+        return Response.json(out);
+    }
+
 }
