@@ -87,6 +87,7 @@ public final class Http2 implements AutoCloseable {
         this.socket = socket;
         this.server = server;
         this.handler = handler;
+        socket.setTcpNoDelay(true);
         this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 << 10));
         this.out = new BufferedOutputStream(socket.getOutputStream(), 64 << 10);
     }
