@@ -490,6 +490,28 @@ class ServerTest {
     }
 
     @Test
+    void packageLinksWorkOnceWithoutSignIn() throws Exception {
+        HttpResponse<String> r = call("POST", "/api/package/link", alice(), "{\"type\":\"cert\",\"plain\":true,\"host\":\"127.0.0.1\"}");
+        assertEquals(200, r.statusCode(), r.body());
+        String url = Json.str(Json.parseObject(r.body()), "url", "");
+        assertTrue(url.startsWith("http://127.0.0.1:" + http + "/dl/"), url);
+        HttpResponse<byte[]> zip = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, zip.statusCode());
+        assertTrue(zipNames(zip.body()).stream().anyMatch(n -> n.startsWith("certs/alice-") && n.endsWith(".p12")), zipNames(zip.body()).toString());
+        assertEquals(404, HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode(), "links work once");
+        assertEquals(403, call("POST", "/api/package/link", alice(), "{\"user\":\"bob\"}").statusCode());
+
+        HttpResponse<byte[]> trust = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + http + "/api/truststore.p12")).build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, trust.statusCode());
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("PKCS12");
+        ks.load(new java.io.ByteArrayInputStream(trust.body()), server.config().certPassword.toCharArray());
+        assertEquals(1, ks.size());
+    }
+
+    @Test
     void qrEnrollmentTokenOnlySignsInForEnrollment() throws Exception {
         HttpResponse<String> qr = call("POST", "/api/connect/qr", basic("alice", "alicepass1"),
                 "{\"kind\":\"atak\",\"host\":\"tak.example\"}");

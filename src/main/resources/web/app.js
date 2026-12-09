@@ -758,6 +758,7 @@
             dl("enroll", "Enrollment package"), " ",
             dl("tcp", "Unencrypted TCP package"))))),
       qrPanel(pick, host),
+      linkPanel(pick, host),
       panel("Manual settings", kv([
         ["Server", c.host],
         ["Streaming (TLS)", c.host + ":" + c.tlsPort + ":ssl"],
@@ -766,6 +767,31 @@
         ["ATAK enrollment link", h("span", { class: "mono" }, c.atakEnroll)],
         ["CA fingerprint", h("span", { class: "mono" }, c.caFingerprint)],
       ])));
+  }
+
+  function linkPanel(pick, host) {
+    const out = h("div", { class: "qr-out" });
+    const minutes = h("select", null, [[30, "30 minutes"], [240, "4 hours"], [1440, "1 day"], [10080, "7 days"]]
+      .map(([v, t]) => h("option", { value: v }, t)));
+    const make = async kind => {
+      try {
+        const r = await api("POST", "/api/package/link", { type: kind, user: pick.value, host: host.value.trim(), minutes: Number(minutes.value) });
+        out.replaceChildren(
+          h("img", { class: "qr", alt: "QR code for the download link", src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.qr) }),
+          h("div", null, kv([["Link", h("span", { class: "mono" }, r.url)], ["Expires", fmtTime(r.expires)]]),
+            h("p", { class: "hint" }, "The link works once and needs no sign-in, so send it only to the person it is for.")));
+      } catch (ex) {
+        out.replaceChildren(message("error", ex.message));
+      }
+    };
+    return panel("Download link", h("div", { class: "body" },
+      h("p", null, "Make a one-time link to a connection package, to open on the device or send to its user."),
+      h("form", { class: "fields", onsubmit: e => e.preventDefault() },
+        field("Link works for", minutes),
+        h("div", { class: "actions" },
+          h("button", { type: "button", onclick: () => make("cert") }, "Link to package with certificate"), " ",
+          h("button", { type: "button", onclick: () => make("enroll") }, "Link to enrollment package"))),
+      out));
   }
 
   function qrPanel(pick, host) {

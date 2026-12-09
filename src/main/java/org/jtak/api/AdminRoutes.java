@@ -25,6 +25,7 @@ import static org.jtak.api.Api.USER;
 
 /** The JSON API behind the web dashboard, plus sign-in and sign-out. */
 final class AdminRoutes {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(AdminRoutes.class.getName());
     private final Api api;
 
     AdminRoutes(Api api) {
@@ -64,6 +65,11 @@ final class AdminRoutes {
             }
             return repo ? api.pluginRoutes.repoFile(q.param("kind")) : connectionPackage(q);
         });
+        r.add("POST", "/api/package/link", SIGNED_IN, this::packageLink);
+        r.add("GET", "/dl/{token}", PUBLIC, this::downloadByLink);
+        r.add("GET", "/api/truststore.p12", PUBLIC, q -> Response.bytes(200, "application/x-pkcs12",
+                CertAuthority.trustStore(api.config().certPassword.toCharArray(), api.server.ca.cert()))
+                .attachment("jtak-truststore.p12"));
         r.add("GET", "/api/config", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/config", ADMIN, this::putConfig);
         r.add("GET", "/api/logs", ADMIN, q -> Response.json(org.jtak.util.LogBuffer.get().since(
@@ -341,6 +347,12 @@ final class AdminRoutes {
         if (!host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
             return Response.text(400, "bad host name");
         }
+        return buildPackage(kind, user, host);
+    }
+
+    /** Builds a connection package of a kind for a user, issuing a certificate for the cert kind. */
+    private Response buildPackage(String kind, String user, String host) throws Exception {
+        Config c = api.config();
         byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), api.server.ca.cert());
         byte[] zip;
         String file = c.name.replaceAll("[^A-Za-z0-9._-]", "-");
@@ -369,6 +381,54 @@ final class AdminRoutes {
             }
         }
         return Response.bytes(200, "application/zip", zip).attachment(file + ".zip");
+    }
+
+    /** A single-use download of a connection package that needs no sign-in. */
+    private record Link(String kind, String user, String host, Instant expires) {
+    }
+
+    private final Map<String, Link> links = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private Response packageLink(Request q) throws Exception {
+        Identity id = Api.who(q);
+        Config c = api.config();
+        Map<String, Object> m = Json.parseObject(q.bodyText());
+        String kind = Json.str(m, "type", "cert");
+        String user = Json.str(m, "user", "").isBlank() ? id.name() : Json.str(m, "user", "").strip();
+        String host = Json.str(m, "host", "").isBlank() ? api.hostOf(q) : Json.str(m, "host", "").strip();
+        long minutes = Json.num(m, "minutes", 30);
+        boolean plain = Json.bool(m, "plain", false);
+        if (!List.of("tcp", "enroll", "cert").contains(kind)) {
+            return Response.json(400, Json.map("error", "type must be tcp, enroll or cert"));
+        }
+        if (!user.equalsIgnoreCase(id.name()) && !id.admin()) {
+            return Response.json(403, Json.map("error", "you can only create links for yourself"));
+        }
+        if (kind.equals("cert") && api.server.directory.user(user) == null) {
+            return Response.json(404, Json.map("error", "no such user"));
+        }
+        if (!host.matches("[A-Za-z0-9.\\-]{1,253}")) {
+            return Response.json(400, Json.map("error", "bad host name"));
+        }
+        if (minutes <= 0 || minutes > 7 * 24 * 60) {
+            minutes = 30;
+        }
+        Instant expires = Instant.now().plus(Duration.ofMinutes(minutes));
+        links.values().removeIf(l -> l.expires.isBefore(Instant.now()));
+        String token = org.jtak.auth.Accounts.secret(24);
+        links.put(token, new Link(kind, user, host, expires));
+        String url = plain || c.enrollPort <= 0 ? "http://" + host + ":" + c.httpPort + "/dl/" + token
+                : "https://" + host + ":" + c.enrollPort + "/dl/" + token;
+        return Response.json(Json.map("url", url, "qr", org.jtak.util.Qr.encode(url).svg(), "expires", expires.toString()));
+    }
+
+    private Response downloadByLink(Request q) throws Exception {
+        Link l = links.remove(q.param("token"));
+        if (l == null || l.expires.isBefore(Instant.now())) {
+            return Response.text(404, "this download link has expired or was already used");
+        }
+        LOG.info("connection package for " + l.user + " downloaded by link from " + q.remote);
+        return buildPackage(l.kind, l.user, l.host);
     }
 
     private Response putConfig(Request q) throws Exception {
