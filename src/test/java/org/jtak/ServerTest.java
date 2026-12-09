@@ -1691,4 +1691,25 @@ class ServerTest {
         assertEquals(200, call("POST", "/api/login", null, "{\"username\":\"alice\",\"password\":\"alicepass1\"}").statusCode());
         assertEquals(403, call("PUT", "/api/me/password", alice, "{\"current\":\"wrong\",\"password\":\"Newpass123\"}").statusCode());
     }
+
+    @Test
+    void dashboardMissionApi() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String bob = basic("bob", "bobpass12");
+        String carol = basic("carol", "carolpass");
+        HttpResponse<String> made = call("POST", "/api/missions", alice,
+                "{\"name\":\"Dash Op\",\"description\":\"from the dashboard\",\"groups\":[\"Blue\"],\"inviteOnly\":false}");
+        assertEquals(200, made.statusCode(), made.body());
+        assertTrue(made.body().contains("from the dashboard"), made.body());
+        assertEquals(409, call("POST", "/api/missions", alice, "{\"name\":\"Dash Op\"}").statusCode());
+        assertEquals(403, call("POST", "/api/missions", alice, "{\"name\":\"Red Op\",\"groups\":[\"Red\"]}").statusCode());
+        assertTrue(call("GET", "/api/missions", alice, null).body().contains("\"subscribers\""));
+        assertTrue(!call("GET", "/api/missions", carol, null).body().contains("Dash Op"), "another group saw the mission");
+        HttpResponse<String> one = call("GET", "/api/missions/Dash%20Op", alice, null);
+        assertTrue(one.body().contains("\"subscriptions\"") && one.body().contains("CREATE_MISSION"), one.body());
+        assertEquals(404, call("GET", "/api/missions/Dash%20Op", carol, null).statusCode());
+        assertEquals(403, call("DELETE", "/api/missions/Dash%20Op", bob, null).statusCode());
+        assertEquals(200, call("DELETE", "/api/missions/Dash%20Op", alice, null).statusCode());
+        assertEquals(null, server.missions.get("Dash Op"));
+    }
 }
