@@ -80,7 +80,7 @@ public final class Cluster {
     private volatile boolean closed;
 
     /** One connected node. */
-    final class Link {
+    static final class Link {
         final String node;
         final String name;
         final String url;
@@ -371,6 +371,19 @@ public final class Cluster {
         return Json.write(Json.map("t", "hello", "node", c.nodeId, "name", c.name, "url", nodeUrl()));
     }
 
+    /** Queues the end marker for a link, waiting for room so a full queue cannot swallow it. */
+    private static void endOf(BlockingQueue<Map<String, Object>> incoming) {
+        Thread.ofVirtual().name("cluster-end").start(() -> {
+            try {
+                if (!incoming.offer(Map.of("__end", true), 2, TimeUnit.MINUTES)) {
+                    LOG.fine("cluster link ended while its queue stayed full");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
     /** Runs a link from its hello to its end, on either side; returns when the link closes. */
     private void run(Wire wire, Map<String, Object> peerHello, boolean dialer, String dialUrl, BlockingQueue<Map<String, Object>> incoming)
             throws InterruptedException {
@@ -560,7 +573,7 @@ public final class Cluster {
             } catch (IOException | InterruptedException e) {
                 LOG.finest("cluster link read ended");
             }
-            incoming.offer(Map.of("__end", true));
+            endOf(incoming);
         });
         try {
             run(wire, peer, false, "", incoming);
@@ -608,14 +621,14 @@ public final class Cluster {
 
             @Override
             public CompletionStage<?> onClose(java.net.http.WebSocket w, int code, String reason) {
-                incoming.offer(Map.of("__end", true));
+                endOf(incoming);
                 hello.complete(Map.of());
                 return null;
             }
 
             @Override
             public void onError(java.net.http.WebSocket w, Throwable error) {
-                incoming.offer(Map.of("__end", true));
+                endOf(incoming);
                 hello.complete(Map.of());
             }
         };

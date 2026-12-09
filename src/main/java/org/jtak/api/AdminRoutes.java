@@ -345,7 +345,6 @@ final class AdminRoutes {
 
     private Response connectionPackage(Request q) throws Exception {
         Identity id = Api.who(q);
-        Config c = api.config();
         String kind = q.param("kind");
         String user = q.query("user", id.name());
         if (!user.equalsIgnoreCase(id.name()) && !id.admin()) {

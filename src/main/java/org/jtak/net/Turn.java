@@ -98,7 +98,7 @@ public final class Turn implements AutoCloseable {
     }
 
     /** One client's relayed transport address and what it may reach. */
-    final class Allocation {
+    static final class Allocation {
         final String key;
         final String user;
         final InetSocketAddress client;

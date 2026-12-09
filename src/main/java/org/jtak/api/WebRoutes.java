@@ -23,7 +23,7 @@ final class WebRoutes {
     private static final String CSP = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self'; "
             + "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
-    WebRoutes(Api api) {
+    WebRoutes() {
     }
 
     void register(Router r) {

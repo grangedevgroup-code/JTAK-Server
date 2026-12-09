@@ -17,7 +17,7 @@ java {
 
 val protobufVersion = "4.36.2"
 
-val protoc: Configuration by configurations.creating
+val protoc: Configuration = configurations.create("protoc")
 
 fun protocClassifier(): String {
     val os = System.getProperty("os.name").lowercase()
@@ -51,7 +51,7 @@ dependencies {
 val protoDir = layout.projectDirectory.dir("src/main/proto")
 val generatedDir = layout.buildDirectory.dir("generated/proto")
 
-val generateProto by tasks.registering(Exec::class) {
+val generateProto = tasks.register<Exec>("generateProto") {
     inputs.dir(protoDir)
     inputs.files(protoc)
     outputs.dir(generatedDir)

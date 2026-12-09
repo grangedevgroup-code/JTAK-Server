@@ -488,7 +488,9 @@ final class AccountRoutes {
     private Response revokeTokens(List<String> ids) {
         int n = 0;
         for (String id : ids) {
-            if (api.server.tokens.delete(id.strip()) | api.server.oauth.revoke(id.strip())) {
+            boolean deleted = api.server.tokens.delete(id.strip());
+            boolean revoked = api.server.oauth.revoke(id.strip());
+            if (deleted || revoked) {
                 n++;
             }
         }

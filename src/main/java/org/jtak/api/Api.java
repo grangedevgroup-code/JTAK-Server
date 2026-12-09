@@ -68,7 +68,7 @@ public final class Api {
         OpsRoutes ops = new OpsRoutes(this);
         ops.register(router);
         server.cloudWatch.samples = ops::samples;
-        new WebRoutes(this).register(router);
+        new WebRoutes().register(router);
     }
 
     final PluginRoutes pluginRoutes = new PluginRoutes(this);

@@ -38,7 +38,7 @@ public final class Broker implements AutoCloseable {
     private ServerSocket server;
     private volatile boolean closed;
 
-    final class Session {
+    static final class Session {
         final Socket socket;
         final String id;
         final List<String> subs = new CopyOnWriteArrayList<>();

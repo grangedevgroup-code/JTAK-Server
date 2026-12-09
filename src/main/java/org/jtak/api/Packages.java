@@ -135,13 +135,13 @@ public final class Packages {
     }
 
     /** Builds the profile ATAK downloads right after enrollment or on connect. */
-    public static byte[] profile(Config cfg, String host, boolean enrollment, byte[] trustStore, List<Pref> extra)
+    public static byte[] profile(Config cfg, boolean enrollment, byte[] trustStore, List<Pref> extra)
             throws IOException {
-        return profile(cfg, host, enrollment, trustStore, extra, List.of());
+        return profile(cfg, enrollment, trustStore, extra, List.of());
     }
 
     /** Builds a profile package with extra files from device profiles added after the built-in ones. */
-    public static byte[] profile(Config cfg, String host, boolean enrollment, byte[] trustStore, List<Pref> extra,
+    public static byte[] profile(Config cfg, boolean enrollment, byte[] trustStore, List<Pref> extra,
             List<Entry> files) throws IOException {
         String sid = cfg.nodeId.length() > 6 ? cfg.nodeId.substring(0, 6) : cfg.nodeId;
         String folder = "profile-" + sid;

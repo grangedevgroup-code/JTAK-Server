@@ -234,7 +234,8 @@ public final class Apk {
                     int density = u16(b, off + 20 + 14);
                     boolean sparse = (flags & 0x01) != 0;
                     boolean off16 = (flags & 0x02) != 0;
-                    for (int i = 0; i < count && i < 65536; i++) {
+                    int limit = (int) Math.min(count, 65536);
+                    for (int i = 0; i < limit; i++) {
                         int idx;
                         long eo;
                         if (sparse) {
@@ -283,7 +284,8 @@ public final class Apk {
             long flags = u32(b, off + 16);
             long start = u32(b, off + 20);
             boolean utf8 = (flags & 0x100) != 0;
-            for (int i = 0; i < count && i < 1_000_000; i++) {
+            int limit = (int) Math.min(count, 1_000_000);
+            for (int i = 0; i < limit; i++) {
                 out.add(Apk.string(b, (int) (off + start + u32(b, off + hsize + i * 4)), utf8));
             }
         }

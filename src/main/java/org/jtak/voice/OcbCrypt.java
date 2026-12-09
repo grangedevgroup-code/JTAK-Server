@@ -206,7 +206,7 @@ final class OcbCrypt {
         if (((cur + 1) & 0xff) == ivbyte) {
             if (ivbyte > cur) {
                 decryptIv[0] = (byte) ivbyte;
-            } else if (ivbyte < cur) {
+            } else {
                 decryptIv[0] = (byte) ivbyte;
                 for (int i = 1; i < 16; i++) {
                     decryptIv[i]++;
@@ -214,8 +214,6 @@ final class OcbCrypt {
                         break;
                     }
                 }
-            } else {
-                return null;
             }
         } else {
             int diff = ivbyte - cur;

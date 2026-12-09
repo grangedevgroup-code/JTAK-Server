@@ -169,7 +169,7 @@ public final class Aws {
                 }
             }
             throw new IOException("no AWS credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, a shared credentials file, "
-                    + "or run with an instance or task role");
+                    + "or run with an instance or task role" + (why.isEmpty() ? "" : " (" + String.join("; ", why) + ")"));
         }
 
         static String env(String... keys) {

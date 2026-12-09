@@ -205,7 +205,7 @@ public final class Mail {
                 if (line == null) {
                     throw new MailException("the mail server closed the connection");
                 }
-                if (line.length() < 3) {
+                if (line.length() < 3 || !line.substring(0, 3).chars().allMatch(ch -> ch >= '0' && ch <= '9')) {
                     throw new MailException("the mail server sent an unreadable reply");
                 }
                 lines.add(line.length() > 4 ? line.substring(4) : "");

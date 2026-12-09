@@ -117,7 +117,7 @@ public final class Grpc {
         try {
             m = m == null ? "" : URLDecoder.decode(m.replace("+", "%2B"), StandardCharsets.UTF_8);
         } catch (IllegalArgumentException e) {
-            m = m == null ? "" : m;
+            // Keeps the message as sent when it is not valid percent encoding.
         }
         return new Status(code, m);
     }

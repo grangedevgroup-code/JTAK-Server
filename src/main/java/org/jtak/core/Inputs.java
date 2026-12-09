@@ -415,7 +415,10 @@ public final class Inputs {
 
     /** The name of a feed with this uuid, or null. */
     public String feedName(String uuid) {
-        Map<String, Object> d = find(uuid == null ? "" : uuid, true);
+        if (uuid == null) {
+            return null;
+        }
+        Map<String, Object> d = find(uuid, true);
         return d == null || !uuid.equals(Json.str(d, "uuid", "")) ? null : Json.str(d, "name", "");
     }
 

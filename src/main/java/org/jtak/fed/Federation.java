@@ -84,7 +84,7 @@ public final class Federation implements AutoCloseable {
     }
 
     /** One live federate connection. */
-    final class Session {
+    static final class Session {
         final Client client;
         final String direction;
         final String version;
@@ -120,7 +120,7 @@ public final class Federation implements AutoCloseable {
     }
 
     /** An outgoing connection kept open while it is enabled. */
-    final class Link {
+    static final class Link {
         final String name;
         volatile Map<String, Object> cfg;
         volatile String state = "CONNECTING";

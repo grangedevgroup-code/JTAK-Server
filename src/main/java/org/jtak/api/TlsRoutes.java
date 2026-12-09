@@ -128,7 +128,7 @@ final class TlsRoutes {
                     DeviceProfileRoutes.packageOf(c.name + " Connection Profile", extra));
         }
         byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), api.server.ca.cert());
-        byte[] zip = Packages.profile(c, api.hostOf(q), true, trust, List.of(), extra);
+        byte[] zip = Packages.profile(c, true, trust, List.of(), extra);
         return Response.bytes(200, "application/zip", zip);
     }
 }
