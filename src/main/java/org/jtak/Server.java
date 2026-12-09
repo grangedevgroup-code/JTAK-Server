@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -58,12 +59,14 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.Missions missions;
     public final org.jtak.core.Inputs inputs;
     public final org.jtak.core.ChatStore chatStore;
+    public final org.jtak.core.Repeated repeated;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
     private X509Certificate serverCert;
     private PrivateKey serverKey;
     private SSLContext sslContext;
+    private Tls.Keys serverKeys;
     private final List<AutoCloseable> listeners = new ArrayList<>();
     private final List<org.jtak.store.Collection> stores = new ArrayList<>();
     private final Instant started = Instant.now();
@@ -108,11 +111,13 @@ public final class Server implements AutoCloseable {
         this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
                 this::sslContext, version);
         this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
+        this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
         backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
         backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
         backgroundJobs.register("retention", "Delete old data", "on the retention schedule, or hourly", this::runRetention);
         backgroundJobs.register("missionarchive", "Archive inactive missions", "on the mission archive schedule",
                 this::runMissionArchive);
+        backgroundJobs.register("repeated", "Send repeated objects", "every minute", repeated::repeatAll);
         jobs.scheduleAtFixedRate(() -> backgroundJobs.run("metrics"), 10, 10, java.util.concurrent.TimeUnit.SECONDS);
         jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
                 java.util.concurrent.TimeUnit.SECONDS);
@@ -236,6 +241,7 @@ public final class Server implements AutoCloseable {
         java.time.ZonedDateTime now = java.time.ZonedDateTime.now();
         Config c = config;
         backgroundJobs.run("vpnnames");
+        backgroundJobs.run("repeated");
         boolean retention = org.jtak.util.Cron.off(c.retentionSchedule) ? now.getMinute() == 0
                 : org.jtak.util.Cron.due(c.retentionSchedule, now);
         if (retention) {
@@ -263,7 +269,7 @@ public final class Server implements AutoCloseable {
         List<X509Certificate> trust = new ArrayList<>();
         trust.add(ca.cert());
         trust.addAll(extraTrust);
-        return Tls.context(serverKey, new X509Certificate[] {serverCert, ca.cert()}, trust);
+        return Tls.context(serverKeys, trust);
     }
 
     /** Host names and addresses that clients may use to reach this server. */
@@ -334,12 +340,22 @@ public final class Server implements AutoCloseable {
     }
 
     private void loadServerCert() throws IOException, GeneralSecurityException {
+        loadServerCert(false);
+    }
+
+    /** Issues a new server certificate now and returns its names and expiry, without dropping listeners. */
+    public synchronized Map<String, Object> renewServerCert() throws IOException, GeneralSecurityException {
+        loadServerCert(true);
+        return Map.of("expires", serverCert.getNotAfter().toInstant().toString(), "names", List.copyOf(hostNames()));
+    }
+
+    private void loadServerCert(boolean force) throws IOException, GeneralSecurityException {
         Path dir = dataDir.resolve("certs");
         Path certFile = dir.resolve("server.pem");
         Path keyFile = dir.resolve("server-key.pem");
         Set<String> hosts = hostNames();
         boolean reissue = true;
-        if (java.nio.file.Files.exists(certFile) && java.nio.file.Files.exists(keyFile)) {
+        if (!force && java.nio.file.Files.exists(certFile) && java.nio.file.Files.exists(keyFile)) {
             X509Certificate c = Pem.readCertificates(java.nio.file.Files.readString(certFile)).getFirst();
             boolean fresh = c.getNotAfter().toInstant().isAfter(Instant.now().plus(Duration.ofDays(30)));
             boolean sameCa = c.getIssuerX500Principal().equals(ca.cert().getSubjectX500Principal());
@@ -365,7 +381,13 @@ public final class Server implements AutoCloseable {
             }
             LOG.info("issued server certificate for " + hosts);
         }
-        sslContext = Tls.context(serverKey, new X509Certificate[] {serverCert, ca.cert()}, List.of(ca.cert()));
+        X509Certificate[] chain = {serverCert, ca.cert()};
+        if (serverKeys == null) {
+            serverKeys = new Tls.Keys(serverKey, chain);
+            sslContext = Tls.context(serverKeys, List.of(ca.cert()));
+        } else {
+            serverKeys.set(serverKey, chain);
+        }
     }
 
     private static boolean sanContains(X509Certificate c, String host) {
@@ -516,7 +538,7 @@ public final class Server implements AutoCloseable {
         jobs.shutdownNow();
         broker.shutdown();
         for (java.io.Closeable c : List.<java.io.Closeable>of(files::close, history::close, tokens::close, oauth::close,
-                missions::close, chatStore::close, directory::close)) {
+                missions::close, chatStore::close, repeated::close, directory::close)) {
             try {
                 c.close();
             } catch (IOException e) {

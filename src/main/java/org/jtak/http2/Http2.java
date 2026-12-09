@@ -101,7 +101,29 @@ public final class Http2 implements AutoCloseable {
             throw new IOException("the client did not start HTTP/2");
         }
         c.sendSettings();
-        c.readLoop();
+        IOException[] failed = new IOException[1];
+        Thread reader = c.platformReader(() -> {
+            try {
+                c.readLoop();
+            } catch (IOException e) {
+                failed[0] = e;
+            }
+        });
+        try {
+            reader.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            socket.close();
+            throw new IOException("interrupted");
+        }
+        if (failed[0] != null) {
+            throw failed[0];
+        }
+    }
+
+    /** Starts the read loop on a platform thread so reads never share the virtual thread poller with writes, which loses wakeups on Windows. */
+    private Thread platformReader(Runnable r) {
+        return Thread.ofPlatform().daemon().name("http2-read").start(r);
     }
 
     /** Starts a client connection and reads from it on a background thread. */
@@ -114,7 +136,7 @@ public final class Http2 implements AutoCloseable {
             c.writeLock.unlock();
         }
         c.sendSettings();
-        Thread.ofVirtual().name("http2-client").start(() -> {
+        c.platformReader(() -> {
             try {
                 c.readLoop();
             } catch (IOException e) {

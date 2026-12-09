@@ -1530,4 +1530,78 @@ class ServerTest {
             answer.interrupt();
         }
     }
+
+    @Test
+    void restApiForObjectsUsersCertificatesAndFiles() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String carol = basic("carol", "carolpass");
+        String root = basic("root", "rootpass1");
+        String png = Base64.getEncoder().encodeToString(new byte[] {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13});
+        long now = System.currentTimeMillis();
+        String t0 = java.time.Instant.ofEpochMilli(now).toString();
+        String t1 = java.time.Instant.ofEpochMilli(now + 600_000).toString();
+        String body = "<event version=\"2.0\" uid=\"rest-1\" type=\"a-h-G\" how=\"h-g-i-g-o\" time=\"" + t0 + "\" start=\"" + t0
+                + "\" stale=\"" + t1 + "\"><point lat=\"1.5\" lon=\"2.5\" hae=\"0\" ce=\"9\" le=\"9\"/><detail>"
+                + "<contact callsign=\"Hostile\"/><image>" + png + "</image></detail></event>"
+                + "<event version=\"2.0\" uid=\"rest-2\" type=\"a-h-G\" how=\"h-g-i-g-o\" time=\"" + t0 + "\" start=\"" + t0
+                + "\" stale=\"" + t1 + "\"><point lat=\"1.6\" lon=\"2.6\" hae=\"0\" ce=\"9\" le=\"9\"/><detail/></event>";
+        HttpResponse<String> posted = call("POST", "/api/cot", alice, body);
+        assertEquals(200, posted.statusCode(), posted.body());
+        assertTrue(posted.body().contains("\"published\":2"), posted.body());
+        assertTrue(call("GET", "/api/cot/latest?type=a-h", alice, null).body().contains("\"rest-1\""));
+        assertTrue(!call("GET", "/api/cot/latest?type=a-h", carol, null).body().contains("rest-1"), "another group saw the object");
+        assertTrue(call("GET", "/api/cot/latest?uid=rest-1", alice, null).body().contains("\"image\":true"));
+        HttpResponse<String> img = call("GET", "/api/cot/rest-1/image", alice, null);
+        assertEquals(200, img.statusCode());
+        assertEquals("image/png", img.headers().firstValue("content-type").orElse(""));
+        assertEquals(404, call("GET", "/api/cot/rest-2/image", alice, null).statusCode());
+        assertTrue(call("GET", "/api/cot/history?uid=rest-2&secago=600", alice, null).body().contains("\"rest-2\""));
+        assertTrue(call("GET", "/api/cot/history?uid=rest-2&secago=600&format=xml", alice, null).body().startsWith("<?xml"));
+        assertTrue(call("GET", "/api/kml?uid=rest-1", alice, null).body().contains("<kml"));
+
+        HttpResponse<String> rep = call("POST", "/api/repeated/rest-2", root, null);
+        assertEquals(200, rep.statusCode(), rep.body());
+        assertTrue(call("GET", "/api/repeated", root, null).body().contains("\"rest-2\""));
+        assertEquals(403, call("GET", "/api/repeated", alice, null).statusCode());
+        assertEquals(204, call("DELETE", "/api/repeated/rest-2", root, null).statusCode());
+        assertEquals(404, call("DELETE", "/api/repeated/rest-2", root, null).statusCode());
+        assertEquals(200, call("DELETE", "/api/cot/rest-2", alice, null).statusCode());
+
+        assertTrue(call("GET", "/api/users/bob", root, null).body().contains("\"name\":\"bob\""));
+        assertEquals(404, call("GET", "/api/users/nobody", root, null).statusCode());
+        assertEquals(200, call("GET", "/api/users/export", root, null).statusCode());
+        HttpResponse<String> upd = call("PUT", "/api/users/bob", root, "{\"in\":[\"Blue\",\"Green\"]}");
+        assertEquals(200, upd.statusCode(), upd.body());
+        assertEquals(List.of("Blue", "Green"), server.directory.user("bob").inGroups());
+        assertEquals(400, call("PUT", "/api/users/root", root, "{\"admin\":false}").statusCode());
+        assertTrue(call("POST", "/api/users/bob/revoke", root, null).body().contains("\"revoked\""));
+        assertTrue(call("GET", "/api/certs/revocation", root, null).body().contains("\"crls\""));
+        assertTrue(call("GET", "/api/settings", root, null).body().contains("\"ports\""));
+
+        java.math.BigInteger before = server.serverCert().getSerialNumber();
+        HttpResponse<String> renew = call("POST", "/api/certs/server/renew", root, null);
+        assertEquals(200, renew.statusCode(), renew.body());
+        assertTrue(!before.equals(server.serverCert().getSerialNumber()), "the server certificate was not replaced");
+        javax.net.ssl.SSLContext trust = Tls.context(server.ca.issueClient("probe", Duration.ofDays(1)).key(),
+                new X509Certificate[] {server.ca.issueClient("probe", Duration.ofDays(1)).cert()}, List.of(server.ca.cert()));
+        try (javax.net.ssl.SSLSocket ss = (javax.net.ssl.SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", https)) {
+            ss.startHandshake();
+            X509Certificate served = (X509Certificate) ss.getSession().getPeerCertificates()[0];
+            assertEquals(server.serverCert().getSerialNumber(), served.getSerialNumber(), "the HTTPS listener kept the old certificate");
+        }
+
+        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + http + "/api/files?name=orders.zip&keywords=ops"))
+                .header("Authorization", alice).header("Content-Type", "application/octet-stream")
+                .POST(HttpRequest.BodyPublishers.ofString("zipdata")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, up.statusCode(), up.body());
+        assertTrue(up.body().contains("missionpackage"), up.body());
+        String uid = up.body().replaceFirst(".*\"uid\":\"([^\"]+)\".*", "$1");
+        assertEquals(200, call("PUT", "/api/files/" + uid, alice, "{\"keywords\":[\"ops\",\"final\"]}").statusCode());
+        assertEquals(404, call("PUT", "/api/files/" + uid, carol, "{\"keywords\":[]}").statusCode());
+        assertEquals("zipdata", call("GET", "/api/files/" + uid + "/download", alice, null).body());
+        assertEquals(404, call("GET", "/api/files/" + uid + "/download", carol, null).statusCode());
+        HttpResponse<String> shared = call("POST", "/api/files/" + uid + "/share", alice, "{\"to\":[\"Someone\"]}");
+        assertTrue(shared.body().contains("/Marti/sync/content?hash="), shared.statusCode() + " " + shared.body());
+    }
 }

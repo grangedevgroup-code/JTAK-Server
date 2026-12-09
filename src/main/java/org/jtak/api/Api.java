@@ -56,6 +56,7 @@ public final class Api {
         new AdminRoutes(this).register(router);
         registration.register(router);
         new MapRoutes(this).register(router);
+        new DataApiRoutes(this).register(router);
         new ChatRoutes(this).register(router);
         new LegacyRoutes(this).register(router);
         new StreamSocketRoutes(this).register(router);

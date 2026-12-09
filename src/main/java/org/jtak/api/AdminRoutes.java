@@ -72,6 +72,8 @@ final class AdminRoutes {
                 .attachment("jtak-truststore.p12"));
         r.add("GET", "/api/config", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/config", ADMIN, this::putConfig);
+        r.add("GET", "/api/settings", ADMIN, q -> Response.json(api.config().publicJson()));
+        r.add("PUT", "/api/settings", ADMIN, this::putConfig);
         r.add("GET", "/api/logs", ADMIN, q -> Response.json(org.jtak.util.LogBuffer.get().since(
                 MartiRoutes.parseLong(q.query("after"), 0), 500)));
         r.add("GET", "/api/devices", SIGNED_IN, this::devices);
