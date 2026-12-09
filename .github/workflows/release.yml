@@ -27,6 +27,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "JTAK Server ${GITHUB_REF_NAME#v}" --notes "JTAK Server ${GITHUB_REF_NAME#v}"
 
+  bsd:
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/bsd-runtimes.yml
+    with:
+      tag: ${{ github.ref_name }}
+
   docker:
     runs-on: ubuntu-latest
     permissions:

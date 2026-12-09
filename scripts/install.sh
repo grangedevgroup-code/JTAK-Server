@@ -284,7 +284,8 @@ main() {
 		version="${TAG#"$TAG_PREFIX"}"
 		base="https://github.com/$REPO/releases/download/$TAG"
 		download "$base/SHA256SUMS" "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
-		if [ "$bundled" = 1 ]; then
+		if [ "$bundled" = 1 ] || grep -q " \*\{0,1\}jtak-$version-$target.tar.gz\$" "$WORK/SHA256SUMS"; then
+			bundled=1
 			asset="jtak-$version-$target.tar.gz"
 		elif grep -q "jtak-$version-portable.tar.gz" "$WORK/SHA256SUMS"; then
 			asset="jtak-$version-portable.tar.gz"

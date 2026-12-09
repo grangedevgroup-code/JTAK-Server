@@ -1,0 +1,86 @@
+name: BSD runtimes
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to add the BSD archives to
+        required: true
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: freebsd, version: '15.1', arch: x86-64 }
+          - { name: freebsd, version: '15.1', arch: arm64 }
+          - { name: openbsd, version: '8.0', arch: x86-64 }
+          - { name: openbsd, version: '8.0', arch: arm64 }
+          - { name: netbsd, version: '11.0', arch: x86-64 }
+          - { name: netbsd, version: '11.0', arch: arm64 }
+          - { name: dragonflybsd, version: '6.4.2', arch: x86-64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the release's portable archive and module list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'jtak-*-portable.tar.gz' -p 'jtak-*-linux-x64.tar.gz' -D rel
+          tar xzf rel/jtak-*-linux-x64.tar.gz -C rel --wildcards '*/runtime/release'
+          grep '^MODULES=' rel/*/runtime/release | cut -d'"' -f2 | tr ' ' ',' > rel/modules.txt
+          rm rel/jtak-*-linux-x64.tar.gz
+          cat rel/modules.txt
+      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os.name }}
+          version: ${{ matrix.os.version }}
+          architecture: ${{ matrix.os.arch }}
+          memory: 4G
+      - shell: cpa.sh {0}
+        run: sh scripts/ci/bsd-runtime.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bsd-${{ matrix.os.name }}-${{ matrix.os.arch }}
+          path: out/*.tar.gz
+          retention-days: 7
+
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bsd-*
+          merge-multiple: true
+          path: out
+      - name: Add the archives and their checksums to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D out
+          cd out
+          for f in jtak-*.tar.gz; do
+            grep -v "  $f\$" SHA256SUMS > sums.tmp || true
+            sha256sum "$f" >> sums.tmp
+            mv sums.tmp SHA256SUMS
+          done
+          sort -k2 SHA256SUMS -o SHA256SUMS
+          sha256sum -c SHA256SUMS --ignore-missing
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber jtak-*.tar.gz SHA256SUMS
