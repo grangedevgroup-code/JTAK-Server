@@ -114,6 +114,7 @@ public final class Config {
     public String ldapUserBase = "";
     public String ldapUserFilter = "(sAMAccountName={username})";
     public String ldapGroupPrefix = "";
+    public Map<String, Object> oauth = new java.util.LinkedHashMap<>();
 
     public static Config load(Path file) throws IOException {
         Config c = new Config();
@@ -160,6 +161,9 @@ public final class Config {
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        if (m.get("oauth") instanceof Map<?, ?>) {
+            oauth = new java.util.LinkedHashMap<>(Json.obj(m, "oauth"));
         }
         Map<String, Object> ldap = Json.obj(auth, "ldap");
         if (ldap.containsKey("urls")) {
@@ -276,6 +280,7 @@ public final class Config {
                         "deleteRequiresOwner", missionDeleteRequiresOwner, "allowGroupChange", missionAllowGroupChange,
                         "strictUidMembership", missionStrictUidMembership),
                 "metrics", Json.map("enabled", metricsEnabled, "token", metricsToken),
+                "oauth", new java.util.LinkedHashMap<>(oauth),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,
@@ -291,6 +296,7 @@ public final class Config {
         Json.obj(Json.obj(m, "auth"), "ldap").remove("bindPassword");
         Json.obj(m, "email").remove("password");
         Json.obj(m, "metrics").remove("token");
+        Json.obj(m, "oauth").remove("clientSecret");
         return m;
     }
 }

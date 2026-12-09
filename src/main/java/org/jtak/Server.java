@@ -49,6 +49,7 @@ public final class Server implements AutoCloseable {
     public final History history;
     public final org.jtak.auth.Tokens tokens;
     public final org.jtak.auth.OAuth oauth;
+    public final org.jtak.auth.Oidc oidc;
     public final org.jtak.fed.Federation federation;
     public final org.jtak.core.Subscriptions subscriptions;
     public final org.jtak.core.ServerPlugins plugins;
@@ -87,6 +88,7 @@ public final class Server implements AutoCloseable {
         this.ca = CertAuthority.loadOrCreate(dataDir.resolve("certs"), config.certOrg, config.certUnit,
                 config.keyBits);
         this.directory = new Directory(dataDir.resolve("db"), this::config);
+        this.oidc = new org.jtak.auth.Oidc(this::config, directory);
         this.broker = new Broker(this::config);
         directory.onUserChanged(this::refreshUser);
         this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));

@@ -470,6 +470,10 @@ final class AdminRoutes {
             ldap.put("bindPassword", c.ldapBindPassword);
             Json.obj(m, "auth").put("ldap", ldap);
         }
+        if (m.get("oauth") instanceof Map<?, ?> && !Json.obj(m, "oauth").containsKey("clientSecret")
+                && c.oauth.containsKey("clientSecret")) {
+            Json.obj(m, "oauth").put("clientSecret", c.oauth.get("clientSecret"));
+        }
         c.apply(m);
         api.server.updateConfig(c);
         return Response.json(Json.map("saved", true, "restartNeeded", true));

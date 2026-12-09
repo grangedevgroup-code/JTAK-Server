@@ -145,7 +145,7 @@ final class RegistrationRoutes {
     private Response options(Request q) {
         Config c = cfg();
         return Response.json(Json.map("registration", c.emailReady() && c.allowRegistration,
-                "passwordReset", c.emailReady()));
+                "passwordReset", c.emailReady(), "external", api.server.oidc.buttonName()));
     }
 
     private Response account(Request q) {

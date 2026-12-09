@@ -166,6 +166,16 @@ public final class Api {
                 r.attrs.put("via", "oauth");
                 return passwordOnly(server.directory.identity(u, "oauth"));
             }
+            if (server.oidc.usable()) {
+                try {
+                    Identity id = server.oidc.identity(auth.substring(7).strip());
+                    r.attrs.put("via", "oauth");
+                    return id;
+                } catch (java.io.IOException | java.security.GeneralSecurityException | IllegalArgumentException e) {
+                    LOG.fine("outside token refused: " + e.getMessage());
+                    return null;
+                }
+            }
         }
         if (auth != null && auth.regionMatches(true, 0, "Basic ", 0, 6)) {
             try {

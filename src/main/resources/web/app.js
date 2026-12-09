@@ -234,6 +234,8 @@
     api("GET", "/api/auth/options").then(o => {
       if (o.passwordReset) links.append(loginLink("Forgot your password?", "#/forgot"));
       if (o.registration) links.append(loginLink("Create an account", "#/register"));
+      if (o.external) form.insertBefore(h("div", { class: "external-login" },
+        h("a", { class: "button", href: "/login/auth?next=" + encodeURIComponent("/" + location.hash) }, "Sign in with " + o.external)), links);
     }).catch(() => { });
   }
 
@@ -1724,6 +1726,7 @@
           field("Anonymous access", f.anon, "Lets plain TCP and HTTP clients in without signing in."),
           field("Anonymous group", f.anonGroup),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save security settings"))))),
+      oidcPanel(cfg),
       panel("Test the directory", h("div", { class: "body" }, tnote,
         h("form", {
           class: "fields", onsubmit: async e => {
@@ -1734,6 +1737,45 @@
         },
           field("User name", tu), field("Password", tp, "Leave empty to only look the user up."),
           h("div", { class: "actions" }, h("button", { type: "submit" }, "Test"))))));
+  }
+
+  function oidcPanel(cfg) {
+    const o = cfg.oauth || {};
+    const note = h("div");
+    const t = (v, ph) => h("input", { type: "text", value: v || "", placeholder: ph || "" });
+    const chk = v => h("input", { type: "checkbox", checked: !!v });
+    const f = {
+      enabled: chk(o.enabled), name: t(o.name, "Keycloak"), issuer: t(o.issuer, "https://sso.example.org/realms/tak"),
+      clientId: t(o.clientId), secret: h("input", { type: "password", autocomplete: "new-password", placeholder: "unchanged" }),
+      audience: t(o.audience), scope: t(o.scope, "openid profile email"), groupsClaim: t(o.groupsClaim, "groups"),
+      usernameClaim: t(o.usernameClaim, "preferred_username"), groupPrefix: t(o.groupPrefix), adminGroup: t(o.adminGroup),
+      addAnonymous: chk(o.addAnonymous), button: chk(o.loginButton !== false),
+    };
+    return panel("Identity provider (OpenID Connect)", h("div", { class: "body" }, note,
+      h("p", null, "Lets people sign in with an outside provider such as Keycloak, Microsoft Entra ID, Okta or Google, and lets clients send that provider's tokens. In the provider, add this redirect address: ",
+        h("span", { class: "mono" }, location.origin + "/login/redirect")),
+      h("form", { class: "fields", onsubmit: async e => {
+        e.preventDefault();
+        const c = JSON.parse(JSON.stringify(cfg));
+        c.oauth = Object.assign({}, o, {
+          enabled: f.enabled.checked, name: f.name.value.trim(), issuer: f.issuer.value.trim(), clientId: f.clientId.value.trim(),
+          audience: f.audience.value.trim(), scope: f.scope.value.trim(), groupsClaim: f.groupsClaim.value.trim(),
+          usernameClaim: f.usernameClaim.value.trim(), groupPrefix: f.groupPrefix.value.trim(), adminGroup: f.adminGroup.value.trim(),
+          addAnonymous: f.addAnonymous.checked, loginButton: f.button.checked });
+        if (f.secret.value) c.oauth.clientSecret = f.secret.value;
+        try { await api("PUT", "/api/config", c); flash(note, "ok", "Identity provider settings saved."); } catch (ex) { flash(note, "error", ex.message); }
+      } },
+        field("Sign-in", h("label", { class: "check" }, f.enabled, " Turned on")),
+        field("Name", f.name, "Shown on the sign-in button."),
+        field("Issuer", f.issuer, "The provider's issuer address. Its settings are read from /.well-known/openid-configuration there."),
+        field("Client id", f.clientId), field("Client secret", f.secret, "Leave empty for a public client."),
+        field("Audience", f.audience, "Tokens must name this audience. Usually the client id."),
+        field("Scope", f.scope), field("Groups claim", f.groupsClaim, "Claim holding the user's groups. Paths like realm_access.roles work."),
+        field("User name claim", f.usernameClaim), field("Group prefix", f.groupPrefix, "Only groups starting with this become TAK groups."),
+        field("Administrator group", f.adminGroup, "Members of this group get administrator rights."),
+        field("Anonymous group", h("label", { class: "check" }, f.addAnonymous, " Also add the anonymous group")),
+        field("Sign-in button", h("label", { class: "check" }, f.button, " Show on the sign-in page")),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save identity provider")))));
   }
 
   async function pageRetention() {

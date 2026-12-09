@@ -348,3 +348,5 @@ form.inline textarea { flex: 1; min-width: 220px; }
 pre.codes { font-family: ui-monospace, monospace; background: var(--surface-2); border: 1px solid var(--line); border-left: 3px solid var(--tan); padding: 10px 14px; columns: 2; max-width: 360px; user-select: all; }
 
 .link-code { width: 100%; box-sizing: border-box; margin-top: 8px; font-size: 12px; word-break: break-all; resize: vertical; }
+.external-login { margin: 14px 0 4px; }
+.external-login .button { width: 100%; }

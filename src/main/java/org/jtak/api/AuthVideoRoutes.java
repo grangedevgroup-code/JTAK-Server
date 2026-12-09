@@ -41,11 +41,75 @@ final class AuthVideoRoutes {
         }
     }
 
+    private static final String STATE_COOKIE = "jtak_oidc";
+
+    /** A path on this server to return to after sign-in, never another site. */
+    static String localPath(String next) {
+        return next != null && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\")
+                && next.length() < 512 && next.chars().noneMatch(ch -> ch < 0x20) ? next : "/";
+    }
+
+    private String redirectUri(Request q) {
+        String fixed = org.jtak.util.Json.str(api.config().oauth, "redirectUri", "").strip();
+        return fixed.isEmpty() ? api.baseUrl(q) + "/login/redirect" : fixed;
+    }
+
+    private Response oidcStart(Request q) {
+        if (!api.server.oidc.loginReady()) {
+            return Response.text(404, "sign-in with an outside identity provider is not set up");
+        }
+        try {
+            String[] s = api.server.oidc.start(redirectUri(q), localPath(q.query("next", "")));
+            return Response.redirect(s[1]).cookie(STATE_COOKIE + "=" + s[0] + "; Path=/login; HttpOnly; SameSite=Lax; Max-Age=600"
+                    + (q.secure ? "; Secure" : ""));
+        } catch (IOException e) {
+            LOG.warning("identity provider unavailable: " + e.getMessage());
+            return Response.text(502, "the identity provider is unavailable");
+        }
+    }
+
+    private Response oidcReturn(Request q) {
+        String clear = STATE_COOKIE + "=; Path=/login; HttpOnly; SameSite=Lax; Max-Age=0" + (q.secure ? "; Secure" : "");
+        String state = q.query("state", "");
+        String cookie = q.cookies().get(STATE_COOKIE);
+        org.jtak.auth.Oidc.Pending p = cookie != null && cookie.equals(state) ? api.server.oidc.finish(state) : null;
+        if (p == null) {
+            return Response.text(400, "the sign-in took too long or cookies are blocked; try again").cookie(clear);
+        }
+        if (!q.query("error", "").isEmpty()) {
+            return Response.text(401, "the identity provider refused the sign-in").cookie(clear);
+        }
+        Identity id;
+        try {
+            id = api.server.oidc.exchange(q.query("code", ""), p.verifier(), redirectUri(q));
+        } catch (IOException e) {
+            LOG.warning("identity provider token exchange failed: " + e.getMessage());
+            return Response.text(502, "the identity provider did not issue a token").cookie(clear);
+        } catch (java.security.GeneralSecurityException | IllegalArgumentException e) {
+            LOG.warning("identity provider token refused: " + e.getMessage());
+            return Response.text(401, "the identity provider's token was not accepted: " + e.getMessage()).cookie(clear);
+        }
+        String sid = api.newSession(id);
+        LOG.info("dashboard sign-in through the identity provider for " + id.name() + " from " + q.remote);
+        String next = org.jtak.util.Xml.escape(p.next());
+        return Response.html("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url="
+                + next + "\"><title>Signed in</title></head><body><a href=\"" + next + "\">Continue</a></body></html>")
+                .header("Content-Security-Policy", "default-src 'none'").cookie(clear).cookie(api.sessionCookie(q, sid, 12 * 3600));
+    }
+
     void register(Router r) {
         r.add("POST", "/oauth/token", PUBLIC, this::token);
         r.add("GET", "/token/access", SIGNED_IN, this::access);
         r.add("GET", "/login/authserver", PUBLIC, q -> Response.ok(""));
-        r.add("GET", "/login/auth", PUBLIC, q -> Response.text(404, "sign-in with an outside identity provider is not set up"));
+        r.add("GET", "/login/auth", PUBLIC, this::oidcStart);
+        r.add("GET", "/login", PUBLIC, this::oidcStart);
+        r.add("GET", "/login/redirect", PUBLIC, this::oidcReturn);
+        r.add("GET", "/login/refresh", PUBLIC, q -> Response.redirect("/login/auth?next=" + java.net.URLEncoder.encode(
+                localPath(q.query("next", "")), java.nio.charset.StandardCharsets.UTF_8)));
+        for (String p : List.of("/login/.well-known/openid-configuration", "/.well-known/openid-configuration")) {
+            r.add("GET", p, PUBLIC, q -> Response.bytes(200, "application/json",
+                    api.server.oidc.openIdConfiguration(api.baseUrl(q)).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
         r.add("GET", "/logout", PUBLIC, q -> {
             api.endSession(q);
             return Response.redirect("/").cookie(api.sessionCookie(q, "", 0));
