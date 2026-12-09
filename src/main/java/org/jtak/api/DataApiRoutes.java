@@ -193,6 +193,10 @@ final class DataApiRoutes {
             }
             groups = new LinkedHashSet<>(asked);
         }
+        String feed = q.query("feed", "").strip();
+        if (!feed.isEmpty() && !id.admin()) {
+            return Response.json(403, Json.map("error", "only administrators and plugins can publish into a data feed"));
+        }
         List<String> uids = new ArrayList<>();
         for (String xml : events(raw)) {
             CotEvent e;
@@ -203,6 +207,7 @@ final class DataApiRoutes {
             }
             Message m = new Message(e, null, groups);
             m.everyone = everyone;
+            m.feed = feed;
             api.server.broker.publish(m);
             uids.add(e.uid);
         }

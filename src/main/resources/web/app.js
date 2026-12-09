@@ -2836,6 +2836,7 @@
         h("p", null, "A server plugin is a program the server starts, keeps running and gives its own API token. For safety, only someone signed in to the server computer can add one:"),
         h("pre", { class: "mono" }, "jtak plugin add NAME -- COMMAND [ARGS...]"),
         h("p", { class: "hint" }, "Put the plugin's files in the plugins/NAME folder of the data folder. It appears here within a few seconds."))));
+      out.append(await takPluginsPanel(act));
       return out;
     }
     for (const p of list) {
@@ -2880,8 +2881,28 @@
           p.url && p.enabled ? h("a", { class: "button", href: "#/plugin-" + p.name }, "Open page") : null),
         form ? h("h3", null, "Settings") : null, form, logs)));
     }
+    out.append(await takPluginsPanel(act));
     out.append(h("p", { class: "hint" }, "Add or remove plugins on the server computer with jtak plugin add and jtak plugin del."));
     return out;
+  }
+
+  async function takPluginsPanel(act) {
+    const all = ((await api("GET", "/Marti/api/plugins/info/all").catch(() => ({ data: [] }))).data || []).filter(p => "interceptor" in p);
+    const kind = p => [p.interceptor ? "Interceptor" : p.sender ? "Sender" : null, p.receiver ? "Receiver" : null].filter(Boolean).join(", ");
+    const toggle = (p, on) => act(() => api("POST", "/Marti/api/plugins/info/enabled?" + new URLSearchParams({ name: p.className, status: on })),
+      p.name + (on ? " started." : " stopped."));
+    return panel(all.length + " TAK Server plugin(s)", h("div", { class: "body" },
+      table([
+        ["Plugin", p => p.name],
+        ["Class", p => p.className, "mono"],
+        ["Version", p => p.version || ""],
+        ["Kind", kind],
+        ["State", p => p.started ? "Running" : p.exceptionMessage ? "Failed: " + p.exceptionMessage : "Stopped"],
+        ["", p => p.started ? btn("off", "Stop", { onclick: () => toggle(p, false) })
+          : h("button", { type: "button", class: "primary", onclick: () => toggle(p, true) }, "Start")],
+      ], all, "No TAK Server plugins are loaded."),
+      h("p", { class: "hint" }, "Plugins built for the official TAK Server run in the JTAK plugin host. Unzip jtak-plugin-host into the plugins folder of the data folder, put plugin jars in plugins/tak-plugins/lib and their settings in plugins/tak-plugins/conf/plugins, then run this on the server computer:"),
+      h("pre", { class: "mono" }, "jtak plugin add tak-plugins --admin -- java -jar jtak-plugin-host.jar")));
   }
 
   async function pageAtakPlugins() {

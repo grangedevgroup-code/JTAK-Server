@@ -75,6 +75,18 @@ An optional `plugin.json` in the plugin folder gives a version, description, a s
 
 A plugin can also inspect messages before they are delivered: it opens a WebSocket to `/api/plugins/intercept?types=a-f`, receives each matching event as `{"id", "xml", "type", "uid", "source"}` and answers `{"id", "action": "keep" | "drop" | "replace", "xml"}`. Messages pass unchanged if it does not answer in time.
 
+## TAK Server plugins
+
+Plugins built for the official TAK Server (jars using the `tak.server.plugins` SDK) run unchanged in the JTAK plugin host, an optional download kept separate so the server itself stays free of third-party libraries. To use it:
+
+1. Unzip `jtak-plugin-host-VERSION.zip` from the release into the `plugins` folder of the data folder. It creates `plugins/tak-plugins`.
+2. Put plugin jars in `plugins/tak-plugins/lib` and each plugin's settings in `plugins/tak-plugins/conf/plugins/CLASSNAME.yaml`, as on the official server.
+3. On the server computer, run `jtak plugin add tak-plugins --admin -- java -jar jtak-plugin-host.jar`.
+
+Senders, receivers and interceptors work as they do on the official server, and so do the plugin data endpoints under `/Marti/api/plugins/CLASSNAME/submit`, the file, mission and data feed APIs, and starting and stopping plugins from the Server plugins page or `/Marti/api/plugins/info`. A message a plugin sends without groups goes to `__ANON__`. Plugins that start external programs or expect files under `/opt/tak` need those paths to exist on the JTAK computer.
+
+## ATAK plugins
+
 The ATAK plugins page is an update repository for ATAK. Upload APKs there and set ATAK's update server to `https://HOST:8443/api/packages`. APKs marked for enrollment or connection are sent to devices with their profile.
 
 ## Build

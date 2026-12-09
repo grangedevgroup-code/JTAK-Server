@@ -573,12 +573,22 @@ public final class ServerPlugins implements AutoCloseable {
         }
     }
 
+    /** The java launcher of the runtime JTAK itself runs on, so Java plugins need no other install. */
+    static String javaCommand() {
+        Path bin = Path.of(System.getProperty("java.home"), "bin");
+        Path exe = bin.resolve(System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win") ? "java.exe" : "java");
+        return Files.isExecutable(exe) ? exe.toString() : "java";
+    }
+
     private String runOnce(Proc p) throws IOException, InterruptedException {
         Def d = p.def;
         Path dir = pluginDir(d.name());
         Files.createDirectories(dir);
         Path work = workDir(d);
         String command = d.command();
+        if (command.equals("java") || command.equalsIgnoreCase("java.exe")) {
+            command = javaCommand();
+        }
         if ((command.contains("/") || command.contains("\\")) && !Path.of(command).isAbsolute()) {
             command = work.resolve(command).toString();
         }

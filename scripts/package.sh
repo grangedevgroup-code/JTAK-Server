@@ -56,12 +56,14 @@ fetch() {
 cd "$ROOT"
 ./gradlew --console=plain -q -PjtakVersion="$VERSION" jar
 JAR="$ROOT/build/libs/jtak-server.jar"
+HOST_JAR="$ROOT/plugin-host/build/libs/jtak-plugin-host.jar"
 [ -f "$JAR" ] || die "jar not built"
+[ -f "$HOST_JAR" ] || die "plugin host jar not built"
 
 fetch linux "$(host_target)" jdk "$CACHE/host-jdk"
 JLINK="$CACHE/host-jdk/bin/jlink"
-# Asks jdeps which Java modules the server uses so the trimmed runtime always matches the code.
-MODULES="$("$CACHE/host-jdk/bin/jdeps" --multi-release 25 --print-module-deps --ignore-missing-deps "$JAR")"
+# Asks jdeps which Java modules the server and the plugin host use so the trimmed runtime runs both.
+MODULES="$("$CACHE/host-jdk/bin/jdeps" --multi-release 25 --print-module-deps --ignore-missing-deps "$JAR" "$HOST_JAR")"
 [ -n "$MODULES" ] || { echo "jdeps found no modules" >&2; exit 1; }
 printf 'Using %s\n' "$("$CACHE/host-jdk/bin/java" -version 2>&1 | head -n 1)"
 
@@ -103,6 +105,17 @@ portable="jtak-$VERSION-portable"
 stage "$OUT/$portable"
 (cd "$OUT" && "$CACHE/host-jdk/bin/jar" -cfM "$portable.zip" "$portable" && tar czf "$portable.tar.gz" "$portable" && rm -rf "$portable")
 cp "$JAR" "$OUT/jtak-server-$VERSION.jar"
+
+hostname="jtak-plugin-host-$VERSION"
+hostdir="$OUT/$hostname/tak-plugins"
+rm -rf "$OUT/$hostname"
+mkdir -p "$hostdir/lib" "$hostdir/conf/plugins"
+cp "$HOST_JAR" "$hostdir/jtak-plugin-host.jar"
+printf '{"version": "%s", "description": "Runs official TAK Server plugins", "http": true, "takPluginHost": true}\n' "$VERSION" > "$hostdir/plugin.json"
+printf 'Put TAK Server plugin jars here.\n' > "$hostdir/lib/README.txt"
+printf 'Put plugin settings here as CLASSNAME.yaml.\n' > "$hostdir/conf/plugins/README.txt"
+(cd "$OUT/$hostname" && "$CACHE/host-jdk/bin/jar" -cfM "../$hostname.zip" tak-plugins)
+rm -rf "$OUT/$hostname"
 
 (cd "$OUT" && sha256sum ./*.tar.gz ./*.zip ./*.jar | sed 's| \./| |' > SHA256SUMS)
 cat "$OUT/SHA256SUMS"

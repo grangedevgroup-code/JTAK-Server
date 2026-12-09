@@ -253,14 +253,19 @@ public final class Inputs {
         return running.containsKey(key(def));
     }
 
+    /** Whether an input or feed has a network listener, which plugin, API, federation and predicate feeds do not. */
+    static boolean listens(Map<String, Object> def) {
+        String type = Json.str(def, "type", "Streaming");
+        return !isFeed(def) || type.equalsIgnoreCase("Streaming");
+    }
+
     /** Checks a definition and returns a problem, or null when it can be saved. */
     public synchronized String validate(Map<String, Object> def, String replacingKey) {
         String name = Json.str(def, "name", "").strip();
         if (name.isEmpty() || name.length() > 100 || !name.matches("[A-Za-z0-9 ._()-]+")) {
             return "a name of up to 100 letters, digits, spaces, dots, dashes or brackets is required";
         }
-        String type = Json.str(def, "type", "Streaming");
-        if (isFeed(def) && type.equalsIgnoreCase("Predicate")) {
+        if (!listens(def)) {
             return null;
         }
         String proto = Json.str(def, "protocol", "");
@@ -341,9 +346,7 @@ public final class Inputs {
         }
         Map<String, Map<String, Object>> want = new LinkedHashMap<>();
         for (Map<String, Object> d : store.values()) {
-            String dt = Json.str(d, "type", "Streaming");
-            boolean streaming = !"Predicate".equalsIgnoreCase(dt) && !"Federation".equalsIgnoreCase(dt);
-            if (Json.bool(d, "enabled", true) && streaming) {
+            if (Json.bool(d, "enabled", true) && listens(d)) {
                 want.put(key(d), d);
             }
         }

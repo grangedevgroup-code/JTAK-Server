@@ -1,0 +1,11 @@
+syntax = "proto3";
+package atakmap.commoncommo.protobuf.v1;
+import "cotevent.proto";
+import "takcontrol.proto";
+
+message TakMessage {
+  TakControl takControl = 1;
+  CotEvent cotEvent = 2;
+  uint64 submissionTime = 3;
+  uint64 creationTime = 4;
+}

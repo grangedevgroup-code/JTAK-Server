@@ -1,5 +1,6 @@
 package org.jtak.api;
 
+import java.net.URLEncoder;
 import org.jtak.auth.Identity;
 import org.jtak.core.Broker;
 import org.jtak.core.Client;
@@ -109,9 +110,9 @@ final class PluginRoutes {
         }
         r.add("POST", "/Marti/api/plugins/info/archive", ADMIN, q -> Response.apiResult("java.lang.Boolean", false));
         for (String m : List.of("GET", "POST", "PUT", "DELETE")) {
-            r.add(m, "/Marti/api/plugins/{name}/submit", PUBLIC, q -> proxy(q, q.param("name"), "submit"));
+            r.add(m, "/Marti/api/plugins/{name}/submit", PUBLIC, q -> submit(q, q.param("name"), "submit"));
         }
-        r.add("PUT", "/Marti/api/plugins/{name}/submit/result", PUBLIC, q -> proxy(q, q.param("name"), "submit/result"));
+        r.add("PUT", "/Marti/api/plugins/{name}/submit/result", PUBLIC, q -> submit(q, q.param("name"), "submit/result"));
 
         r.add("GET", "/api/plugins/intercept", SIGNED_IN, this::intercept);
 
@@ -168,7 +169,75 @@ final class PluginRoutes {
                     "enabled", st.get("enabled"), "started", "running".equals(st.get("state")),
                     "exceptionMessage", st.get("lastExit"), "archiveEnabled", false));
         }
+        for (Map<String, Object> p : hostedPlugins()) {
+            out.add(p);
+        }
         return Response.apiResult("PluginInfo", out);
+    }
+
+    /** Running JTAK plugins that host official TAK Server plugins. */
+    private List<ServerPlugins.Def> pluginHosts() {
+        List<ServerPlugins.Def> out = new ArrayList<>();
+        for (String n : plugins().names()) {
+            ServerPlugins.Def d = plugins().def(n);
+            if (d != null && plugins().enabled(d) && Json.bool(plugins().manifest(d), "takPluginHost", false)
+                    && !plugins().httpAddr(n).isEmpty()) {
+                out.add(d);
+            }
+        }
+        return out;
+    }
+
+    /** Calls a plugin host's own loopback API. */
+    private HttpResponse<String> hostCall(ServerPlugins.Def d, String method, String path, boolean admin) throws IOException {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://" + plugins().httpAddr(d.name()) + path))
+                .timeout(Duration.ofSeconds(30)).method(method, HttpRequest.BodyPublishers.noBody());
+        if (admin) {
+            b.header("X-JTAK-Admin", "true");
+        }
+        try {
+            return HOST_HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        }
+    }
+
+    private static final HttpClient HOST_HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+
+    /** The official plugins each plugin host reports, in the plugin manager's format. */
+    private List<Map<String, Object>> hostedPlugins() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (ServerPlugins.Def d : pluginHosts()) {
+            try {
+                HttpResponse<String> r = hostCall(d, "GET", "/official/info", false);
+                if (r.statusCode() == 200 && Json.parse(r.body()) instanceof List<?> l) {
+                    for (Object o : l) {
+                        if (o instanceof Map<?, ?>) {
+                            out.add(Json.parseObject(Json.write(o)));
+                        }
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                LOG.finest("plugin host " + d.name() + " did not answer");
+            }
+        }
+        return out;
+    }
+
+    /** Sends a data request to the JTAK plugin of that name, or else to the host running an official plugin of that name. */
+    private Response submit(Request q, String name, String rest) throws Exception {
+        if (plugins().def(name) != null) {
+            return proxy(q, name, rest);
+        }
+        for (ServerPlugins.Def d : pluginHosts()) {
+            for (Map<String, Object> p : hostedPlugins()) {
+                if (name.equals(Json.str(p, "className", "")) || name.equals(Json.str(p, "name", ""))) {
+                    return proxy(q, d.name(), "official/" + URLEncoder.encode(Json.str(p, "className", name), StandardCharsets.UTF_8) + "/" + rest);
+                }
+            }
+        }
+        return Response.json(404, Json.map("error", "no such plugin"));
     }
 
     private Response martiToggle(Request q) {
@@ -179,6 +248,18 @@ final class PluginRoutes {
             if (name.isEmpty() || n.equalsIgnoreCase(name)) {
                 plugins().setEnabled(n, on);
                 found = true;
+            }
+        }
+        for (ServerPlugins.Def d : pluginHosts()) {
+            if (found && !name.isEmpty()) {
+                break;
+            }
+            try {
+                HttpResponse<String> r = hostCall(d, "POST", "/official/toggle?status=" + on + "&name="
+                        + URLEncoder.encode(name, StandardCharsets.UTF_8), true);
+                found |= r.statusCode() == 200;
+            } catch (IOException e) {
+                LOG.finest("plugin host " + d.name() + " did not answer");
             }
         }
         if (!found && !name.isEmpty()) {
@@ -358,8 +439,9 @@ final class PluginRoutes {
                 CompletableFuture<Map<String, Object>> f = new CompletableFuture<>();
                 i.pending.put(id, f);
                 try {
+                    List<String> groups = from == null || from.identity() == null ? List.of() : new ArrayList<>(from.identity().outGroups());
                     i.ws.sendText(Json.write(Json.map("id", id, "xml", cur.toXmlString(), "type", cur.type,
-                            "uid", cur.uid, "source", from == null || from.uid == null ? "" : from.uid)));
+                            "uid", cur.uid, "source", from == null || from.uid == null ? "" : from.uid, "groups", groups)));
                     Map<String, Object> v = f.get(i.timeout, TimeUnit.MILLISECONDS);
                     String action = Json.str(v, "action", "").toLowerCase(Locale.ROOT);
                     if (action.equals("drop")) {

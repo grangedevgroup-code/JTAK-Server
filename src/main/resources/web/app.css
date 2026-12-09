@@ -365,3 +365,4 @@ canvas.annotate { display: block; max-width: 100%; height: auto; background: var
 .help p { margin: 0 0 8px; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 label.tap { min-width: 44px; min-height: 44px; justify-content: center; cursor: pointer; }
+pre.mono { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -153,6 +153,14 @@ final class InputRoutes {
         if (!name.isEmpty()) {
             d.put("name", name.strip());
         }
+        if (org.jtak.core.Inputs.isFeed(d)) {
+            String type = Json.str(body, "type", "");
+            for (String t : List.of("Streaming", "Plugin", "API", "Federation", "Predicate")) {
+                if (t.equalsIgnoreCase(type)) {
+                    d.put("type", t);
+                }
+            }
+        }
         if (!Json.str(body, "protocol", "").isEmpty()) {
             String p = Json.str(body, "protocol", "").toLowerCase(Locale.ROOT);
             d.put("protocol", p.equals("multicast") ? "mcast" : p);
@@ -289,7 +297,7 @@ final class InputRoutes {
         List<String> groups = Json.strings(d, "filterGroups");
         Inputs.Stats st = in().stats(d);
         Map<String, Object> out = Json.map("uuid", Json.str(d, "uuid", ""), "name", Json.str(d, "name", ""),
-                "type", predicate ? "Predicate" : "Streaming", "tags", Json.strings(d, "tags"), "auth", upper(auth),
+                "type", predicate ? "Predicate" : Json.str(d, "type", "Streaming"), "tags", Json.strings(d, "tags"), "auth", upper(auth),
                 "authRequired", auth.equals("X_509"), "archive", Json.bool(d, "archive", true),
                 "anongroup", groups.isEmpty(), "archiveOnly", Json.bool(d, "archiveOnly", false),
                 "sync", Json.bool(d, "sync", true), "coreVersion", 2, "filterGroups", groups,
