@@ -9,7 +9,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
+import org.jtak.util.Proc;
 
 /** Installs JTAK as a system service with firewall rules on Linux, macOS, FreeBSD and Windows. */
 public final class Installer {
@@ -92,24 +92,20 @@ public final class Installer {
         if (dryRun) {
             return 0;
         }
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (!p.waitFor(120, TimeUnit.SECONDS)) {
-            p.destroyForcibly();
+        Proc.Result r = Proc.run(600, cmd);
+        if (r.code() == -1) {
             throw new IOException("timed out: " + String.join(" ", cmd));
         }
-        if (p.exitValue() != 0 && !out.isBlank()) {
-            OUT.println("  " + out.strip().replace("\n", "\n  "));
+        if (!r.ok() && !r.output().isBlank()) {
+            OUT.println("  " + r.output().strip().replace("\n", "\n  "));
         }
-        return p.exitValue();
+        return r.code();
     }
 
     String output(String... cmd) {
         try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            p.waitFor(30, TimeUnit.SECONDS);
-            return p.exitValue() == 0 ? out : "";
+            Proc.Result r = Proc.run(30, cmd);
+            return r.ok() ? r.output() : "";
         } catch (IOException e) {
             return "";
         } catch (InterruptedException e) {

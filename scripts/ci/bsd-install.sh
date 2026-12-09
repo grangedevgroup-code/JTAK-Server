@@ -2,7 +2,8 @@
 # Installs JTAK on a BSD virtual machine with Java from the system packages and checks the service end to end.
 set -eu
 fail() { echo "FAIL: $*" >&2; sudo tail -40 /var/log/jtak.log 2>/dev/null || true; exit 1; }
-sudo env JTAK_ARCHIVE="$PWD/dist/jtak-ci-portable.tar.gz" sh scripts/install.sh >/tmp/install.log 2>&1 || { cat /tmp/install.log; fail install; }
+{ sudo env JTAK_ARCHIVE="$PWD/dist/jtak-ci-portable.tar.gz" sh scripts/install.sh </dev/null 2>&1 || echo "INSTALL-FAILED"; } | tee /tmp/install.log
+! grep -q INSTALL-FAILED /tmp/install.log || fail install
 grep 'is installed' /tmp/install.log
 i=0
 until curl -fs http://127.0.0.1:8080/Marti/api/version >/dev/null 2>&1 || ftp -o - http://127.0.0.1:8080/Marti/api/version >/dev/null 2>&1; do

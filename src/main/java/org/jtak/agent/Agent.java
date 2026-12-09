@@ -2,6 +2,7 @@ package org.jtak.agent;
 
 import org.jtak.install.Installer;
 import org.jtak.util.Json;
+import org.jtak.util.Proc;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,7 +18,6 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -240,17 +240,8 @@ public final class Agent implements Runnable {
 
     /** Runs a command without a shell and returns its exit code and output. */
     static Run exec(long seconds, String... cmd) throws IOException, InterruptedException {
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        p.getOutputStream().close();
-        byte[] out;
-        try (InputStream in = p.getInputStream()) {
-            out = in.readNBytes(256 * 1024);
-        }
-        if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
-            p.destroyForcibly();
-            return new Run(-1, new String(out, StandardCharsets.UTF_8) + "\n(timed out)");
-        }
-        return new Run(p.exitValue(), new String(out, StandardCharsets.UTF_8));
+        Proc.Result r = Proc.run(seconds, cmd);
+        return new Run(r.code(), r.output());
     }
 
     /** A finished command. */

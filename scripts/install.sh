@@ -12,11 +12,11 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 as_root() {
 	if [ "$(id -u)" -eq 0 ]; then
-		"$@"
+		"$@" </dev/null
 	elif have sudo; then
-		sudo "$@"
+		sudo "$@" </dev/null
 	elif have doas; then
-		doas "$@"
+		doas "$@" </dev/null
 	else
 		die "run this installer as root"
 	fi
@@ -175,7 +175,7 @@ install_java() {
 		done
 	elif have pkg; then
 		for v in 25 21; do
-			as_root pkg install -y "openjdk$v" && return 0
+			as_root env ASSUME_ALWAYS_YES=yes pkg install -y "openjdk$v" && return 0
 		done
 	fi
 	return 1
@@ -231,7 +231,7 @@ need_tools() {
 	elif [ "$(uname -s)" = NetBSD ]; then
 		ensure_pkgin && as_root "$(command -v pkgin)" -y install $missing
 	elif have pkg; then
-		as_root pkg install -y $missing
+		as_root env ASSUME_ALWAYS_YES=yes pkg install -y $missing
 	else
 		die "please install$missing and run this again"
 	fi
