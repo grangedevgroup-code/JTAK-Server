@@ -1,5 +1,6 @@
 package org.jtak.api;
 
+import org.jtak.Config;
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
@@ -28,6 +29,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.jtak.api.Api.ADMIN;
+import static org.jtak.api.Api.PUBLIC;
 import static org.jtak.api.Api.SIGNED_IN;
 import static org.jtak.api.Api.USER;
 
@@ -54,8 +56,121 @@ final class OpsRoutes {
         });
         r.add("POST", "/api/tokens", SIGNED_IN, this::createToken);
         r.add("DELETE", "/api/tokens/{id}", SIGNED_IN, this::deleteToken);
+        r.add("GET", "/metrics", PUBLIC, this::prometheus);
+        r.add("GET", "/api/jobs", ADMIN, q -> Response.json(api.server.backgroundJobs.views()));
+        r.add("POST", "/api/jobs/{id}/{action}", ADMIN, q -> {
+            try {
+                return api.server.backgroundJobs.act(q.param("id"), q.param("action")) ? Response.empty(204)
+                        : Response.json(404, Json.map("error", "no such job"));
+            } catch (IllegalArgumentException e) {
+                return Response.json(400, Json.map("error", e.getMessage()));
+            }
+        });
         r.add("GET", "/api/metrics", ADMIN, q -> Response.json(Json.map("now", api.server.metrics.now(),
                 "series", api.server.metrics.series())));
+    }
+
+    private Response prometheus(Request q) {
+        Config c = api.config();
+        if (!c.metricsEnabled) {
+            return Response.text(404, "not found");
+        }
+        String auth = q.header("authorization");
+        boolean tokenOk = !c.metricsToken.isEmpty() && auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)
+                && java.security.MessageDigest.isEqual(auth.substring(7).strip().getBytes(StandardCharsets.UTF_8),
+                c.metricsToken.getBytes(StandardCharsets.UTF_8));
+        if (!tokenOk) {
+            Response denied = api.guard(q, ADMIN);
+            if (denied != null) {
+                return denied.status == 403 ? denied
+                        : Response.text(401, "use the metrics token or an administrator account")
+                                .header("WWW-Authenticate", "Basic realm=\"JTAK Server metrics\"");
+            }
+        }
+        return Response.bytes(200, "text/plain; version=0.0.4; charset=utf-8",
+                prometheusText().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Writes Prometheus text-format samples, with HELP and TYPE once per metric name. */
+    private static final class Prom {
+        final StringBuilder b = new StringBuilder();
+        final java.util.Set<String> seen = new java.util.HashSet<>();
+
+        void metric(String name, String kind, String help, double value, String... labels) {
+            if (seen.add(name)) {
+                b.append("# HELP ").append(name).append(' ').append(help).append("\n# TYPE ").append(name).append(' ')
+                        .append(kind).append('\n');
+            }
+            b.append(name);
+            if (labels.length > 0) {
+                b.append('{');
+                for (int i = 0; i + 1 < labels.length; i += 2) {
+                    if (i > 0) {
+                        b.append(',');
+                    }
+                    b.append(labels[i]).append("=\"").append(labels[i + 1].replace("\\", "\\\\")
+                            .replace("\n", "\\n").replace("\"", "\\\"")).append('"');
+                }
+                b.append('}');
+            }
+            b.append(' ').append(value == Math.rint(value) && Math.abs(value) < 1e15 ? Long.toString((long) value)
+                    : Double.toString(value)).append('\n');
+        }
+    }
+
+    String prometheusText() {
+        Prom p = new Prom();
+        String pre = "jtak_";
+        org.jtak.Server s = api.server;
+        p.metric(pre + "info", "gauge", "Version information.", 1, "version", s.version, "java", Runtime.version().toString());
+        p.metric(pre + "uptime_seconds", "gauge", "Seconds since the server started.",
+                Duration.between(s.started(), Instant.now()).toMillis() / 1000.0);
+        java.util.Map<String, Integer> kinds = new java.util.TreeMap<>();
+        long drops = 0;
+        for (org.jtak.core.Client cl : s.broker.clients()) {
+            kinds.merge(cl.kind, 1, Integer::sum);
+            drops += cl.dropped.get();
+        }
+        if (kinds.isEmpty()) {
+            p.metric(pre + "clients", "gauge", "Connected clients by connection type.", 0, "kind", "tcp");
+        }
+        for (java.util.Map.Entry<String, Integer> e : kinds.entrySet()) {
+            p.metric(pre + "clients", "gauge", "Connected clients by connection type.", e.getValue(), "kind", e.getKey());
+        }
+        p.metric(pre + "messages_routed_total", "counter", "CoT messages routed to clients.", s.broker.routedCount());
+        p.metric(pre + "client_queue_drops", "gauge", "Messages dropped because a client's send queue was full.", drops);
+        p.metric(pre + "cached_items", "gauge", "Latest positions kept for replay to new clients.", s.broker.latest().size());
+        p.metric(pre + "emergencies_active", "gauge", "Active emergency alerts.", s.broker.repeating().size());
+        p.metric(pre + "missions", "gauge", "Missions.", s.missions.all().size());
+        p.metric(pre + "files", "gauge", "Stored files and data packages.", s.files.all().size());
+        p.metric(pre + "users", "gauge", "User accounts.", s.directory.userCount());
+        Runtime rt = Runtime.getRuntime();
+        p.metric("jvm_memory_heap_used_bytes", "gauge", "Heap memory in use.", rt.totalMemory() - rt.freeMemory());
+        p.metric("jvm_memory_heap_max_bytes", "gauge", "Largest heap the JVM may use.", rt.maxMemory());
+        p.metric("jvm_threads_live", "gauge", "Live threads.", Thread.activeCount());
+        long gcCount = 0;
+        long gcMillis = 0;
+        for (java.lang.management.GarbageCollectorMXBean gc : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+            gcCount += Math.max(0, gc.getCollectionCount());
+            gcMillis += Math.max(0, gc.getCollectionTime());
+        }
+        p.metric("jvm_gc_collections_total", "counter", "Completed garbage collections.", gcCount);
+        p.metric("jvm_gc_seconds_total", "counter", "Time spent in garbage collection.", gcMillis / 1000.0);
+        if (java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+                instanceof com.sun.management.OperatingSystemMXBean os) {
+            p.metric("process_cpu_seconds_total", "counter", "Total user and system CPU time spent in seconds.",
+                    os.getProcessCpuTime() / 1e9);
+            p.metric(pre + "system_memory_total_bytes", "gauge", "Total system memory.", os.getTotalMemorySize());
+            p.metric(pre + "system_memory_free_bytes", "gauge", "Free system memory.", os.getFreeMemorySize());
+        }
+        double load = java.lang.management.ManagementFactory.getOperatingSystemMXBean().getSystemLoadAverage();
+        if (load >= 0) {
+            p.metric(pre + "system_load1", "gauge", "One minute load average.", load);
+        }
+        java.io.File d = s.dataDir.toFile();
+        p.metric(pre + "data_disk_total_bytes", "gauge", "Size of the disk holding the data folder.", d.getTotalSpace());
+        p.metric(pre + "data_disk_free_bytes", "gauge", "Free space on the disk holding the data folder.", d.getUsableSpace());
+        return p.b.toString();
     }
 
     private record Query(Instant from, Instant to, String type, String uid, String callsign, int limit) {

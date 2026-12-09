@@ -41,6 +41,7 @@ public final class Server implements AutoCloseable {
     public final CertAuthority ca;
     public final Directory directory;
     public final org.jtak.auth.Accounts accounts;
+    public final org.jtak.core.Jobs backgroundJobs = new org.jtak.core.Jobs();
     public final Broker broker;
     public final org.jtak.core.Qos qos;
     public final Files files;
@@ -107,7 +108,12 @@ public final class Server implements AutoCloseable {
         this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
                 this::sslContext, version);
         this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
-        jobs.scheduleAtFixedRate(metrics::sample, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
+        backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
+        backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
+        backgroundJobs.register("retention", "Delete old data", "on the retention schedule, or hourly", this::runRetention);
+        backgroundJobs.register("missionarchive", "Archive inactive missions", "on the mission archive schedule",
+                this::runMissionArchive);
+        jobs.scheduleAtFixedRate(() -> backgroundJobs.run("metrics"), 10, 10, java.util.concurrent.TimeUnit.SECONDS);
         jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
                 java.util.concurrent.TimeUnit.SECONDS);
         broker.addListener(history::record);
@@ -229,18 +235,14 @@ public final class Server implements AutoCloseable {
     private void scheduledJobs() {
         java.time.ZonedDateTime now = java.time.ZonedDateTime.now();
         Config c = config;
-        syncVpnNames();
+        backgroundJobs.run("vpnnames");
         boolean retention = org.jtak.util.Cron.off(c.retentionSchedule) ? now.getMinute() == 0
                 : org.jtak.util.Cron.due(c.retentionSchedule, now);
-        try {
-            if (retention) {
-                runRetention();
-            }
-            if (org.jtak.util.Cron.due(c.archiveSchedule, now)) {
-                runMissionArchive();
-            }
-        } catch (IOException | RuntimeException e) {
-            LOG.log(Level.WARNING, "scheduled retention failed", e);
+        if (retention) {
+            backgroundJobs.run("retention");
+        }
+        if (org.jtak.util.Cron.due(c.archiveSchedule, now)) {
+            backgroundJobs.run("missionarchive");
         }
     }
 

@@ -444,6 +444,52 @@ class ServerTest {
     }
 
     @Test
+    void prometheusMetricsNeedAnAdminOrTheToken() throws Exception {
+        assertEquals(401, call("GET", "/metrics", null, null).statusCode());
+        assertEquals(403, call("GET", "/metrics", alice(), null).statusCode());
+        HttpResponse<String> ok = call("GET", "/metrics", basic("root", "rootpass1"), null);
+        assertEquals(200, ok.statusCode());
+        assertTrue(ok.headers().firstValue("content-type").orElse("").startsWith("text/plain; version=0.0.4"));
+        assertTrue(ok.body().matches("(?s).*# TYPE jtak_users gauge\njtak_users [1-9][0-9]*\n.*"), ok.body());
+        assertTrue(ok.body().contains("jtak_info{version=\"test\""), ok.body());
+        Config c = new Config();
+        c.apply(server.config().toJson());
+        c.metricsToken = "scrape-secret";
+        server.updateConfig(c);
+        try {
+            assertEquals(200, call("GET", "/metrics", "Bearer scrape-secret", null).statusCode());
+            assertEquals(401, call("GET", "/metrics", "Bearer wrong", null).statusCode());
+        } finally {
+            c.metricsToken = "";
+            server.updateConfig(c);
+        }
+    }
+
+    @Test
+    void backgroundJobsCanBePausedAndRunNow() throws Exception {
+        String root = basic("root", "rootpass1");
+        assertEquals(403, call("GET", "/api/jobs", alice(), null).statusCode());
+        String list = call("GET", "/api/jobs", root, null).body();
+        assertTrue(list.contains("\"id\":\"retention\"") && list.contains("\"id\":\"missionarchive\""), list);
+        assertEquals(204, call("POST", "/api/jobs/vpnnames/pause", root, "").statusCode());
+        assertEquals(204, call("POST", "/api/jobs/vpnnames/run", root, "").statusCode());
+        assertEquals(400, call("POST", "/api/jobs/vpnnames/explode", root, "").statusCode());
+        assertEquals(404, call("POST", "/api/jobs/nothing/run", root, "").statusCode());
+        String runs = waitFor(() -> {
+            for (Object o : (List<?>) Json.parse(call("GET", "/api/jobs", root, null).body())) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> j = (Map<String, Object>) o;
+                if (j.get("id").equals("vpnnames") && Json.num(j, "runs", 0) > 0) {
+                    return "paused=" + j.get("paused");
+                }
+            }
+            return "";
+        }, "paused=true", 5000);
+        assertEquals("paused=true", runs, "run now works on a paused job and leaves it paused");
+        assertEquals(204, call("POST", "/api/jobs/vpnnames/resume", root, "").statusCode());
+    }
+
+    @Test
     void qrEnrollmentTokenOnlySignsInForEnrollment() throws Exception {
         HttpResponse<String> qr = call("POST", "/api/connect/qr", basic("alice", "alicepass1"),
                 "{\"kind\":\"atak\",\"host\":\"tak.example\"}");

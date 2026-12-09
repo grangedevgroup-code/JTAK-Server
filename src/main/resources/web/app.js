@@ -2108,8 +2108,18 @@
   }
 
   async function pagePerformance() {
-    const m = await api("GET", "/api/metrics");
+    const [m, jobs] = await Promise.all([api("GET", "/api/metrics"), api("GET", "/api/jobs")]);
     const n = m.now;
+    const note = h("div");
+    const jobAction = async (id, action) => {
+      try {
+        await api("POST", "/api/jobs/" + encodeURIComponent(id) + "/" + action);
+        if (action === "run") flash(note, "ok", "Started. Refresh to see the result.");
+        else route();
+      } catch (ex) {
+        flash(note, "error", ex.message);
+      }
+    };
     return h("div", null,
       panel("System", kv([
         ["Operating system", n.os],
@@ -2124,6 +2134,17 @@
         chart(m.series, "messagesPerSecond", "Messages routed", "per second"),
         chart(m.series, "heapMB", "Memory in use", "MB"),
         chart(m.series, "load", "System load", "")),
+      panel("Background jobs", h("div", { class: "body flush" }, note, table([
+        ["Job", r => r.name],
+        ["Runs", r => r.every],
+        ["Last run", r => r.lastRun ? fmtTime(r.lastRun) : "Not yet"],
+        ["Took", r => r.runs ? r.durationMs + " ms" : "", "num"],
+        ["Result", r => r.running ? "Running" : r.error ? h("span", { class: "status-alert" }, r.error)
+          : r.runs ? h("span", { class: "status-on" }, "OK") : ""],
+        ["", r => [
+          h("button", { onclick: () => jobAction(r.id, "run") }, "Run now"), " ",
+          h("button", { onclick: () => jobAction(r.id, r.paused ? "resume" : "pause") }, r.paused ? "Resume" : "Pause")]],
+      ], jobs, "No background jobs."))),
       h("p", null, btn("refresh", "Refresh", { onclick: route })));
   }
 

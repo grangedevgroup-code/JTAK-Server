@@ -84,6 +84,10 @@ public final class Config {
                 missionStrictUidMembership);
     }
 
+    public boolean metricsEnabled = true;
+    /** A bearer token Prometheus can use instead of an administrator sign-in. */
+    public String metricsToken = "";
+
     public boolean emailEnabled = false;
     public String emailHost = "";
     public int emailPort = 0;
@@ -206,6 +210,9 @@ public final class Config {
         missionDeleteRequiresOwner = Json.bool(mp, "deleteRequiresOwner", missionDeleteRequiresOwner);
         missionAllowGroupChange = Json.bool(mp, "allowGroupChange", missionAllowGroupChange);
         missionStrictUidMembership = Json.bool(mp, "strictUidMembership", missionStrictUidMembership);
+        Map<String, Object> mt = Json.obj(m, "metrics");
+        metricsEnabled = Json.bool(mt, "enabled", metricsEnabled);
+        metricsToken = Json.str(mt, "token", metricsToken);
         Map<String, Object> em = Json.obj(m, "email");
         emailEnabled = Json.bool(em, "enabled", emailEnabled);
         emailHost = Json.str(em, "host", emailHost).strip();
@@ -273,6 +280,7 @@ public final class Config {
                 "missionPolicy", Json.map("createGroupsRegex", missionCreateGroupsRegex,
                         "deleteRequiresOwner", missionDeleteRequiresOwner, "allowGroupChange", missionAllowGroupChange,
                         "strictUidMembership", missionStrictUidMembership),
+                "metrics", Json.map("enabled", metricsEnabled, "token", metricsToken),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,
@@ -287,6 +295,7 @@ public final class Config {
         Json.obj(m, "certificates").remove("password");
         Json.obj(Json.obj(m, "auth"), "ldap").remove("bindPassword");
         Json.obj(m, "email").remove("password");
+        Json.obj(m, "metrics").remove("token");
         return m;
     }
 }
