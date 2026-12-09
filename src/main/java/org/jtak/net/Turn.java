@@ -538,8 +538,16 @@ public final class Turn implements AutoCloseable {
                 continue;
             }
         }
+        long now = System.currentTimeMillis();
+        if (now - lastFullWarning > 60_000) {
+            lastFullWarning = now;
+            LOG.warning("no relay port free in " + cfg.portMin + "-" + cfg.portMax + "; other programs hold them or, on Windows, "
+                    + "they fall in a reserved range (netsh int ipv4 show excludedportrange protocol=udp), so set calls.relayPorts to another range");
+        }
         return null;
     }
+
+    private volatile long lastFullWarning;
 
     private void allocate(InetSocketAddress from, Msg m, byte[] key, String user) {
         if (allocs.containsKey(key(from))) {

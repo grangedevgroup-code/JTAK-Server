@@ -63,7 +63,11 @@ class TurnTest {
 
     @Test
     void bindingAllocateAndRelay() throws Exception {
-        try (Turn t = Turn.listen("127.0.0.1", 0, new Turn.Settings("jtak", SECRET, InetAddress.getLoopbackAddress(), 0, 0, 2, ip -> true));
+        int relayPort;
+        try (DatagramSocket probe = new DatagramSocket(0)) {
+            relayPort = probe.getLocalPort();
+        }
+        try (Turn t = Turn.listen("127.0.0.1", 0, new Turn.Settings("jtak", SECRET, InetAddress.getLoopbackAddress(), relayPort, relayPort, 2, ip -> true));
              DatagramSocket client = new DatagramSocket(0, InetAddress.getLoopbackAddress());
              DatagramSocket peer = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
             client.setSoTimeout(3000);
@@ -91,7 +95,7 @@ class TurnTest {
 
             String[] cred = Turn.credentials(SECRET, "alice", Duration.ofHours(1));
             Turn.Msg alloc = call(client, server, authed(Turn.ALLOCATE, cred, nonce).add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}), cred, nonce);
-            assertEquals(Turn.SUCCESS, alloc.cls);
+            assertEquals(Turn.SUCCESS, alloc.cls, () -> "allocation refused with error " + errorCode(alloc));
             byte[] key = Turn.longTermKey(cred[0], "jtak", cred[1]);
             assertTrue(Turn.checkIntegrity(alloc, key), "the server's reply is not signed with the long-term key");
             InetSocketAddress relayed = Turn.parseXorAddr(alloc.get(Turn.A_RELAYED), alloc.txid);
@@ -171,6 +175,11 @@ class TurnTest {
         assertNotNull(m);
         assertArrayEquals(Arrays.copyOfRange(req, 8, 20), m.txid);
         return m;
+    }
+
+    private static int errorCode(Turn.Msg m) {
+        byte[] e = m.get(Turn.A_ERROR);
+        return e == null || e.length < 4 ? 0 : (e[2] & 7) * 100 + (e[3] & 0xff);
     }
 
     private static DatagramPacket packet(byte[] b, InetSocketAddress to) {
