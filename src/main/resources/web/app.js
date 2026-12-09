@@ -1748,8 +1748,10 @@
           } }) : null)],
       ], v.streams, "No stream is live. Send one from a camera, drone or ffmpeg to the address below.")));
     const how = panel("Send video", h("div", { class: "body" },
-      h("p", null, "Cameras, drones and encoders publish over RTSP with a JTAK user name and password. Readers in the publisher's groups can watch here, in ATAK's video player, or in VLC."),
-      kv([["Publish to", h("span", { class: "mono" }, v.publishURL)], ["RTSP port", v.rtspPort], ["RTP port (UDP)", v.rtpPort || "Off"]]),
+      h("p", null, "Cameras, drones and encoders publish over RTSP or RTMP with a JTAK user name and password. Readers in the publisher's groups can watch here, in ATAK's video player, or in VLC."),
+      kv([["RTSP", h("span", { class: "mono" }, v.publishURL)],
+        v.rtmpURL ? ["RTMP (OBS, DJI)", h("span", { class: "mono" }, v.rtmpURL + "/NAME?user=USER&pass=PASSWORD")] : null,
+        ["RTSP port", v.rtspPort], ["RTP port (UDP)", v.rtpPort || "Off"], ["RTMP port", v.rtmpPort || "Off"]]),
       h("pre", { class: "codes wrap" }, "ffmpeg -re -i input.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://USER:PASSWORD@" + v.publishURL.replace(/^rtsp:\/\//, ""))));
     return h("div", null, stage, list, how);
   }

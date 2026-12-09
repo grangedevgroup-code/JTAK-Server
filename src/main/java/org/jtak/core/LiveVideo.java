@@ -28,7 +28,9 @@ public final class LiveVideo {
     private final Collection videos;
     private final Supplier<String> publicHost;
     private RtspServer rtsp;
+    private org.jtak.media.RtmpServer rtmp;
     private volatile int rtspPort;
+    private volatile int rtmpPort;
 
     public LiveVideo(Supplier<Config> config, Directory directory, Collection videos, Supplier<String> publicHost) {
         this.config = config;
@@ -81,11 +83,26 @@ public final class LiveVideo {
             }
         }
         rtsp = s;
-        LOG.info("video server listening rtsp=" + rtspPort + " rtp=" + rtp);
+        int rtmpWanted = (int) Json.num(cfg(), "rtmpPort", 1935);
+        if (rtmpWanted > 0) {
+            org.jtak.media.RtmpServer r = new org.jtak.media.RtmpServer(registry);
+            r.auth = this::check;
+            try {
+                rtmpPort = r.listen(c.bind, rtmpWanted);
+                rtmp = r;
+            } catch (IOException e) {
+                LOG.warning("RTMP ingest could not open port " + rtmpWanted + ": " + e.getMessage());
+            }
+        }
+        LOG.info("video server listening rtsp=" + rtspPort + " rtp=" + rtp + " rtmp=" + rtmpPort);
     }
 
     public int rtspPort() {
         return rtspPort;
+    }
+
+    public int rtmpPort() {
+        return rtmpPort;
     }
 
     /** Signs in an RTSP client, letting anonymous readers or publishers in only when the settings allow it. */
@@ -190,6 +207,10 @@ public final class LiveVideo {
     }
 
     public synchronized void close() {
+        if (rtmp != null) {
+            rtmp.close();
+            rtmp = null;
+        }
         if (rtsp != null) {
             try {
                 rtsp.close();

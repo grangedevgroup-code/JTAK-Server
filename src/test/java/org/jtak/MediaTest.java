@@ -223,4 +223,61 @@ class MediaTest {
             s.close();
         }
     }
+
+    @Test
+    void rtmpPublishersCanBeReadOverRtsp() throws Exception {
+        assumeTrue(has("ffmpeg") && has("ffprobe"), "ffmpeg and ffprobe are needed for this test");
+        Registry reg = new Registry();
+        RtspServer.Auth auth = (user, pass, publish, path, remote) -> {
+            if (publish && !("cam".equals(user) && "secret".equals(pass))) {
+                throw new RtspServer.Unauthorized();
+            }
+            return user;
+        };
+        try (RtspServer rtsp = new RtspServer(reg); org.jtak.media.RtmpServer rtmp = new org.jtak.media.RtmpServer(reg)) {
+            rtsp.auth = auth;
+            rtmp.auth = auth;
+            int port = rtsp.listen("127.0.0.1", 0);
+            int rport = rtmp.listen("127.0.0.1", 0);
+            java.util.function.Function<String, Process> obs = url -> {
+                try {
+                    return new ProcessBuilder("ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
+                            "testsrc=size=320x240:rate=15", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "20",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-c:a", "aac", "-b:a", "64k",
+                            "-f", "flv", url).redirectErrorStream(true).start();
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            };
+            Process denied = obs.apply("rtmp://127.0.0.1:" + rport + "/live/bad?user=cam&pass=wrong");
+            assertTrue(denied.waitFor(20, TimeUnit.SECONDS) && denied.exitValue() != 0, "a wrong RTMP password was accepted");
+            assertNull(reg.get("live/bad"));
+            Process pub = obs.apply("rtmp://127.0.0.1:" + rport + "/live/obs1?user=cam&pass=secret");
+            try {
+                long end = System.currentTimeMillis() + 15_000;
+                while (reg.get("live/obs1") == null && System.currentTimeMillis() < end) {
+                    Thread.sleep(100);
+                }
+                Registry.Stream st = reg.get("live/obs1");
+                assertNotNull(st, "the RTMP stream never appeared");
+                assertEquals("cam", st.publisher);
+                assertEquals(2, st.desc.tracks.size(), "the AAC audio track is missing");
+                assertTrue(probeFrames("rtsp://127.0.0.1:" + port + "/live/obs1", "tcp") > 5, "too few frames from RTMP");
+                Process audio = new ProcessBuilder("ffprobe", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+                        "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate", "-of", "csv=p=0",
+                        "rtsp://127.0.0.1:" + port + "/live/obs1").redirectErrorStream(true).start();
+                String a = new String(audio.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                assertTrue(audio.waitFor(30, TimeUnit.SECONDS));
+                assertEquals("aac,48000", a, "the audio did not come through");
+            } finally {
+                pub.destroyForcibly();
+                pub.waitFor(10, TimeUnit.SECONDS);
+            }
+            long end = System.currentTimeMillis() + 10_000;
+            while (reg.get("live/obs1") != null && System.currentTimeMillis() < end) {
+                Thread.sleep(100);
+            }
+            assertNull(reg.get("live/obs1"), "the RTMP stream stayed after the publisher left");
+        }
+    }
 }

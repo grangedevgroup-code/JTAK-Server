@@ -156,6 +156,10 @@ public final class Installer {
             if (rtsp > 0 && rtsp < 65536 && !tcp.contains((int) rtsp)) {
                 tcp.add((int) rtsp);
             }
+            long rtmp = org.jtak.util.Json.num(c.video, "rtmpPort", 1935);
+            if (rtmp > 0 && rtmp < 65536 && !tcp.contains((int) rtmp)) {
+                tcp.add((int) rtmp);
+            }
             if (rtp > 0 && rtp < 65535) {
                 udp.add((int) rtp);
                 udp.add((int) rtp + 1);

@@ -69,7 +69,9 @@ final class DashApiRoutes {
             Map<String, Object> v = api.config().video;
             String host = api.hostOf(q);
             return Response.json(Json.map("enabled", api.server.liveVideo.running(), "rtspPort", api.server.liveVideo.rtspPort(),
-                    "rtpPort", Json.num(v, "rtpPort", 8000), "streams", api.server.liveVideo.streams(Api.who(q), host),
+                    "rtpPort", Json.num(v, "rtpPort", 8000), "rtmpPort", api.server.liveVideo.rtmpPort(),
+                    "rtmpURL", api.server.liveVideo.rtmpPort() > 0 ? "rtmp://" + host + ":" + api.server.liveVideo.rtmpPort() + "/live" : "",
+                    "streams", api.server.liveVideo.streams(Api.who(q), host),
                     "publishURL", "rtsp://" + host + ":" + api.server.liveVideo.rtspPort() + "/live/NAME"));
         });
         r.add("GET", "/api/video/live/{path*}", SIGNED_IN, this::live);
