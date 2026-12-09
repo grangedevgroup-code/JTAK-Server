@@ -534,6 +534,7 @@ final class FedV2 {
             }
             case "ServerFederateGroupsStream" -> {
                 c.recv();
+                c.send(FigProto.encodeGroupsServing());
                 c.send(FigProto.encodeGroups(ses.policy.out()));
                 waitEnd(c, in);
                 c.finish(Grpc.OK, null);

@@ -55,6 +55,13 @@ public final class Federation implements AutoCloseable {
     private final FedTokens tokens;
     final Rol rol;
     private final FedHub hub;
+    private static final long ECHO_MS = 10 * 60_000L;
+    private final Map<String, Long> sent = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(1024, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> e) {
+            return size() > 20_000;
+        }
+    });
 
     public Federation(Server server) throws IOException {
         this.server = server;
@@ -641,6 +648,9 @@ public final class Federation implements AutoCloseable {
                 }
                 FedProto.Event f = outEvent(holder[0], m);
                 if (f != null) {
+                    if (f.event != null) {
+                        sent.put(echoKey(f.event), System.currentTimeMillis());
+                    }
                     out.event(FedProto.encode(f));
                 }
             }
@@ -810,8 +820,27 @@ public final class Federation implements AutoCloseable {
             }
         }
         if (f.event != null) {
+            if (isEcho(f.event)) {
+                ses.client.dropped.incrementAndGet();
+                return;
+            }
             server.broker.receiveFederated(ses.client, f.event, groups, Math.max(1, f.currentHops), p.noArchive());
         }
+    }
+
+    /** The uid, type and whole-second time of an event, which survive servers that drop provenance and flow tags. */
+    static String echoKey(CotEvent e) {
+        return e.uid + "|" + e.type + "|" + e.time.getEpochSecond();
+    }
+
+    /** True when a federate sent back an event this server federated, or speaks for a device connected here directly. */
+    boolean isEcho(CotEvent e) {
+        Long at = sent.get(echoKey(e));
+        if (at != null && System.currentTimeMillis() - at < ECHO_MS) {
+            return true;
+        }
+        Client local = server.broker.byUid(e.uid);
+        return local != null && !local.kind.equals("federate") && !local.kind.equals("link") && local.uid.equals(e.uid);
     }
 
     /** Turns a routed message into what this federate should receive, or null to skip it. */

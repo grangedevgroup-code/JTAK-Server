@@ -132,6 +132,11 @@ public final class FigProto {
         return w.toByteArray();
     }
 
+    /** A groups message that only says the stream is serving, which official clients wait for before sending events. */
+    public static byte[] encodeGroupsServing() {
+        return new Wire.Writer().msg(1, new Wire.Writer().uint(1, SERVING)).toByteArray();
+    }
+
     public static List<String> decodeGroups(byte[] b) {
         List<String> out = new ArrayList<>();
         Wire.Reader r = new Wire.Reader(b);

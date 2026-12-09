@@ -39,6 +39,18 @@ The installer and the control service open these ports in the firewall when they
 
 Federation v1 carries positions, chat and other events. Federation v2 also carries missions with their files, logs, map layers and data feeds, and data packages sent to people on the other server. Federated servers never delete each other's missions or content unless `allowFederatedDelete` is turned on, and `allowMissionFederation` set to false keeps missions local.
 
+## Federating with other servers
+
+These were tested by connecting JTAK to each server and exchanging positions and chat both ways:
+
+| Server | Protocol | Result |
+| --- | --- | --- |
+| TAK Server 5.7 | v2, TAK Server connecting to JTAK | Positions, chat and new missions go both ways |
+| OpenTAKServer 1.8 | v2, OpenTAKServer connecting to JTAK | Positions and chat go both ways |
+| FreeTAKServer 2.2 | v1, FreeTAKServer connecting to JTAK | JTAK's positions and chat reach FreeTAKServer; FreeTAKServer 2.2.1 does not send its own users' traffic to any federate |
+
+Each side has to trust the other's certificate authority. On TAK Server, give the federate at least one inbound and outbound group, or no data flows. FreeTAKServer does not reconnect on its own when the other server restarts, so turn its federation off and on again after a JTAK restart.
+
 ## Command line
 
 ```

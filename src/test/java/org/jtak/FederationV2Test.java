@@ -120,6 +120,30 @@ class FederationV2Test {
         assertTrue(c.federation.connections().stream().noneMatch(m -> m.get("name").toString().contains("intruder")));
     }
 
+    /** Official TAK Server clients wait for a SERVING stream update on the groups stream before they send any events. */
+    @Test
+    void groupStreamStartsWithServing() throws Exception {
+        var dctx = d.federationContext(List.of(c.ca.cert()));
+        SSLSocket s = (SSLSocket) dctx.getSocketFactory().createSocket("127.0.0.1", c.federation.v2Port());
+        SSLParameters p = s.getSSLParameters();
+        p.setApplicationProtocols(new String[] {"h2"});
+        s.setSSLParameters(p);
+        s.setSoTimeout(5000);
+        s.startHandshake();
+        try (Http2 h = Http2.client(s);
+             Grpc.ClientCall call = Grpc.ClientCall.open(h, "x", "/com.atakmap.FederatedChannel/ServerFederateGroupsStream", List.of(), 1 << 20)) {
+            call.send(new byte[0]);
+            call.closeSend();
+            byte[] first = call.recv();
+            org.jtak.proto.Wire.Reader r = new org.jtak.proto.Wire.Reader(first);
+            assertTrue(r.next(), "the first groups message is empty");
+            assertEquals(1, r.field, "the first groups message is not a stream update");
+            org.jtak.proto.Wire.Reader health = r.sub();
+            assertTrue(health.next());
+            assertEquals(FigProto.SERVING, (int) health.varint());
+        }
+    }
+
     @Test
     void unknownMethodsAnswerUnimplemented() throws Exception {
         var dctx = d.federationContext(List.of(c.ca.cert()));
