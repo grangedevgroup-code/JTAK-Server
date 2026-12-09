@@ -324,7 +324,23 @@ public final class HttpServer implements AutoCloseable {
                 co.finish();
             } else if (r.file != null) {
                 try (InputStream fin = Files.newInputStream(r.file)) {
-                    fin.transferTo(out);
+                    if (r.fileOffset > 0) {
+                        fin.skipNBytes(r.fileOffset);
+                    }
+                    if (r.fileLength >= 0) {
+                        long left = r.fileLength;
+                        byte[] buf = new byte[64 * 1024];
+                        while (left > 0) {
+                            int n = fin.read(buf, 0, (int) Math.min(buf.length, left));
+                            if (n < 0) {
+                                break;
+                            }
+                            out.write(buf, 0, n);
+                            left -= n;
+                        }
+                    } else {
+                        fin.transferTo(out);
+                    }
                 }
             } else {
                 out.write(r.body);

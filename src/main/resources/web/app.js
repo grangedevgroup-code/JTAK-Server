@@ -1708,7 +1708,7 @@
   }
 
   async function pageVideo() {
-    const v = await api("GET", "/api/video/streams");
+    const [v, recs] = await Promise.all([api("GET", "/api/video/streams"), api("GET", "/api/video/recordings").catch(() => [])]);
     const note = h("div");
     const stage = h("div", { class: "live-stage" });
     let player = null;
@@ -1742,6 +1742,9 @@
         ["", st => h("span", null,
           st.browser ? btn("video", "Watch", { class: "primary", onclick: () => watch(st) }) : null, " ",
           btn("copy", "Copy RTSP link", { onclick: () => copy(st.rtsp) }), " ",
+          me.admin ? btn("record", st.recording ? "Stop recording" : "Record", { onclick: async () => {
+            try { await api(st.recording ? "DELETE" : "POST", "/api/video-record/" + st.path); route(); } catch (ex) { flash(note, "error", ex.message); }
+          } }) : null, " ",
           me.admin ? btn("remove", "Stop", { class: "danger", onclick: async () => {
             if (!confirm("Stop " + st.path + " and disconnect its camera?")) return;
             try { await api("DELETE", "/api/video/streams/" + st.path); route(); } catch (ex) { flash(note, "error", ex.message); }
@@ -1753,7 +1756,28 @@
         v.rtmpURL ? ["RTMP (OBS, DJI)", h("span", { class: "mono" }, v.rtmpURL + "/NAME?user=USER&pass=PASSWORD")] : null,
         ["RTSP port", v.rtspPort], ["RTP port (UDP)", v.rtpPort || "Off"], ["RTMP port", v.rtmpPort || "Off"]]),
       h("pre", { class: "codes wrap" }, "ffmpeg -re -i input.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://USER:PASSWORD@" + v.publishURL.replace(/^rtsp:\/\//, ""))));
-    return h("div", null, stage, list, how);
+    const recUrl = m => "/api/video/recordings/" + m.path + "/" + m.file;
+    const recordings = panel("Recordings", h("div", { class: "body" },
+      table([
+        ["Stream", m => m.path],
+        ["Started", m => fmtTime(m.start)],
+        ["Length", m => Math.round(m.duration) + " s"],
+        ["Size", m => fmtBytes(m.size)],
+        ["Picture", m => m.width + " x " + m.height],
+        ["", m => h("span", null,
+          btn("video", "Play", { onclick: () => {
+            if (player) player.stop();
+            player = null;
+            stage.replaceChildren(h("div", { class: "live-title" }, m.path + " " + fmtTime(m.start)),
+              h("video", { class: "live-video", controls: true, autoplay: true, src: recUrl(m) }));
+          } }), " ",
+          h("a", { class: "button", href: recUrl(m) + "?download=1" }, "Download"), " ",
+          me.admin ? btn("remove", "Delete", { class: "danger", onclick: async () => {
+            if (!confirm("Delete this recording?")) return;
+            try { await api("DELETE", recUrl(m)); route(); } catch (ex) { flash(note, "error", ex.message); }
+          } }) : null)],
+      ], recs, "No recordings. Press Record on a live stream, or turn on recording for some paths under Configuration.")));
+    return h("div", null, stage, list, recordings, how);
   }
 
   async function telegramPanel() {

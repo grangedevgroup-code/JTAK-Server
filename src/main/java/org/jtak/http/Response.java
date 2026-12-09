@@ -25,6 +25,10 @@ public final class Response {
     public final List<String> cookies = new ArrayList<>();
     public byte[] body = new byte[0];
     public Path file;
+    /** The first byte of the file to send, for range requests. */
+    public long fileOffset;
+    /** How many bytes of the file to send, or -1 for the rest of it. */
+    public long fileLength = -1;
     public BodyWriter writer;
     /** Called after the response is written, with the raw socket streams, for protocol upgrades. */
     public Upgrade upgrade;
@@ -118,9 +122,45 @@ public final class Response {
             return -1;
         }
         if (file != null) {
-            return Files.size(file);
+            return fileLength >= 0 ? fileLength : Files.size(file) - fileOffset;
         }
         return body.length;
+    }
+
+    /** A file answering a single-range Range header with 206 or 416, or the whole file without one. */
+    public static Response ranged(Path p, String type, String range) throws IOException {
+        long size = Files.size(p);
+        Response r = file(p, type).header("Accept-Ranges", "bytes");
+        if (range == null || range.isBlank()) {
+            return r;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("bytes=(\\d*)-(\\d*)").matcher(range.strip());
+        if (!m.matches() || m.group(1).isEmpty() && m.group(2).isEmpty()) {
+            return r;
+        }
+        long start;
+        long end;
+        try {
+            if (m.group(1).isEmpty()) {
+                long suffix = Long.parseLong(m.group(2));
+                start = Math.max(0, size - suffix);
+                end = size - 1;
+            } else {
+                start = Long.parseLong(m.group(1));
+                end = m.group(2).isEmpty() ? size - 1 : Math.min(Long.parseLong(m.group(2)), size - 1);
+            }
+        } catch (NumberFormatException e) {
+            return r;
+        }
+        if (start >= size || start > end) {
+            Response bad = new Response(416).header("Content-Range", "bytes */" + size);
+            bad.body = new byte[0];
+            return bad;
+        }
+        r.status = 206;
+        r.fileOffset = start;
+        r.fileLength = end - start + 1;
+        return r.header("Content-Range", "bytes " + start + "-" + end + "/" + size);
     }
 
     /** Holder for the node id shown in API envelopes. */

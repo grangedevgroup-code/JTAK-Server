@@ -266,6 +266,7 @@ public final class H264 {
                 cy = 2 - frameOnly;
             } else if (chroma == 3) {
                 cx = 1;
+                cy = 2 - frameOnly;
             } else if (chroma == 2) {
                 cy = 2 - frameOnly;
             }

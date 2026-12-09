@@ -127,7 +127,8 @@ public final class Server implements AutoCloseable {
         this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
         this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
         this.videoConnections = store("video-connections.jsonl");
-        this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost);
+        this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
+                dataDir.resolve("recordings"));
         broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
         backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
         backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
@@ -175,6 +176,10 @@ public final class Server implements AutoCloseable {
         history.prune();
         int chats = history.purgeChat(c.geochatDays);
         int expired = files.expire(Instant.now());
+        int recordings = liveVideo.pruneRecordings();
+        if (recordings > 0) {
+            LOG.info("retention removed " + recordings + " old video recordings");
+        }
         java.util.Set<String> archivedHashes = new java.util.HashSet<>();
         for (java.util.Map<String, Object> a : missions.archived()) {
             for (java.util.Map<String, Object> ct : org.jtak.core.Missions.list(org.jtak.util.Json.obj(a, "mission"), "contents")) {

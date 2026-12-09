@@ -27,12 +27,16 @@ public final class LiveVideo {
     private final Directory directory;
     private final Collection videos;
     private final Supplier<String> publicHost;
+    private final java.nio.file.Path recordingsDir;
+    private final Map<String, java.util.concurrent.atomic.AtomicBoolean> recorders = new java.util.concurrent.ConcurrentHashMap<>();
     private RtspServer rtsp;
     private org.jtak.media.RtmpServer rtmp;
     private volatile int rtspPort;
     private volatile int rtmpPort;
 
-    public LiveVideo(Supplier<Config> config, Directory directory, Collection videos, Supplier<String> publicHost) {
+    public LiveVideo(Supplier<Config> config, Directory directory, Collection videos, Supplier<String> publicHost,
+            java.nio.file.Path recordingsDir) {
+        this.recordingsDir = recordingsDir;
         this.config = config;
         this.publicHost = publicHost;
         this.directory = directory;
@@ -165,6 +169,9 @@ public final class LiveVideo {
                         "rtspReliable", 1, "networkTimeout", 5000, "bufferTime", -1, "active", true)),
                 "updated", Instant.now().toString()));
         LOG.info("live video stream available path=" + st.name + " by " + st.publisher + " from " + st.source);
+        if (shouldRecord(st.name)) {
+            startRecording(st);
+        }
     }
 
     private void unpublished(Registry.Stream st) {
@@ -188,9 +195,233 @@ public final class LiveVideo {
             out.add(Json.map("path", st.name, "publisher", st.publisher, "source", st.source, "started", st.started.toString(),
                     "readers", st.readers(), "bytes", st.bytesIn.get(), "packets", st.packetsIn.get(), "codecs", codecs,
                     "browser", browser, "groups", groups(st), "lastData", last == null ? "" : last.toString(),
-                    "rtsp", "rtsp://" + host + ":" + rtspPort + "/" + st.name));
+                    "rtsp", "rtsp://" + host + ":" + rtspPort + "/" + st.name, "recording", isRecording(st.name)));
         }
         return out;
+    }
+
+    boolean shouldRecord(String name) {
+        if (Json.bool(cfg(), "record", false)) {
+            return true;
+        }
+        for (String p : Json.strings(cfg(), "recordPaths")) {
+            String q = p.replaceAll("^[/ ]+|[/ ]+$", "");
+            if (!q.isEmpty() && (name.equals(q) || name.startsWith(q + "/"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean isRecording(String name) {
+        return recorders.containsKey(name);
+    }
+
+    /** Starts recording a live stream to MP4 files, returning false when it is already recording. */
+    public boolean startRecording(Registry.Stream st) {
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        if (recorders.putIfAbsent(st.name, stop) != null) {
+            return false;
+        }
+        Thread.ofVirtual().name("record-" + st.name).start(() -> {
+            try {
+                record(st, stop);
+            } finally {
+                recorders.remove(st.name, stop);
+            }
+        });
+        return true;
+    }
+
+    public boolean stopRecording(String name) {
+        java.util.concurrent.atomic.AtomicBoolean stop = name == null ? null : recorders.get(name);
+        if (stop != null) {
+            stop.set(true);
+        }
+        return stop != null;
+    }
+
+    private void record(Registry.Stream st, java.util.concurrent.atomic.AtomicBoolean stop) {
+        org.jtak.media.Live live;
+        try {
+            live = org.jtak.media.Live.of(st);
+            String wait = live.await(java.time.Duration.ofSeconds(20));
+            if (!wait.isEmpty()) {
+                LOG.warning("stream " + st.name + " cannot be recorded: " + wait);
+                return;
+            }
+        } catch (IllegalArgumentException e) {
+            LOG.warning("stream " + st.name + " cannot be recorded: " + e.getMessage());
+            return;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        LOG.info("recording started path=" + st.name);
+        try {
+            while (!recordSegment(st, live, stop)) {
+                LOG.fine("starting the next recording file for " + st.name);
+            }
+        } finally {
+            LOG.info("recording stopped path=" + st.name);
+        }
+    }
+
+    /** Records one file and returns true when recording should end rather than roll over to a new file. */
+    private boolean recordSegment(Registry.Stream st, org.jtak.media.Live live, java.util.concurrent.atomic.AtomicBoolean stop) {
+        Object[] params = live.params();
+        if (params == null) {
+            return true;
+        }
+        org.jtak.media.H264.SpsInfo info = (org.jtak.media.H264.SpsInfo) params[2];
+        Instant start = Instant.now();
+        long minutes = Math.max(1, Json.num(cfg(), "recordMinutes", 30));
+        Instant end = start.plus(java.time.Duration.ofMinutes(minutes));
+        String stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(java.time.ZoneOffset.UTC).format(start);
+        java.nio.file.Path file = recordingsDir.resolve(st.name).resolve(stamp + ".mp4");
+        org.jtak.media.Mp4Writer w;
+        try {
+            w = new org.jtak.media.Mp4Writer(file, (byte[]) params[0], (byte[]) params[1], info);
+        } catch (IOException e) {
+            LOG.warning("recording " + st.name + " failed: " + e.getMessage());
+            return true;
+        }
+        org.jtak.media.Live.Viewer v = live.watch();
+        boolean ended = false;
+        try {
+            while (true) {
+                if (stop.get() || st.isClosed()) {
+                    ended = true;
+                    break;
+                }
+                if (v.isDone() || Instant.now().isAfter(end)) {
+                    break;
+                }
+                byte[] frag = v.queue.poll(1, java.util.concurrent.TimeUnit.SECONDS);
+                if (frag != null && frag.length > 0) {
+                    try {
+                        w.writeFragment(frag);
+                    } catch (IOException e) {
+                        LOG.fine("skipped a recording fragment for " + st.name + ": " + e.getMessage());
+                    }
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            ended = true;
+        } finally {
+            live.unwatch(v);
+        }
+        double dur = w.duration();
+        try {
+            w.close();
+        } catch (IOException e) {
+            LOG.fine("recording file for " + st.name + " was not kept: " + e.getMessage());
+            return ended;
+        }
+        try {
+            Map<String, Object> meta = Json.map("path", st.name, "file", file.getFileName().toString(), "start", start.toString(),
+                    "end", Instant.now().toString(), "duration", Math.round(dur * 1000) / 1000.0, "size", java.nio.file.Files.size(file),
+                    "publisher", st.publisher, "groups", groups(st), "width", info.width(), "height", info.height());
+            java.nio.file.Files.writeString(file.resolveSibling(file.getFileName() + ".json"), Json.write(meta));
+        } catch (IOException e) {
+            LOG.warning("could not save recording details for " + st.name + ": " + e.getMessage());
+        }
+        return ended;
+    }
+
+    /** Every saved recording, newest first. */
+    public List<Map<String, Object>> recordings() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (!java.nio.file.Files.isDirectory(recordingsDir)) {
+            return out;
+        }
+        try (var walk = java.nio.file.Files.walk(recordingsDir, 12)) {
+            for (java.nio.file.Path p : walk.filter(x -> x.toString().endsWith(".mp4.json")).toList()) {
+                try {
+                    out.add(Json.parseObject(java.nio.file.Files.readString(p)));
+                } catch (IOException | RuntimeException e) {
+                    LOG.fine("skipped bad recording details " + p);
+                }
+            }
+        } catch (IOException e) {
+            LOG.fine("could not list recordings: " + e.getMessage());
+        }
+        out.sort((a, b) -> Json.str(b, "start", "").compareTo(Json.str(a, "start", "")));
+        return out;
+    }
+
+    public static boolean recordingVisible(Identity id, Map<String, Object> m) {
+        List<String> g = Json.strings(m, "groups");
+        if (id == null) {
+            return false;
+        }
+        if (id.admin() || g.isEmpty()) {
+            return true;
+        }
+        for (String x : g) {
+            if (id.inGroups().contains(x) || id.outGroups().contains(x)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The saved details and file of a recording addressed as path/file.mp4, or null. */
+    public Object[] findRecording(String rest) {
+        String r = rest == null ? "" : rest.replaceAll("^/+|/+$", "");
+        int i = r.lastIndexOf('/');
+        if (i < 0) {
+            return null;
+        }
+        String path = Registry.cleanPath(r.substring(0, i));
+        String file = r.substring(i + 1);
+        if (path == null || !file.matches("[0-9]{8}-[0-9]{6}\\.mp4")) {
+            return null;
+        }
+        java.nio.file.Path full = recordingsDir.resolve(path).resolve(file).normalize();
+        if (!full.startsWith(recordingsDir.normalize())) {
+            return null;
+        }
+        try {
+            Map<String, Object> meta = Json.parseObject(java.nio.file.Files.readString(full.resolveSibling(file + ".json")));
+            return java.nio.file.Files.isRegularFile(full) ? new Object[] {meta, full} : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    public boolean deleteRecording(java.nio.file.Path full) {
+        try {
+            boolean a = java.nio.file.Files.deleteIfExists(full);
+            java.nio.file.Files.deleteIfExists(full.resolveSibling(full.getFileName() + ".json"));
+            return a;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Deletes recordings older than the configured number of days and returns how many went. */
+    public int pruneRecordings() {
+        long days = Json.num(cfg(), "recordDays", 7);
+        if (days <= 0) {
+            return 0;
+        }
+        Instant cut = Instant.now().minus(java.time.Duration.ofDays(days));
+        int n = 0;
+        for (Map<String, Object> m : recordings()) {
+            try {
+                if (Instant.parse(Json.str(m, "end", "")).isBefore(cut)) {
+                    Object[] f = findRecording(Json.str(m, "path", "") + "/" + Json.str(m, "file", ""));
+                    if (f != null && deleteRecording((java.nio.file.Path) f[1])) {
+                        n++;
+                    }
+                }
+            } catch (java.time.format.DateTimeParseException e) {
+                LOG.finest("recording without an end time");
+            }
+        }
+        return n;
     }
 
     /** Ends a stream and drops its publisher's connection, returning false when there is none. */

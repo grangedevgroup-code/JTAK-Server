@@ -51,6 +51,21 @@ class MediaTest {
         assertEquals("live/cam1", Registry.cleanPath("/live/cam1/"));
     }
 
+    @Test
+    void spsSizesAreCroppedForEveryChromaFormat() {
+        java.util.HexFormat hex = java.util.HexFormat.of();
+        org.jtak.media.H264.SpsInfo yuv444 = org.jtak.media.H264.parseSps(hex.parseHex("67f4001e919680a02ff89c0440000003004000000ca3c58ba800"));
+        assertEquals(640, yuv444.width());
+        assertEquals(360, yuv444.height());
+        org.jtak.media.H264.SpsInfo yuv420 = org.jtak.media.H264.parseSps(hex.parseHex("6742c01eda0280bfe5c044000003000400000300c83c58ba8000"));
+        assertEquals(640, yuv420.width());
+        assertEquals(360, yuv420.height());
+        org.jtak.media.H264.SpsInfo yuv422 = org.jtak.media.H264.parseSps(hex.parseHex("677a0028bcb403c0113f1380880000030008000003019078c19500"));
+        assertEquals(1920, yuv422.width());
+        assertEquals(1080, yuv422.height());
+        assertEquals("avc1.42C01E", yuv420.codec());
+    }
+
     static Process ffmpegPublish(String url, String transport) throws IOException {
         return ffmpegPublish(url, transport, 6);
     }
@@ -209,9 +224,51 @@ class MediaTest {
                 Process red = new ProcessBuilder("ffprobe", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
                         "rtsp://redguy:redpass123@127.0.0.1:" + rtspPort + "/live/uav1").redirectErrorStream(true).start();
                 assertTrue(red.waitFor(20, TimeUnit.SECONDS) && red.exitValue() != 0, "a reader outside the stream's groups got in");
-                int code = hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + c.httpPort
-                        + "/api/video/streams/live/uav1")).header("Authorization", ServerTest.basic("boss", "bosspass12")).DELETE().build(),
-                        java.net.http.HttpResponse.BodyHandlers.ofString()).statusCode();
+                String boss = ServerTest.basic("boss", "bosspass12");
+                java.util.function.BiFunction<String, String, Integer> call = (method, path) -> {
+                    try {
+                        return hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + c.httpPort + path))
+                                .header("Authorization", boss).method(method, java.net.http.HttpRequest.BodyPublishers.noBody()).build(),
+                                java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode();
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                };
+                assertEquals(200, call.apply("POST", "/api/video-record/live/uav1"));
+                assertEquals(409, call.apply("POST", "/api/video-record/live/uav1"));
+                assertTrue(get.apply("/api/video/streams", pilot).contains("\"recording\":true"));
+                Thread.sleep(6000);
+                assertEquals(200, call.apply("DELETE", "/api/video-record/live/uav1"));
+                long until = System.currentTimeMillis() + 10_000;
+                String recs = get.apply("/api/video/recordings", pilot);
+                while (!recs.contains(".mp4") && System.currentTimeMillis() < until) {
+                    Thread.sleep(200);
+                    recs = get.apply("/api/video/recordings", pilot);
+                }
+                assertTrue(recs.contains("\"path\":\"live/uav1\"") && recs.contains("\"width\":320"), recs);
+                assertEquals("[]", get.apply("/api/video/recordings", ServerTest.basic("redguy", "redpass123")), "another group saw the recording");
+                String file = recs.replaceFirst(".*\"file\":\"([^\"]+)\".*", "$1");
+                java.nio.file.Path saved = java.nio.file.Files.createTempFile("jtak-rec", ".mp4");
+                hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + c.httpPort
+                        + "/api/video/recordings/live/uav1/" + file)).header("Authorization", pilot).build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofFile(saved));
+                Process probe = new ProcessBuilder("ffprobe", "-hide_banner", "-loglevel", "error", "-select_streams", "v:0",
+                        "-count_frames", "-show_entries", "stream=codec_name,width,nb_read_frames:format=duration", "-of", "default=nw=1",
+                        saved.toString()).redirectErrorStream(true).start();
+                String info = new String(probe.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(probe.waitFor(30, TimeUnit.SECONDS));
+                assertTrue(info.contains("codec_name=h264") && info.contains("width=320"), info);
+                double secs = Double.parseDouble(info.replaceFirst("(?s).*duration=([0-9.]+).*", "$1"));
+                int frames = Integer.parseInt(info.replaceFirst("(?s).*nb_read_frames=([0-9]+).*", "$1"));
+                assertTrue(secs > 3 && frames > 40, "the recording is too short: " + info);
+                java.net.http.HttpResponse<byte[]> part = hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(
+                        "http://127.0.0.1:" + c.httpPort + "/api/video/recordings/live/uav1/" + file)).header("Authorization", pilot)
+                        .header("Range", "bytes=4-11").build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(206, part.statusCode());
+                assertEquals("ftypisom", new String(part.body(), StandardCharsets.ISO_8859_1));
+                assertTrue(part.headers().firstValue("content-range").orElse("").startsWith("bytes 4-11/"));
+                java.nio.file.Files.deleteIfExists(saved);
+                int code = call.apply("DELETE", "/api/video/streams/live/uav1");
                 assertEquals(204, code);
                 assertNull(s.liveVideo.registry.get("live/uav1"));
                 assertTrue(pub.waitFor(20, TimeUnit.SECONDS), "the publisher was not disconnected");

@@ -32,6 +32,9 @@ public final class Live {
     private final Object lock = new Object();
     private byte[] init;
     private String codec = "";
+    private byte[] spsUsed;
+    private byte[] ppsUsed;
+    private H264.SpsInfo info;
     private final Set<Viewer> viewers = ConcurrentHashMap.newKeySet();
     private long seq;
     private long base;
@@ -174,6 +177,9 @@ public final class Live {
                 }
                 init = Fmp4.init(dep.sps, dep.pps, info, TIMESCALE);
                 codec = info.codec();
+                this.info = info;
+                spsUsed = dep.sps;
+                ppsUsed = dep.pps;
                 ready.countDown();
             }
             if (!started) {
@@ -246,6 +252,13 @@ public final class Live {
     public String codec() {
         synchronized (lock) {
             return codec;
+        }
+    }
+
+    /** The parameter sets and picture size the init segment was built from, or null before the first key frame. */
+    public Object[] params() {
+        synchronized (lock) {
+            return init == null ? null : new Object[] {spsUsed, ppsUsed, info};
         }
     }
 

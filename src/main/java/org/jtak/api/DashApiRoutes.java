@@ -75,6 +75,47 @@ final class DashApiRoutes {
                     "publishURL", "rtsp://" + host + ":" + api.server.liveVideo.rtspPort() + "/live/NAME"));
         });
         r.add("GET", "/api/video/live/{path*}", SIGNED_IN, this::live);
+        r.add("GET", "/api/video/recordings", SIGNED_IN, q -> {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Map<String, Object> m : api.server.liveVideo.recordings()) {
+                if (org.jtak.core.LiveVideo.recordingVisible(Api.who(q), m)) {
+                    out.add(m);
+                }
+            }
+            return Response.json(out);
+        });
+        r.add("GET", "/api/video/recordings/{rest*}", SIGNED_IN, q -> {
+            Object[] f = api.server.liveVideo.findRecording(q.param("rest"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> meta = f == null ? null : (Map<String, Object>) f[0];
+            if (meta == null || !org.jtak.core.LiveVideo.recordingVisible(Api.who(q), meta)) {
+                return Response.json(404, Json.map("error", "recording not found"));
+            }
+            Response r2 = Response.ranged((java.nio.file.Path) f[1], "video/mp4", q.header("range"));
+            if (!q.query("download", "").isEmpty()) {
+                r2.attachment(Json.str(meta, "path", "").replace('/', '-') + "-" + Json.str(meta, "file", ""));
+            }
+            return r2;
+        });
+        r.add("DELETE", "/api/video/recordings/{rest*}", ADMIN, q -> {
+            Object[] f = api.server.liveVideo.findRecording(q.param("rest"));
+            if (f == null) {
+                return Response.json(404, Json.map("error", "recording not found"));
+            }
+            api.server.liveVideo.deleteRecording((java.nio.file.Path) f[1]);
+            return Response.empty(204);
+        });
+        r.add("POST", "/api/video-record/{path*}", ADMIN, q -> {
+            org.jtak.media.Registry.Stream st = api.server.liveVideo.registry.get(q.param("path"));
+            if (st == null) {
+                return Response.json(404, Json.map("error", "no live stream at that path"));
+            }
+            return api.server.liveVideo.startRecording(st) ? Response.json(Json.map("ok", true, "recording", true))
+                    : Response.json(409, Json.map("error", "that stream is already recording"));
+        });
+        r.add("DELETE", "/api/video-record/{path*}", ADMIN, q -> api.server.liveVideo.stopRecording(
+                org.jtak.media.Registry.cleanPath(q.param("path"))) ? Response.json(Json.map("ok", true, "recording", false))
+                : Response.json(404, Json.map("error", "that stream is not recording")));
         r.add("DELETE", "/api/video/streams/{path*}", ADMIN, q -> api.server.liveVideo.stop(q.param("path"))
                 ? Response.empty(204) : Response.json(404, Json.map("error", "no live stream at that path")));
         r.add("POST", "/api/telegram", ADMIN, q -> {
