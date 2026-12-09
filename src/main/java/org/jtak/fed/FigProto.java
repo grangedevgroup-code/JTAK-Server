@@ -171,6 +171,71 @@ public final class FigProto {
         return new Blob(type, data, name);
     }
 
+    /** A ROL program with its files, groups, provenance and hop counts. */
+    public record Rol(String program, List<Blob> payload, List<String> groups, List<FedProto.Provenance> provenance,
+            long maxHops, long currentHops) {
+    }
+
+    public static byte[] encodeRol(Rol r) {
+        Wire.Writer w = new Wire.Writer();
+        w.str(1, r.program());
+        for (Blob b : r.payload()) {
+            w.bytes(2, encodeBlob(b));
+        }
+        for (String g : r.groups()) {
+            w.str(3, g);
+        }
+        for (FedProto.Provenance p : r.provenance()) {
+            w.msg(4, new Wire.Writer().str(1, p.serverId()).str(2, p.serverName()));
+        }
+        if (r.maxHops() > 0 || r.currentHops() > 0) {
+            w.msg(5, new Wire.Writer().uint(1, r.maxHops()).uint(2, r.currentHops()));
+        }
+        return w.toByteArray();
+    }
+
+    public static Rol decodeRol(byte[] b) {
+        String program = "";
+        List<Blob> payload = new ArrayList<>();
+        List<String> groups = new ArrayList<>();
+        List<FedProto.Provenance> prov = new ArrayList<>();
+        long maxHops = 0;
+        long current = 0;
+        Wire.Reader r = new Wire.Reader(b);
+        while (r.next()) {
+            switch (r.field) {
+                case 1 -> program = r.string();
+                case 2 -> payload.add(decodeBlob(r.bytes()));
+                case 3 -> groups.add(r.string());
+                case 4 -> {
+                    Wire.Reader p = r.sub();
+                    String id = "";
+                    String name = "";
+                    while (p.next()) {
+                        switch (p.field) {
+                            case 1 -> id = p.string();
+                            case 2 -> name = p.string();
+                            default -> p.skip();
+                        }
+                    }
+                    prov.add(new FedProto.Provenance(id, name));
+                }
+                case 5 -> {
+                    Wire.Reader h = r.sub();
+                    while (h.next()) {
+                        switch (h.field) {
+                            case 1 -> maxHops = h.varint();
+                            case 2 -> current = h.varint();
+                            default -> h.skip();
+                        }
+                    }
+                }
+                default -> r.skip();
+            }
+        }
+        return new Rol(program, payload, groups, prov, maxHops, current);
+    }
+
     public static byte[] encodeToken(String token) {
         return new Wire.Writer().str(1, token).toByteArray();
     }

@@ -61,9 +61,26 @@ class Http2Test {
     @Test
     @org.junit.jupiter.api.Timeout(60)
     void echoesLargeBodiesBothWaysWithFlowControlAndTrailers() throws Exception {
-        try (ServerSocket ss = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+        echo(0, 40 << 20);
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(60)
+    void echoesWithSmallSocketBuffersWithoutDeadlock() throws Exception {
+        echo(8192, 8 << 20);
+    }
+
+    private static void echo(int socketBuffer, int size) throws Exception {
+        try (ServerSocket ss = new ServerSocket()) {
+            if (socketBuffer > 0) {
+                ss.setReceiveBufferSize(socketBuffer);
+            }
+            ss.bind(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 8);
             Thread.ofVirtual().start(() -> {
                 try (Socket s = ss.accept()) {
+                    if (socketBuffer > 0) {
+                        s.setSendBufferSize(socketBuffer);
+                    }
                     Http2.serve(s, st -> {
                         String path = Http2.header(st.requestHeaders(), ":path");
                         st.sendHeaders(f(":status", "200", "x-path", path), false);
@@ -78,9 +95,14 @@ class Http2Test {
                     throw new RuntimeException(e);
                 }
             });
-            Socket s = new Socket(InetAddress.getLoopbackAddress(), ss.getLocalPort());
+            Socket s = new Socket();
+            if (socketBuffer > 0) {
+                s.setReceiveBufferSize(socketBuffer);
+                s.setSendBufferSize(socketBuffer);
+            }
+            s.connect(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), ss.getLocalPort()));
             try (Http2 c = Http2.client(s)) {
-                byte[] body = new byte[40 << 20];
+                byte[] body = new byte[size];
                 new Random(7).nextBytes(body);
                 for (int round = 0; round < 2; round++) {
                     Http2.Stream st = c.open(f(":method", "POST", ":scheme", "http", ":path", "/echo/" + round, ":authority", "x"), false);

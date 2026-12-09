@@ -341,7 +341,8 @@ public final class Inputs {
         }
         Map<String, Map<String, Object>> want = new LinkedHashMap<>();
         for (Map<String, Object> d : store.values()) {
-            boolean streaming = !"Predicate".equalsIgnoreCase(Json.str(d, "type", "Streaming"));
+            String dt = Json.str(d, "type", "Streaming");
+            boolean streaming = !"Predicate".equalsIgnoreCase(dt) && !"Federation".equalsIgnoreCase(dt);
             if (Json.bool(d, "enabled", true) && streaming) {
                 want.put(key(d), d);
             }

@@ -32,6 +32,7 @@ final class FedV2 {
     static final String SERVICE = "/com.atakmap.FederatedChannel/";
     private static final int MAX_MESSAGE = 8 << 20;
     private static final long LINGER_MS = 5_000;
+    private static final int ROL_PENDING = 1000;
 
     private final Federation fed;
     private final Server server;
@@ -105,9 +106,58 @@ final class FedV2 {
         long generation;
         final CompletableFuture<Void> closed = new CompletableFuture<>();
         private Grpc.ServerCall events;
+        private Grpc.ServerCall rolCall;
+        private final List<byte[]> rolPending = new ArrayList<>();
 
         Inbound(String key) {
             this.key = key;
+        }
+
+        /** Opens the ROL stream to this federate and sends what waited for it. */
+        void rolStream(Grpc.ServerCall c) {
+            List<byte[]> waiting;
+            synchronized (rolPending) {
+                rolCall = c;
+                waiting = new ArrayList<>(rolPending);
+                rolPending.clear();
+            }
+            for (byte[] m : waiting) {
+                sendRol(c, m);
+            }
+        }
+
+        void dropRol(Grpc.ServerCall c) {
+            synchronized (rolPending) {
+                if (rolCall == c) {
+                    rolCall = null;
+                }
+            }
+        }
+
+        @Override
+        public void rol(byte[] encoded) {
+            Grpc.ServerCall c;
+            synchronized (rolPending) {
+                c = rolCall;
+                if (c == null) {
+                    if (rolPending.size() < ROL_PENDING) {
+                        rolPending.add(encoded);
+                    } else {
+                        LOG.fine("ROL queue for federate " + key + " is full, message dropped");
+                    }
+                    return;
+                }
+            }
+            sendRol(c, encoded);
+        }
+
+        private void sendRol(Grpc.ServerCall c, byte[] m) {
+            try {
+                c.send(m);
+            } catch (IOException e) {
+                dropRol(c);
+                LOG.log(Level.FINE, "ROL stream to federate " + key + " ended", e);
+            }
         }
 
         synchronized void events(Grpc.ServerCall c) {
@@ -425,6 +475,21 @@ final class FedV2 {
         c.finish(Grpc.OK, null);
     }
 
+    /** Keeps the node id a federate gives in its subscription, so programs are not sent back to it. */
+    private static void noteNode(Federation.Session ses, byte[] sub) {
+        if (sub == null || sub.length == 0) {
+            return;
+        }
+        try {
+            FigProto.Subscription s = FigProto.decodeSubscription(sub);
+            if (s.identity() != null && !s.identity().serverId().isEmpty()) {
+                ses.node = s.identity().serverId();
+            }
+        } catch (RuntimeException e) {
+            LOG.finest("subscription without an identity");
+        }
+    }
+
     private void waitEnd(Grpc.ServerCall c, Inbound in) {
         CompletableFuture.anyOf(c.canceled(), in.closed).join();
     }
@@ -453,7 +518,7 @@ final class FedV2 {
                 c.finish(Grpc.OK, null);
             }
             case "ClientEventStream" -> {
-                c.recv();
+                noteNode(ses, c.recv());
                 in.events(c);
                 waitEnd(c, in);
                 in.dropEvents(c);
@@ -473,13 +538,16 @@ final class FedV2 {
                 c.finish(Grpc.OK, null);
             }
             case "ClientROLStream" -> {
-                c.recv();
+                noteNode(ses, c.recv());
+                in.rolStream(c);
+                fed.rol.snapshot(ses);
                 waitEnd(c, in);
+                in.dropRol(c);
                 c.finish(Grpc.OK, null);
             }
             case "ServerROLStream" -> {
-                while (c.recv() != null) {
-                    LOG.fine("ROL message from federate " + ses.policy.name() + " ignored");
+                for (byte[] m; (m = c.recv()) != null; ) {
+                    fed.rol.receive(ses, m);
                 }
                 c.send(subscription(FigProto.TAK_SERVER));
                 c.finish(Grpc.OK, null);
@@ -571,7 +639,7 @@ final class FedV2 {
             Grpc.ClientCall eventsIn = subscribe(conn, authority, "ClientEventStream", auth, sub, calls);
             Grpc.ClientCall rolIn = subscribe(conn, authority, "ClientROLStream", auth, sub, calls);
             Grpc.ClientCall eventsOut = open(conn, authority, "ServerEventStream", auth, calls);
-            open(conn, authority, "ServerROLStream", auth, calls);
+            Grpc.ClientCall rolOut = open(conn, authority, "ServerROLStream", auth, calls);
             Federation.Out out = new Federation.Out() {
                 @Override
                 public void event(byte[] encoded) throws IOException {
@@ -587,6 +655,13 @@ final class FedV2 {
                 public void close() {
                     conn.close();
                 }
+
+                @Override
+                public void rol(byte[] encoded) throws IOException {
+                    synchronized (rolOut) {
+                        rolOut.send(encoded);
+                    }
+                }
             };
             Federation.Session ses = fed.attach(p, "OUTBOUND", l, peer, authority, "v2", out);
             if (ses == null) {
@@ -597,7 +672,8 @@ final class FedV2 {
             try {
                 reader(groupsIn, "ServerFederateGroupsStream", failed, m -> fed.remoteGroups(ses, FigProto.decodeGroups(m)));
                 reader(eventsIn, "ClientEventStream", failed, m -> fed.receive(ses, m));
-                reader(rolIn, "ClientROLStream", failed, m -> LOG.fine("ROL message from federate " + l.name + " ignored"));
+                reader(rolIn, "ClientROLStream", failed, m -> fed.rol.receive(ses, m));
+                fed.rol.snapshot(ses);
                 Thread.ofVirtual().name("federation-v2-health-" + l.name).start(() -> healthLoop(conn, authority, auth, failed));
                 conn.closedFuture().thenRun(() -> failed.complete("the federate closed the connection"));
                 ses.client.onClose(() -> failed.complete("the link closed"));

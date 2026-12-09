@@ -278,10 +278,17 @@ public final class Broker {
         if (uid.isEmpty()) {
             return;
         }
+        Client local = byUid.get(uid);
+        if (local != null && local != c && uid.equals(local.uid)) {
+            return;
+        }
         c.relayed.put(uid, callsign == null ? "" : callsign);
         byUid.put(uid, c);
         if (callsign != null && !callsign.isEmpty()) {
-            byCallsign.put(callsign, c);
+            Client named = byCallsign.get(callsign);
+            if (named == null || named == c || !callsign.equals(named.callsign) || named.kind.equals("federate")) {
+                byCallsign.put(callsign, c);
+            }
         }
     }
 

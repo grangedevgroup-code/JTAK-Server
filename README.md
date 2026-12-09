@@ -37,6 +37,8 @@ Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-b
 
 The installer and the control service open these ports in the firewall when they are in use. Settings live in `config.json` in the data folder (`/var/lib/jtak` on Linux, `%ProgramData%\JTAK` on Windows), and federation settings in `federation.json` next to it.
 
+Federation v1 carries positions, chat and other events. Federation v2 also carries missions with their files, logs, map layers and data feeds, and data packages sent to people on the other server. Federated servers never delete each other's missions or content unless `allowFederatedDelete` is turned on, and `allowMissionFederation` set to false keeps missions local.
+
 ## Command line
 
 ```

@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.31")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.32")
 
 repositories {
     mavenCentral()
@@ -56,8 +56,15 @@ tasks.jar {
 tasks.test {
     useJUnitPlatform()
     maxHeapSize = "1g"
+    systemProperty("junit.jupiter.execution.timeout.default", "3 m")
+    systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
+    systemProperty("junit.jupiter.execution.timeout.threaddump.enabled", "true")
     testLogging {
-        events("failed")
+        if (System.getenv("CI") != null) {
+            events("started", "failed")
+        } else {
+            events("failed")
+        }
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }

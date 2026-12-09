@@ -43,7 +43,7 @@ public final class Federation implements AutoCloseable {
     static final String CONTACT = "t-x-jtak-fed-contact";
     private static final int MAX_FRAME = 8 << 20;
 
-    private final Server server;
+    final Server server;
     public final FedConfig config;
     private final Collection seen;
     private final Map<Client, Session> sessions = new ConcurrentHashMap<>();
@@ -53,12 +53,14 @@ public final class Federation implements AutoCloseable {
     private volatile int listenerPort = -1;
     private final FedV2 v2;
     private final FedTokens tokens;
+    final Rol rol;
 
     public Federation(Server server) throws IOException {
         this.server = server;
         this.config = new FedConfig(server.dataDir.resolve("federation.json"), 9001);
         this.seen = server.store("federates-seen.jsonl");
         this.tokens = new FedTokens(server.dataDir.resolve("federation-token.key"));
+        this.rol = new Rol(this);
         this.v2 = new FedV2(this, server, tokens);
         server.broker.onIdentified(this::announce);
     }
@@ -79,13 +81,16 @@ public final class Federation implements AutoCloseable {
         final String version;
         final Instant since = Instant.now();
         final Set<String> remoteGroups = ConcurrentHashMap.newKeySet();
+        final Out out;
         volatile Policy policy;
+        volatile String node = "";
 
-        Session(Client client, String direction, String version, Policy policy) {
+        Session(Client client, String direction, String version, Policy policy, Out out) {
             this.client = client;
             this.direction = direction;
             this.version = version;
             this.policy = policy;
+            this.out = out;
         }
     }
 
@@ -96,6 +101,11 @@ public final class Federation implements AutoCloseable {
         void flush() throws IOException;
 
         void close();
+
+        /** Sends one encoded ROL message, which only federation v2 carries. */
+        default void rol(byte[] encoded) throws IOException {
+            LOG.finest("ROL needs federation v2");
+        }
     }
 
     /** An outgoing connection kept open while it is enabled. */
@@ -622,6 +632,9 @@ public final class Federation implements AutoCloseable {
 
             @Override
             public void write(Message m, boolean protobuf) throws IOException {
+                if (version.equals("v2") && isFileShare(m) && rol.announce(holder[0], m)) {
+                    return;
+                }
                 FedProto.Event f = outEvent(holder[0], m);
                 if (f != null) {
                     out.event(FedProto.encode(f));
@@ -640,7 +653,7 @@ public final class Federation implements AutoCloseable {
         };
         Client c = new Client("federate", remote, identity(p), sink, server.config().queueLength);
         c.callsign = p.name();
-        Session ses = new Session(c, direction, version, p);
+        Session ses = new Session(c, direction, version, p, out);
         holder[0] = ses;
         sessions.put(c, ses);
         if (link != null) {
@@ -661,6 +674,21 @@ public final class Federation implements AutoCloseable {
             }
         }
         return ses;
+    }
+
+    private static boolean isFileShare(Message m) {
+        return m.event.type.equals("b-f-t-r") && m.event.detail.child("fileshare") != null
+                && (m.from == null || !m.from.kind.equals("federate"));
+    }
+
+    /** The live federate sessions. */
+    List<Session> sessionsList() {
+        return new ArrayList<>(sessions.values());
+    }
+
+    /** The ROL router that missions and files use to reach v2 federates. */
+    public Rol rol() {
+        return rol;
     }
 
     /** Handles one encoded FederatedEvent from a federate. */

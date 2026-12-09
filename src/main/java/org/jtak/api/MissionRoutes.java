@@ -43,9 +43,13 @@ final class MissionRoutes {
     private final Api api;
     private final ExCheckRoutes excheck;
 
+    private final MissionFederation fed;
+
     MissionRoutes(Api api) {
         this.api = api;
         this.excheck = new ExCheckRoutes(api, this);
+        this.fed = new MissionFederation(api, this);
+        api.server.federation.rol().app(fed);
         api.server.broker.addListener(this::onMessage);
     }
 
@@ -56,7 +60,7 @@ final class MissionRoutes {
         new CiTrapRoutes(api, this).register(r);
     }
 
-    private Missions ms() {
+    Missions ms() {
         return api.server.missions;
     }
 
@@ -799,6 +803,7 @@ final class MissionRoutes {
             out.put("ownerRole", Missions.roleJson(Missions.OWNER));
             LOG.info("mission created: " + name(m) + " by " + id.name());
             notifyAll(m, "t-x-m-n", "CREATE", creator);
+            fed.created(m);
             return created(Response.apiResult("Mission", List.of(out)));
         }
         return Response.apiResult("Mission", List.of(out));
@@ -836,6 +841,7 @@ final class MissionRoutes {
         }
         LOG.info("mission deleted: " + name(m) + " by " + Api.who(q).name());
         notifyAll(m, "t-x-m-d", "DELETE", callerUid(q));
+        fed.deleted(m, callerUid(q));
         return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
     }
 
@@ -1106,7 +1112,7 @@ final class MissionRoutes {
         return Response.apiResult("MissionContent", out);
     }
 
-    private Map<String, Object> itemFromCache(String uid, String creator) {
+    Map<String, Object> itemFromCache(String uid, String creator) {
         Map<String, Object> it = Json.map("uid", uid, "creatorUid", creator, "added", Instant.now().toString());
         Message c = api.server.broker.latest(uid);
         if (c != null) {
@@ -1188,10 +1194,10 @@ final class MissionRoutes {
             }
         }
         for (Map<String, Object> res : newRes) {
-            notifyChange(m, "ADD_CONTENT", creator, res, null);
+            changed(m, "ADD_CONTENT", creator, res, null);
         }
         for (Map<String, Object> it : newItems) {
-            notifyChange(m, "ADD_CONTENT", creator, null, it);
+            changed(m, "ADD_CONTENT", creator, null, it);
         }
         return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
     }
@@ -1238,10 +1244,10 @@ final class MissionRoutes {
         }
         if (removed[1] != null) {
             ms().deleteCot(name(m), uid);
-            notifyChange(m, "REMOVE_CONTENT", creator, null, removed[1]);
+            changed(m, "REMOVE_CONTENT", creator, null, removed[1]);
         }
         if (removed[0] != null) {
-            notifyChange(m, "REMOVE_CONTENT", creator, removed[0], null);
+            changed(m, "REMOVE_CONTENT", creator, removed[0], null);
         }
         return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
     }
@@ -1257,7 +1263,7 @@ final class MissionRoutes {
             ch.put("resource", res);
             Missions.addChange(x, ch);
         });
-        notifyChange(m, "ADD_CONTENT", creator, res, null);
+        changed(m, "ADD_CONTENT", creator, res, null);
         return m;
     }
 
@@ -1277,7 +1283,7 @@ final class MissionRoutes {
             }
         });
         if (removed[0] != null) {
-            notifyChange(m, "REMOVE_CONTENT", creator, removed[0], null);
+            changed(m, "REMOVE_CONTENT", creator, removed[0], null);
         }
         return removed[0] != null;
     }
@@ -1303,7 +1309,7 @@ final class MissionRoutes {
             ch.put("resource", res);
             Missions.addChange(x, ch);
         });
-        notifyChange(m, "ADD_CONTENT", creator, res, null);
+        changed(m, "ADD_CONTENT", creator, res, null);
         return Response.apiResult("Mission", List.of(missionJson(m, Opts.NONE)));
     }
 
@@ -1531,6 +1537,7 @@ final class MissionRoutes {
             });
             out.add(logJson(mm, saved));
             sendToSubscribers(mm, missionEvent(mm, "t-x-m-c-l", "CHANGE", creator), null);
+            fed.log(mm, saved, false);
         }
         Response r = Response.apiResult("com.bbn.marti.sync.model.LogEntry", out);
         return update ? r : created(r);
@@ -1545,7 +1552,9 @@ final class MissionRoutes {
             if (!Missions.allows(callerRole(q, m), "MISSION_WRITE")) {
                 return error(403, "your mission role does not allow MISSION_WRITE");
             }
+            Map<String, Object> gone = Missions.find(Missions.list(m, "logs"), "id", logId);
             ms().update(name(m), x -> Missions.list(x, "logs").removeIf(l -> logId.equals(Json.str(l, "id", ""))));
+            fed.log(m, gone, true);
             found = true;
         }
         return found ? Response.empty(200) : error(404, "log entry not found");
@@ -1628,7 +1637,7 @@ final class MissionRoutes {
         } catch (NumberFormatException e) {
             return error(400, "expiration must be seconds since 1970 or -1");
         }
-        ms().update(name(m), x -> x.put("expiration", exp));
+        fed.expiration(ms().update(name(m), x -> x.put("expiration", exp)));
         return Response.empty(200);
     }
 
@@ -1657,7 +1666,7 @@ final class MissionRoutes {
             parent = name(p);
         }
         String set = parent;
-        ms().update(name(m), x -> x.put("parent", set));
+        fed.parent(ms().update(name(m), x -> x.put("parent", set)));
         return Response.empty(200);
     }
 
@@ -2008,6 +2017,7 @@ final class MissionRoutes {
         });
         if (added[0]) {
             notifyFeedChange(m, "CREATE_DATA_FEED", creator, mf);
+            fed.feed(m, mf, "create");
         }
         return Response.apiResult("MissionFeed", feedJson(mf));
     }
@@ -2032,6 +2042,7 @@ final class MissionRoutes {
             return error(404, "that feed is not in the mission");
         }
         notifyFeedChange(m, "DELETE_DATA_FEED", creator, removed[0]);
+        fed.feed(m, removed[0], "delete");
         return Response.empty(200);
     }
 
@@ -2070,7 +2081,7 @@ final class MissionRoutes {
         return String.join(",", out);
     }
 
-    private void notifyFeedChange(Map<String, Object> m, String typ, String author, Map<String, Object> f) {
+    void notifyFeedChange(Map<String, Object> m, String typ, String author, Map<String, Object> f) {
         CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
         Xml mc = changeXml(m, typ, author, null, null);
         Xml mf = mc.add("missionFeed");
@@ -2087,7 +2098,7 @@ final class MissionRoutes {
         sendToSubscribers(m, e, null);
     }
 
-    private static final List<String> LAYER_FIELDS = List.of("uid", "creatorUid", "name", "description", "type", "url",
+    static final List<String> LAYER_FIELDS = List.of("uid", "creatorUid", "name", "description", "type", "url",
             "tileType", "serverParts", "backgroundColor", "tileUpdate", "additionalParameters", "coordinateSystem",
             "version", "layers", "path", "after", "minZoom", "maxZoom", "north", "south", "east", "west", "opacity",
             "defaultLayer", "enabled", "ignoreErrors", "invertYCoordinate");
@@ -2125,6 +2136,7 @@ final class MissionRoutes {
             l.put(f, Json.bool(l, f, false));
         }
         boolean[] found = {false};
+        boolean[] existed = {false};
         String now = Missions.iso(Instant.now());
         m = ms().update(name(m), x -> {
             List<Map<String, Object>> layers = Missions.list(x, "mapLayers");
@@ -2133,6 +2145,7 @@ final class MissionRoutes {
                 return;
             }
             l.put("modifiedTime", now);
+            existed[0] = old != null;
             if (old != null) {
                 l.put("createTime", Json.str(old, "createTime", now));
                 layers.set(layers.indexOf(old), l);
@@ -2149,6 +2162,7 @@ final class MissionRoutes {
             return error(404, "no map layer with that uid in the mission");
         }
         notifyMapLayerChange(m, "ADD_CONTENT", creator, l);
+        fed.mapLayer(m, l, creator, existed[0] ? "UPDATE_MAPLAYER" : "ADD_MAPLAYER_TO_MISSION");
         return Response.apiResult("MapLayer", l);
     }
 
@@ -2172,10 +2186,11 @@ final class MissionRoutes {
             return error(404, "no map layer with that uid in the mission");
         }
         notifyMapLayerChange(m, "REMOVE_CONTENT", creator, removed[0]);
+        fed.mapLayer(m, removed[0], creator, "REMOVE_MAPLAYER_FROM_MISSION");
         return Response.empty(200);
     }
 
-    private void notifyMapLayerChange(Map<String, Object> m, String typ, String author, Map<String, Object> l) {
+    void notifyMapLayerChange(Map<String, Object> m, String typ, String author, Map<String, Object> l) {
         CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
         Xml mc = changeXml(m, typ, author, null, null);
         Xml n = mc.add("mapLayer");
@@ -2390,6 +2405,7 @@ final class MissionRoutes {
         }
         LOG.info("mission copied from " + name(src) + " to " + name(m) + " by " + id.name());
         notifyAll(m, "t-x-m-n", "CREATE", creator);
+        fed.created(m);
         Map<String, Object> out = missionJson(m, Opts.NONE);
         if (!creator.isEmpty()) {
             out.put("token", ms().signToken(creator, name(m), Json.str(m, "guid", "")));
@@ -2488,6 +2504,13 @@ final class MissionRoutes {
         mc.add("timestamp").text = CotEvent.fmtTime(Instant.now());
         mc.add("type").text = typ;
         return mc;
+    }
+
+    /** Tells subscribers and federates about a local content change. */
+    private void changed(Map<String, Object> m, String typ, String author, Map<String, Object> res,
+                         Map<String, Object> it) {
+        notifyChange(m, typ, author, res, it);
+        fed.changed(m, typ, author, res, it);
     }
 
     void notifyChange(Map<String, Object> m, String typ, String author, Map<String, Object> res,
@@ -2642,7 +2665,7 @@ final class MissionRoutes {
                     });
                     if (removed[0] != null) {
                         ms().deleteCot(name(m), uid);
-                        notifyChange(m, "REMOVE_CONTENT", sender, null, removed[0]);
+                        changed(m, "REMOVE_CONTENT", sender, null, removed[0]);
                     }
                 }
                 deliverToSubscribers(m, msg, null);
@@ -2666,7 +2689,7 @@ final class MissionRoutes {
             ms().setCot(name(m), e.uid, e.toXmlString());
             deliverToSubscribers(m, msg, null);
             if (added[0] != null) {
-                notifyChange(m, "ADD_CONTENT", sender, null, added[0]);
+                changed(m, "ADD_CONTENT", sender, null, added[0]);
             }
         }
     }
