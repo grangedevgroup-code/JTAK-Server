@@ -617,9 +617,9 @@
   }
 
   async function pageFederation() {
-    const [cfgR, connR, outR, caR] = await Promise.all([
+    const [cfgR, connR, outR, caR, links] = await Promise.all([
       api("GET", "/Marti/api/federationconfig"), api("GET", "/Marti/api/activeconnections"),
-      api("GET", "/Marti/api/outgoingconnections"), api("GET", "/Marti/api/federatecertificates")]);
+      api("GET", "/Marti/api/outgoingconnections"), api("GET", "/Marti/api/federatecertificates"), api("GET", "/api/links")]);
     const cfg = cfgR.data, conns = connR.data || [], outs = outR.data || [], cas = caR.data || [];
     const note = h("div");
     const act = fn => async () => { try { await fn(); route(); } catch (ex) { flash(note, "error", ex.message); } };
@@ -741,7 +741,60 @@
         field("Valid for", tDays),
         h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create token"))),
       tOut));
-    return h("div", null, note, settings, live, outgoing, trust, tokens);
+    const iName = h("input", { type: "text", maxlength: 40, placeholder: "hq" });
+    const iGroups = h("input", { type: "text", placeholder: "Blue, Red" });
+    const iOut = h("div", { class: "token-out" });
+    const jCode = h("textarea", { rows: 4, placeholder: "jtak-link:..." });
+    const jName = h("input", { type: "text", maxlength: 40 });
+    const jGroups = h("input", { type: "text", placeholder: "Blue, Red" });
+    const groupList = el => el.value.split(",").map(g => g.trim()).filter(g => g);
+    const linkState = l => l.state === "connected" ? h("span", { class: "status-on" }, "Connected")
+      : h("span", null, l.state === "waiting" ? "Waiting for the other server" : l.state === "stopped" ? "Stopped" : "Retrying",
+        l.error ? h("div", { class: "hint" }, l.error) : null);
+    const serverLinks = panel("Server links", h("div", { class: "body" },
+      h("p", null, "A server link joins two servers with one code and no certificate setup. One server creates a code for the other, which pastes it to connect. Positions, chat and markers in the chosen groups then pass both ways."),
+      table([
+        ["Name", l => l.name],
+        ["Role", l => l.role === "joined" ? "We joined" : "They joined"],
+        ["Address", l => h("span", { class: "mono" }, l.url)],
+        ["Status", linkState],
+        ["Contacts", l => l.contacts],
+        ["Received", l => l.received],
+        ["Sent", l => l.sent],
+        ["", l => btn("remove", "Remove", { class: "danger", onclick: () => confirm("Remove the link " + l.name + "?") && act(() => api("DELETE", "/api/links/" + encodeURIComponent(l.name)))() })],
+      ], links || [], "No server links."),
+      h("h3", null, "Invite another server"),
+      h("form", { class: "fields", onsubmit: async e => {
+        e.preventDefault();
+        try {
+          const r = await api("POST", "/api/links/invite", { name: iName.value.trim(), groups: groupList(iGroups) });
+          const box = h("textarea", { readonly: true, rows: 4, class: "mono link-code" });
+          box.value = r.code;
+          const copied = h("span", { class: "hint" });
+          const file = URL.createObjectURL(new Blob([r.code + "\n"], { type: "text/plain" }));
+          iOut.replaceChildren(message("notice", "Give this code to the other server. It holds a key, so send it privately. It is not shown again."), box,
+            h("div", { class: "actions" },
+              btn("copy", "Copy code", { onclick: async () => {
+                try { await navigator.clipboard.writeText(r.code); copied.textContent = " Copied."; }
+                catch (ex) { box.select(); copied.textContent = " Press Ctrl+C to copy."; }
+              } }), " ",
+              h("a", { class: "button", href: file, download: r.user + "-link-code.txt" }, "Download code"), copied));
+        } catch (ex) { iOut.replaceChildren(message("error", ex.message)); }
+      } },
+        field("Other server's name", iName, "Used for its sign-in here, for example hq or partner-team."),
+        field("Groups", iGroups, "Groups it may read and write, separated by commas. Empty uses the default groups."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create link code"))),
+      iOut,
+      h("h3", null, "Join another server"),
+      h("form", { class: "fields", onsubmit: e => {
+        e.preventDefault();
+        act(() => api("POST", "/api/links/join", { code: jCode.value.trim(), name: jName.value.trim(), groups: groupList(jGroups) }))();
+      } },
+        field("Link code", jCode, "A code from another JTAK Server or GolangTAKServer."),
+        field("Name", jName, "Optional. Defaults to the other server's name."),
+        field("Groups", jGroups, "Groups to share over this link, separated by commas."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")))));
+    return h("div", null, note, settings, live, serverLinks, outgoing, trust, tokens);
   }
 
   function fmtBytes(n) {

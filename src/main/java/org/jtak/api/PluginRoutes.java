@@ -556,7 +556,7 @@ final class PluginRoutes {
                 }
             }
         }
-        return Response.text(404, "not found");
+        return Response.text(404, "no package with that name in the repository");
     }
 
     /** APKs marked for enrollment or connection profiles that changed after the cutoff, as package entries. */

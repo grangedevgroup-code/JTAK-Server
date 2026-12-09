@@ -60,6 +60,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.Inputs inputs;
     public final org.jtak.core.ChatStore chatStore;
     public final org.jtak.core.Repeated repeated;
+    public final org.jtak.core.Links links;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -113,6 +114,8 @@ public final class Server implements AutoCloseable {
                 this::sslContext, version);
         this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
         this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
+        this.links = new org.jtak.core.Links(this);
+        broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
         backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
         backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
         backgroundJobs.register("retention", "Delete old data", "on the retention schedule, or hourly", this::runRetention);
@@ -453,6 +456,7 @@ public final class Server implements AutoCloseable {
         inputs.start();
         federation.apply();
         subscriptions.start();
+        links.start();
         plugins.start();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
@@ -529,6 +533,7 @@ public final class Server implements AutoCloseable {
         federation.close();
         plugins.close();
         subscriptions.close();
+        links.close();
         for (AutoCloseable l : listeners) {
             try {
                 l.close();

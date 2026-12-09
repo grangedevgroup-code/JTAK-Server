@@ -25,6 +25,8 @@ public final class Message {
     /** Federation hops the message has already made, zero for local messages. */
     public long hops;
 
+    static final String FLOW_TAGS = "_flow-tags_";
+
     private volatile byte[] xml;
     private volatile byte[] proto;
 
@@ -57,6 +59,29 @@ public final class Message {
             proto = b;
         }
         return b;
+    }
+
+    /** A copy whose event carries this server's flow tag, so the event is dropped if it ever loops back. */
+    public Message withFlowTag(String key) {
+        CotEvent copy = CotEvent.parse(xml());
+        org.jtak.util.Xml tags = copy.detail.child(FLOW_TAGS);
+        if (tags == null) {
+            tags = copy.detail.add(FLOW_TAGS);
+        }
+        tags.attr(key, java.time.Instant.now().toString());
+        Message m = new Message(copy, from, groups);
+        m.everyone = everyone;
+        m.noCache = noCache;
+        m.feed = feed;
+        m.noHistory = noHistory;
+        m.hops = hops;
+        return m;
+    }
+
+    /** True when the event already passed through the server with this flow tag key. */
+    public static boolean hasFlowTag(CotEvent e, String key) {
+        org.jtak.util.Xml tags = key == null || key.isEmpty() ? null : e.detail.child(FLOW_TAGS);
+        return tags != null && !tags.attr(key).isEmpty();
     }
 
     public boolean readableBy(Identity reader) {

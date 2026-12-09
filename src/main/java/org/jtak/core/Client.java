@@ -64,6 +64,10 @@ public final class Client {
     public volatile String battery = "";
     public volatile Instant lastSeen = Instant.now();
     public volatile boolean incognito;
+    /** Set for connections from another server, whose events count as relayed contacts. */
+    public volatile boolean relay;
+    /** The flow tag added to everything sent on this connection, or null for ordinary clients. */
+    public volatile String flowKey;
     public volatile java.util.List<Box> geoFilter;
     public final AtomicLong received = new AtomicLong();
     public final AtomicLong sent = new AtomicLong();
@@ -144,7 +148,8 @@ public final class Client {
                         protobuf = true;
                     } else {
                         Message m = (Message) item;
-                        sink.write(m, protobuf);
+                        String key = flowKey;
+                        sink.write(key == null ? m : m.withFlowTag(key), protobuf);
                         sent.incrementAndGet();
                     }
                     item = queue.poll();

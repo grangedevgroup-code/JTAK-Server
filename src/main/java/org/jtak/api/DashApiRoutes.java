@@ -41,12 +41,35 @@ final class DashApiRoutes {
         r.add("GET", "/api/datafeeds", ADMIN, q -> Response.json(api.server.inputs.feeds()));
         r.add("GET", "/api/federation", ADMIN, q -> Response.json(Json.map("connections", api.server.federation.connections(),
                 "seen", api.server.federation.seenFederates())));
-        r.add("GET", "/api/peers", ADMIN, q -> Response.json(api.server.federation.connections()));
+        r.add("GET", "/api/peers", ADMIN, q -> Response.json(api.server.links.status()));
+        r.add("GET", "/api/links", ADMIN, q -> Response.json(api.server.links.status()));
+        r.add("POST", "/api/links/invite", ADMIN, q -> linkCall(() -> {
+            Map<String, Object> b = Json.parseObject(q.bodyText());
+            return api.server.links.invite(Json.str(b, "name", ""), Json.strings(b, "groups"));
+        }));
+        r.add("POST", "/api/links/join", ADMIN, q -> linkCall(() -> {
+            Map<String, Object> b = Json.parseObject(q.bodyText());
+            return api.server.links.join(Json.str(b, "code", ""), Json.str(b, "name", ""), Json.strings(b, "groups"));
+        }));
+        r.add("DELETE", "/api/links/{name}", ADMIN, q -> api.server.links.remove(q.param("name"))
+                ? Response.json(Json.map("ok", true)) : Response.json(404, Json.map("error", "no link with that name")));
         r.add("GET", "/api/feeds", ADMIN, q -> Response.json(feeds()));
         r.add("GET", "/api/performance", ADMIN, q -> Response.json(Json.map("interval", 10, "current", api.server.metrics.now(),
                 "history", api.server.metrics.series(), "system", api.server.system.snapshot())));
         r.add("GET", "/api/logs/stream", ADMIN, this::logStream);
         r.add("GET", "/locate", PUBLIC, q -> WebRoutes.asset("locate.html"));
+    }
+
+    private interface LinkCall {
+        Map<String, Object> run() throws Exception;
+    }
+
+    private static Response linkCall(LinkCall c) throws Exception {
+        try {
+            return Response.json(c.run());
+        } catch (IllegalArgumentException e) {
+            return Response.json(400, Json.map("error", e.getMessage()));
+        }
     }
 
     private List<Map<String, Object>> feeds() {

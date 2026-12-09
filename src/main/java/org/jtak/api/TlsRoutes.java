@@ -35,6 +35,7 @@ final class TlsRoutes {
         r.add("GET", "/Marti/api/tls/makeClientKeyStore", SIGNED_IN, this::makeKeyStore);
         r.add("GET", "/Marti/api/tls/profile/enrollment", SIGNED_IN, q -> profile(q, true));
         r.add("GET", "/Marti/api/device/profile/connection", SIGNED_IN, q -> profile(q, false));
+        r.add("GET", "/api/connection", SIGNED_IN, q -> profile(q, false));
         r.add("GET", "/Marti/api/device/profile/enrollment", SIGNED_IN, q -> profile(q, true));
     }
 

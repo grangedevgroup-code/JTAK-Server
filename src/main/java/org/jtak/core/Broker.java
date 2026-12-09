@@ -37,6 +37,8 @@ public final class Broker {
             Thread.ofPlatform().name("broker-timer").daemon().factory());
     private volatile int repeaterSeconds = 10;
     private volatile Qos qos;
+    private volatile java.util.function.Predicate<String> relayUsers = n -> false;
+    private volatile String flowKey = "";
     private final List<Consumer<CotEvent>> preprocessors = new CopyOnWriteArrayList<>();
     private volatile Interceptor interceptor;
 
@@ -129,8 +131,22 @@ public final class Broker {
         return repeaterSeconds;
     }
 
+    /** Sets which signed-in users are other servers and the flow tag key this server stamps on relayed events. */
+    public void setRelays(java.util.function.Predicate<String> users, String key) {
+        relayUsers = users;
+        flowKey = key;
+    }
+
+    public String flowKey() {
+        return flowKey;
+    }
+
     /** Registers a connected client, starts its writer and replays the latest positions it may see. */
     public boolean register(Client c) {
+        if (c.identity() != null && !c.relay && relayUsers.test(c.identity().name())) {
+            c.relay = true;
+            c.flowKey = flowKey;
+        }
         if (clients.size() >= config.get().maxClients) {
             LOG.warning("client limit reached, refusing " + c.remote);
             c.close();
@@ -230,6 +246,10 @@ public final class Broker {
         if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-takp")) {
             return;
         }
+        if (c.relay) {
+            receiveFederated(c, e, c.identity().inGroups(), 1, false);
+            return;
+        }
         if (c.incognito && !e.type.startsWith("t-x-") && e.destinations().isEmpty()) {
             return;
         }
@@ -258,7 +278,8 @@ public final class Broker {
     public void receiveFederated(Client c, CotEvent e, Set<String> groups, long hops, boolean noHistory) {
         c.lastSeen = Instant.now();
         c.received.incrementAndGet();
-        if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-c") || e.type.startsWith("t-x-takp")) {
+        if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-c") || e.type.startsWith("t-x-takp")
+                || Message.hasFlowTag(e, flowKey)) {
             return;
         }
         for (Consumer<CotEvent> p : preprocessors) {
