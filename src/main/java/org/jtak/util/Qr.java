@@ -27,6 +27,9 @@ public final class Qr {
     /** Encodes UTF-8 text into the smallest QR code that holds it. */
     public static Qr encode(String text) {
         byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        if (data.length > 2953) {
+            throw new IllegalArgumentException("too much text for a QR code");
+        }
         for (int v = 1; v <= 40; v++) {
             int capacityBits = dataCodewords(v) * 8;
             int needBits = 4 + (v < 10 ? 8 : 16) + data.length * 8;

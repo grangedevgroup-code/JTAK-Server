@@ -60,7 +60,7 @@ public final class Apk {
                 long flags = u32(b, off + 16);
                 long start = u32(b, off + 20);
                 boolean utf8 = (flags & 0x100) != 0;
-                if (count > 100_000) {
+                if (count > 100_000 || off + hsize + count * 4 > off + size || off + start > b.length) {
                     break;
                 }
                 for (int i = 0; i < count; i++) {

@@ -395,7 +395,7 @@ public final class RtmpServer implements AutoCloseable {
                         query = parseQuery(app.substring(q + 1));
                         app = app.substring(0, q);
                     }
-                    app = app.replaceAll("^/+|/+$", "");
+                    app = Registry.trimSlashes(app);
                     send(2, 5, 0, 0, ByteBuffer.allocate(4).putInt(WINDOW).array());
                     send(2, 6, 0, 0, ByteBuffer.allocate(5).putInt(WINDOW).put((byte) 2).array());
                     send(2, 1, 0, 0, ByteBuffer.allocate(4).putInt(CHUNK_OUT).array());
@@ -413,7 +413,7 @@ public final class RtmpServer implements AutoCloseable {
                         q = parseQuery(key.substring(i + 1));
                         key = key.substring(0, i);
                     }
-                    String p = Registry.cleanPath((app + "/" + key).replaceAll("^/+|/+$", ""));
+                    String p = Registry.cleanPath(Registry.trimSlashes(app + "/" + key));
                     if (p == null) {
                         status(sid, "error", "NetStream.Publish.BadName", "stream paths use letters, numbers, dashes, dots, underscores and slashes");
                         return false;

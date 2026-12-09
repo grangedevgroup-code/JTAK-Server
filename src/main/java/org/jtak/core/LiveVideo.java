@@ -205,7 +205,7 @@ public final class LiveVideo {
             return true;
         }
         for (String p : Json.strings(cfg(), "recordPaths")) {
-            String q = p.replaceAll("^[/ ]+|[/ ]+$", "");
+            String q = org.jtak.util.Trim.ends(p, "/ ");
             if (!q.isEmpty() && (name.equals(q) || name.startsWith(q + "/"))) {
                 return true;
             }
@@ -278,7 +278,11 @@ public final class LiveVideo {
         long minutes = Math.max(1, Json.num(cfg(), "recordMinutes", 30));
         Instant end = start.plus(java.time.Duration.ofMinutes(minutes));
         String stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(java.time.ZoneOffset.UTC).format(start);
-        java.nio.file.Path file = recordingsDir.resolve(st.name).resolve(stamp + ".mp4");
+        java.nio.file.Path file = recordingsDir.resolve(st.name).resolve(stamp + ".mp4").normalize();
+        if (!file.startsWith(recordingsDir.normalize())) {
+            LOG.warning("refused to record " + st.name + " outside the recordings folder");
+            return true;
+        }
         org.jtak.media.Mp4Writer w;
         try {
             w = new org.jtak.media.Mp4Writer(file, (byte[]) params[0], (byte[]) params[1], info);
@@ -369,7 +373,7 @@ public final class LiveVideo {
 
     /** The saved details and file of a recording addressed as path/file.mp4, or null. */
     public Object[] findRecording(String rest) {
-        String r = rest == null ? "" : rest.replaceAll("^/+|/+$", "");
+        String r = Registry.trimSlashes(rest);
         int i = r.lastIndexOf('/');
         if (i < 0) {
             return null;

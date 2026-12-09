@@ -278,18 +278,20 @@ public final class RtspServer implements AutoCloseable {
         return new Request(f[0].toUpperCase(Locale.ROOT), f[1], h, body);
     }
 
+    /** A port or channel pair such as 5000-5001, or -1 -1 when either number is outside 0 to 65535. */
     static int[] parseRange(String v) {
         String[] p = v.split("-", 2);
         try {
             int a = Integer.parseInt(p[0].strip());
-            if (p.length < 2) {
-                return new int[] {a, a + 1};
+            int b = a + 1;
+            if (p.length > 1) {
+                try {
+                    b = Integer.parseInt(p[1].strip());
+                } catch (NumberFormatException e) {
+                    b = a + 1;
+                }
             }
-            try {
-                return new int[] {a, Integer.parseInt(p[1].strip())};
-            } catch (NumberFormatException e) {
-                return new int[] {a, a + 1};
-            }
+            return a < 0 || a > 65535 || b < 0 || b > 65535 ? new int[] {-1, -1} : new int[] {a, b};
         } catch (NumberFormatException e) {
             return new int[] {-1, -1};
         }
@@ -329,7 +331,7 @@ public final class RtspServer implements AutoCloseable {
         try {
             URI u = URI.create(raw);
             String p = u.getRawPath() == null || u.getRawPath().isEmpty() ? u.getRawSchemeSpecificPart() : u.getRawPath();
-            return p == null ? "" : p.replaceAll("^/+|/+$", "");
+            return p == null ? "" : Registry.trimSlashes(p);
         } catch (IllegalArgumentException e) {
             return null;
         }
@@ -544,7 +546,7 @@ public final class RtspServer implements AutoCloseable {
                 respond(req, 404, null, null);
                 return;
             }
-            String base = req.url().replaceAll("/+$", "") + "/";
+            String base = req.url().endsWith("/") ? req.url() : req.url() + "/";
             respond(req, 200, Map.of("Content-Type", "application/sdp", "Content-Base", base), st.desc.marshal(st.name));
         }
 

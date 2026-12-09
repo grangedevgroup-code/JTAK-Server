@@ -77,7 +77,7 @@ final class RegistrationRoutes {
 
     /** The address links in emails point at. */
     private String publicBase(Request q) {
-        String u = cfg().emailPublicUrl.replaceAll("/+$", "");
+        String u = org.jtak.util.Trim.end(cfg().emailPublicUrl, "/");
         return u.isEmpty() ? api.baseUrl(q) : u;
     }
 

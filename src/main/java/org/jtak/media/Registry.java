@@ -174,9 +174,25 @@ public final class Registry {
         }
     }
 
+    /** The text without leading or trailing slashes, in linear time for any input. */
+    public static String trimSlashes(String p) {
+        if (p == null) {
+            return "";
+        }
+        int a = 0;
+        int b = p.length();
+        while (a < b && p.charAt(a) == '/') {
+            a++;
+        }
+        while (b > a && p.charAt(b - 1) == '/') {
+            b--;
+        }
+        return p.substring(a, b);
+    }
+
     /** The path in canonical form, or null when it has characters or segments streams may not use. */
     public static String cleanPath(String p) {
-        String s = p == null ? "" : p.replaceAll("^/+|/+$", "");
+        String s = trimSlashes(p);
         if (s.isEmpty() || s.length() > 200) {
             return null;
         }

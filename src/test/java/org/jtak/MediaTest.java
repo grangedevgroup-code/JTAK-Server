@@ -52,6 +52,18 @@ class MediaTest {
     }
 
     @Test
+    void hostilePathsAndRangesAreHandledQuickly() {
+        String slashes = "/".repeat(60_000) + "x" + "/".repeat(60_000);
+        long t0 = System.nanoTime();
+        assertEquals("x", Registry.cleanPath(slashes));
+        assertNull(Registry.cleanPath("a" + "/".repeat(60_000) + "x"));
+        assertEquals("a" + "/".repeat(60_000) + "x", Registry.trimSlashes("a" + "/".repeat(60_000) + "x"));
+        assertTrue(System.nanoTime() - t0 < 500_000_000L, "trimming slashes took too long");
+        assertEquals("a/b", Registry.trimSlashes("//a/b//"));
+        assertEquals("", Registry.trimSlashes("////"));
+    }
+
+    @Test
     void spsSizesAreCroppedForEveryChromaFormat() {
         java.util.HexFormat hex = java.util.HexFormat.of();
         org.jtak.media.H264.SpsInfo yuv444 = org.jtak.media.H264.parseSps(hex.parseHex("67f4001e919680a02ff89c0440000003004000000ca3c58ba800"));

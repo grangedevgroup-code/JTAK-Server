@@ -86,9 +86,9 @@ public final class Links {
 
     static String slug(String s) {
         String out = s == null ? "" : s.strip().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]+", "-");
-        out = out.replaceAll("^[-._]+|[-._]+$", "");
+        out = org.jtak.util.Trim.ends(out, "-._");
         if (out.length() > 40) {
-            out = out.substring(0, 40).replaceAll("[-._]+$", "");
+            out = org.jtak.util.Trim.end(out.substring(0, 40), "-._");
         }
         return out;
     }
@@ -350,7 +350,7 @@ public final class Links {
             ss.connect(new InetSocketAddress(t.host(), t.port()), 15_000);
             ss.setEnabledProtocols(Tls.PROTOCOLS);
             javax.net.ssl.SSLParameters p = ss.getSSLParameters();
-            p.setEndpointIdentificationAlgorithm(null);
+            p.setEndpointIdentificationAlgorithm("HTTPS");
             ss.setSSLParameters(p);
             ss.startHandshake();
             s = ss;

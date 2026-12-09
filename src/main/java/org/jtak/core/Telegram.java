@@ -181,7 +181,7 @@ public final class Telegram {
     }
 
     private String api(Run r) {
-        String base = r.opt("apiUrl").isEmpty() ? "https://api.telegram.org" : r.opt("apiUrl").replaceAll("/+$", "");
+        String base = r.opt("apiUrl").isEmpty() ? "https://api.telegram.org" : org.jtak.util.Trim.end(r.opt("apiUrl"), "/");
         return base + "/bot" + r.opt("token") + "/";
     }
 

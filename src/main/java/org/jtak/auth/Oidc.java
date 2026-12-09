@@ -123,7 +123,7 @@ public final class Oidc {
     public Map<String, Object> discover() throws IOException {
         String url = opt("discoveryUrl");
         if (url.isEmpty() && !opt("issuer").isEmpty()) {
-            url = opt("issuer").replaceAll("/+$", "") + "/.well-known/openid-configuration";
+            url = org.jtak.util.Trim.end(opt("issuer"), "/") + "/.well-known/openid-configuration";
         }
         if (url.isEmpty()) {
             return Map.of();
@@ -286,7 +286,7 @@ public final class Oidc {
             throw new GeneralSecurityException("the token is not valid yet");
         }
         String issuer = opt("issuer").isEmpty() ? Json.str(discover(), "issuer", "") : opt("issuer");
-        if (!issuer.isEmpty() && !Json.str(claims, "iss", "").replaceAll("/+$", "").equals(issuer.replaceAll("/+$", ""))) {
+        if (!issuer.isEmpty() && !org.jtak.util.Trim.end(Json.str(claims, "iss", ""), "/").equals(org.jtak.util.Trim.end(issuer, "/"))) {
             throw new GeneralSecurityException("the token issuer does not match");
         }
         String audience = opt("audience");
