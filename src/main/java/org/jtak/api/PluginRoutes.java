@@ -420,7 +420,7 @@ final class PluginRoutes {
             if (pkg.isEmpty() || !pkg.matches("[A-Za-z0-9_.]{1,200}")) {
                 throw new HttpException(400, "could not read the package name from the APK; pass ?package=");
             }
-            String file = first(SyncRoutes.safeName(first(q.query("file", ""), up.filename())), pkg + ".apk");
+            String file = first(SyncRoutes.safeName(first(q.query("file", ""), up.filename())), pkg + ".apk").replaceAll("[,\\s]+", "_");
             if (!file.toLowerCase(Locale.ROOT).endsWith(".apk")) {
                 file += ".apk";
             }
@@ -429,6 +429,9 @@ final class PluginRoutes {
                 throw new HttpException(400, "bad atakVersion");
             }
             Files.move(tmp, repoDir().resolve(hash + ".apk"), StandardCopyOption.REPLACE_EXISTING);
+            if (meta.icon() != null && meta.icon().length > 8) {
+                Files.write(repoDir().resolve(hash + ".png"), meta.icon());
+            }
             String id = UUID.randomUUID().toString();
             Map<String, Object> old = null;
             for (Map<String, Object> m : repo().values()) {
@@ -438,12 +441,12 @@ final class PluginRoutes {
                 }
             }
             Map<String, Object> rec = Json.map("id", id, "platform", first(q.query("platform", ""), "Android"),
-                    "type", first(q.query("type", ""), "plugin"), "package", pkg,
+                    "type", first(q.query("type", ""), meta.packageName().isEmpty() || !meta.pluginApi().isEmpty() ? "plugin" : "app"), "package", pkg,
                     "name", first(q.query("name", ""), meta.label(), file.substring(0, file.length() - 4)),
                     "version", first(q.query("version", ""), meta.versionName(), "1.0"),
                     "revision", first(q.query("revision", ""), meta.versionCode(), "1"), "file", file, "hash", hash,
                     "size", size, "description", q.query("description", ""),
-                    "osRequired", first(q.query("osRequired", ""), meta.minSdk()), "takPrereq", q.query("takPrereq", ""),
+                    "osRequired", first(q.query("osRequired", ""), meta.minSdk()), "takPrereq", first(q.query("takPrereq", ""), meta.pluginApi()),
                     "atakVersion", atak, "enrollment", "true".equals(q.query("enrollment", "")),
                     "connection", "true".equals(q.query("connection", "")), "updated", Instant.now().toString());
             repo().put(id, rec);
@@ -486,6 +489,13 @@ final class PluginRoutes {
             }
         }
         Files.deleteIfExists(repoDir().resolve(hash + ".apk"));
+        Files.deleteIfExists(repoDir().resolve(hash + ".png"));
+    }
+
+    /** The icon path inside product.infz for a published APK, or empty when it has none. */
+    private String iconPath(Map<String, Object> m) {
+        String hash = Json.str(m, "hash", "");
+        return hash.matches("[0-9a-f]{64}") && Files.exists(repoDir().resolve(hash + ".png")) ? "icons/" + hash + ".png" : "";
     }
 
     /** The plugins for one ATAK version, or all when the version is empty. */
@@ -506,14 +516,15 @@ final class PluginRoutes {
         for (Map<String, Object> m : forAtak(atak)) {
             List<String> cols = List.of(first(Json.str(m, "platform", ""), "Android"), first(Json.str(m, "type", ""), "plugin"),
                     Json.str(m, "package", ""), Json.str(m, "name", ""), Json.str(m, "version", ""),
-                    first(Json.str(m, "revision", ""), "1"), Json.str(m, "file", ""), "", Json.str(m, "description", ""),
+                    first(Json.str(m, "revision", ""), "1"), Json.str(m, "file", ""), iconPath(m),
+                    first(Json.str(m, "description", ""), Json.str(m, "name", "")),
                     Json.str(m, "hash", ""), Json.str(m, "osRequired", ""), Json.str(m, "takPrereq", ""),
                     String.valueOf(Json.num(m, "size", 0)));
-            List<String> quoted = new ArrayList<>();
+            List<String> clean = new ArrayList<>();
             for (String c : cols) {
-                quoted.add(c.contains(",") || c.contains("\"") || c.contains("\n") ? "\"" + c.replace("\"", "\"\"") + "\"" : c);
+                clean.add(c.replaceAll("[\\r\\n]+", " ").replace(',', ';').strip());
             }
-            b.append(String.join(",", quoted)).append('\n');
+            b.append(String.join(",", clean)).append('\n');
         }
         return b.toString().getBytes(StandardCharsets.UTF_8);
     }
@@ -528,6 +539,15 @@ final class PluginRoutes {
             z.putNextEntry(new ZipEntry("product.inf"));
             z.write(productInfBytes(atak));
             z.closeEntry();
+            Set<String> done = new java.util.HashSet<>();
+            for (Map<String, Object> m : forAtak(atak)) {
+                String icon = iconPath(m);
+                if (!icon.isEmpty() && done.add(icon)) {
+                    z.putNextEntry(new ZipEntry(icon));
+                    z.write(Files.readAllBytes(repoDir().resolve(icon.substring(6))));
+                    z.closeEntry();
+                }
+            }
         }
         return Response.bytes(200, "application/zip", buf.toByteArray());
     }

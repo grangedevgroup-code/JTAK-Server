@@ -1460,7 +1460,8 @@ class ServerTest {
         String id = (String) Json.parseObject(up.body()).get("id");
         try {
             String inf = call("GET", "/api/packages/product.inf", alice(), null).body();
-            assertTrue(inf.startsWith("Android,plugin,com.example.tool,\"Tool, Pro\",2.0,1,tool.apk,"), inf);
+            assertTrue(inf.startsWith("Android,plugin,com.example.tool,Tool; Pro,2.0,1,tool.apk,"), inf);
+            assertEquals(13, inf.strip().split(",", -1).length, "ATAK splits product.inf on every comma");
             assertTrue(call("GET", "/api/packages/5.4.0/product.inf", alice(), null).body().contains("com.example.tool"));
             assertEquals("5.4.0\n", call("GET", "/api/packages/repositories.inf", alice(), null).body());
             HttpResponse<byte[]> z = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
