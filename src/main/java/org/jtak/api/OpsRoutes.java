@@ -95,8 +95,10 @@ final class OpsRoutes {
     private static final class Prom {
         final StringBuilder b = new StringBuilder();
         final java.util.Set<String> seen = new java.util.HashSet<>();
+        final List<org.jtak.core.CloudWatch.Sample> samples = new ArrayList<>();
 
         void metric(String name, String kind, String help, double value, String... labels) {
+            samples.add(new org.jtak.core.CloudWatch.Sample(name, kind, value, List.of(labels)));
             if (seen.add(name)) {
                 b.append("# HELP ").append(name).append(' ').append(help).append("\n# TYPE ").append(name).append(' ')
                         .append(kind).append('\n');
@@ -119,6 +121,15 @@ final class OpsRoutes {
     }
 
     String prometheusText() {
+        return prom().b.toString();
+    }
+
+    /** The same measurements as the Prometheus page, as structured samples. */
+    List<org.jtak.core.CloudWatch.Sample> samples() {
+        return prom().samples;
+    }
+
+    private Prom prom() {
         Prom p = new Prom();
         String pre = "jtak_";
         org.jtak.Server s = api.server;
@@ -170,7 +181,7 @@ final class OpsRoutes {
         java.io.File d = s.dataDir.toFile();
         p.metric(pre + "data_disk_total_bytes", "gauge", "Size of the disk holding the data folder.", d.getTotalSpace());
         p.metric(pre + "data_disk_free_bytes", "gauge", "Free space on the disk holding the data folder.", d.getUsableSpace());
-        return p.b.toString();
+        return p;
     }
 
     private record Query(Instant from, Instant to, String type, String uid, String callsign, int limit) {

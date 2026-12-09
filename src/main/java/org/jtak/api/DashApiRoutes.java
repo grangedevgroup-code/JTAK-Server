@@ -66,6 +66,7 @@ final class DashApiRoutes {
         r.add("GET", "/api/update", ADMIN, q -> Response.json(api.server.updates.status()));
         r.add("GET", "/api/telegram", ADMIN, q -> Response.json(api.server.telegram.status()));
         r.add("GET", "/api/cluster", ADMIN, q -> Response.json(api.server.cluster.status()));
+        r.add("GET", "/api/metrics/cloudwatch", ADMIN, q -> Response.json(api.server.cloudWatch.status()));
         r.add("POST", "/api/cluster/invite", ADMIN, q -> linkCall(() -> Json.map("code", api.server.cluster.invite())));
         r.add("POST", "/api/cluster/join", ADMIN, q -> linkCall(() -> {
             api.server.cluster.join(Json.str(Json.parseObject(q.bodyText()), "code", ""));

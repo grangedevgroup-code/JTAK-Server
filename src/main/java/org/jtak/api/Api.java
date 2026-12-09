@@ -64,7 +64,9 @@ public final class Api {
         new LegacyRoutes(this).register(router);
         new StreamSocketRoutes(this).register(router);
         pluginRoutes.register(router);
-        new OpsRoutes(this).register(router);
+        OpsRoutes ops = new OpsRoutes(this);
+        ops.register(router);
+        server.cloudWatch.samples = ops::samples;
         new WebRoutes(this).register(router);
     }
 

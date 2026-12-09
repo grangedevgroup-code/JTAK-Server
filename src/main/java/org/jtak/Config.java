@@ -120,6 +120,7 @@ public final class Config {
     public Map<String, Object> telegram = new java.util.LinkedHashMap<>();
     public Map<String, Object> video = new java.util.LinkedHashMap<>();
     public Map<String, Object> cluster = new java.util.LinkedHashMap<>();
+    public Map<String, Object> cloudwatch = new java.util.LinkedHashMap<>();
 
     public static Config load(Path file) throws IOException {
         Config c = new Config();
@@ -166,6 +167,9 @@ public final class Config {
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        if (m.get("cloudwatch") instanceof Map<?, ?>) {
+            cloudwatch = new java.util.LinkedHashMap<>(Json.obj(m, "cloudwatch"));
         }
         if (m.get("cluster") instanceof Map<?, ?>) {
             cluster = new java.util.LinkedHashMap<>(Json.obj(m, "cluster"));
@@ -306,6 +310,7 @@ public final class Config {
                 "telegram", new java.util.LinkedHashMap<>(telegram),
                 "video", new java.util.LinkedHashMap<>(video),
                 "cluster", new java.util.LinkedHashMap<>(cluster),
+                "cloudwatch", new java.util.LinkedHashMap<>(cloudwatch),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,
@@ -324,6 +329,7 @@ public final class Config {
         Json.obj(m, "oauth").remove("clientSecret");
         Json.obj(m, "telegram").remove("token");
         Json.obj(m, "cluster").remove("secret");
+        Json.obj(m, "cloudwatch").remove("secretAccessKey");
         return m;
     }
 }

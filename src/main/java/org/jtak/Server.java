@@ -67,6 +67,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.store.Collection videoConnections;
     public final org.jtak.core.LiveVideo liveVideo;
     public org.jtak.core.Cluster cluster;
+    public final org.jtak.core.CloudWatch cloudWatch;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -126,6 +127,7 @@ public final class Server implements AutoCloseable {
         this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
         this.links = new org.jtak.core.Links(this);
         this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
+        this.cloudWatch = new org.jtak.core.CloudWatch(this::config);
         this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
         this.videoConnections = store("video-connections.jsonl");
         this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
@@ -138,6 +140,7 @@ public final class Server implements AutoCloseable {
                 this::runMissionArchive);
         backgroundJobs.register("repeated", "Send repeated objects", "every minute", repeated::repeatAll);
         backgroundJobs.register("updates", "Check for a newer release", "every hour", updates::job);
+        backgroundJobs.register("cloudwatch", "Send metrics to CloudWatch", "on the CloudWatch step", cloudWatch::job);
         backgroundJobs.register("letsencrypt", "Renew the Let's Encrypt certificate", "every 12 hours", () -> {
             if (letsEncrypt != null && letsEncrypt.enabled()) {
                 String err = letsEncrypt.renew(false);
@@ -277,6 +280,7 @@ public final class Server implements AutoCloseable {
         Config c = config;
         backgroundJobs.run("vpnnames");
         backgroundJobs.run("repeated");
+        backgroundJobs.run("cloudwatch");
         if (now.getMinute() == 17) {
             backgroundJobs.run("updates");
         }

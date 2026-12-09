@@ -474,6 +474,10 @@ final class AdminRoutes {
                 && c.oauth.containsKey("clientSecret")) {
             Json.obj(m, "oauth").put("clientSecret", c.oauth.get("clientSecret"));
         }
+        if (m.get("cloudwatch") instanceof Map<?, ?> && !Json.obj(m, "cloudwatch").containsKey("secretAccessKey")
+                && c.cloudwatch.containsKey("secretAccessKey")) {
+            Json.obj(m, "cloudwatch").put("secretAccessKey", c.cloudwatch.get("secretAccessKey"));
+        }
         if (m.get("cluster") instanceof Map<?, ?> && !Json.obj(m, "cluster").containsKey("secret")
                 && c.cluster.containsKey("secret")) {
             Json.obj(m, "cluster").put("secret", c.cluster.get("secret"));
