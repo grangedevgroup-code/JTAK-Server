@@ -431,6 +431,21 @@ class ServerTest {
         }
     }
 
+    @Test
+    void deletedMarkerLeavesTheMap() throws Exception {
+        String root = basic("root", "rootpass1");
+        String now = java.time.Instant.now().toString();
+        String later = java.time.Instant.now().plusSeconds(600).toString();
+        try (TakClient a = TakClient.tcp()) {
+            a.send("<event version=\"2.0\" uid=\"del-marker-1\" type=\"a-h-G\" how=\"h-g-i-g-o\" time=\"" + now + "\" start=\"" + now
+                    + "\" stale=\"" + later + "\"><point lat=\"10\" lon=\"20\" hae=\"0\" ce=\"1\" le=\"1\"/><detail><contact callsign=\"DelMe\"/></detail></event>");
+            assertTrue(waitFor(() -> call("GET", "/api/map", root, null).body(), "del-marker-1", 5000).contains("del-marker-1"));
+            a.send("<event version=\"2.0\" uid=\"del-cmd-1\" type=\"t-x-d-d\" how=\"h-g-i-g-o\" time=\"" + now + "\" start=\"" + now
+                    + "\" stale=\"" + later + "\"><point lat=\"0\" lon=\"0\" hae=\"0\" ce=\"9999999\" le=\"9999999\"/><detail><link uid=\"del-marker-1\" relation=\"none\" type=\"none\"/><__forcedelete/></detail></event>");
+            assertFalse(waitFor(() -> call("GET", "/api/map", root, null).body().contains("del-marker-1") ? "" : "gone", "gone", 5000).isEmpty());
+        }
+    }
+
     static HttpResponse<String> call(String method, String path, String auth, String body) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));

@@ -4,6 +4,46 @@ A TAK server written in Java. ATAK, iTAK, WinTAK and TAKX connect to it the same
 
 It has no third-party runtime dependencies. Release archives include a trimmed Java runtime, so nothing else needs to be installed.
 
+![Situation map with units and markers](docs/screenshots/map.jpg)
+
+| | |
+| --- | --- |
+| ![Tools menu](docs/screenshots/tools.jpg) | ![Federation page with v1 and v2 links](docs/screenshots/federation.png) |
+| ![Missions](docs/screenshots/missions.png) | ![Chat](docs/screenshots/chat.png) |
+
+<img src="docs/screenshots/phone-map.jpg" alt="Situation map on a phone" width="260">
+
+## Features
+
+**TAK clients**
+- Streaming CoT over TLS with client certificates, plain TCP, UDP and multicast, with TAK protocol v1 (protobuf) negotiation and the `/takproto/1` WebSocket
+- Routing by group, latest positions sent to devices as they connect, reachability and contact lists, QoS and rate limits
+- Certificate authority built in: enrollment on 8446, certificate packages, revocation, Let's Encrypt for the web certificate
+- Connection data packages, QR codes for ATAK, TAKX and iTAK, and one-time download links
+- Device profiles, data packages and Enterprise Sync, iconsets, map layers, KML, the Marti REST API (every operation in the official TAK Server API definition)
+
+**Collaboration**
+- Missions (Data Sync) with files, logs, keywords, roles, invitations, passwords, subscriptions and mission tokens
+- GeoChat with store and forward, emergency alerts with repeating, ExCheck checklists, CI-TRAP incident reports, image annotation
+- Live video: RTSP and RTMP ingest, viewing in the browser, recording, and video feeds shared to devices
+- Calls in the browser (WebRTC with a built-in TURN server) and a Mumble-compatible voice server with a channel per group
+- Bridges to Telegram and Meshtastic (MQTT), data feeds and inputs, injectors, plugin message interceptors
+
+**Accounts and security**
+- Users and groups from the dashboard, UserAuthenticationFile.xml import, LDAP and Active Directory, OpenID Connect, OAuth tokens, API tokens
+- Self-registration by email with approval, and two-factor sign-in
+- Data retention, backups, an event log, message search, device history, Prometheus metrics and CloudWatch
+
+**Servers working together**
+- Federation v1 and v2 (gRPC) in both directions, incoming and outgoing, with group maps, hop limits, mission federation and token sign-in
+- A federation hub with rules for which servers and groups may talk to each other
+- Server links that join two JTAK servers with one code, and clustering for more than one server behind one address
+
+**Running it**
+- Web dashboard for everything above, in light and dark themes, on desktop and phone
+- Server plugins in any language, official TAK Server plugins through the optional plugin host, and an ATAK plugin update repository
+- One-command install on Linux, macOS, Windows and the BSDs, a Docker image, automatic updates and a control service for restarts
+
 ## Install
 
 Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly BSD:
@@ -20,7 +60,20 @@ irm https://github.com/grangedevgroup-code/JTAK-Server/releases/latest/download/
 
 The installer downloads the archive for your system, checks its SHA-256, installs it, creates the certificate authority and an `admin` user, sets up a service (systemd, OpenRC, runit, sysvinit, the BSD rc.d systems, launchd or a Windows startup task) and opens the firewall (firewalld, ufw, nftables, iptables, pf, ipfw, Windows Firewall or the macOS application firewall). On atomic distributions where /opt is read-only it installs into /var/opt/jtak. Run it again to upgrade. The admin password is printed at the end and saved in the data folder.
 
-Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-bit Raspberry Pi OS), ppc64le, s390x and riscv64, macOS on Intel and Apple silicon, and Windows x64 (which also runs on Windows on Arm). On other systems, such as the BSDs or Linux on mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none.
+Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-bit Raspberry Pi OS), ppc64le, s390x and riscv64, macOS on Intel and Apple silicon, and Windows 10 and 11 on x64. On Windows on Arm the x64 build runs under Windows' built-in emulation. On other systems, such as the BSDs or Linux on mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none.
+
+
+With Docker or Podman, on any 64-bit Linux (x64, arm64, ppc64le, s390x, riscv64), or with Docker Desktop on Windows and macOS:
+
+```sh
+docker run -d --name jtak --restart unless-stopped \
+  -e JTAK_ADDRESS=tak.example.org -v jtak-data:/var/lib/jtak \
+  -p 8089:8089 -p 8087:8087 -p 8087:8087/udp -p 8443:8443 -p 8446:8446 -p 8080:8080 \
+  ghcr.io/grangedevgroup-code/jtak-server:latest
+docker exec jtak cat /var/lib/jtak/admin-password.txt
+```
+
+Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it goes into the server certificate. `compose.yaml` in this repository publishes every port, federation, video, voice and calls included. Run commands from the list below with `docker exec jtak jtak ...`. Calls relayed through the built-in TURN server need `calls.relayAddress` set to the host's public address in the Configuration page, or the container on the host network (`--network host`).
 
 ## Ports
 
@@ -34,6 +87,9 @@ Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-b
 | 9000 | Federation v1 with other TAK servers, once federation is turned on |
 | 9001 | Federation v2 (gRPC), once federation is turned on |
 | 9002 | Federation sign-in with a token instead of a certificate, off unless turned on |
+| 8554, 1935 | Live video in over RTSP and RTMP |
+| 64738 | Voice (Mumble clients), TCP and UDP |
+| 3478 UDP, 49160-49200 UDP | TURN relay for calls |
 
 The installer and the control service open these ports in the firewall when they are in use. Settings live in `config.json` in the data folder (`/var/lib/jtak` on Linux, `%ProgramData%\JTAK` on Windows), and federation settings in `federation.json` next to it.
 

@@ -130,6 +130,10 @@ public final class Config {
         if (Files.exists(file)) {
             c.apply(Json.parseObject(Files.readString(file)));
         }
+        String address = System.getenv("JTAK_ADDRESS");
+        if (address != null && !address.isBlank()) {
+            c.address = address.strip();
+        }
         return c;
     }
 

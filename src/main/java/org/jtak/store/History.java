@@ -3,6 +3,7 @@ package org.jtak.store;
 import org.jtak.Config;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
+import org.jtak.util.Xml;
 import org.jtak.util.Json;
 
 import java.io.BufferedReader;
@@ -49,6 +50,10 @@ public final class History {
     /** Stores a routed message unless it is a control message. */
     public void record(Message m) {
         CotEvent e = m.event;
+        if (e.type.equals("t-x-d-d")) {
+            deleted(m);
+            return;
+        }
         if (m.noCache || m.noHistory || e.type.startsWith("t-x-") || e.type.startsWith("t-b")) {
             return;
         }
@@ -76,6 +81,19 @@ public final class History {
             } catch (IOException ex) {
                 LOG.log(Level.WARNING, "could not write history", ex);
             }
+        }
+    }
+
+    /** Drops the item a delete message names when the sender shares a group with it. */
+    private void deleted(Message m) {
+        Xml link = m.event.detail.child("link");
+        String target = link == null ? "" : link.attr("uid");
+        if (target.isEmpty() || target.equals(m.event.uid)) {
+            return;
+        }
+        Map<String, Object> rec = latest.get(target);
+        if (rec != null && !java.util.Collections.disjoint(Json.strings(rec, "groups"), m.groups)) {
+            latest.delete(target);
         }
     }
 

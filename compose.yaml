@@ -1,0 +1,26 @@
+services:
+  jtak:
+    image: ghcr.io/grangedevgroup-code/jtak-server:latest
+    restart: unless-stopped
+    environment:
+      # The name or address devices use to reach this server, written into its certificate.
+      JTAK_ADDRESS: tak.example.org
+    volumes:
+      - jtak-data:/var/lib/jtak
+    ports:
+      - "8089:8089"
+      - "8087:8087/tcp"
+      - "8087:8087/udp"
+      - "8443:8443"
+      - "8446:8446"
+      - "8080:8080"
+      - "9000:9000"
+      - "9001:9001"
+      - "8554:8554"
+      - "1935:1935"
+      - "64738:64738/tcp"
+      - "64738:64738/udp"
+      - "3478:3478/udp"
+      - "49160-49200:49160-49200/udp"
+volumes:
+  jtak-data:

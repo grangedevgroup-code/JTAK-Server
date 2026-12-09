@@ -1,0 +1,7 @@
+.git
+.gradle
+build
+plugin-host/build
+dist
+data
+docs
