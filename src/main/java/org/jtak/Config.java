@@ -27,8 +27,6 @@ public final class Config {
     public int httpPort = 8080;
     public int httpsPort = 8443;
     public int enrollPort = 8446;
-    public int federationPort = 9001;
-    public boolean federationEnabled = false;
 
     public boolean multicastEnabled = false;
     public String multicastGroup = "239.2.3.1";
@@ -145,8 +143,6 @@ public final class Config {
         httpPort = port(ports, "http", httpPort);
         httpsPort = port(ports, "https", httpsPort);
         enrollPort = port(ports, "enroll", enrollPort);
-        federationPort = port(ports, "federation", federationPort);
-        federationEnabled = Json.bool(m, "federationEnabled", federationEnabled);
         Map<String, Object> mc = Json.obj(m, "multicast");
         multicastEnabled = Json.bool(mc, "enabled", multicastEnabled);
         multicastGroup = Json.str(mc, "group", multicastGroup);
@@ -257,8 +253,7 @@ public final class Config {
         return Json.map(
                 "name", name, "address", address, "extraHostNames", extraHostNames, "nodeId", nodeId, "bind", bind,
                 "ports", Json.map("tcp", tcpPort, "udp", udpPort, "tls", tlsPort, "http", httpPort,
-                        "https", httpsPort, "enroll", enrollPort, "federation", federationPort),
-                "federationEnabled", federationEnabled,
+                        "https", httpsPort, "enroll", enrollPort),
                 "multicast", Json.map("enabled", multicastEnabled, "group", multicastGroup, "port", multicastPort),
                 "certificates", Json.map("organization", certOrg, "unit", certUnit, "password", certPassword,
                         "keyBits", keyBits, "clientDays", clientDays, "serverDays", serverDays,

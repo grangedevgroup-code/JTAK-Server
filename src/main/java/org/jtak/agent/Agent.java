@@ -26,7 +26,7 @@ import java.util.regex.Pattern;
 public final class Agent implements Runnable {
     private static final Logger LOG = Logger.getLogger("jtak.agent");
     public static final List<String> ACTIONS = List.of("restart", "reboot", "update", "tailscale-up", "tailscale-down",
-            "zerotier-join", "zerotier-leave", "vpn-status");
+            "zerotier-join", "zerotier-leave", "vpn-status", "firewall");
     private static final Pattern ZT_NETWORK = Pattern.compile("[0-9a-fA-F]{16}");
     private static final Pattern TS_KEY = Pattern.compile("tskey-[A-Za-z0-9-]{1,200}");
     private static final Pattern HOSTNAME = Pattern.compile("[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?");
@@ -226,12 +226,22 @@ public final class Agent implements Runnable {
                 heartbeat();
                 yield new Outcome(true, "status refreshed", "");
             }
+            case "firewall" -> firewall();
             default -> throw new IllegalArgumentException("unknown action " + action);
         };
     }
 
     Path dataDir() {
         return dataDir;
+    }
+
+    /** Opens the ports the saved settings listen on, as the service does before it starts. */
+    private Outcome firewall() throws IOException, InterruptedException {
+        Installer.Layout at = new Installer.Layout(layout.home(), layout.launcher(), dataDir, layout.log(), layout.os());
+        int[][] ports = Installer.ports(org.jtak.Config.load(dataDir.resolve("config.json")), dataDir);
+        org.jtak.install.Firewall.apply(new Installer(at, false), layout.os(), ports[0], ports[1]);
+        return new Outcome(true, "firewall opened for TCP " + java.util.Arrays.toString(ports[0]) + " and UDP "
+                + java.util.Arrays.toString(ports[1]), "");
     }
 
     String os() {

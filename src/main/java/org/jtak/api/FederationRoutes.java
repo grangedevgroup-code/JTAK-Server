@@ -78,6 +78,8 @@ final class FederationRoutes {
         r.add("DELETE", "/Marti/api/federatecagroups/{caId}", ADMIN, this::removeCaGroup);
         r.add("POST", "/Marti/api/federatecahops", ADMIN, this::caHops);
         r.add("POST", "/Marti/api/federatecatokenauth", ADMIN, this::caTokenAuth);
+        r.add("POST", "/Marti/api/generateFederationJwtToken", ADMIN, q -> generateToken(q, false));
+        r.add("POST", "/Marti/api/generateAndSaveFederationJwtToken", ADMIN, q -> generateToken(q, true));
         r.add("GET", "/Marti/api/federatecertificates", ADMIN, q -> certificates());
         r.add("POST", "/Marti/api/federatecertificates", ADMIN, this::addCertificate);
         r.add("DELETE", "/Marti/api/federatecertificates/{fingerprint}", ADMIN, this::deleteCertificate);
@@ -545,6 +547,34 @@ final class FederationRoutes {
         return Response.empty(200);
     }
 
+    /** Signs a federation token and, when saving, lets a token federate with that name connect with it. */
+    private Response generateToken(Request q, boolean save) throws IOException {
+        Map<String, Object> b = body(q);
+        Map<String, Object> attrs = Json.obj(b, "attributes");
+        String name = Json.str(attrs, "name", Json.str(b, "name", "")).strip();
+        if (name.isEmpty() || name.length() > 100 || !name.matches("[A-Za-z0-9 ._@()-]+")) {
+            return Response.text(400, "a token name is required: letters, digits, space, dot, dash, underscore, parentheses or @");
+        }
+        long expMs = Json.num(b, "expiration", -1);
+        if (expMs > 0 && expMs <= System.currentTimeMillis()) {
+            return Response.text(400, "expiration must be in the future, in milliseconds since 1970, or -1 for never");
+        }
+        long exp = expMs > 0 ? expMs / 1000 : 0;
+        String token = fed().tokens().sign(name, "", "", exp);
+        if (save) {
+            change(c -> {
+                Map<String, Object> f = FedConfig.federate(c, "", name);
+                if (f == null) {
+                    f = Json.map("id", "token:" + name, "name", name);
+                    FedConfig.list(c, "federates").add(f);
+                }
+                f.put("tokenFederate", true);
+                f.put("tokenExpiration", exp);
+            });
+        }
+        return Response.apiResult("tak.server.federation.jwt.JwtTokenResponseModel", Json.map("token", token, "expiration", expMs > 0 ? expMs : -1));
+    }
+
     private Response certificates() {
         Map<String, Object> c = fed().config.snapshot();
         List<Map<String, Object>> out = new ArrayList<>();
@@ -626,7 +656,7 @@ final class FederationRoutes {
                 "port", Json.num(o, "port", ver == 1 ? 9000 : 9001), "enabled", Json.bool(o, "enabled", true), "protocolVersion", ver,
                 "reconnectInterval", Json.num(o, "reconnectInterval", 30), "maxRetries", Json.num(o, "maxRetries", 0),
                 "unlimitedRetries", Json.num(o, "maxRetries", 0) <= 0, "fallback", Json.str(o, "fallback", ""),
-                "useToken", false, "tls", true);
+                "useToken", !Json.str(o, "token", "").isEmpty(), "tokenType", "", "tls", true);
         Map<String, Object> st = Json.bool(o, "enabled", true) ? fed().linkStatus(Json.str(o, "name", ""))
                 : Json.map("connectionStatusValue", "DISABLED");
         return Json.map("outgoingConnection", oc, "connectionInfoSummary", st);
@@ -683,6 +713,12 @@ final class FederationRoutes {
             if (b.containsKey("groups")) {
                 o.put("groups", Json.strings(b, "groups"));
             }
+            if (b.containsKey("useToken") && !Json.bool(b, "useToken", false)) {
+                o.remove("token");
+            } else if (Json.bool(b, "useToken", false) || !Json.str(b, "connectionToken", "").isBlank()) {
+                String t = Json.str(b, "connectionToken", "").strip();
+                o.put("token", t.isEmpty() ? "auto" : t);
+            }
         });
         return Response.apiResult(OUTGOING, outgoingJson(FedConfig.outgoing(saved, name)));
     }
@@ -717,7 +753,7 @@ final class FederationRoutes {
         long v1 = Json.num(c, "v1Port", 9000);
         long v2 = Json.num(c, "v2Port", 9001);
         return Json.map("enabled", Json.bool(c, "enabled", false), "serverPortEnabled", v1 > 0, "serverPortv1", v1,
-                "serverPortEnabledv2", false, "serverPortv2", v2, "tlsVersion", "TLSv1.2", "webBaseURL", "",
+                "serverPortEnabledv2", v2 > 0, "serverPortv2", v2 > 0 ? v2 : 9001, "tlsVersion", "TLSv1.2", "webBaseURL", "",
                 "allowMissionFederation", Json.bool(c, "allowMissionFederation", true),
                 "allowDataFeedFederation", Json.bool(c, "allowDataFeedFederation", true),
                 "allowFederatedDelete", Json.bool(c, "allowFederatedDelete", false),
@@ -725,8 +761,9 @@ final class FederationRoutes {
                 "missionInterval", List.of(), "coreVersion", 1,
                 "enableDataPackageAndMissionFileFilter", false, "fileExtension", List.of("pref"),
                 "maxHops", Json.num(c, "maxHops", 4), "caDownloadEnabled", Json.bool(c, "caDownload", false),
-                "federationTokenAuthentication", List.of(Json.map("enabled", false, "port", 9002)),
-                "groups", Json.strings(c, "groups"), "listeningPort", fed().port());
+                "federationTokenAuthentication", List.of(Json.map("enabled", Json.bool(Json.obj(c, "tokenAuth"), "enabled", false),
+                        "port", Json.num(Json.obj(c, "tokenAuth"), "port", 9002))), "listeningTokenPort", fed().tokenPort(),
+                "groups", Json.strings(c, "groups"), "listeningPort", fed().port(), "listeningPortv2", fed().v2Port());
     }
 
     private Response putConfig(Request q) throws IOException {
@@ -734,6 +771,17 @@ final class FederationRoutes {
         long v1 = Json.num(b, "serverPortv1", -2);
         if (v1 != -2 && (v1 < 1 || v1 > 65535)) {
             return Response.text(400, "serverPortv1 must be 1 to 65535");
+        }
+        long v2 = Json.num(b, "serverPortv2", -2);
+        if (v2 != -2 && (v2 < 1 || v2 > 65535)) {
+            return Response.text(400, "serverPortv2 must be 1 to 65535");
+        }
+        Map<String, Object> tokenAuth = b.get("federationTokenAuthentication") instanceof List<?> l && !l.isEmpty()
+                && l.getFirst() instanceof Map<?, ?> ? Json.objects(b, "federationTokenAuthentication").getFirst()
+                : Json.obj(b, "federationTokenAuthentication");
+        long tokenPort = Json.num(tokenAuth, "port", -2);
+        if (tokenPort != -2 && (tokenPort < 1 || tokenPort > 65535)) {
+            return Response.text(400, "the token port must be 1 to 65535");
         }
         long hops = Json.num(b, "maxHops", -2);
         if (hops != -2 && (hops < 1 || hops > 100)) {
@@ -752,10 +800,26 @@ final class FederationRoutes {
             if (b.containsKey("serverPortEnabled") && !Json.bool(b, "serverPortEnabled", true)) {
                 c.put("v1Port", 0);
             }
+            if (v2 != -2 && Json.bool(b, "serverPortEnabledv2", true)) {
+                c.put("v2Port", v2);
+            }
+            if (b.containsKey("serverPortEnabledv2") && !Json.bool(b, "serverPortEnabledv2", true)) {
+                c.put("v2Port", 0);
+            }
             for (String k : List.of("allowMissionFederation", "allowDataFeedFederation", "allowFederatedDelete")) {
                 if (b.containsKey(k)) {
                     c.put(k, Json.bool(b, k, false));
                 }
+            }
+            if (!tokenAuth.isEmpty()) {
+                Map<String, Object> t = new java.util.LinkedHashMap<>(Json.obj(c, "tokenAuth"));
+                if (tokenAuth.containsKey("enabled")) {
+                    t.put("enabled", Json.bool(tokenAuth, "enabled", false));
+                }
+                if (tokenPort != -2) {
+                    t.put("port", tokenPort);
+                }
+                c.put("tokenAuth", t);
             }
             if (b.containsKey("caDownloadEnabled")) {
                 c.put("caDownload", Json.bool(b, "caDownloadEnabled", false));

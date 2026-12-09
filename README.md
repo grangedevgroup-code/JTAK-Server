@@ -31,8 +31,11 @@ Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-b
 | 8443 | HTTPS API and web dashboard, client certificate or password |
 | 8446 | Certificate enrollment with user name and password |
 | 8080 | Plain HTTP API and web dashboard |
+| 9000 | Federation v1 with other TAK servers, once federation is turned on |
+| 9001 | Federation v2 (gRPC), once federation is turned on |
+| 9002 | Federation sign-in with a token instead of a certificate, off unless turned on |
 
-Ports and everything else live in `config.json` in the data folder (`/var/lib/jtak` on Linux, `%ProgramData%\JTAK` on Windows).
+The installer and the control service open these ports in the firewall when they are in use. Settings live in `config.json` in the data folder (`/var/lib/jtak` on Linux, `%ProgramData%\JTAK` on Windows), and federation settings in `federation.json` next to it.
 
 ## Command line
 

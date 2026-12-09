@@ -1,0 +1,831 @@
+package org.jtak.http2;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/** One HTTP/2 connection from RFC 9113, as the server or the client, over an already secured socket. */
+public final class Http2 implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(Http2.class.getName());
+    static final byte[] PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+
+    static final int DATA = 0;
+    static final int HEADERS = 1;
+    static final int PRIORITY = 2;
+    static final int RST_STREAM = 3;
+    static final int SETTINGS = 4;
+    static final int PUSH_PROMISE = 5;
+    static final int PING = 6;
+    static final int GOAWAY = 7;
+    static final int WINDOW_UPDATE = 8;
+    static final int CONTINUATION = 9;
+
+    static final int END_STREAM = 0x1;
+    static final int ACK = 0x1;
+    static final int END_HEADERS = 0x4;
+    static final int PADDED = 0x8;
+    static final int PRIORITY_FLAG = 0x20;
+
+    public static final int NO_ERROR = 0;
+    public static final int PROTOCOL_ERROR = 1;
+    public static final int INTERNAL_ERROR = 2;
+    public static final int FLOW_CONTROL_ERROR = 3;
+    public static final int STREAM_CLOSED = 5;
+    public static final int FRAME_SIZE_ERROR = 6;
+    public static final int REFUSED_STREAM = 7;
+    public static final int CANCEL = 8;
+    public static final int COMPRESSION_ERROR = 9;
+
+    private static final int OUR_MAX_FRAME = 1 << 20;
+    private static final int RECV_WINDOW = 16 << 20;
+    private static final int MAX_HEADER_LIST = 1 << 20;
+    private static final int MAX_STREAMS = 256;
+
+    /** Runs each request stream a client opens on a server connection. */
+    public interface Handler {
+        void handle(Stream s) throws Exception;
+    }
+
+    private final Socket socket;
+    private final DataInputStream in;
+    private final OutputStream out;
+    private final boolean server;
+    private final Handler handler;
+    private final Hpack.Decoder decoder = new Hpack.Decoder(4096, MAX_HEADER_LIST);
+    private final Map<Integer, Stream> streams = new ConcurrentHashMap<>();
+    private final ReentrantLock writeLock = new ReentrantLock();
+    private final Object windowLock = new Object();
+    private final CompletableFuture<Void> closedFuture = new CompletableFuture<>();
+    private int peerMaxFrame = 16384;
+    private long peerInitialWindow = 65535;
+    private long connSendWindow = 65535;
+    private final java.util.concurrent.atomic.AtomicLong connRecvUnacked = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong connConsumed = new java.util.concurrent.atomic.AtomicLong();
+    private int nextStreamId = 1;
+    private int lastPeerStream;
+    private volatile boolean closed;
+    private volatile String closeReason = "the connection closed";
+
+    private Http2(Socket socket, boolean server, Handler handler) throws IOException {
+        this.socket = socket;
+        this.server = server;
+        this.handler = handler;
+        this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 << 10));
+        this.out = new BufferedOutputStream(socket.getOutputStream(), 64 << 10);
+    }
+
+    /** Serves a client on this socket until the connection ends, running the handler for each stream. */
+    public static void serve(Socket socket, Handler handler) throws IOException {
+        Http2 c = new Http2(socket, true, handler);
+        byte[] pre = c.in.readNBytes(PREFACE.length);
+        if (!Arrays.equals(pre, PREFACE)) {
+            socket.close();
+            throw new IOException("the client did not start HTTP/2");
+        }
+        c.sendSettings();
+        c.readLoop();
+    }
+
+    /** Starts a client connection and reads from it on a background thread. */
+    public static Http2 client(Socket socket) throws IOException {
+        Http2 c = new Http2(socket, false, null);
+        c.writeLock.lock();
+        try {
+            c.out.write(PREFACE);
+        } finally {
+            c.writeLock.unlock();
+        }
+        c.sendSettings();
+        Thread.ofVirtual().name("http2-client").start(() -> {
+            try {
+                c.readLoop();
+            } catch (IOException e) {
+                LOG.log(Level.FINE, "HTTP/2 client connection ended", e);
+            }
+        });
+        return c;
+    }
+
+    public boolean isClosed() {
+        return closed;
+    }
+
+    /** Completes when the connection has closed. */
+    public CompletableFuture<Void> closedFuture() {
+        return closedFuture;
+    }
+
+    /** Opens a request stream with these headers. */
+    public Stream open(List<Hpack.Field> headers, boolean endStream) throws IOException {
+        Stream s;
+        writeLock.lock();
+        try {
+            if (closed) {
+                throw new IOException(closeReason);
+            }
+            int id = nextStreamId;
+            nextStreamId += 2;
+            s = new Stream(id);
+            streams.put(id, s);
+            writeHeaders(id, headers, endStream);
+            if (endStream) {
+                s.localEnded = true;
+            }
+        } finally {
+            writeLock.unlock();
+        }
+        return s;
+    }
+
+    private void sendSettings() throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        setting(p, 0x2, 0);
+        setting(p, 0x3, MAX_STREAMS);
+        setting(p, 0x4, RECV_WINDOW);
+        setting(p, 0x5, OUR_MAX_FRAME);
+        setting(p, 0x6, MAX_HEADER_LIST);
+        writeLock.lock();
+        try {
+            frame(SETTINGS, 0, 0, p.toByteArray());
+            frame(WINDOW_UPDATE, 0, 0, int31(RECV_WINDOW - 65535));
+            out.flush();
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private static void setting(ByteArrayOutputStream p, int id, int v) {
+        p.write(id >>> 8);
+        p.write(id);
+        p.write(v >>> 24);
+        p.write(v >>> 16);
+        p.write(v >>> 8);
+        p.write(v);
+    }
+
+    private static byte[] int31(long v) {
+        return new byte[] {(byte) ((v >>> 24) & 0x7f), (byte) (v >>> 16), (byte) (v >>> 8), (byte) v};
+    }
+
+    /** Writes one frame; the caller holds the write lock. */
+    private void frame(int type, int flags, int stream, byte[] payload) throws IOException {
+        frame(type, flags, stream, payload, 0, payload.length);
+    }
+
+    private void frame(int type, int flags, int stream, byte[] payload, int off, int len) throws IOException {
+        out.write(len >>> 16);
+        out.write(len >>> 8);
+        out.write(len);
+        out.write(type);
+        out.write(flags);
+        out.write((stream >>> 24) & 0x7f);
+        out.write(stream >>> 16);
+        out.write(stream >>> 8);
+        out.write(stream);
+        out.write(payload, off, len);
+    }
+
+    private void writeHeaders(int stream, List<Hpack.Field> headers, boolean end) throws IOException {
+        byte[] block = Hpack.encode(headers);
+        int max = peerMaxFrame;
+        int first = Math.min(block.length, max);
+        frame(HEADERS, (end ? END_STREAM : 0) | (first == block.length ? END_HEADERS : 0), stream, block, 0, first);
+        for (int off = first; off < block.length; off += max) {
+            int n = Math.min(max, block.length - off);
+            frame(CONTINUATION, off + n == block.length ? END_HEADERS : 0, stream, block, off, n);
+        }
+        out.flush();
+    }
+
+    private void readLoop() throws IOException {
+        byte[] head = new byte[9];
+        try {
+            while (!closed) {
+                in.readFully(head);
+                int len = ((head[0] & 0xff) << 16) | ((head[1] & 0xff) << 8) | (head[2] & 0xff);
+                int type = head[3] & 0xff;
+                int flags = head[4] & 0xff;
+                int sid = ((head[5] & 0x7f) << 24) | ((head[6] & 0xff) << 16) | ((head[7] & 0xff) << 8) | (head[8] & 0xff);
+                if (len > OUR_MAX_FRAME) {
+                    goAway(FRAME_SIZE_ERROR, "frame too large");
+                    return;
+                }
+                byte[] p = in.readNBytes(len);
+                if (p.length < len) {
+                    throw new EOFException();
+                }
+                handleFrame(type, flags, sid, p);
+            }
+        } catch (EOFException e) {
+            closeReason = "the peer closed the connection";
+        } catch (ProtocolError e) {
+            goAway(e.code, e.getMessage());
+        } catch (IOException e) {
+            closeReason = e.getMessage() == null ? "connection failed" : e.getMessage();
+            if (!closed) {
+                throw e;
+            }
+        } finally {
+            shutdown();
+        }
+    }
+
+    /** A connection error that ends the connection with a GOAWAY. */
+    private static final class ProtocolError extends IOException {
+        final int code;
+
+        ProtocolError(int code, String msg) {
+            super(msg);
+            this.code = code;
+        }
+    }
+
+    private void handleFrame(int type, int flags, int sid, byte[] p) throws IOException {
+        switch (type) {
+            case DATA -> onData(flags, sid, p);
+            case HEADERS -> onHeaders(flags, sid, p);
+            case PRIORITY -> {
+            }
+            case RST_STREAM -> {
+                Stream s = streams.remove(sid);
+                if (s != null && p.length == 4) {
+                    s.fail(new IOException("the peer reset the stream (code " + readInt(p, 0) + ")"));
+                }
+            }
+            case SETTINGS -> onSettings(flags, sid, p);
+            case PUSH_PROMISE -> throw new ProtocolError(PROTOCOL_ERROR, "push is not enabled");
+            case PING -> {
+                if (p.length != 8) {
+                    throw new ProtocolError(FRAME_SIZE_ERROR, "bad PING");
+                }
+                if ((flags & ACK) == 0) {
+                    writeLock.lock();
+                    try {
+                        frame(PING, ACK, 0, p);
+                        out.flush();
+                    } finally {
+                        writeLock.unlock();
+                    }
+                }
+            }
+            case GOAWAY -> {
+                closeReason = "the peer ended the connection" + (p.length >= 8 ? " (code " + readInt(p, 4) + ")" : "");
+                closed = true;
+            }
+            case WINDOW_UPDATE -> onWindowUpdate(sid, p);
+            case CONTINUATION -> throw new ProtocolError(PROTOCOL_ERROR, "CONTINUATION without HEADERS");
+            default -> {
+            }
+        }
+    }
+
+    private void onSettings(int flags, int sid, byte[] p) throws IOException {
+        if (sid != 0 || p.length % 6 != 0) {
+            throw new ProtocolError(PROTOCOL_ERROR, "bad SETTINGS");
+        }
+        if ((flags & ACK) != 0) {
+            return;
+        }
+        for (int i = 0; i < p.length; i += 6) {
+            int id = ((p[i] & 0xff) << 8) | (p[i + 1] & 0xff);
+            long v = readInt(p, i + 2) & 0xffffffffL;
+            switch (id) {
+                case 0x4 -> {
+                    if (v > Integer.MAX_VALUE) {
+                        throw new ProtocolError(FLOW_CONTROL_ERROR, "window too large");
+                    }
+                    synchronized (windowLock) {
+                        long delta = v - peerInitialWindow;
+                        peerInitialWindow = v;
+                        for (Stream s : streams.values()) {
+                            s.sendWindow += delta;
+                        }
+                        windowLock.notifyAll();
+                    }
+                }
+                case 0x5 -> {
+                    if (v < 16384 || v > 16777215) {
+                        throw new ProtocolError(PROTOCOL_ERROR, "bad frame size");
+                    }
+                    peerMaxFrame = (int) Math.min(v, OUR_MAX_FRAME);
+                }
+                default -> {
+                }
+            }
+        }
+        writeLock.lock();
+        try {
+            frame(SETTINGS, ACK, 0, new byte[0]);
+            out.flush();
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private void onWindowUpdate(int sid, byte[] p) throws IOException {
+        if (p.length != 4) {
+            throw new ProtocolError(FRAME_SIZE_ERROR, "bad WINDOW_UPDATE");
+        }
+        long inc = readInt(p, 0) & 0x7fffffffL;
+        synchronized (windowLock) {
+            if (sid == 0) {
+                connSendWindow += inc;
+            } else {
+                Stream s = streams.get(sid);
+                if (s != null) {
+                    s.sendWindow += inc;
+                }
+            }
+            windowLock.notifyAll();
+        }
+    }
+
+    private byte[] pendingBlock;
+    private int pendingStream;
+    private int pendingFlags;
+
+    private void onHeaders(int flags, int sid, byte[] p) throws IOException {
+        if (sid == 0) {
+            throw new ProtocolError(PROTOCOL_ERROR, "HEADERS on stream 0");
+        }
+        int off = 0;
+        int len = p.length;
+        if ((flags & PADDED) != 0) {
+            int pad = p[0] & 0xff;
+            off = 1;
+            len -= 1 + pad;
+        }
+        if ((flags & PRIORITY_FLAG) != 0) {
+            off += 5;
+            len -= 5;
+        }
+        if (len < 0) {
+            throw new ProtocolError(PROTOCOL_ERROR, "bad HEADERS padding");
+        }
+        ByteArrayOutputStream block = new ByteArrayOutputStream();
+        block.write(p, off, len);
+        int f = flags;
+        while ((f & END_HEADERS) == 0) {
+            byte[] head = new byte[9];
+            in.readFully(head);
+            int clen = ((head[0] & 0xff) << 16) | ((head[1] & 0xff) << 8) | (head[2] & 0xff);
+            int ctype = head[3] & 0xff;
+            int cid = ((head[5] & 0x7f) << 24) | ((head[6] & 0xff) << 16) | ((head[7] & 0xff) << 8) | (head[8] & 0xff);
+            if (ctype != CONTINUATION || cid != sid || clen > OUR_MAX_FRAME) {
+                throw new ProtocolError(PROTOCOL_ERROR, "expected CONTINUATION");
+            }
+            block.writeBytes(in.readNBytes(clen));
+            if (block.size() > MAX_HEADER_LIST * 2) {
+                throw new ProtocolError(PROTOCOL_ERROR, "header block too large");
+            }
+            f = head[4] & 0xff;
+        }
+        List<Hpack.Field> fields;
+        try {
+            fields = decoder.decode(block.toByteArray());
+        } catch (Hpack.HpackException e) {
+            throw new ProtocolError(COMPRESSION_ERROR, e.getMessage());
+        }
+        boolean end = (flags & END_STREAM) != 0;
+        Stream s = streams.get(sid);
+        if (s == null) {
+            if (!server || sid % 2 == 0 || sid <= lastPeerStream) {
+                if (!server) {
+                    return;
+                }
+                throw new ProtocolError(PROTOCOL_ERROR, "bad stream id " + sid);
+            }
+            lastPeerStream = sid;
+            if (streams.size() >= MAX_STREAMS || closed) {
+                writeLock.lock();
+                try {
+                    frame(RST_STREAM, 0, sid, int31(REFUSED_STREAM));
+                    out.flush();
+                } finally {
+                    writeLock.unlock();
+                }
+                return;
+            }
+            Stream ns = new Stream(sid);
+            ns.requestHeaders = fields;
+            streams.put(sid, ns);
+            if (end) {
+                ns.endRemote();
+            }
+            Thread.ofVirtual().name("http2-stream-" + sid).start(() -> runHandler(ns));
+            return;
+        }
+        if (!s.headersSeen) {
+            s.headersSeen = true;
+            s.responseHeaders.complete(fields);
+        } else {
+            s.trailers.complete(fields);
+        }
+        if (end) {
+            s.endRemote();
+        }
+    }
+
+    private void runHandler(Stream s) {
+        try {
+            handler.handle(s);
+            if (!s.localEnded) {
+                s.reset(NO_ERROR);
+            }
+        } catch (Exception | Error e) {
+            LOG.log(Level.FINE, "HTTP/2 stream " + s.id + " failed", e);
+            s.reset(INTERNAL_ERROR);
+        } finally {
+            streams.remove(s.id);
+            s.ended.complete(null);
+        }
+    }
+
+    private void onData(int flags, int sid, byte[] p) throws IOException {
+        int off = 0;
+        int len = p.length;
+        if ((flags & PADDED) != 0) {
+            if (p.length == 0) {
+                throw new ProtocolError(PROTOCOL_ERROR, "bad DATA padding");
+            }
+            off = 1;
+            len -= 1 + (p[0] & 0xff);
+            if (len < 0) {
+                throw new ProtocolError(PROTOCOL_ERROR, "bad DATA padding");
+            }
+        }
+        if (connRecvUnacked.addAndGet(p.length) > RECV_WINDOW) {
+            throw new ProtocolError(FLOW_CONTROL_ERROR, "the peer sent past the connection window");
+        }
+        Stream s = streams.get(sid);
+        if (s == null) {
+            connectionConsumed(p.length);
+            return;
+        }
+        if (p.length > len) {
+            connectionConsumed(p.length - len);
+        }
+        s.push(Arrays.copyOfRange(p, off, off + len), p.length);
+        if ((flags & END_STREAM) != 0) {
+            s.endRemote();
+        }
+    }
+
+    /** Returns connection flow control credit once a quarter of the window has been read or discarded. */
+    private void connectionConsumed(long n) throws IOException {
+        long total = connConsumed.addAndGet(n);
+        if (total < RECV_WINDOW / 4 || !connConsumed.compareAndSet(total, 0)) {
+            return;
+        }
+        connRecvUnacked.addAndGet(-total);
+        writeLock.lock();
+        try {
+            frame(WINDOW_UPDATE, 0, 0, int31(total));
+            out.flush();
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private void goAway(int code, String msg) {
+        writeLock.lock();
+        try {
+            byte[] p = new byte[8];
+            System.arraycopy(int31(lastPeerStream), 0, p, 0, 4);
+            System.arraycopy(int31(code), 0, p, 4, 4);
+            frame(GOAWAY, 0, 0, p);
+            out.flush();
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "GOAWAY not sent", e);
+        } finally {
+            writeLock.unlock();
+        }
+        closeReason = msg;
+        shutdown();
+    }
+
+    private void shutdown() {
+        closed = true;
+        IOException e = new IOException(closeReason);
+        for (Stream s : streams.values()) {
+            s.fail(e);
+        }
+        streams.clear();
+        synchronized (windowLock) {
+            windowLock.notifyAll();
+        }
+        try {
+            socket.close();
+        } catch (IOException ex) {
+            LOG.log(Level.FINEST, "close failed", ex);
+        }
+        closedFuture.complete(null);
+    }
+
+    @Override
+    public void close() {
+        if (!closed) {
+            goAway(NO_ERROR, "closed");
+        }
+    }
+
+    private static int readInt(byte[] p, int i) {
+        return ((p[i] & 0xff) << 24) | ((p[i + 1] & 0xff) << 16) | ((p[i + 2] & 0xff) << 8) | (p[i + 3] & 0xff);
+    }
+
+    /** One request and response exchange on the connection. */
+    public final class Stream {
+        public final int id;
+        volatile List<Hpack.Field> requestHeaders = List.of();
+        final CompletableFuture<List<Hpack.Field>> responseHeaders = new CompletableFuture<>();
+        final CompletableFuture<List<Hpack.Field>> trailers = new CompletableFuture<>();
+        private final CompletableFuture<Void> ended = new CompletableFuture<>();
+        boolean headersSeen;
+        volatile boolean localEnded;
+        long sendWindow;
+        private final ArrayDeque<byte[]> chunks = new ArrayDeque<>();
+        private boolean remoteEnded;
+        private IOException failure;
+        private int unacked;
+        private final InputStream input = new StreamInput();
+
+        Stream(int id) {
+            this.id = id;
+            synchronized (windowLock) {
+                this.sendWindow = peerInitialWindow;
+            }
+        }
+
+        /** The request headers a client sent, on the server side. */
+        public List<Hpack.Field> requestHeaders() {
+            return requestHeaders;
+        }
+
+        /** Waits for the response headers, on the client side. */
+        public List<Hpack.Field> responseHeaders() throws IOException {
+            try {
+                return responseHeaders.get();
+            } catch (java.util.concurrent.ExecutionException e) {
+                throw e.getCause() instanceof IOException io ? io : new IOException(e.getCause());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted");
+            }
+        }
+
+        /** The trailers that ended the stream, or an empty list when there were none. */
+        public List<Hpack.Field> trailers() {
+            return trailers.getNow(List.of());
+        }
+
+        public InputStream input() {
+            return input;
+        }
+
+        /** Completes when the stream is reset, its connection ends, or its handler returns. */
+        public CompletableFuture<Void> ended() {
+            return ended;
+        }
+
+        public boolean isClosed() {
+            synchronized (this) {
+                return failure != null;
+            }
+        }
+
+        public void sendHeaders(List<Hpack.Field> headers, boolean end) throws IOException {
+            writeLock.lock();
+            try {
+                check();
+                writeHeaders(id, headers, end);
+                if (end) {
+                    localEnded = true;
+                }
+            } finally {
+                writeLock.unlock();
+            }
+        }
+
+        /** Sends body bytes, waiting while the peer's flow control windows are full. */
+        public void sendData(byte[] b, int off, int len, boolean end) throws IOException {
+            if (len == 0) {
+                writeLock.lock();
+                try {
+                    check();
+                    frame(DATA, end ? END_STREAM : 0, id, b, off, 0);
+                    out.flush();
+                    localEnded |= end;
+                } finally {
+                    writeLock.unlock();
+                }
+                return;
+            }
+            while (len > 0) {
+                int n;
+                synchronized (windowLock) {
+                    while (true) {
+                        check();
+                        long allowed = Math.min(Math.min(connSendWindow, sendWindow), peerMaxFrame);
+                        if (allowed > 0) {
+                            n = (int) Math.min(allowed, len);
+                            connSendWindow -= n;
+                            sendWindow -= n;
+                            break;
+                        }
+                        try {
+                            windowLock.wait(1000);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted");
+                        }
+                    }
+                }
+                boolean last = end && n == len;
+                writeLock.lock();
+                try {
+                    check();
+                    frame(DATA, last ? END_STREAM : 0, id, b, off, n);
+                    out.flush();
+                    localEnded |= last;
+                } finally {
+                    writeLock.unlock();
+                }
+                off += n;
+                len -= n;
+            }
+        }
+
+        public void reset(int code) {
+            if (closed || streams.get(id) != this) {
+                fail(new IOException("stream reset"));
+                return;
+            }
+            writeLock.lock();
+            try {
+                frame(RST_STREAM, 0, id, int31(code));
+                out.flush();
+            } catch (IOException e) {
+                LOG.log(Level.FINEST, "RST_STREAM not sent", e);
+            } finally {
+                writeLock.unlock();
+            }
+            localEnded = true;
+            streams.remove(id);
+            fail(new IOException("stream reset"));
+        }
+
+        private void check() throws IOException {
+            synchronized (this) {
+                if (failure != null) {
+                    throw failure;
+                }
+            }
+            if (closed) {
+                throw new IOException(closeReason);
+            }
+        }
+
+        synchronized void push(byte[] data, int flowBytes) {
+            if (failure != null) {
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        connectionConsumed(data.length);
+                    } catch (IOException e) {
+                        LOG.log(Level.FINEST, "window update not sent", e);
+                    }
+                });
+                return;
+            }
+            chunks.addLast(data);
+            unacked += flowBytes - data.length;
+            notifyAll();
+        }
+
+        void endRemote() {
+            synchronized (this) {
+                remoteEnded = true;
+                notifyAll();
+            }
+            responseHeaders.complete(List.of());
+            trailers.complete(List.of());
+            if (localEnded && !server) {
+                streams.remove(id);
+                ended.complete(null);
+            }
+        }
+
+        void fail(IOException e) {
+            synchronized (this) {
+                if (failure == null) {
+                    failure = e;
+                }
+                notifyAll();
+            }
+            responseHeaders.completeExceptionally(e);
+            trailers.complete(List.of());
+            ended.complete(null);
+        }
+
+        /** Returns flow control credit for bytes the reader has taken. */
+        private void consumed(int n) throws IOException {
+            connectionConsumed(n);
+            int ack;
+            synchronized (this) {
+                unacked += n;
+                if (unacked < RECV_WINDOW / 4 || remoteEnded) {
+                    return;
+                }
+                ack = unacked;
+                unacked = 0;
+            }
+            writeLock.lock();
+            try {
+                frame(WINDOW_UPDATE, 0, id, int31(ack));
+                out.flush();
+            } finally {
+                writeLock.unlock();
+            }
+        }
+
+        private final class StreamInput extends InputStream {
+            private byte[] cur;
+            private int pos;
+
+            @Override
+            public int read() throws IOException {
+                byte[] one = new byte[1];
+                int n = read(one, 0, 1);
+                return n < 0 ? -1 : one[0] & 0xff;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (len == 0) {
+                    return 0;
+                }
+                synchronized (Stream.this) {
+                    while (cur == null || pos >= cur.length) {
+                        cur = chunks.pollFirst();
+                        pos = 0;
+                        if (cur != null) {
+                            continue;
+                        }
+                        if (remoteEnded) {
+                            return -1;
+                        }
+                        if (failure != null) {
+                            throw failure;
+                        }
+                        try {
+                            Stream.this.wait();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted");
+                        }
+                    }
+                }
+                int n = Math.min(len, cur.length - pos);
+                System.arraycopy(cur, pos, b, off, n);
+                pos += n;
+                consumed(n);
+                return n;
+            }
+        }
+    }
+
+    /** Finds a header value by name, or null. */
+    public static String header(List<Hpack.Field> fields, String name) {
+        for (Hpack.Field f : fields) {
+            if (f.name().equals(name)) {
+                return f.value();
+            }
+        }
+        return null;
+    }
+
+    /** Builds a header list from name and value pairs. */
+    public static List<Hpack.Field> fields(String... kv) {
+        List<Hpack.Field> out = new ArrayList<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) {
+            out.add(new Hpack.Field(kv[i], kv[i + 1]));
+        }
+        return out;
+    }
+}

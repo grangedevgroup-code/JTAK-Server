@@ -133,24 +133,53 @@ public final class Installer {
     /** The service managers this installer knows. */
     public enum Manager { SYSTEMD, OPENRC, RUNIT, SYSVINIT, LAUNCHD, RCD, OPENBSD_RC, NETBSD_RC, WINDOWS, NONE }
 
-    /** The TCP and UDP ports the saved configuration listens on, for the firewall. */
-    public static int[][] ports(org.jtak.Config c) {
+    /** The TCP and UDP ports the saved configuration and federation settings listen on, for the firewall. */
+    public static int[][] ports(org.jtak.Config c, Path data) {
         List<Integer> tcp = new ArrayList<>();
         for (int p : new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}) {
             if (p > 0 && !tcp.contains(p)) {
                 tcp.add(p);
             }
         }
-        if (c.federationEnabled && c.federationPort > 0 && !tcp.contains(c.federationPort)) {
-            tcp.add(c.federationPort);
+        for (int p : federationPorts(data)) {
+            if (!tcp.contains(p)) {
+                tcp.add(p);
+            }
         }
         int[] udp = c.udpPort > 0 ? new int[] {c.udpPort} : new int[0];
         return new int[][] {tcp.stream().mapToInt(Integer::intValue).toArray(), udp};
     }
 
+    /** The federation ports that are turned on in federation.json, read without writing anything. */
+    public static List<Integer> federationPorts(Path data) {
+        List<Integer> out = new ArrayList<>();
+        Path f = data.resolve("federation.json");
+        if (!Files.isRegularFile(f)) {
+            return out;
+        }
+        java.util.Map<String, Object> m;
+        try {
+            m = org.jtak.util.Json.parseObject(Files.readString(f));
+        } catch (IOException | RuntimeException e) {
+            return out;
+        }
+        if (!org.jtak.util.Json.bool(m, "enabled", false)) {
+            return out;
+        }
+        java.util.Map<String, Object> tok = org.jtak.util.Json.obj(m, "tokenAuth");
+        long[] ports = {org.jtak.util.Json.num(m, "v1Port", 9000), org.jtak.util.Json.num(m, "v2Port", 9001),
+                org.jtak.util.Json.bool(tok, "enabled", false) ? org.jtak.util.Json.num(tok, "port", 9002) : 0};
+        for (long p : ports) {
+            if (p > 0 && p < 65536) {
+                out.add((int) p);
+            }
+        }
+        return out;
+    }
+
     /** The ports of the configuration in this layout's data folder, read without writing anything. */
     int[][] ports() throws IOException {
-        return ports(org.jtak.Config.load(layout.data.resolve("config.json")));
+        return ports(org.jtak.Config.load(layout.data.resolve("config.json")), layout.data);
     }
 
     public Manager detect() {

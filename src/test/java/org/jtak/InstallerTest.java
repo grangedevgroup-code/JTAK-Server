@@ -103,15 +103,19 @@ class InstallerTest {
     }
 
     @Test
-    void firewallPortsFollowTheConfiguration() {
+    void firewallPortsFollowTheConfiguration() throws Exception {
         Config c = new Config();
-        int[][] p = Installer.ports(c);
+        Path data = Files.createTempDirectory("jtak-fw");
+        int[][] p = Installer.ports(c, data);
         assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}, p[0]);
         assertArrayEquals(new int[] {c.udpPort}, p[1]);
-        c.federationEnabled = true;
+        Files.writeString(data.resolve("federation.json"), "{\"enabled\":false,\"v1Port\":9000,\"v2Port\":9001}");
+        assertEquals(5, Installer.ports(c, data)[0].length);
+        Files.writeString(data.resolve("federation.json"),
+                "{\"enabled\":true,\"v1Port\":0,\"v2Port\":9101,\"tokenAuth\":{\"enabled\":true,\"port\":9102}}");
         c.udpPort = 0;
-        p = Installer.ports(c);
-        assertEquals(c.federationPort, p[0][p[0].length - 1]);
+        p = Installer.ports(c, data);
+        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 9101, 9102}, p[0]);
         assertEquals(0, p[1].length);
     }
 

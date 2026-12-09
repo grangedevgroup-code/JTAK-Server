@@ -560,7 +560,7 @@ public final class Main {
             host = vpnHost;
         }
         org.jtak.install.Installer in = new org.jtak.install.Installer(l, dry);
-        int[][] ports = org.jtak.install.Installer.ports(c);
+        int[][] ports = org.jtak.install.Installer.ports(c, l.data());
         org.jtak.install.Installer.Manager m = in.install(ports[0], ports[1]);
         if (dry) {
             in.actions().forEach(a -> OUT.println("would run: " + a));
@@ -591,7 +591,7 @@ public final class Main {
         org.jtak.install.Installer.Layout l = org.jtak.install.Installer.defaults(home());
         org.jtak.install.Installer.Layout at = new org.jtak.install.Installer.Layout(l.home(), l.launcher(), data,
                 l.log(), l.os());
-        int[][] ports = org.jtak.install.Installer.ports(Config.load(data.resolve("config.json")));
+        int[][] ports = org.jtak.install.Installer.ports(Config.load(data.resolve("config.json")), data);
         org.jtak.install.Firewall.apply(new org.jtak.install.Installer(at, false), l.os(), ports[0], ports[1]);
         return 0;
     }

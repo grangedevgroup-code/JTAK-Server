@@ -51,11 +51,15 @@ public final class Federation implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile ServerSocket listener;
     private volatile int listenerPort = -1;
+    private final FedV2 v2;
+    private final FedTokens tokens;
 
     public Federation(Server server) throws IOException {
         this.server = server;
         this.config = new FedConfig(server.dataDir.resolve("federation.json"), 9001);
         this.seen = server.store("federates-seen.jsonl");
+        this.tokens = new FedTokens(server.dataDir.resolve("federation-token.key"));
+        this.v2 = new FedV2(this, server, tokens);
         server.broker.onIdentified(this::announce);
     }
 
@@ -72,15 +76,26 @@ public final class Federation implements AutoCloseable {
     final class Session {
         final Client client;
         final String direction;
+        final String version;
         final Instant since = Instant.now();
         final Set<String> remoteGroups = ConcurrentHashMap.newKeySet();
         volatile Policy policy;
 
-        Session(Client client, String direction, Policy policy) {
+        Session(Client client, String direction, String version, Policy policy) {
             this.client = client;
             this.direction = direction;
+            this.version = version;
             this.policy = policy;
         }
+    }
+
+    /** Where a session's outgoing federated events go, as encoded FederatedEvent messages. */
+    interface Out {
+        void event(byte[] encoded) throws IOException;
+
+        void flush() throws IOException;
+
+        void close();
     }
 
     /** An outgoing connection kept open while it is enabled. */
@@ -115,6 +130,9 @@ public final class Federation implements AutoCloseable {
                 openListener(port);
             }
         }
+        Map<String, Object> tok = Json.obj(c, "tokenAuth");
+        v2.apply(on, (int) Json.num(c, "v2Port", 9001), Json.bool(tok, "enabled", false), (int) Json.num(tok, "port", 9002));
+        openFirewall();
         Set<String> wanted = new LinkedHashSet<>();
         for (Map<String, Object> o : Json.objects(c, "outgoing")) {
             String name = Json.str(o, "name", "");
@@ -148,6 +166,29 @@ public final class Federation implements AutoCloseable {
         }
     }
 
+    private List<Integer> firewallPorts = null;
+
+    /** Asks the control service to open newly enabled federation ports, which it can do with administrator rights. */
+    private void openFirewall() {
+        List<Integer> now = org.jtak.install.Installer.federationPorts(server.dataDir);
+        if (firewallPorts == null) {
+            firewallPorts = now;
+            return;
+        }
+        if (now.equals(firewallPorts)) {
+            return;
+        }
+        firewallPorts = now;
+        if (now.isEmpty() || server.agentFiles.agentStatus() == null) {
+            return;
+        }
+        try {
+            server.agentFiles.request("firewall", Map.of(), "federation");
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "could not ask the control service to open the federation ports", e);
+        }
+    }
+
     private static boolean same(Map<String, Object> a, Map<String, Object> b) {
         return Json.write(a).equals(Json.write(b));
     }
@@ -166,10 +207,25 @@ public final class Federation implements AutoCloseable {
         return l == null ? -1 : l.getLocalPort();
     }
 
+    /** The port federation v2 listens on, or -1 when it is off. */
+    public int v2Port() {
+        return v2.port();
+    }
+
+    /** The federation token port, or -1 when it is off. */
+    public int tokenPort() {
+        return v2.tokenPort();
+    }
+
+    public FedTokens tokens() {
+        return tokens;
+    }
+
     @Override
     public synchronized void close() {
         closed.set(true);
         closeListener();
+        v2.close();
         for (Link l : links.values()) {
             stopLink(l);
         }
@@ -226,7 +282,28 @@ public final class Federation implements AutoCloseable {
         return out;
     }
 
-    private SSLContext context() throws IOException {
+    /** A client context that trusts the federation CAs and presents no certificate, for token links. */
+    SSLContext trustContext() throws IOException {
+        try {
+            List<X509Certificate> trust = new ArrayList<>(trustedCas());
+            trust.add(server.ca.cert());
+            java.security.KeyStore ts = java.security.KeyStore.getInstance("PKCS12");
+            ts.load(null, null);
+            int n = 0;
+            for (X509Certificate ca : trust) {
+                ts.setCertificateEntry("ca" + n++, ca);
+            }
+            javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ts);
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, tmf.getTrustManagers(), null);
+            return ctx;
+        } catch (GeneralSecurityException e) {
+            throw new IOException("could not build the federation trust context", e);
+        }
+    }
+
+    SSLContext context() throws IOException {
         try {
             return server.federationContext(trustedCas());
         } catch (GeneralSecurityException e) {
@@ -295,7 +372,7 @@ public final class Federation implements AutoCloseable {
         }
     }
 
-    private String caFingerprint(Certificate[] chain) {
+    String caFingerprint(Certificate[] chain) {
         if (chain.length > 1) {
             return FedConfig.norm(CertAuthority.fingerprint((X509Certificate) chain[chain.length - 1]));
         }
@@ -316,30 +393,35 @@ public final class Federation implements AutoCloseable {
             Map<String, Object> o = l.cfg;
             String host = Json.str(o, "address", "");
             int port = (int) Json.num(o, "port", 9000);
-            if (Json.num(o, "protocolVersion", 1) != 1) {
-                l.state = "UNSUPPORTED";
-                l.error = "only federation protocol version 1 is supported for outgoing links";
-                return;
-            }
             try {
                 l.state = "CONNECTING";
-                SSLSocket s = (SSLSocket) context().getSocketFactory().createSocket();
-                l.socket = s;
-                s.connect(new InetSocketAddress(host, port), 15_000);
-                s.setSoTimeout(20_000);
-                s.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
-                s.startHandshake();
-                s.setSoTimeout(0);
-                X509Certificate peer = (X509Certificate) s.getSession().getPeerCertificates()[0];
-                Certificate[] chain = s.getSession().getPeerCertificates();
-                Policy p = policy(config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
-                        caFingerprint(chain), Json.strings(o, "groups"));
-                p = new Policy(p.id(), l.name, p.caFingerprint(), p.in(), p.out(), p.groupMap(), p.auto(), p.fallback(),
-                        p.maxHops(), p.hopLimits(), p.noAlerts(), p.noArchive(), p.disabled());
-                l.state = "CONNECTED";
-                l.error = "";
-                backoff = 0;
-                serve(s, p, "OUTBOUND", l, peer);
+                if (Json.num(o, "protocolVersion", 1) == 2) {
+                    try {
+                        v2.connect(l, o);
+                    } finally {
+                        if ("CONNECTED".equals(l.state)) {
+                            backoff = 0;
+                        }
+                    }
+                } else {
+                    SSLSocket s = (SSLSocket) context().getSocketFactory().createSocket();
+                    l.socket = s;
+                    s.connect(new InetSocketAddress(host, port), 15_000);
+                    s.setSoTimeout(20_000);
+                    s.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
+                    s.startHandshake();
+                    s.setSoTimeout(0);
+                    X509Certificate peer = (X509Certificate) s.getSession().getPeerCertificates()[0];
+                    Certificate[] chain = s.getSession().getPeerCertificates();
+                    Policy p = policy(config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
+                            caFingerprint(chain), Json.strings(o, "groups"));
+                    p = new Policy(p.id(), l.name, p.caFingerprint(), p.in(), p.out(), p.groupMap(), p.auto(), p.fallback(),
+                            p.maxHops(), p.hopLimits(), p.noAlerts(), p.noArchive(), p.disabled());
+                    l.state = "CONNECTED";
+                    l.error = "";
+                    backoff = 0;
+                    serve(s, p, "OUTBOUND", l, peer);
+                }
                 if (!l.stop.get()) {
                     l.state = "RETRY_SCHEDULED";
                     l.error = "the federate closed the connection";
@@ -366,7 +448,7 @@ public final class Federation implements AutoCloseable {
         l.state = "DISABLED";
     }
 
-    private static void closeQuietly(Socket s) {
+    static void closeQuietly(Socket s) {
         if (s != null) {
             try {
                 s.close();
@@ -378,7 +460,7 @@ public final class Federation implements AutoCloseable {
 
     // Policy.
 
-    private Policy policy(Map<String, Object> c, String id, String name, String caFp, List<String> linkGroups) {
+    Policy policy(Map<String, Object> c, String id, String name, String caFp, List<String> linkGroups) {
         List<String> in = Json.strings(c, "groups");
         List<String> out = Json.strings(c, "groups");
         if (!linkGroups.isEmpty()) {
@@ -501,19 +583,10 @@ public final class Federation implements AutoCloseable {
 
     private void serve(Socket s, Policy p, String direction, Link link, X509Certificate peer) throws IOException {
         OutputStream out = new BufferedOutputStream(s.getOutputStream(), 64 << 10);
-        Session[] holder = new Session[1];
-        Client.Sink sink = new Client.Sink() {
+        Out o = new Out() {
             @Override
-            public void write(byte[] data, boolean protobuf) throws IOException {
-                out.write(data);
-            }
-
-            @Override
-            public void write(Message m, boolean protobuf) throws IOException {
-                FedProto.Event f = outEvent(holder[0], m);
-                if (f != null) {
-                    out.write(FedProto.frame(FedProto.encode(f)));
-                }
+            public void event(byte[] encoded) throws IOException {
+                out.write(FedProto.frame(encoded));
             }
 
             @Override
@@ -526,39 +599,93 @@ public final class Federation implements AutoCloseable {
                 closeQuietly(s);
             }
         };
-        String remote = s.getRemoteSocketAddress().toString();
+        Session ses = attach(p, direction, link, peer, s.getRemoteSocketAddress().toString(), "v1", o);
+        if (ses == null) {
+            return;
+        }
+        try {
+            read(ses, new DataInputStream(new java.io.BufferedInputStream(s.getInputStream(), 64 << 10)));
+        } finally {
+            ses.client.close();
+            LOG.info("federate disconnected name=" + p.name());
+        }
+    }
+
+    /** Registers a federate connection with the broker and sends it the local contacts, or returns null. */
+    Session attach(Policy p, String direction, Link link, X509Certificate peer, String remote, String version, Out out) {
+        Session[] holder = new Session[1];
+        Client.Sink sink = new Client.Sink() {
+            @Override
+            public void write(byte[] data, boolean protobuf) {
+                LOG.finest("raw write to a federate skipped");
+            }
+
+            @Override
+            public void write(Message m, boolean protobuf) throws IOException {
+                FedProto.Event f = outEvent(holder[0], m);
+                if (f != null) {
+                    out.event(FedProto.encode(f));
+                }
+            }
+
+            @Override
+            public void flush() throws IOException {
+                out.flush();
+            }
+
+            @Override
+            public void close() {
+                out.close();
+            }
+        };
         Client c = new Client("federate", remote, identity(p), sink, server.config().queueLength);
         c.callsign = p.name();
-        Session ses = new Session(c, direction, p);
+        Session ses = new Session(c, direction, version, p);
         holder[0] = ses;
         sessions.put(c, ses);
         if (link != null) {
             link.session = ses;
         }
-        note(p, remote, direction, peer, true);
+        note(p, remote, direction, version, peer, true);
         c.onClose(() -> {
             sessions.remove(c);
-            note(ses.policy, remote, direction, peer, false);
+            note(ses.policy, remote, direction, version, peer, false);
         });
         if (!server.broker.register(c)) {
-            return;
+            return null;
         }
-        LOG.info("federate connected name=" + p.name() + " direction=" + direction + " remote=" + remote);
+        LOG.info("federate connected name=" + p.name() + " direction=" + direction + " version=" + version + " remote=" + remote);
         for (Client lc : server.broker.clients()) {
             if (!lc.kind.equals("federate") && !lc.uid.isEmpty()) {
                 contactTo(ses, lc);
             }
         }
+        return ses;
+    }
+
+    /** Handles one encoded FederatedEvent from a federate. */
+    void receive(Session ses, byte[] buf) {
+        FedProto.Event f;
         try {
-            read(ses, new DataInputStream(new java.io.BufferedInputStream(s.getInputStream(), 64 << 10)));
-        } finally {
-            c.close();
-            LOG.info("federate disconnected name=" + p.name());
+            f = FedProto.decode(buf);
+        } catch (RuntimeException e) {
+            LOG.fine("bad federated message from " + ses.policy.name() + ": " + e.getMessage());
+            return;
+        }
+        incoming(ses, f, server.config().nodeId);
+    }
+
+    /** Records the group names a federate says it shares. */
+    void remoteGroups(Session ses, List<String> groups) {
+        if (!groups.isEmpty() && ses.remoteGroups.addAll(groups)) {
+            seen.update(ses.policy.key(), r -> {
+                r.put("remoteGroups", new ArrayList<>(ses.remoteGroups));
+                return r;
+            });
         }
     }
 
     private void read(Session ses, DataInputStream in) {
-        String own = server.config().nodeId;
         try {
             while (!ses.client.isClosed()) {
                 int n = in.readInt();
@@ -570,14 +697,7 @@ public final class Federation implements AutoCloseable {
                 if (buf.length < n) {
                     return;
                 }
-                FedProto.Event f;
-                try {
-                    f = FedProto.decode(buf);
-                } catch (RuntimeException e) {
-                    LOG.fine("bad federated message from " + ses.policy.name() + ": " + e.getMessage());
-                    continue;
-                }
-                incoming(ses, f, own);
+                receive(ses, buf);
             }
         } catch (EOFException | SocketException e) {
             LOG.log(Level.FINE, "federate " + ses.policy.name() + " closed", e);
@@ -593,12 +713,7 @@ public final class Federation implements AutoCloseable {
             }
         }
         Policy p = ses.policy;
-        if (!f.groups.isEmpty() && ses.remoteGroups.addAll(f.groups)) {
-            seen.update(p.key(), r -> {
-                r.put("remoteGroups", new ArrayList<>(ses.remoteGroups));
-                return r;
-            });
-        }
+        remoteGroups(ses, f.groups);
         Set<String> groups = inboundGroups(p, f.groups);
         if (groups == null) {
             return;
@@ -679,12 +794,12 @@ public final class Federation implements AutoCloseable {
         }
     }
 
-    private void note(Policy p, String remote, String direction, X509Certificate peer, boolean connected) {
+    private void note(Policy p, String remote, String direction, String version, X509Certificate peer, boolean connected) {
         seen.update(p.key(), r -> {
             r.put("id", p.key());
             r.put("name", p.name());
             r.put("remote", remote);
-            r.put("version", "v1");
+            r.put("version", version);
             r.put("direction", direction);
             if (!p.caFingerprint().isEmpty()) {
                 r.put("caFingerprint", p.caFingerprint());
@@ -719,7 +834,7 @@ public final class Federation implements AutoCloseable {
             Policy p = s.policy;
             out.add(Json.map("federateId", p.id().isEmpty() ? p.name() : FedConfig.colon(p.id()), "name", p.name(),
                     "connectionId", s.client.remote, "remoteAddress", s.client.remote, "direction", s.direction,
-                    "connectionStatusValue", "CONNECTED", "since", s.since.toString(), "version", "v1",
+                    "connectionStatusValue", "CONNECTED", "since", s.since.toString(), "version", s.version,
                     "messagesReceived", s.client.received.get(), "messagesSent", s.client.sent.get(),
                     "contacts", s.client.relayed.size()));
         }
