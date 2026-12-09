@@ -68,7 +68,7 @@
     if (r.status === 401 && !PUBLIC_API.includes(path)) {
       const wasSignedIn = me !== null;
       me = null;
-      renderLogin(wasSignedIn ? "Your session has ended. Sign in again." : null);
+      renderLogin(wasSignedIn ? "Your session has ended. Log in again." : null);
       throw new Error("signed out");
     }
     const text = await r.text();
@@ -150,12 +150,15 @@
     { id: "devices", title: "Device history", icon: "devices", render: pageDevices },
     { id: "chat", title: "Chat", icon: "chat", render: pageChat },
     { id: "video", title: "Live video", icon: "video", render: pageVideo },
+    { id: "videofeeds", title: "Video feeds", icon: "video", render: pageVideoFeeds },
     { id: "emergency", title: "Emergency alerts", icon: "emergency", render: pageEmergency },
     { id: "connect", title: "Connect a device", icon: "connect", render: pageConnect },
     { id: "missions", title: "Missions", icon: "missions", render: pageMissions },
     { id: "checklists", title: "Checklists", icon: "checklists", render: pageChecklists },
     { id: "reports", title: "Incident reports", icon: "reports", render: pageReports },
     { id: "files", title: "Data packages", icon: "packages", admin: true, render: pageFiles },
+    { id: "annotate", title: "Image annotation", icon: "annotate", render: pageAnnotate },
+    { id: "maplayers", title: "Map layers", icon: "layers", admin: true, render: pageMapLayers },
     { id: "search", title: "Message search", icon: "search", render: pageSearch },
     { id: "users", title: "User accounts", icon: "users", admin: true, render: pageUsers },
     { id: "groups", title: "Groups", icon: "groups", admin: true, render: pageGroups },
@@ -172,8 +175,13 @@
     { id: "backup", title: "Backup", icon: "backup", admin: true, render: pageBackup },
     { id: "performance", title: "Performance", icon: "performance", admin: true, render: pagePerformance },
     { id: "logs", title: "Event log", icon: "logs", admin: true, render: pageLogs },
+    { id: "database", title: "Database", icon: "database", admin: true, render: pageDatabase },
+    { id: "injectors", title: "Injectors", icon: "inject", admin: true, render: pageInjectors },
+    { id: "vbm", title: "VBM settings", icon: "banner", admin: true, render: pageVbm },
+    { id: "issuedtokens", title: "Issued tokens", icon: "tokens", admin: true, render: pageIssuedTokens },
     { id: "account", title: "My account", icon: "profile", render: pageAccount },
     { id: "tokens", title: "API tokens", icon: "tokens", render: pageTokens },
+    { id: "help", title: "Help", icon: "help", render: pageHelp },
   ];
 
   let pluginPages = [];
@@ -228,7 +236,7 @@
       err,
       h("label", null, "User name"), user,
       h("label", null, "Password"), pass,
-      h("div", null, h("button", { class: "primary", type: "submit" }, "Sign in")),
+      h("div", { class: "login-submit" }, h("button", { class: "primary", type: "submit" }, "Log in")),
       links);
     loginFrame(form);
     user.focus();
@@ -236,7 +244,7 @@
       if (o.passwordReset) links.append(loginLink("Forgot your password?", "#/forgot"));
       if (o.registration) links.append(loginLink("Create an account", "#/register"));
       if (o.external) form.insertBefore(h("div", { class: "external-login" },
-        h("a", { class: "button", href: "/login/auth?next=" + encodeURIComponent("/" + location.hash) }, "Sign in with " + o.external)), links);
+        h("a", { class: "button", href: "/login/auth?next=" + encodeURIComponent("/" + location.hash) }, "Log in with " + o.external)), links);
     }).catch(() => { });
   }
 
@@ -261,7 +269,7 @@
       h("p", null, how),
       h("label", null, "Code"), code,
       h("p", { class: "hint" }, "Lost your device? Enter one of your recovery codes instead."),
-      h("div", null, h("button", { class: "primary", type: "submit" }, "Verify")),
+      h("div", { class: "login-submit" }, h("button", { class: "primary", type: "submit" }, "Verify")),
       h("div", { class: "loginlinks" }, loginLink("Start over", "#/"))));
     code.focus();
   }
@@ -282,8 +290,8 @@
     },
       err,
       h("label", null, "User name or email address"), login,
-      h("div", null, h("button", { class: "primary", type: "submit" }, "Send a reset link")),
-      h("div", { class: "loginlinks" }, loginLink("Back to sign in", "#/"))));
+      h("div", { class: "login-submit" }, h("button", { class: "primary", type: "submit" }, "Send a reset link")),
+      h("div", { class: "loginlinks" }, loginLink("Back to log in", "#/"))));
     login.focus();
   }
 
@@ -298,7 +306,7 @@
         try {
           await api("POST", "/api/password/reset", { token, password: pw.value });
           history.replaceState(null, "", "#/");
-          renderLogin("Your password was changed. Sign in with the new one.");
+          renderLogin("Your password was changed. Log in with the new one.");
         } catch (ex) {
           flash(err, "error", ex.message);
         }
@@ -307,8 +315,8 @@
       err,
       h("label", null, "New password"), pw,
       h("label", null, "New password again"), again,
-      h("div", null, h("button", { class: "primary", type: "submit" }, "Change password")),
-      h("div", { class: "loginlinks" }, loginLink("Back to sign in", "#/"))));
+      h("div", { class: "login-submit" }, h("button", { class: "primary", type: "submit" }, "Change password")),
+      h("div", { class: "loginlinks" }, loginLink("Back to log in", "#/"))));
     pw.focus();
   }
 
@@ -334,8 +342,8 @@
       h("label", null, "Email address"), email,
       h("label", null, "Password"), pw,
       h("label", null, "Invitation code (if you have one)"), token,
-      h("div", null, h("button", { class: "primary", type: "submit" }, "Create account")),
-      h("div", { class: "loginlinks" }, loginLink("Back to sign in", "#/"))));
+      h("div", { class: "login-submit" }, h("button", { class: "primary", type: "submit" }, "Create account")),
+      h("div", { class: "loginlinks" }, loginLink("Back to log in", "#/"))));
     user.focus();
   }
 
@@ -974,6 +982,10 @@
 
   async function pageClients() {
     const list = await api("GET", "/api/clients");
+    return h("div", null, await clientsPanel(list), await staticSubscriptionsPanel());
+  }
+
+  async function clientsPanel(list) {
     return panel(list.length + " connection(s)", h("div", { class: "body flush" }, table([
       ["Callsign", r => r.callsign || h("i", null, "(not identified)")],
       ["User", r => r.user],
@@ -992,6 +1004,42 @@
         },
       }, "Disconnect")],
     ], list, "No clients are connected.")), h("button", { onclick: route }, "Refresh"));
+  }
+
+  async function staticSubscriptionsPanel() {
+    const list = await api("GET", "/api/subscriptions/static");
+    const note = h("div");
+    const uid = h("input", { type: "text", required: true, maxlength: 200 });
+    const proto = h("select", null, ["tcp", "stcp", "tls", "udp"].map(p => h("option", { value: p }, p)));
+    const host = h("input", { type: "text", required: true });
+    const port = h("input", { type: "number", required: true, min: 1, max: 65535 });
+    const groups = h("input", { type: "text", placeholder: "Group A, Group B" });
+    return panel(list.length + " static subscription(s)", h("div", { class: "body" }, note,
+      table([
+        ["Name", r => r.uid],
+        ["Destination", r => r.protocol + "://" + r.host + ":" + r.port, "mono"],
+        ["Groups", r => (r.groups || []).join(", ") || "Everyone"],
+        ["State", r => r.state + (r.error ? " (" + r.error + ")" : "")],
+        ["Sent", r => String(r.sent || 0), "num"],
+        ["", r => btn("remove", "Delete", {
+          class: "danger", onclick: async () => {
+            if (!confirm("Stop sending traffic to " + r.uid + "?")) return;
+            try { await api("DELETE", "/Marti/api/subscriptions/delete/" + encodeURIComponent(r.uid)); route(); } catch (ex) { flash(note, "error", ex.message); }
+          },
+        })],
+      ], list, "No static subscriptions. A static subscription sends traffic to a fixed address, such as a gateway or a recorder."),
+      h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            await api("POST", "/Marti/api/subscriptions/add", { uid: uid.value.trim(), protocol: proto.value, subaddr: host.value.trim(), subport: port.value, filterGroups: groups.value.trim(), xpath: "*" });
+            route();
+          } catch (ex) { flash(note, "error", ex.message); }
+        },
+      },
+        field("Name", uid), field("Protocol", proto), field("Address", host), field("Port", port),
+        field("Groups", groups, "Comma-separated. Empty sends everyone's traffic."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Add static subscription")))));
   }
 
   async function pageDevices() {
@@ -1090,6 +1138,45 @@
   async function pageFiles() {
     const list = await api("GET", "/api/files");
     list.sort((a, b) => String(b.submissionTime).localeCompare(String(a.submissionTime)));
+    return h("div", null, filesPanel(list), await uploadPanel());
+  }
+
+  async function uploadPanel() {
+    const cfg = await api("GET", "/files/api/config");
+    const note = h("div");
+    const file = h("input", { type: "file", required: true });
+    const limit = h("input", { type: "number", min: 1, max: 100000, value: cfg.uploadSizeLimit });
+    return panel("Upload", h("div", { class: "body" }, note,
+      h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          const f = file.files[0];
+          if (!f) return;
+          try {
+            const r = await fetch("/api/files?" + new URLSearchParams({ name: f.name }),
+              { method: "POST", credentials: "same-origin", headers: { "Content-Type": f.type || "application/octet-stream" }, body: f });
+            if (!r.ok) throw new Error(await r.text() || "upload failed");
+            route();
+          } catch (ex) { flash(note, "error", ex.message); }
+        },
+      },
+        field("File", file, "A data package (.zip) or any other file. Uploads are limited to " + cfg.uploadSizeLimit + " MB."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Upload"))),
+      h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            const r = await fetch("/files/api/config", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ uploadSizeLimit: Number(limit.value) }) });
+            if (!r.ok) throw new Error(await r.text() || "save failed");
+            route();
+          } catch (ex) { flash(note, "error", ex.message); }
+        },
+      },
+        field("Upload limit (MB)", limit, "The largest file a device or this page can upload."),
+        h("div", { class: "actions" }, h("button", { type: "submit" }, "Save limit")))));
+  }
+
+  function filesPanel(list) {
     return panel(list.length + " file(s)", h("div", { class: "body flush" }, table([
       ["Name", r => h("a", { href: "/Marti/sync/content?hash=" + encodeURIComponent(r.hash) }, r.name || r.uid)],
       ["Size", r => fmtSize(r.size), "num"],
@@ -1425,7 +1512,318 @@
       if (!document.body.contains(pre)) { clearInterval(poll); return; }
       load().catch(() => clearInterval(poll));
     }, 3000);
-    return panel("Recent server events", h("div", { class: "body flush" }, pre));
+    return h("div", null, panel("Recent server events", h("div", { class: "body flush" }, pre)), await clientLogsPanel());
+  }
+
+  async function clientLogsPanel() {
+    const list = await api("GET", "/Marti/ErrorLog");
+    const note = h("div");
+    list.sort((a, b) => String(b.time).localeCompare(String(a.time)));
+    return panel(list.length + " device log(s)", h("div", { class: "body flush" }, note, table([
+      ["Device", r => r.callsign || r.uid],
+      ["Client", r => [r.platform, r.majorVersion, r.minorVersion].filter(Boolean).join(" ")],
+      ["File", r => h("a", { href: "/Marti/ErrorLog?id=" + encodeURIComponent(r.id) }, r.filename)],
+      ["Size", r => fmtSize(r.size), "num"],
+      ["Received", r => fmtTime(r.time)],
+      ["", r => btn("remove", "Delete", {
+        class: "danger", onclick: async () => {
+          if (!confirm("Delete this log from " + (r.callsign || r.uid) + "?")) return;
+          try { await api("DELETE", "/Marti/ErrorLog?id=" + encodeURIComponent(r.id)); route(); } catch (ex) { flash(note, "error", ex.message); }
+        },
+      })],
+    ], list, "No device has sent a log. ATAK sends its logs from Settings, Support, Upload logs.")),
+      list.length ? h("p", { class: "actions" }, btn("download", "Download all", { onclick: () => { location.href = "/Marti/ErrorLog?id=ALL"; } })) : null);
+  }
+
+  async function pageInjectors() {
+    const list = (await api("GET", "/Marti/api/injectors/cot/uid")).data || [];
+    const note = h("div");
+    const uid = h("input", { type: "text", required: true, maxlength: 200 });
+    const xml = h("textarea", { rows: 5, required: true, maxlength: 8192, class: "mono", placeholder: "<__video url=\"rtsp://camera/stream\"/>" });
+    return h("div", null, note,
+      panel(list.length + " injector(s)", h("div", { class: "body flush" }, table([
+        ["Device UID", r => r.uid, "mono"],
+        ["Added to every message", r => h("code", null, r.toInject)],
+        ["", r => btn("remove", "Delete", {
+          class: "danger", onclick: async () => {
+            if (!confirm("Stop adding this element to messages from " + r.uid + "?")) return;
+            try {
+              await api("DELETE", "/Marti/api/injectors/cot/uid?" + new URLSearchParams({ uid: r.uid, toInject: r.toInject }));
+              route();
+            } catch (ex) { flash(note, "error", ex.message); }
+          },
+        })],
+      ], list, "No injectors. An injector adds an XML element to every message one device sends."))),
+      panel("Add an injector", h("div", { class: "body" }, h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try { await api("POST", "/Marti/api/injectors/cot/uid", { uid: uid.value.trim(), toInject: xml.value.trim() }); route(); }
+          catch (ex) { flash(note, "error", ex.message); }
+        },
+      },
+        field("Device UID", uid, "The UID of the device whose messages get the element."),
+        field("XML element", xml, "One element, added to the detail of each message from that device."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Add"))))));
+  }
+
+  async function pageVbm() {
+    const cfg = await api("GET", "/vbm/api/config");
+    const note = h("div");
+    const on = h("input", { type: "checkbox", checked: cfg.vbmEnabled });
+    const sipr = h("input", { type: "checkbox", checked: cfg.sipShVbmEnabled });
+    const cls = h("textarea", { rows: 4, value: (cfg.classifications || []).join("\n") });
+    return panel("VBM settings", h("div", { class: "body" }, note, h("form", {
+      class: "fields", onsubmit: async e => {
+        e.preventDefault();
+        try {
+          await api("POST", "/vbm/api/config", {
+            vbmEnabled: on.checked, sipShVbmEnabled: sipr.checked,
+            classifications: cls.value.split("\n").map(s => s.trim()).filter(Boolean),
+          });
+          flash(note, "ok", "Saved.");
+        } catch (ex) { flash(note, "error", ex.message); }
+      },
+    },
+      field("VBM", h("label", { class: "check" }, on, " Turn on VBM mode"), "Clients that support VBM show the classification banners below."),
+      field("SIPR to SHIPR", h("label", { class: "check" }, sipr, " Allow SIPR to SHIPR traffic"), null),
+      field("Classifications", cls, "One per line, from lowest to highest."),
+      h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save")))));
+  }
+
+  async function pageMapLayers() {
+    const list = (await api("GET", "/Marti/api/maplayers/all")).data || [];
+    const note = h("div");
+    const name = h("input", { type: "text", required: true, maxlength: 200 });
+    const url = h("input", { type: "url", required: true, placeholder: "https://tile.example.com/{z}/{x}/{y}.png" });
+    const type = h("select", null, ["XYZ", "WMS", "WMTS", "KML"].map(t => h("option", { value: t }, t)));
+    const desc = h("input", { type: "text", maxlength: 500 });
+    const minZ = h("input", { type: "number", min: 0, max: 24, value: 0 });
+    const maxZ = h("input", { type: "number", min: 0, max: 24, value: 19 });
+    const def = h("input", { type: "checkbox" });
+    const save = async (layer, change) => {
+      try { await api("PUT", "/Marti/api/maplayers", Object.assign({}, layer, change)); route(); }
+      catch (ex) { flash(note, "error", ex.message); }
+    };
+    return h("div", null, note,
+      panel(list.length + " map layer(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => r.name],
+        ["Type", r => r.type || ""],
+        ["Address", r => r.url, "mono"],
+        ["Zoom", r => (r.minZoom ?? "") + " to " + (r.maxZoom ?? ""), "num"],
+        ["Default", r => h("label", { class: "check tap" }, h("input", { type: "radio", name: "deflayer", checked: !!r.defaultLayer, "aria-label": "Default layer", onchange: () => save(r, { defaultLayer: true }) }))],
+        ["Enabled", r => h("label", { class: "check tap" }, h("input", { type: "checkbox", checked: r.enabled !== false, "aria-label": "Enabled", onchange: e => save(r, { enabled: e.target.checked }) }))],
+        ["Modified", r => fmtTime(r.modifiedTime)],
+        ["", r => btn("remove", "Delete", {
+          class: "danger", onclick: async () => {
+            if (!confirm("Delete the map layer " + r.name + "?")) return;
+            try { await api("DELETE", "/Marti/api/maplayers/" + encodeURIComponent(r.uid)); route(); } catch (ex) { flash(note, "error", ex.message); }
+          },
+        })],
+      ], list, "No map layers. Map layers here are offered to clients and shown on the situation map."))),
+      panel("Add a map layer", h("div", { class: "body" }, h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            await api("POST", "/Marti/api/maplayers", {
+              name: name.value.trim(), url: url.value.trim(), type: type.value, description: desc.value.trim(),
+              minZoom: Number(minZ.value), maxZoom: Number(maxZ.value), defaultLayer: def.checked, enabled: true,
+            });
+            route();
+          } catch (ex) { flash(note, "error", ex.message); }
+        },
+      },
+        field("Name", name), field("Address", url, "For XYZ use {z}, {x} and {y}."), field("Type", type), field("Description", desc),
+        field("Lowest zoom", minZ), field("Highest zoom", maxZ),
+        field("Default", h("label", { class: "check" }, def, " Make this the default layer")),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Add"))))));
+  }
+
+  async function pageVideoFeeds() {
+    const list = await api("GET", "/api/video");
+    const note = h("div");
+    const url = h("input", { type: "text", required: true, placeholder: "rtsp://camera.local:554/stream" });
+    const alias = h("input", { type: "text", maxlength: 200 });
+    const lat = h("input", { type: "text", inputmode: "decimal" });
+    const lon = h("input", { type: "text", inputmode: "decimal" });
+    return h("div", null, note,
+      panel(list.length + " video feed(s)", h("div", { class: "body flush" }, table([
+        ["Name", r => r.feed.alias],
+        ["Address", r => r.url, "mono"],
+        ["Owner", r => r.feed.owner || ""],
+        ["Groups", r => (r.feed.groups || []).join(", ") || "Everyone"],
+        ["", r => h("span", null,
+          btn("send", "Send to devices", {
+            onclick: async () => {
+              try { await api("POST", "/api/video/" + encodeURIComponent(r.feed.uuid) + "/share"); flash(note, "ok", r.feed.alias + " was sent to every device in its groups."); }
+              catch (ex) { flash(note, "error", ex.message); }
+            },
+          }), " ",
+          btn("remove", "Delete", {
+            class: "danger", onclick: async () => {
+              if (!confirm("Delete the video feed " + r.feed.alias + "?")) return;
+              try { await api("DELETE", "/api/video/" + encodeURIComponent(r.feed.uuid)); route(); } catch (ex) { flash(note, "error", ex.message); }
+            },
+          }))],
+      ], list, "No video feeds. Feeds added here appear in the video list of ATAK, iTAK and WinTAK."))),
+      panel("Add a video feed", h("div", { class: "body" }, h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            await api("POST", "/api/video", { url: url.value.trim(), alias: alias.value.trim(), latitude: lat.value.trim(), longitude: lon.value.trim() });
+            route();
+          } catch (ex) { flash(note, "error", ex.message); }
+        },
+      },
+        field("Address", url, "rtsp, rtsps, rtmp, srt, udp, rtp, http or https."),
+        field("Name", alias, "Optional. The address is used when empty."),
+        field("Latitude", lat, "Optional camera position."), field("Longitude", lon),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Add"))))));
+  }
+
+  async function pageIssuedTokens() {
+    const showExpired = location.hash.endsWith("/expired");
+    const list = (await api("GET", "/Marti/api/token?expired=" + showExpired)).data || [];
+    const note = h("div");
+    return h("div", null, note, panel(list.length + " token(s)", h("div", { class: "body flush" }, table([
+      ["User", r => r.username],
+      ["Name", r => r.name],
+      ["Kind", r => r.scope],
+      ["Issued", r => fmtTime(r.issuedAt)],
+      ["Expires", r => r.expiresAt ? fmtTime(r.expiresAt) : "Never"],
+      ["State", r => r.expired ? "Expired" : "Active"],
+      ["", r => r.expired ? "" : btn("remove", "Revoke", {
+        class: "danger", onclick: async () => {
+          if (!confirm("Revoke this token for " + r.username + "? Anything using it stops working.")) return;
+          try { await api("DELETE", "/Marti/api/token/" + encodeURIComponent(r.token)); route(); } catch (ex) { flash(note, "error", ex.message); }
+        },
+      })],
+    ], list, "No tokens have been issued.")),
+      h("a", { href: showExpired ? "#/issuedtokens" : "#/issuedtokens/expired" }, showExpired ? "Hide expired tokens" : "Show expired tokens")));
+  }
+
+  async function pageDatabase() {
+    const s = await api("GET", "/api/storage");
+    const note = h("div");
+    const total = s.stores.reduce((a, r) => a + r.bytes, 0);
+    return h("div", null, note,
+      panel("Storage", h("div", { class: "body" }, kv([
+        ["Data folder", h("span", { class: "mono" }, s.dataDir)],
+        ["Latest events kept", String(s.cotEvents)],
+        ["Record stores", fmtBytes(total)],
+        ["Free disk space", fmtBytes(s.diskFree) + " of " + fmtBytes(s.diskTotal)],
+      ]), h("p", { class: "actions" }, btn("backup", "Compact record stores", {
+        onclick: async () => {
+          try { const r = await api("POST", "/api/storage/compact"); flash(note, "ok", r.compacted + " store(s) compacted."); route(); }
+          catch (ex) { flash(note, "error", ex.message); }
+        },
+      })), h("div", { class: "hint" }, "Compacting rewrites each store without deleted and replaced records. JTAK keeps its data in files, so there is no database server to set up."))),
+      panel(s.stores.length + " record store(s)", h("div", { class: "body flush" }, table([
+        ["Store", r => r.name, "mono"],
+        ["Records", r => r.records < 0 ? "not loaded" : String(r.records), "num"],
+        ["Size on disk", r => fmtBytes(r.bytes), "num"],
+      ], s.stores, "No record stores."))),
+      panel("Folders", h("div", { class: "body flush" }, table([
+        ["Folder", r => r.name, "mono"],
+        ["Files", r => String(r.files), "num"],
+        ["Size", r => fmtBytes(r.bytes), "num"],
+      ], s.folders, "No folders."))));
+  }
+
+  async function pageAnnotate() {
+    const files = (await api("GET", "/api/files")).filter(f => /^image\/(png|jpeg|gif|webp|bmp)$/.test(f.mimeType || ""));
+    const note = h("div");
+    const pick = h("select", null, h("option", { value: "" }, "Choose an image"), files.map(f => h("option", { value: f.hash }, f.name || f.hash)));
+    const color = h("select", null, [["#e0e0e0", "White"], ["#111111", "Black"], ["#d23c3c", "Red"], ["#e8c23c", "Yellow"], ["#cdc8b0", "Tan"]]
+      .map(([v, t]) => h("option", { value: v }, t)));
+    const width = h("input", { type: "range", min: 1, max: 24, value: 4, "aria-label": "Line width" });
+    const canvas = h("canvas", { class: "annotate", width: 800, height: 500, hidden: true });
+    const ctx = canvas.getContext("2d");
+    let img = null, name = "", strokes = [], cur = null;
+    const redraw = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (img) ctx.drawImage(img, 0, 0);
+      for (const s of strokes) {
+        ctx.strokeStyle = s.color; ctx.lineWidth = s.width; ctx.lineCap = "round"; ctx.lineJoin = "round";
+        ctx.beginPath();
+        s.points.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+        ctx.stroke();
+      }
+    };
+    const at = e => {
+      const r = canvas.getBoundingClientRect();
+      return [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height];
+    };
+    canvas.addEventListener("pointerdown", e => {
+      if (!img) return;
+      canvas.setPointerCapture(e.pointerId);
+      cur = { color: color.value, width: Number(width.value) * Math.max(1, canvas.width / 1000), points: [at(e)] };
+      strokes.push(cur);
+    });
+    canvas.addEventListener("pointermove", e => { if (cur) { cur.points.push(at(e)); redraw(); } });
+    canvas.addEventListener("pointerup", () => { cur = null; });
+    pick.addEventListener("change", () => {
+      if (!pick.value) return;
+      const i = new Image();
+      i.onload = () => { img = i; canvas.hidden = false; canvas.width = i.naturalWidth; canvas.height = i.naturalHeight; strokes = []; redraw(); };
+      i.onerror = () => flash(note, "error", "The image could not be loaded.");
+      i.src = "/Marti/sync/content?hash=" + encodeURIComponent(pick.value);
+      name = pick.selectedOptions[0].textContent.replace(/\.[^.]+$/, "");
+    });
+    const save = () => {
+      if (!img) { flash(note, "error", "Choose an image first."); return; }
+      canvas.toBlob(async blob => {
+        try {
+          const r = await fetch("/api/files?" + new URLSearchParams({ name: name + "-annotated.png" }),
+            { method: "POST", credentials: "same-origin", headers: { "Content-Type": "image/png" }, body: blob });
+          if (!r.ok) throw new Error(await r.text() || "upload failed");
+          flash(note, "ok", "Saved as " + name + "-annotated.png in data packages.");
+        } catch (ex) { flash(note, "error", ex.message); }
+      }, "image/png");
+    };
+    return panel("Image annotation", h("div", { class: "body" }, note,
+      h("div", { class: "toolbar" }, pick, " ", h("label", null, "Color ", color), " ", h("label", null, "Width ", width), " ",
+        btn("remove", "Undo", { onclick: () => { strokes.pop(); redraw(); } }), " ",
+        btn("remove", "Clear", { onclick: () => { strokes = []; redraw(); } }), " ",
+        h("button", { class: "primary", type: "button", onclick: save }, "Save a copy")),
+      files.length ? null : h("div", { class: "empty" }, "Upload an image on the data packages page to annotate it."),
+      h("div", { class: "annotate-wrap" }, canvas)));
+  }
+
+  async function pageHelp() {
+    const sec = (title, ...body) => panel(title, h("div", { class: "body help" }, body));
+    const host = location.hostname;
+    const p = (await api("GET", "/api/status")).ports || {};
+    const port = (v, d) => v > 0 ? String(v) : d;
+    return h("div", null,
+      sec("Connecting devices",
+        h("p", null, "Open Connect a device to download a connection package or scan its QR code with ATAK, iTAK or WinTAK. Packages either carry a certificate or ask for a user name and password and enroll on port " + port(p.enroll, "8446") + "."),
+        h("p", null, "To connect by hand, use ", h("code", null, host + ":" + port(p.tls, "8089")), " with SSL for certificate connections or ", h("code", null, host + ":" + port(p.tcp, "8087")), " for plain TCP.")),
+      sec("Ports", table([["Port", r => r[0], "mono"], ["Use", r => r[1]]], [
+        [port(p.tls, "off"), "CoT over TLS with client certificates"], [port(p.tcp, "off"), "CoT over plain TCP"], [port(p.udp, "off"), "CoT over UDP"],
+        [port(p.https, "off"), "HTTPS API and web dashboard, client certificate or password"], [port(p.enroll, "off"), "Certificate enrollment with user name and password"],
+        [port(p.http, "off"), "Plain HTTP API and web dashboard"], ["9000", "Federation v1, once federation is turned on"],
+        ["9001", "Federation v2 (gRPC), once federation is turned on"], ["9002", "Federation sign-in with a token, off unless turned on"],
+      ])),
+      sec("Users, groups and certificates",
+        h("p", null, "User accounts sign in with a password and get client certificates through enrollment. Groups decide who sees whose traffic: a user receives messages from the groups they read and sends to the groups they write."),
+        h("p", null, "Certificates lists every certificate the server issued, and any of them can be revoked there.")),
+      sec("Missions, data packages and checklists",
+        h("p", null, "Missions group map items, files and logs that subscribers keep in sync. Data packages are files sent to devices or downloaded by them. Checklists are ExCheck templates and active checklists.")),
+      sec("Federation",
+        h("p", null, "Federation shares traffic with other TAK servers. Turn it on in Federation, add the other server's CA certificate, and either connect out to it or let it connect in. Federation v2 also carries missions and their content.")),
+      sec("Command line", h("pre", { class: "log" }, [
+        "jtak run                         start the server",
+        "jtak user add NAME [--admin] [--groups A,B]",
+        "jtak user passwd NAME",
+        "jtak users import UserAuthenticationFile.xml",
+        "jtak package cert --user NAME --out NAME.zip",
+        "jtak plugin add NAME [--admin] [--groups A,B] -- COMMAND [ARGS...]",
+        "jtak plugin list",
+        "jtak plugin del NAME",
+        "jtak uninstall",
+      ].join("\n"))),
+      sec("Settings files",
+        h("p", null, "Settings live in config.json in the data folder (/var/lib/jtak on Linux, %ProgramData%\\JTAK on Windows), and federation settings in federation.json next to it. Most settings can be changed on the Configuration page.")));
   }
 
   async function pageAccount() {
@@ -2176,6 +2574,24 @@
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create mission"))))));
   }
 
+  async function missionSharePanel(base, m, note) {
+    const people = ((await api("GET", "/Marti/api/subscriptions/all").catch(() => ({ data: [] }))).data || [])
+      .filter(c => c.clientUid && c.takClient);
+    const pick = h("select", { "aria-label": "Device" }, h("option", { value: "" }, "Choose a connected device"),
+      people.map(c => h("option", { value: c.clientUid }, (c.callsign || c.clientUid) + (c.username ? " (" + c.username + ")" : ""))));
+    const role = h("select", { "aria-label": "Role" }, [["MISSION_SUBSCRIBER", "Subscriber"], ["MISSION_READONLY_SUBSCRIBER", "Read only"], ["MISSION_OWNER", "Owner"]]
+      .map(([v, t]) => h("option", { value: v }, t)));
+    const run = async (fn, ok) => {
+      if (!pick.value) { flash(note, "error", "Choose a device first."); return; }
+      try { await fn(pick.value); flash(note, "ok", ok); } catch (ex) { flash(note, "error", ex.message); }
+    };
+    return panel("Invite and send", h("div", { class: "body" },
+      people.length ? h("div", { class: "toolbar" }, pick, " ", role, " ",
+        btn("send", "Send invitation", { onclick: () => run(uid => api("PUT", base + "/invite/clientUid/" + encodeURIComponent(uid) + "?role=" + role.value), "Invitation sent.") }), " ",
+        btn("send", "Send as data package", { onclick: () => run(uid => api("POST", base + "/send?contacts=" + encodeURIComponent(uid)), m.name + " was sent as a data package.") }))
+        : h("div", { class: "empty" }, "No TAK devices are connected to invite or send to.")));
+  }
+
   async function pageMission(name) {
     const base = missionPath(name);
     const m = (await api("GET", base + "?logs=true")).data[0];
@@ -2207,6 +2623,7 @@
           class: "danger", onclick: () => confirm("Delete the mission " + m.name + "? Its files stay on the server.")
             && act(async () => { await api("DELETE", base); location.hash = "#/missions"; })
         }) : null))),
+      canWrite ? await missionSharePanel(base, m, note) : null,
       panel((m.uids || []).length + " map item(s)", h("div", { class: "body flush" }, table([
         ["Name", r => r.details.callsign || r.data],
         ["Type", r => h("span", { class: "mono" }, r.details.type)],

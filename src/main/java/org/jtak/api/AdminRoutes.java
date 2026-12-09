@@ -51,6 +51,9 @@ final class AdminRoutes {
         r.add("POST", "/api/users/import", ADMIN, q -> Response.json(Json.map("imported",
                 api.server.directory.importUserFile(q.bodyText()))));
         r.add("GET", "/api/system", ADMIN, q -> Response.json(api.server.system.snapshot()));
+        r.add("GET", "/api/storage", ADMIN, q -> Response.json(storage()));
+        r.add("POST", "/api/storage/compact", ADMIN, q -> Response.json(Json.map("compacted", compactStores())));
+        r.add("GET", "/api/subscriptions/static", ADMIN, q -> Response.json(api.server.subscriptions.list()));
         r.add("GET", "/api/groups", ADMIN, this::groups);
         r.add("POST", "/api/groups", ADMIN, this::putGroup);
         r.add("DELETE", "/api/groups/{name}", ADMIN, q -> api.server.directory.deleteGroup(q.param("name"))
@@ -489,5 +492,76 @@ final class AdminRoutes {
         c.apply(m);
         api.server.updateConfig(c);
         return Response.json(Json.map("saved", true, "restartNeeded", true));
+    }
+
+    /** The size of each record store and data folder, for the database page. */
+    private Map<String, Object> storage() throws java.io.IOException {
+        java.nio.file.Path dir = api.server.dataDir;
+        java.nio.file.Path db = dir.resolve("db");
+        List<Map<String, Object>> stores = new ArrayList<>();
+        if (java.nio.file.Files.isDirectory(db)) {
+            try (var s = java.nio.file.Files.list(db)) {
+                for (java.nio.file.Path f : s.sorted().toList()) {
+                    String n = f.getFileName().toString();
+                    if (!n.endsWith(".jsonl")) {
+                        continue;
+                    }
+                    String name = n.substring(0, n.length() - 6);
+                    org.jtak.store.Collection c = org.jtak.store.Collection.find(db, n);
+                    stores.add(Json.map("name", name, "bytes", java.nio.file.Files.size(f), "records", c == null ? -1 : c.size()));
+                }
+            }
+        }
+        List<Map<String, Object>> folders = new ArrayList<>();
+        if (java.nio.file.Files.isDirectory(dir)) {
+            try (var s = java.nio.file.Files.list(dir)) {
+                for (java.nio.file.Path f : s.sorted().toList()) {
+                    if (java.nio.file.Files.isDirectory(f) && !java.nio.file.Files.isSymbolicLink(f)) {
+                        long[] t = folderSize(f);
+                        folders.add(Json.map("name", f.getFileName().toString(), "bytes", t[0], "files", t[1]));
+                    }
+                }
+            }
+        }
+        java.nio.file.FileStore fs = java.nio.file.Files.getFileStore(dir);
+        return Json.map("dataDir", dir.toAbsolutePath().toString(), "stores", stores, "folders", folders,
+                "cotEvents", api.server.history.latestAll().size(), "diskFree", fs.getUsableSpace(), "diskTotal", fs.getTotalSpace());
+    }
+
+    private static long[] folderSize(java.nio.file.Path root) throws java.io.IOException {
+        long[] t = new long[2];
+        java.nio.file.Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<>() {
+            @Override
+            public java.nio.file.FileVisitResult visitFile(java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                t[0] += a.size();
+                t[1]++;
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+        });
+        return t;
+    }
+
+    /** Rewrites every open record store without its deleted and replaced lines. */
+    private int compactStores() throws java.io.IOException {
+        java.nio.file.Path db = api.server.dataDir.resolve("db");
+        int n = 0;
+        if (java.nio.file.Files.isDirectory(db)) {
+            try (var s = java.nio.file.Files.list(db)) {
+                for (java.nio.file.Path f : s.toList()) {
+                    String name = f.getFileName().toString();
+                    org.jtak.store.Collection c = name.endsWith(".jsonl") ? org.jtak.store.Collection.find(db, name) : null;
+                    if (c != null) {
+                        c.compact();
+                        n++;
+                    }
+                }
+            }
+        }
+        return n;
     }
 }
