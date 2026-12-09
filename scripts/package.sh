@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
 CACHE="${JTAK_JDK_CACHE:-$ROOT/build/jdks}"
 FEATURE=25
-ALL_TARGETS="linux-x64 linux-aarch64 linux-ppc64le linux-s390x linux-riscv64 linux-musl-x64 linux-musl-aarch64 macos-x64 macos-aarch64 windows-x64"
+ALL_TARGETS="linux-x64 linux-aarch64 linux-ppc64le linux-s390x linux-riscv64 linux-musl-x64 linux-musl-aarch64 macos-x64 macos-aarch64 windows-x64 windows-aarch64"
 TARGETS="${*:-$ALL_TARGETS}"
 API="https://api.adoptium.net/v3/binary/latest/$FEATURE/ga"
 
@@ -53,6 +53,28 @@ fetch() {
 	rm -rf "$tmp"
 }
 
+# Eclipse Temurin has no Windows on Arm build, so that runtime comes from the Microsoft Build of OpenJDK.
+fetch_microsoft() {
+	dest="$1"
+	if [ -d "$dest" ]; then
+		return
+	fi
+	mkdir -p "$CACHE"
+	tmp="$CACHE/download.$$"
+	rm -rf "$tmp"
+	mkdir -p "$tmp"
+	url="https://aka.ms/download-jdk/microsoft-jdk-$FEATURE-windows-aarch64.zip"
+	curl -fsSL --retry 3 -o "$tmp/archive.zip" "$url"
+	want="$(curl -fsSL --retry 3 "$url.sha256sum.txt" | awk '{print $1}')"
+	got="$(sha256sum "$tmp/archive.zip" | awk '{print $1}')"
+	[ -n "$want" ] && [ "$want" = "$got" ] || die "checksum mismatch for the Microsoft JDK"
+	(cd "$tmp" && unzip -q archive.zip)
+	jmods="$(find "$tmp" -mindepth 2 -maxdepth 2 -type d -name jmods | head -n 1)"
+	[ -n "$jmods" ] || die "the Microsoft JDK has no jmods"
+	mv "$jmods" "$dest"
+	rm -rf "$tmp"
+}
+
 cd "$ROOT"
 ./gradlew --console=plain -q -PjtakVersion="$VERSION" jar
 JAR="$ROOT/build/libs/jtak-server.jar"
@@ -84,7 +106,11 @@ stage() {
 for t in $TARGETS; do
 	set -- $(adoptium "$t")
 	jm="$CACHE/jmods-$t"
-	fetch "$1" "$2" jmods "$jm"
+	if [ "$t" = windows-aarch64 ]; then
+		fetch_microsoft "$jm"
+	else
+		fetch "$1" "$2" jmods "$jm"
+	fi
 	name="jtak-$VERSION-$t"
 	dir="$OUT/$name"
 	stage "$dir"

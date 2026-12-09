@@ -34,12 +34,18 @@
                 $tag = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
             }
             $version = $tag.TrimStart('v')
-            $asset = "jtak-$version-windows-x64.zip"
             $base = "https://github.com/$Repo/releases/download/$tag"
-            Write-Host "Downloading JTAK Server $version for windows-x64"
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $archive
             $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS").Content
             if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
+            # PowerShell can run emulated on Windows on Arm, so the operating system's architecture decides.
+            $os = $env:PROCESSOR_ARCHITEW6432
+            if (-not $os) { $os = $env:PROCESSOR_ARCHITECTURE }
+            try { $os = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { }
+            $arch = if ($os -match 'arm64') { 'aarch64' } else { 'x64' }
+            if ($arch -eq 'aarch64' -and $sums -notmatch "jtak-$version-windows-aarch64\.zip") { $arch = 'x64' }
+            $asset = "jtak-$version-windows-$arch.zip"
+            Write-Host "Downloading JTAK Server $version for windows-$arch"
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $archive
             $line = ($sums -split "`n") | Where-Object { $_ -match ("\s\*?" + [Regex]::Escape($asset) + "\s*$") } | Select-Object -First 1
             if (-not $line) { throw "no checksum published for $asset" }
             $want = ($line -split '\s+')[0].ToLower()

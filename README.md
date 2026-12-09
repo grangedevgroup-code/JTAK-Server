@@ -60,7 +60,17 @@ irm https://github.com/grangedevgroup-code/JTAK-Server/releases/latest/download/
 
 The installer downloads the archive for your system, checks its SHA-256, installs it, creates the certificate authority and an `admin` user, sets up a service (systemd, OpenRC, runit, sysvinit, the BSD rc.d systems, launchd or a Windows startup task) and opens the firewall (firewalld, ufw, nftables, iptables, pf, ipfw, Windows Firewall or the macOS application firewall). On atomic distributions where /opt is read-only it installs into /var/opt/jtak. Run it again to upgrade. The admin password is printed at the end and saved in the data folder.
 
-Prebuilt runtimes exist for Linux (glibc and musl) on x64, arm64 (including 64-bit Raspberry Pi OS), ppc64le, s390x and riscv64, macOS on Intel and Apple silicon, and Windows 10 and 11 on x64. On Windows on Arm the x64 build runs under Windows' built-in emulation. On other systems, such as the BSDs or Linux on mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none.
+Prebuilt runtimes:
+
+| System | x64 (amd64) | arm64 | Other |
+| --- | --- | --- | --- |
+| Linux, glibc | yes | yes | ppc64le, s390x, riscv64 |
+| Linux, musl (Alpine) | yes | yes | |
+| Raspberry Pi (Pi 3, 4, 5, Zero 2 W with 64-bit Raspberry Pi OS or Ubuntu) | | yes, the Linux arm64 build | |
+| macOS | Intel | Apple silicon | |
+| Windows 10 and 11 | yes | yes, Windows on Arm | |
+
+On FreeBSD, OpenBSD, NetBSD and DragonFly BSD (amd64 and arm64), and on Linux on other CPUs such as mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none. 32-bit systems are not supported.
 
 
 With Docker or Podman, on any 64-bit Linux (x64, arm64, ppc64le, s390x, riscv64), or with Docker Desktop on Windows and macOS:

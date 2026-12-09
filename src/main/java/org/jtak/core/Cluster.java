@@ -684,6 +684,10 @@ public final class Cluster {
     }
 
     private void dial(String target) {
+        if (!target.startsWith("https://")) {
+            LOG.warning("cluster member " + target + " skipped: members must use https so the cluster secret stays encrypted");
+            return;
+        }
         if (dialState.putIfAbsent(target, "connecting") != null) {
             return;
         }
