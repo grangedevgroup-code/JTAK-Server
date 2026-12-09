@@ -63,6 +63,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.Repeated repeated;
     public final org.jtak.core.Links links;
     public final org.jtak.core.Updates updates;
+    public final org.jtak.core.Telegram telegram;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -122,6 +123,7 @@ public final class Server implements AutoCloseable {
         this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
         this.links = new org.jtak.core.Links(this);
         this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
+        this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
         broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
         backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
         backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
@@ -160,6 +162,7 @@ public final class Server implements AutoCloseable {
         c.save(dataDir.resolve("config.json"));
         config = c;
         broker.setRepeaterSeconds(c.repeaterSeconds);
+        telegram.apply();
     }
 
     /** Prunes history and removes expired or old files, returning what was removed. */
@@ -481,6 +484,7 @@ public final class Server implements AutoCloseable {
         federation.apply();
         subscriptions.start();
         links.start();
+        telegram.apply();
         plugins.start();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
@@ -558,6 +562,7 @@ public final class Server implements AutoCloseable {
         plugins.close();
         subscriptions.close();
         links.close();
+        telegram.close();
         for (AutoCloseable l : listeners) {
             try {
                 l.close();

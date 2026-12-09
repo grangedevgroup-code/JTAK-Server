@@ -117,6 +117,7 @@ public final class Config {
     public Map<String, Object> oauth = new java.util.LinkedHashMap<>();
     public Map<String, Object> acme = new java.util.LinkedHashMap<>();
     public Map<String, Object> updates = new java.util.LinkedHashMap<>();
+    public Map<String, Object> telegram = new java.util.LinkedHashMap<>();
 
     public static Config load(Path file) throws IOException {
         Config c = new Config();
@@ -163,6 +164,9 @@ public final class Config {
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        if (m.get("telegram") instanceof Map<?, ?>) {
+            telegram = new java.util.LinkedHashMap<>(Json.obj(m, "telegram"));
         }
         if (m.get("updates") instanceof Map<?, ?>) {
             updates = new java.util.LinkedHashMap<>(Json.obj(m, "updates"));
@@ -291,6 +295,7 @@ public final class Config {
                 "oauth", new java.util.LinkedHashMap<>(oauth),
                 "acme", new java.util.LinkedHashMap<>(acme),
                 "updates", new java.util.LinkedHashMap<>(updates),
+                "telegram", new java.util.LinkedHashMap<>(telegram),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,
@@ -307,6 +312,7 @@ public final class Config {
         Json.obj(m, "email").remove("password");
         Json.obj(m, "metrics").remove("token");
         Json.obj(m, "oauth").remove("clientSecret");
+        Json.obj(m, "telegram").remove("token");
         return m;
     }
 }

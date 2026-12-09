@@ -64,6 +64,15 @@ final class DashApiRoutes {
         });
         r.add("GET", "/api/letsencrypt", ADMIN, q -> Response.json(api.server.letsEncrypt.status()));
         r.add("GET", "/api/update", ADMIN, q -> Response.json(api.server.updates.status()));
+        r.add("GET", "/api/telegram", ADMIN, q -> Response.json(api.server.telegram.status()));
+        r.add("POST", "/api/telegram", ADMIN, q -> {
+            try {
+                api.server.telegram.test(api.config().name);
+                return Response.json(api.server.telegram.status());
+            } catch (IOException e) {
+                return Response.json(502, Json.map("error", e.getMessage()));
+            }
+        });
         r.add("POST", "/api/update/check", ADMIN, q -> {
             api.server.updates.check();
             return Response.json(api.server.updates.status());

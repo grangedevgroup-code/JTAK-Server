@@ -474,6 +474,10 @@ final class AdminRoutes {
                 && c.oauth.containsKey("clientSecret")) {
             Json.obj(m, "oauth").put("clientSecret", c.oauth.get("clientSecret"));
         }
+        if (m.get("telegram") instanceof Map<?, ?> && !Json.obj(m, "telegram").containsKey("token")
+                && c.telegram.containsKey("token")) {
+            Json.obj(m, "telegram").put("token", c.telegram.get("token"));
+        }
         c.apply(m);
         api.server.updateConfig(c);
         return Response.json(Json.map("saved", true, "restartNeeded", true));
