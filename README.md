@@ -69,8 +69,10 @@ Prebuilt runtimes:
 | Raspberry Pi (Pi 3, 4, 5, Zero 2 W with 64-bit Raspberry Pi OS or Ubuntu) | | yes, the Linux arm64 build | |
 | macOS | Intel | Apple silicon | |
 | Windows 10 and 11 | yes | yes, Windows on Arm | |
+| FreeBSD, OpenBSD, NetBSD | yes | yes | |
+| DragonFly BSD | yes | | DragonFly has no arm64 port |
 
-On FreeBSD, OpenBSD, NetBSD and DragonFly BSD (amd64 and arm64), and on Linux on other CPUs such as mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none. 32-bit systems are not supported.
+On other systems, such as Linux on mips64 and loongarch64, the installer uses the newest Java 21 or later from the system packages and installs one if there is none. 32-bit systems are not supported.
 
 
 With Docker or Podman, on any 64-bit Linux (x64, arm64, ppc64le, s390x, riscv64), or with Docker Desktop on Windows and macOS:
