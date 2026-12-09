@@ -103,6 +103,7 @@ public final class Server implements AutoCloseable {
         this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
         this.federation = new org.jtak.fed.Federation(this);
         this.subscriptions = new org.jtak.core.Subscriptions(this);
+        org.jtak.util.LogBuffer.install();
         this.plugins = new org.jtak.core.ServerPlugins(this);
         this.metrics = new org.jtak.core.Metrics(broker, dataDir);
         this.system = new org.jtak.core.SystemMonitor(dataDir);

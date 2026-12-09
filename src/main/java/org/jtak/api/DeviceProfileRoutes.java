@@ -472,7 +472,8 @@ final class DeviceProfileRoutes {
                 }
             }
         }
-        List<Packages.Entry> entries = entriesFor(false, tool, clientGroups(q, q.query("clientUid", "")), cutoff(q));
+        List<Packages.Entry> entries = new ArrayList<>(entriesFor(false, tool, clientGroups(q, q.query("clientUid", "")), cutoff(q)));
+        entries.addAll(api.profileItems.entries(false, tool, clientGroups(q, q.query("clientUid", "")), q.query("clientUid", ""), cutoff(q)));
         if (!want.isEmpty()) {
             entries.removeIf(e -> !want.contains(e.name()));
         }

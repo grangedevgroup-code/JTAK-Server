@@ -83,6 +83,8 @@ final class ExtraRoutes {
 
         r.add("GET", "/files/api/config", USER, q -> Response.json(Json.map("uploadSizeLimit", api.config().maxUploadMB)));
         r.add("POST", "/files/api/config", ADMIN, this::setFileConfig);
+        r.add("GET", "/Marti/files/api/config", USER, q -> Response.json(Json.map("uploadSizeLimit", api.config().maxUploadMB)));
+        r.add("POST", "/Marti/files/api/config", ADMIN, this::setFileConfig);
         r.add("PUT", "/Marti/api/sync/metadata/{hash}/{metadata}", USER, this::setMetadata);
         r.add("GET", "/Marti/api/resources/{hash}", USER, this::resource);
         r.add("GET", "/Marti/api/missioncount", USER, q -> Response.apiResult("java.lang.Integer", api.server.missions.all().size()));

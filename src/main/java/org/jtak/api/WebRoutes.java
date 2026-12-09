@@ -32,7 +32,7 @@ final class WebRoutes {
         r.add("GET", "/web/{path*}", PUBLIC, q -> asset(q.param("path")));
     }
 
-    private static Response asset(String path) throws IOException {
+    static Response asset(String path) throws IOException {
         if (path == null || path.isEmpty() || path.contains("..") || path.contains("\\") || path.startsWith("/")) {
             return Response.text(404, "not found");
         }

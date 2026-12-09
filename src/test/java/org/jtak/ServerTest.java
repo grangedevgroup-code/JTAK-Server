@@ -1604,4 +1604,91 @@ class ServerTest {
         HttpResponse<String> shared = call("POST", "/api/files/" + uid + "/share", alice, "{\"to\":[\"Someone\"]}");
         assertTrue(shared.body().contains("/Marti/sync/content?hash="), shared.statusCode() + " " + shared.body());
     }
+
+    static HttpResponse<byte[]> bytes(String path, String auth) throws Exception {
+        return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
+                .header("Authorization", auth).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    static java.util.Map<String, String> unzip(byte[] zip) throws Exception {
+        java.util.Map<String, String> out = new java.util.LinkedHashMap<>();
+        try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zip))) {
+            for (java.util.zip.ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                out.put(e.getName(), new String(z.readAllBytes(), StandardCharsets.ISO_8859_1));
+            }
+        }
+        return out;
+    }
+
+    @Test
+    void dashboardApiMarkersQrEnrollmentProfilesAndPackages() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        String root = basic("root", "rootpass1");
+        HttpResponse<String> mk = call("POST", "/api/markers", alice, "{\"name\":\"Rally\",\"lat\":10.5,\"lon\":20.25}");
+        assertEquals(200, mk.statusCode(), mk.body());
+        String uid = mk.body().replaceFirst(".*\"uid\":\"([^\"]+)\".*", "$1");
+        assertEquals(400, call("POST", "/api/markers", alice, "{\"lat\":91,\"lon\":0}").statusCode());
+        long deadline = System.currentTimeMillis() + 5000;
+        while (server.history.latest(uid) == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        assertEquals("Rally", server.history.latest(uid).event().callsign());
+
+        HttpResponse<byte[]> png = bytes("/api/qr?format=png&data=hello", alice);
+        assertEquals(200, png.statusCode());
+        java.awt.image.BufferedImage img = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(png.body()));
+        assertTrue(img != null && img.getWidth() == img.getHeight() && img.getWidth() > 100, "the QR PNG did not decode");
+        assertEquals(-1, img.getRGB(0, 0), "the quiet zone is not white");
+        assertTrue(call("GET", "/api/qr?data=hello", alice, null).body().startsWith("<svg"));
+
+        HttpResponse<String> en = call("POST", "/api/connect/enroll", alice, "{}");
+        assertEquals(200, en.statusCode(), en.body());
+        assertTrue(en.body().contains("tak://com.atakmap.app/enroll") && en.body().contains("atakQR"), en.body());
+        assertEquals(403, call("POST", "/api/connect/enroll", alice, "{\"user\":\"bob\"}").statusCode());
+
+        assertEquals(400, call("POST", "/api/profiles", root, "{\"kind\":\"pref\"}").statusCode());
+        HttpResponse<String> item = call("POST", "/api/profiles", root,
+                "{\"kind\":\"pref\",\"key\":\"locationCallsign\",\"value\":\"BLUE-1\",\"enrollment\":true,\"group\":\"Blue\"}");
+        assertEquals(200, item.statusCode(), item.body());
+        call("POST", "/api/profiles", root, "{\"kind\":\"pref\",\"key\":\"redOnly\",\"value\":\"x\",\"enrollment\":true,\"group\":\"Red\"}");
+        java.util.Map<String, String> prof = unzip(bytes("/Marti/api/tls/profile/enrollment", alice).body());
+        String pref = prof.getOrDefault("prefs/server-settings.pref", "");
+        assertTrue(pref.contains("locationCallsign") && pref.contains("BLUE-1"), prof.keySet().toString());
+        assertTrue(!pref.contains("redOnly"), "a Red group setting reached a Blue user");
+        String id = item.body().replaceFirst(".*\"id\":\"([^\"]+)\".*", "$1");
+        assertEquals(200, call("DELETE", "/api/profiles/" + id, root, null).statusCode());
+        assertTrue(!call("GET", "/api/profiles", root, null).body().contains("BLUE-1"));
+
+        HttpResponse<byte[]> pkg = bytes("/api/package?type=cert", alice);
+        assertEquals(200, pkg.statusCode());
+        assertTrue(unzip(pkg.body()).keySet().stream().anyMatch(n -> n.endsWith(".p12")));
+        assertEquals(403, bytes("/api/package?type=cert&user=bob", alice).statusCode());
+
+        java.util.concurrent.LinkedBlockingQueue<String> logs = new java.util.concurrent.LinkedBlockingQueue<>();
+        java.net.http.WebSocket ws = HttpClient.newHttpClient().newWebSocketBuilder().header("Authorization", root)
+                .buildAsync(URI.create("ws://127.0.0.1:" + http + "/api/logs/stream"), new java.net.http.WebSocket.Listener() {
+                    @Override
+                    public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket w, CharSequence data, boolean last) {
+                        logs.add(data.toString());
+                        w.request(1);
+                        return null;
+                    }
+                }).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        Thread.sleep(700);
+        bytes("/api/package?type=tcp", alice);
+        String line = logs.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+        while (line != null && !line.contains("connection package tcp")) {
+            line = logs.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        assertTrue(line != null, "the log stream did not deliver the new log line");
+        ws.abort();
+
+        assertEquals(200, call("DELETE", "/api/devices/" + uid, root, null).statusCode());
+        assertEquals(null, server.history.latest(uid));
+        assertTrue(call("GET", "/locate", null, null).body().contains("Send my location"));
+        assertTrue(call("GET", "/api/performance", root, null).body().contains("\"system\""));
+        assertEquals(200, call("GET", "/Marti/files/api/config", alice, null).statusCode());
+        assertEquals(200, call("POST", "/api/login", null, "{\"username\":\"alice\",\"password\":\"alicepass1\"}").statusCode());
+        assertEquals(403, call("PUT", "/api/me/password", alice, "{\"current\":\"wrong\",\"password\":\"Newpass123\"}").statusCode());
+    }
 }

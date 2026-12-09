@@ -34,6 +34,7 @@ final class AdminRoutes {
 
     void register(Router r) {
         r.add("POST", "/login", PUBLIC, this::login);
+        r.add("POST", "/api/login", PUBLIC, this::login);
         r.add("POST", "/logout", PUBLIC, this::logout);
         r.add("GET", "/api/me", SIGNED_IN, this::me);
         r.add("GET", "/api/status", SIGNED_IN, this::status);
@@ -44,6 +45,7 @@ final class AdminRoutes {
         r.add("DELETE", "/api/users/{name}", ADMIN, this::deleteUser);
         r.add("POST", "/api/users/{name}/disabled", ADMIN, this::disableUser);
         r.add("POST", "/api/me/password", SIGNED_IN, this::changePassword);
+        r.add("PUT", "/api/me/password", SIGNED_IN, this::changePassword);
         r.add("GET", "/api/users/export", ADMIN, q -> Response.xml(api.server.directory.exportUserFile())
                 .attachment("UserAuthenticationFile.xml"));
         r.add("POST", "/api/users/import", ADMIN, q -> Response.json(Json.map("imported",
@@ -66,6 +68,7 @@ final class AdminRoutes {
             return repo ? api.pluginRoutes.repoFile(q.param("kind")) : connectionPackage(q);
         });
         r.add("POST", "/api/package/link", SIGNED_IN, this::packageLink);
+        r.add("GET", "/api/package", SIGNED_IN, this::packageDownload);
         r.add("GET", "/dl/{token}", PUBLIC, this::downloadByLink);
         r.add("GET", "/api/truststore.p12", PUBLIC, q -> Response.bytes(200, "application/x-pkcs12",
                 CertAuthority.trustStore(api.config().certPassword.toCharArray(), api.server.ca.cert()))
@@ -422,6 +425,27 @@ final class AdminRoutes {
         String url = plain || c.enrollPort <= 0 ? "http://" + host + ":" + c.httpPort + "/dl/" + token
                 : "https://" + host + ":" + c.enrollPort + "/dl/" + token;
         return Response.json(Json.map("url", url, "qr", org.jtak.util.Qr.encode(url).svg(), "expires", expires.toString()));
+    }
+
+    private Response packageDownload(Request q) throws Exception {
+        Identity id = Api.who(q);
+        String kind = q.query("type", "cert");
+        String user = q.query("user", "").isBlank() ? id.name() : q.query("user").strip();
+        String host = q.query("host", "").isBlank() ? api.hostOf(q) : q.query("host").strip();
+        if (!List.of("tcp", "enroll", "cert").contains(kind)) {
+            return Response.json(400, Json.map("error", "type must be tcp, enroll or cert"));
+        }
+        if (!kind.equals("tcp") && !user.equalsIgnoreCase(id.name()) && !id.admin()) {
+            return Response.json(403, Json.map("error", "you can only download your own connection package"));
+        }
+        if (kind.equals("cert") && api.server.directory.user(user) == null) {
+            return Response.json(404, Json.map("error", "no such user"));
+        }
+        if (!host.matches("[A-Za-z0-9.\\-]{1,253}")) {
+            return Response.json(400, Json.map("error", "bad host name"));
+        }
+        LOG.info("connection package " + kind + " for " + user + " downloaded by " + id.name() + " from " + q.remote);
+        return buildPackage(kind, user, host);
     }
 
     private Response downloadByLink(Request q) throws Exception {

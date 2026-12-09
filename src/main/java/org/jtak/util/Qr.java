@@ -68,6 +68,54 @@ public final class Qr {
         return sb.append("\"/></svg>").toString();
     }
 
+    /** Renders the code as a black and white PNG with the given module size and quiet zone in modules. */
+    public byte[] png(int scale, int quiet) {
+        int px = (size + 2 * quiet) * scale;
+        int rowBytes = (px + 7) / 8;
+        java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream();
+        for (int y = 0; y < px; y++) {
+            raw.write(0);
+            byte[] row = new byte[rowBytes];
+            int my = y / scale - quiet;
+            for (int x = 0; x < px; x++) {
+                int mx = x / scale - quiet;
+                boolean black = my >= 0 && my < size && mx >= 0 && mx < size && dark[my][mx];
+                if (!black) {
+                    row[x >> 3] |= (byte) (0x80 >>> (x & 7));
+                }
+            }
+            raw.writeBytes(row);
+        }
+        java.util.zip.Deflater d = new java.util.zip.Deflater(9);
+        d.setInput(raw.toByteArray());
+        d.finish();
+        java.io.ByteArrayOutputStream z = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        while (!d.finished()) {
+            z.write(buf, 0, d.deflate(buf));
+        }
+        d.end();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        out.writeBytes(new byte[] {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10});
+        java.nio.ByteBuffer ihdr = java.nio.ByteBuffer.allocate(13).putInt(px).putInt(px);
+        ihdr.put((byte) 1).put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0);
+        chunk(out, "IHDR", ihdr.array());
+        chunk(out, "IDAT", z.toByteArray());
+        chunk(out, "IEND", new byte[0]);
+        return out.toByteArray();
+    }
+
+    private static void chunk(java.io.ByteArrayOutputStream out, String type, byte[] data) {
+        byte[] t = type.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        out.writeBytes(java.nio.ByteBuffer.allocate(4).putInt(data.length).array());
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(t);
+        crc.update(data);
+        out.writeBytes(t);
+        out.writeBytes(data);
+        out.writeBytes(java.nio.ByteBuffer.allocate(4).putInt((int) crc.getValue()).array());
+    }
+
     /** Renders the code with Unicode half blocks so one text row shows two module rows. */
     public String terminal() {
         StringBuilder sb = new StringBuilder();

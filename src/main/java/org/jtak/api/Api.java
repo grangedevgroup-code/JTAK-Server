@@ -37,6 +37,7 @@ public final class Api {
     }
 
     final DeviceProfileRoutes profiles = new DeviceProfileRoutes(this);
+    final ProfileItemRoutes profileItems = new ProfileItemRoutes(this);
 
     public Api(Server server) {
         this.server = server;
@@ -57,6 +58,8 @@ public final class Api {
         registration.register(router);
         new MapRoutes(this).register(router);
         new DataApiRoutes(this).register(router);
+        new DashApiRoutes(this).register(router);
+        profileItems.register(router);
         new ChatRoutes(this).register(router);
         new LegacyRoutes(this).register(router);
         new StreamSocketRoutes(this).register(router);

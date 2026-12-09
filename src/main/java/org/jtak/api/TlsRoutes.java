@@ -116,6 +116,8 @@ final class TlsRoutes {
         java.time.Instant cutoff = DeviceProfileRoutes.cutoff(q);
         List<Packages.Entry> extra = new java.util.ArrayList<>(api.profiles.entriesFor(enrollment, null,
                 api.profiles.clientGroups(q, q.query("clientUid", "")), cutoff));
+        extra.addAll(api.profileItems.entries(enrollment, null, api.profiles.clientGroups(q, q.query("clientUid", "")),
+                q.query("clientUid", ""), cutoff));
         extra.addAll(api.pluginRoutes.profileApks(enrollment, cutoff));
         if (!enrollment) {
             if (extra.isEmpty()) {
