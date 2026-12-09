@@ -52,13 +52,17 @@
         $src = Get-ChildItem -Path $x -Directory | Select-Object -First 1
         if (-not (Test-Path (Join-Path $src.FullName 'lib\jtak-server.jar'))) { throw 'the archive does not contain JTAK Server' }
 
-        $ErrorActionPreference = 'Continue'
-        & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /End /TN 'JTAK Server' 2>&1 | Out-Null
-        $ErrorActionPreference = 'Stop'
-        Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" |
-            Where-Object { $_.CommandLine -like "*$Prefix*jtak-server.jar*" } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-        if (Test-Path $Prefix) { Remove-Item -Recurse -Force $Prefix }
+        if (Get-ScheduledTask -TaskName 'JTAK Server' -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName 'JTAK Server' -ErrorAction SilentlyContinue
+        }
+        $old = @(Get-CimInstance Win32_Process -Filter "Name = 'java.exe' OR Name = 'javaw.exe'" |
+            Where-Object { $_.CommandLine -like "*$Prefix*" })
+        foreach ($p in $old) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+        foreach ($p in $old) { Wait-Process -Id $p.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
+        # Windows can hold the old runtime's files for a moment after its process exits.
+        for ($i = 0; (Test-Path $Prefix) -and $i -lt 30; $i++) {
+            try { Remove-Item -Recurse -Force $Prefix -ErrorAction Stop } catch { if ($i -eq 29) { throw }; Start-Sleep -Seconds 1 }
+        }
         Move-Item $src.FullName $Prefix
 
         $bin = Join-Path $Prefix 'bin'

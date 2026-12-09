@@ -246,8 +246,8 @@ public final class Firewall {
         Kind k = detect(in, os);
         switch (k) {
             case NETSH -> {
-                in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "delete", "rule", "name=JTAK Server TCP");
-                in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "delete", "rule", "name=JTAK Server UDP");
+                in.quiet(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "delete", "rule", "name=JTAK Server TCP");
+                in.quiet(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "delete", "rule", "name=JTAK Server UDP");
             }
             case FIREWALLD -> {
                 int[][] ports = in.ports();

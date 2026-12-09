@@ -102,6 +102,19 @@ public final class Installer {
         return r.code();
     }
 
+    /** Runs a best-effort cleanup command whose failure is expected when there is nothing to clean up. */
+    int quiet(String... cmd) throws IOException, InterruptedException {
+        actions.add(String.join(" ", cmd));
+        if (dryRun) {
+            return 0;
+        }
+        Proc.Result r = Proc.run(600, cmd);
+        if (r.code() == -1) {
+            throw new IOException("timed out: " + String.join(" ", cmd));
+        }
+        return r.code();
+    }
+
     String output(String... cmd) {
         try {
             Proc.Result r = Proc.run(30, cmd);
@@ -779,7 +792,7 @@ public final class Installer {
             case WINDOWS -> {
                 for (String cmd : List.of("agent", "run")) {
                     String task = cmd.equals("run") ? "JTAK Server" : "JTAK Server Control";
-                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
+                    quiet(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
                     Path xml = layout.data.resolve(cmd.equals("run") ? "jtak-task.xml" : "jtak-agent-task.xml");
                     actions.add("write " + xml);
                     if (!dryRun) {
@@ -945,8 +958,8 @@ public final class Installer {
             }
             case WINDOWS -> {
                 for (String task : List.of("JTAK Server", "JTAK Server Control")) {
-                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
-                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/Delete", "/F", "/TN", task);
+                    quiet(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
+                    quiet(org.jtak.util.Proc.windowsTool("schtasks"), "/Delete", "/F", "/TN", task);
                 }
             }
             case NONE -> actions.add("no service manager, stop the background process by hand");
