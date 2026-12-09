@@ -121,6 +121,10 @@ final class AuthVideoRoutes {
         r.add("DELETE", "/Marti/vcm", USER, this::vcmDelete);
         r.add("POST", "/Marti/vcu", USER, this::vcuPost);
         r.add("POST", "/Marti/vcs", USER, this::vcsPost);
+        r.add("GET", "/api/video", SIGNED_IN, this::dashVideos);
+        r.add("POST", "/api/video", SIGNED_IN, this::dashVideoCreate);
+        r.add("DELETE", "/api/video/{uid}", SIGNED_IN, this::videoDelete);
+        r.add("POST", "/api/video/{uid}/share", SIGNED_IN, this::dashVideoShare);
     }
 
     /** Reads OAuth parameters from a form body, falling back to the query string. */
@@ -508,7 +512,27 @@ final class AuthVideoRoutes {
         if (feeds.isEmpty()) {
             return Response.text(400, "the video connection has no feed");
         }
-        Map<String, Object> f = feeds.getFirst();
+        org.jtak.cot.CotEvent e = videoEvent(v);
+        org.jtak.util.Xml marti = e.detail.add("marti");
+        int n = 0;
+        for (String c : p.getOrDefault("contacts", "").split("[|,]")) {
+            String t = c.strip();
+            if (t.isEmpty()) {
+                continue;
+            }
+            marti.add("dest").attr(api.server.broker.byUid(t) != null ? "uid" : "callsign", t);
+            n++;
+        }
+        if (n == 0) {
+            return Response.text(400, "contacts are required");
+        }
+        api.server.broker.route(org.jtak.core.Message.server(e));
+        return Response.empty(200);
+    }
+
+    /** The b-i-v event that puts a video feed on clients' maps and in their video lists. */
+    org.jtak.cot.CotEvent videoEvent(Map<String, Object> v) {
+        Map<String, Object> f = Json.objects(v, "feeds").isEmpty() ? Map.of() : Json.objects(v, "feeds").getFirst();
         org.jtak.cot.CotEvent e = org.jtak.cot.CotEvent.create(Json.str(v, "uuid", ""), "b-i-v", 86400);
         e.how = "m-g";
         try {
@@ -530,20 +554,64 @@ final class AuthVideoRoutes {
                 .attr("port", Long.toString(Json.num(f, "port", u == null ? 0 : Math.max(0, u.getPort()))))
                 .attr("roverPort", Json.str(f, "roverPort", "-1")).attr("rtspReliable", Json.str(f, "rtspReliable", "0"))
                 .attr("ignoreEmbeddedKLV", Json.str(f, "ignoreEmbeddedKLV", "false")).attr("alias", alias);
-        org.jtak.util.Xml marti = e.detail.add("marti");
-        int n = 0;
-        for (String c : p.getOrDefault("contacts", "").split("[|,]")) {
-            String t = c.strip();
-            if (t.isEmpty()) {
-                continue;
+        return e;
+    }
+
+    private Response dashVideos(Request q) {
+        Identity id = Api.who(q);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> v : videos.values()) {
+            if (canSee(id, v)) {
+                List<Map<String, Object>> feeds = Json.objects(v, "feeds");
+                out.add(Json.map("feed", v, "url", feeds.isEmpty() ? "" : Json.str(feeds.getFirst(), "url", "")));
             }
-            marti.add("dest").attr(api.server.broker.byUid(t) != null ? "uid" : "callsign", t);
-            n++;
         }
-        if (n == 0) {
-            return Response.text(400, "contacts are required");
+        return Response.json(out);
+    }
+
+    private Response dashVideoCreate(Request q) throws IOException {
+        Identity id = Api.who(q);
+        Map<String, Object> b = Json.parseObject(q.bodyText());
+        String url = Json.str(b, "url", "").strip();
+        if (url.isEmpty()) {
+            return Response.json(400, Json.map("error", "a stream URL is required"));
         }
-        api.server.broker.route(org.jtak.core.Message.server(e));
-        return Response.empty(200);
+        java.net.URI u = parseUri(url);
+        String alias = Json.str(b, "alias", "").strip();
+        if (alias.isEmpty()) {
+            alias = u == null ? url : u.getRawPath() != null && u.getRawPath().length() > 1 ? u.getRawPath().substring(1)
+                    : u.getHost() == null ? url : u.getHost();
+        }
+        List<String> groups = Json.strings(b, "groups");
+        if (groups.isEmpty()) {
+            groups = new ArrayList<>(id.outGroups());
+        } else if (!id.admin() && !id.outGroups().containsAll(groups) && !id.inGroups().containsAll(groups)) {
+            return Response.json(403, Json.map("error", "you can only share video with your own groups"));
+        }
+        String uuid = UUID.randomUUID().toString();
+        Map<String, Object> feed = Json.map("uuid", uuid + "-feed", "alias", alias, "url", url, "active", true,
+                "latitude", Json.str(b, "latitude", ""), "longitude", Json.str(b, "longitude", ""));
+        Map<String, Object> v = Json.map("uuid", uuid, "alias", alias, "active", true, "feeds", new ArrayList<>(List.of(feed)));
+        String err = clean(v);
+        if (err != null) {
+            return Response.json(400, Json.map("error", err));
+        }
+        v.put("owner", id.name());
+        v.put("groups", groups);
+        videos.put(uuid, v);
+        return Response.json(v);
+    }
+
+    private Response dashVideoShare(Request q) {
+        Map<String, Object> v = videos.get(q.param("uid"));
+        if (v == null || !canSee(Api.who(q), v)) {
+            return Response.json(404, Json.map("error", "video not found"));
+        }
+        List<String> groups = Json.strings(v, "groups");
+        org.jtak.core.Message m = new org.jtak.core.Message(videoEvent(v), null, new java.util.LinkedHashSet<>(groups));
+        m.everyone = groups.isEmpty();
+        m.noCache = true;
+        api.server.broker.publish(m);
+        return Response.json(Json.map("ok", true));
     }
 }

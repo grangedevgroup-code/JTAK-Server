@@ -1712,4 +1712,27 @@ class ServerTest {
         assertEquals(200, call("DELETE", "/api/missions/Dash%20Op", alice, null).statusCode());
         assertEquals(null, server.missions.get("Dash Op"));
     }
+
+    @Test
+    void dashboardVideoFeedsListShareAndDelete() throws Exception {
+        String root = basic("root", "rootpass1");
+        String carol = basic("carol", "carolpass");
+        HttpResponse<String> made = call("POST", "/api/video", root,
+                "{\"alias\":\"Gate cam\",\"url\":\"rtsp://10.1.2.3:554/gate\",\"groups\":[\"__ANON__\"],\"latitude\":\"10.5\",\"longitude\":\"20.5\"}");
+        assertEquals(200, made.statusCode(), made.body());
+        String uid = made.body().replaceFirst("^\\{\"uuid\":\"([^\"]+)\".*", "$1");
+        assertTrue(call("GET", "/api/video", root, null).body().contains("rtsp://10.1.2.3:554/gate"));
+        assertTrue(!call("GET", "/api/video", carol, null).body().contains("gate"), "another group saw the feed");
+        assertEquals(400, call("POST", "/api/video", root, "{\"url\":\"file:///etc/passwd\"}").statusCode());
+        try (FederationTest.Tak tak = new FederationTest.Tak(tcp)) {
+            Thread.sleep(300);
+            assertEquals(200, call("POST", "/api/video/" + uid + "/share", root, null).statusCode());
+            org.jtak.cot.CotEvent e = tak.next("b-i-v", uid, 5000);
+            assertNotNull(e, "the shared feed never reached a client");
+            assertEquals("rtsp://10.1.2.3:554/gate", e.detail.child("__video").attr("url"));
+            assertEquals(10.5, e.lat, 1e-9);
+        }
+        assertEquals(200, call("DELETE", "/api/video/" + uid, root, null).statusCode());
+        assertTrue(!call("GET", "/api/video", root, null).body().contains("gate"));
+    }
 }
