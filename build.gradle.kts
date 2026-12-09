@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.67")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.68")
 
 repositories {
     mavenCentral()
@@ -19,7 +19,27 @@ dependencies {
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-    testImplementation("com.code-intelligence:jazzer-junit:0.30.0")
+}
+
+val fuzz: SourceSet = sourceSets.create("fuzz") {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+}
+
+dependencies {
+    "fuzzImplementation"(platform("org.junit:junit-bom:6.1.3"))
+    "fuzzImplementation"("org.junit.jupiter:junit-jupiter")
+    "fuzzImplementation"("com.code-intelligence:jazzer-junit:0.30.0")
+    "fuzzRuntimeOnly"("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.register<Test>("fuzzTest") {
+    description = "Runs the fuzz targets over their saved inputs, or fuzzes one target when JAZZER_FUZZ is set."
+    group = "verification"
+    testClassesDirs = fuzz.output.classesDirs
+    classpath = fuzz.runtimeClasspath
+    useJUnitPlatform()
+    maxHeapSize = "1g"
 }
 
 application {

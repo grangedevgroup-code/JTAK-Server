@@ -297,7 +297,7 @@ jobs:
         env:
           JAZZER_FUZZ: '1'
           TARGET: ${{ matrix.target }}
-        run: ./gradlew :test --tests "$TARGET" --console=plain
+        run: ./gradlew fuzzTest --tests "$TARGET" --console=plain
 
   docker:
     runs-on: ubuntu-latest
