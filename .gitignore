@@ -11,3 +11,4 @@ out/
 *.key
 *.p12
 *.jks
+.cifuzz-corpus/

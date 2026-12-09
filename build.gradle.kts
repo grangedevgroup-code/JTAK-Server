@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.66")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.67")
 
 repositories {
     mavenCentral()
@@ -19,6 +19,7 @@ dependencies {
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("com.code-intelligence:jazzer-junit:0.30.0")
 }
 
 application {

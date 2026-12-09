@@ -265,9 +265,39 @@ jobs:
       - name: Check the installed runtime is the one for this architecture
         shell: pwsh
         run: |
-          $release = Get-Content "$env:ProgramFiles\JTAK\runtime\release" -Raw
-          $native = $release -match 'OS_ARCH="aarch64"'
-          if (('${{ matrix.arch }}' -eq 'aarch64') -ne $native) { $release; exit 1 }
+          $b = [IO.File]::ReadAllBytes("$env:ProgramFiles\JTAK\runtime\bin\java.exe")
+          $pe = [BitConverter]::ToInt32($b, 0x3C)
+          $machine = [BitConverter]::ToUInt16($b, $pe + 4)
+          $want = if ('${{ matrix.arch }}' -eq 'aarch64') { 0xAA64 } else { 0x8664 }
+          "java.exe machine type 0x{0:X4}" -f $machine
+          if ($machine -ne $want) { exit 1 }
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - org.jtak.fuzz.ParserFuzzTest.cotXml
+          - org.jtak.fuzz.ParserFuzzTest.takProtobuf
+          - org.jtak.fuzz.ParserFuzzTest.federationProtobuf
+          - org.jtak.fuzz.ParserFuzzTest.json
+          - org.jtak.net.TurnFuzzTest.stunMessage
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Fuzz for 30 seconds
+        env:
+          JAZZER_FUZZ: '1'
+          TARGET: ${{ matrix.target }}
+        run: ./gradlew :test --tests "$TARGET" --console=plain
 
   docker:
     runs-on: ubuntu-latest
