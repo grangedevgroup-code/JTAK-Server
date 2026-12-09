@@ -52,8 +52,12 @@ class MediaTest {
     }
 
     static Process ffmpegPublish(String url, String transport) throws IOException {
+        return ffmpegPublish(url, transport, 6);
+    }
+
+    static Process ffmpegPublish(String url, String transport, int seconds) throws IOException {
         return new ProcessBuilder("ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
-                "testsrc=size=320x240:rate=15", "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "testsrc=size=320x240:rate=15", "-t", Integer.toString(seconds), "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                 "-g", "15", "-f", "rtsp", "-rtsp_transport", transport, url).redirectErrorStream(true).start();
     }
 
@@ -154,7 +158,7 @@ class MediaTest {
         s.directory.putUser("boss", "bosspass12", true, List.of("Blue"), List.of("Blue"));
         try {
             s.start();
-            Process pub = ffmpegPublish("rtsp://pilot:pilotpass1@127.0.0.1:" + rtspPort + "/live/uav1", "tcp");
+            Process pub = ffmpegPublish("rtsp://pilot:pilotpass1@127.0.0.1:" + rtspPort + "/live/uav1", "tcp", 40);
             try {
                 long end = System.currentTimeMillis() + 15_000;
                 while (s.liveVideo.registry.get("live/uav1") == null && System.currentTimeMillis() < end) {
@@ -176,6 +180,29 @@ class MediaTest {
                 assertTrue(!get.apply("/api/video/streams", ServerTest.basic("redguy", "redpass123")).contains("uav1"), "another group saw the stream");
                 assertTrue(get.apply("/Marti/api/video", pilot).contains("rtsp://"), "the stream is not listed as a video feed");
                 assertTrue(probeFrames("rtsp://pilot:pilotpass1@127.0.0.1:" + rtspPort + "/live/uav1", "tcp") > 5);
+                String base = "http://127.0.0.1:" + c.httpPort + "/api/video/live/live/uav1/";
+                Process hls = new ProcessBuilder("ffprobe", "-hide_banner", "-loglevel", "error", "-headers", "Authorization: " + pilot + "\r\n",
+                        "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", base + "index.m3u8")
+                        .redirectErrorStream(true).start();
+                String hlsOut = new String(hls.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                assertTrue(hls.waitFor(30, TimeUnit.SECONDS));
+                assertEquals("h264,320,240", hlsOut, "ffprobe could not read the HLS view");
+                java.net.http.HttpResponse<java.io.InputStream> mp4 = hc.send(java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create(base + "live.mp4")).header("Authorization", pilot).build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofInputStream());
+                assertEquals(200, mp4.statusCode());
+                assertTrue(mp4.headers().firstValue("content-type").orElse("").startsWith("video/mp4; codecs=\"avc1."),
+                        mp4.headers().toString());
+                byte[] head;
+                try (java.io.InputStream in = mp4.body()) {
+                    head = in.readNBytes(64 << 10);
+                }
+                String box = new String(head, StandardCharsets.ISO_8859_1);
+                assertEquals("ftyp", box.substring(4, 8));
+                assertTrue(box.contains("moov") && box.contains("moof") && box.contains("mdat"), "the endless MP4 has no fragments");
+                assertEquals(404, hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "index.m3u8"))
+                        .header("Authorization", ServerTest.basic("redguy", "redpass123")).build(),
+                        java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode(), "another group could watch in the browser");
                 Process anon = new ProcessBuilder("ffprobe", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
                         "rtsp://127.0.0.1:" + rtspPort + "/live/uav1").redirectErrorStream(true).start();
                 assertTrue(anon.waitFor(20, TimeUnit.SECONDS) && anon.exitValue() != 0, "an anonymous reader got in");

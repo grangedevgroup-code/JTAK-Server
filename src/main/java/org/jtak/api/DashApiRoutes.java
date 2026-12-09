@@ -72,6 +72,7 @@ final class DashApiRoutes {
                     "rtpPort", Json.num(v, "rtpPort", 8000), "streams", api.server.liveVideo.streams(Api.who(q), host),
                     "publishURL", "rtsp://" + host + ":" + api.server.liveVideo.rtspPort() + "/live/NAME"));
         });
+        r.add("GET", "/api/video/live/{path*}", SIGNED_IN, this::live);
         r.add("DELETE", "/api/video/streams/{path*}", ADMIN, q -> api.server.liveVideo.stop(q.param("path"))
                 ? Response.empty(204) : Response.json(404, Json.map("error", "no live stream at that path")));
         r.add("POST", "/api/telegram", ADMIN, q -> {
@@ -112,6 +113,80 @@ final class DashApiRoutes {
         } catch (IllegalArgumentException e) {
             return Response.json(400, Json.map("error", e.getMessage()));
         }
+    }
+
+    /** Serves a live stream to browsers as an HLS playlist with fragments, or as one endless fragmented MP4. */
+    private Response live(Request q) throws Exception {
+        String rest = q.param("path");
+        int slash = rest.lastIndexOf('/');
+        if (slash < 0) {
+            return Response.json(404, Json.map("error", "not found"));
+        }
+        String file = rest.substring(slash + 1);
+        org.jtak.media.Registry.Stream st = api.server.liveVideo.registry.get(rest.substring(0, slash));
+        if (st == null || !org.jtak.core.LiveVideo.visible(Api.who(q), st)) {
+            return Response.json(404, Json.map("error", "no live stream at that path"));
+        }
+        org.jtak.media.Live l;
+        try {
+            l = org.jtak.media.Live.of(st);
+        } catch (IllegalArgumentException e) {
+            return Response.json(415, Json.map("error", e.getMessage()));
+        }
+        String wait = l.await(java.time.Duration.ofSeconds(8));
+        if (!wait.isEmpty()) {
+            return Response.json(503, Json.map("error", wait));
+        }
+        if (file.equals("live.mp4")) {
+            String codec = l.codec();
+            org.jtak.media.Live view = l;
+            Response r = new Response(200).type("video/mp4; codecs=\"" + codec + "\"").header("X-Codec", codec)
+                    .header("Cache-Control", "no-store");
+            r.writer = out -> {
+                out.write(view.init());
+                out.flush();
+                org.jtak.media.Live.Viewer v = view.watch();
+                try {
+                    while (!v.isDone()) {
+                        byte[] frag = v.queue.poll(15, java.util.concurrent.TimeUnit.SECONDS);
+                        if (frag == null || frag.length == 0) {
+                            continue;
+                        }
+                        out.write(frag);
+                        if (v.queue.isEmpty()) {
+                            out.flush();
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    view.unwatch(v);
+                }
+            };
+            return r;
+        }
+        if (file.equals("index.m3u8")) {
+            String pl = l.playlist();
+            long deadline = System.currentTimeMillis() + 6000;
+            while (pl == null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(200);
+                pl = l.playlist();
+            }
+            if (pl == null) {
+                return Response.json(503, Json.map("error", "the first segment is not ready yet"));
+            }
+            return Response.bytes(200, "application/vnd.apple.mpegurl", pl.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                    .header("Cache-Control", "no-store");
+        }
+        if (file.equals("init.mp4")) {
+            return Response.bytes(200, "video/mp4", l.init()).header("Cache-Control", "no-store");
+        }
+        if (file.matches("seg\\d{1,9}\\.m4s")) {
+            byte[] seg = l.segment(Integer.parseInt(file.substring(3, file.length() - 4)));
+            return seg == null ? Response.json(404, Json.map("error", "segment expired"))
+                    : Response.bytes(200, "video/iso.segment", seg).header("Cache-Control", "no-store");
+        }
+        return Response.json(404, Json.map("error", "not found"));
     }
 
     private List<Map<String, Object>> feeds() {

@@ -20,7 +20,7 @@ final class WebRoutes {
             "png", "image/png",
             "ico", "image/x-icon",
             "json", "application/json");
-    private static final String CSP = "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+    private static final String CSP = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self'; "
             + "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
     WebRoutes(Api api) {

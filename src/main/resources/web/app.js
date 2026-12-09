@@ -149,6 +149,7 @@
     { id: "clients", title: "Connected clients", icon: "clients", admin: true, render: pageClients },
     { id: "devices", title: "Device history", icon: "devices", render: pageDevices },
     { id: "chat", title: "Chat", icon: "chat", render: pageChat },
+    { id: "video", title: "Live video", icon: "video", render: pageVideo },
     { id: "emergency", title: "Emergency alerts", icon: "emergency", render: pageEmergency },
     { id: "connect", title: "Connect a device", icon: "connect", render: pageConnect },
     { id: "missions", title: "Missions", icon: "missions", render: pageMissions },
@@ -1656,6 +1657,101 @@
         }, h("label", null, "To "), to, " ", text, " ", h("button", { class: "primary", type: "submit" }, "Send")),
         h("p", { class: "hint" }, "Messages go to TAK devices as GeoChat from " + me.name + "."))),
       me.admin ? await telegramPanel() : null);
+  }
+
+  // Plays a stream's endless fragmented MP4 through Media Source Extensions, staying near the live edge.
+  function livePlayer(path, codec, note) {
+    const video = h("video", { class: "live-video", controls: true, muted: true, autoplay: true, playsinline: true });
+    const ctl = new AbortController();
+    const mime = 'video/mp4; codecs="' + codec + '"';
+    if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) {
+      flash(note, "error", "This browser cannot play " + codec + " video. Open the RTSP link in VLC instead.");
+      return { el: video, stop: () => { } };
+    }
+    const ms = new MediaSource();
+    video.src = URL.createObjectURL(ms);
+    ms.addEventListener("sourceopen", async () => {
+      const sb = ms.addSourceBuffer(mime);
+      const queue = [];
+      const pump = () => {
+        if (sb.updating || !queue.length || ms.readyState !== "open") return;
+        try {
+          if (sb.buffered.length && sb.buffered.end(0) - sb.buffered.start(0) > 30) {
+            sb.remove(sb.buffered.start(0), sb.buffered.end(0) - 10);
+            return;
+          }
+          sb.appendBuffer(queue.shift());
+        } catch (ex) { queue.length = 0; }
+      };
+      sb.addEventListener("updateend", () => {
+        if (sb.buffered.length) {
+          const end = sb.buffered.end(sb.buffered.length - 1);
+          if (end - video.currentTime > 3) video.currentTime = end - 0.5;
+        }
+        pump();
+      });
+      try {
+        const r = await fetch("/api/video/live/" + path + "/live.mp4", { credentials: "same-origin", signal: ctl.signal });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "the stream could not be opened (" + r.status + ")");
+        const reader = r.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          queue.push(value);
+          pump();
+        }
+      } catch (ex) {
+        if (ex.name !== "AbortError") flash(note, "error", ex.message);
+      }
+    });
+    return { el: video, stop: () => { ctl.abort(); video.removeAttribute("src"); video.load(); } };
+  }
+
+  async function pageVideo() {
+    const v = await api("GET", "/api/video/streams");
+    const note = h("div");
+    const stage = h("div", { class: "live-stage" });
+    let player = null;
+    const watch = async st => {
+      if (player) player.stop();
+      note.replaceChildren();
+      stage.replaceChildren(h("p", { class: "hint" }, "Waiting for a key frame from " + st.path + "..."));
+      const r = await fetch("/api/video/live/" + st.path + "/live.mp4", { method: "HEAD", credentials: "same-origin" }).catch(() => null);
+      const codec = r && r.headers.get("X-Codec");
+      if (!r || !r.ok || !codec) {
+        stage.replaceChildren();
+        flash(note, "error", "No picture yet. The stream needs H.264 video and a key frame.");
+        return;
+      }
+      player = livePlayer(st.path, codec, note);
+      stage.replaceChildren(h("div", { class: "live-title" }, st.path), player.el);
+    };
+    const copy = async text => {
+      try { await navigator.clipboard.writeText(text); flash(note, "ok", "Copied " + text); } catch (ex) { flash(note, "notice", text); }
+    };
+    if (!v.enabled) {
+      return panel("Live video", h("div", { class: "body" }, h("p", null, "The video server is off. Turn it on under Configuration with an RTSP port, then restart.")));
+    }
+    const list = panel("Live streams", h("div", { class: "body" }, note,
+      table([
+        ["Path", st => st.path],
+        ["From", st => st.publisher || "anonymous"],
+        ["Video", st => (st.codecs || []).join(", ")],
+        ["Watching", st => st.readers],
+        ["Since", st => fmtTime(st.started)],
+        ["", st => h("span", null,
+          st.browser ? btn("video", "Watch", { class: "primary", onclick: () => watch(st) }) : null, " ",
+          btn("copy", "Copy RTSP link", { onclick: () => copy(st.rtsp) }), " ",
+          me.admin ? btn("remove", "Stop", { class: "danger", onclick: async () => {
+            if (!confirm("Stop " + st.path + " and disconnect its camera?")) return;
+            try { await api("DELETE", "/api/video/streams/" + st.path); route(); } catch (ex) { flash(note, "error", ex.message); }
+          } }) : null)],
+      ], v.streams, "No stream is live. Send one from a camera, drone or ffmpeg to the address below.")));
+    const how = panel("Send video", h("div", { class: "body" },
+      h("p", null, "Cameras, drones and encoders publish over RTSP with a JTAK user name and password. Readers in the publisher's groups can watch here, in ATAK's video player, or in VLC."),
+      kv([["Publish to", h("span", { class: "mono" }, v.publishURL)], ["RTSP port", v.rtspPort], ["RTP port (UDP)", v.rtpPort || "Off"]]),
+      h("pre", { class: "codes wrap" }, "ffmpeg -re -i input.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://USER:PASSWORD@" + v.publishURL.replace(/^rtsp:\/\//, ""))));
+    return h("div", null, stage, list, how);
   }
 
   async function telegramPanel() {

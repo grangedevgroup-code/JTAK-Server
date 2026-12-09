@@ -152,6 +152,11 @@ public final class Registry {
             meta.put(k, v);
         }
 
+        /** Removes a value only while it is still the one given. */
+        public void removeMeta(String k, Object v) {
+            meta.remove(k, v);
+        }
+
         public Object metaIfAbsent(String k, Object v) {
             Object old = meta.putIfAbsent(k, v);
             return old == null ? v : old;
