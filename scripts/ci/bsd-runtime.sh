@@ -63,6 +63,19 @@ tar xzf "$portable"
 mv "jtak-$version-portable" "$name"
 "$home/bin/jlink" --module-path "$home/jmods" --add-modules "$modules" --strip-debug --no-header-files \
 	--no-man-pages --compress=zip-6 --output "$name/runtime"
+if [ "$os" = netbsd ]; then
+	# NetBSD's JDK finds its own libraries through an absolute run path, so the copy points them at its own folders.
+	sudo "$(command -v pkgin)" -y install patchelf >&2
+	chmod -R u+w "$name/runtime"
+	for f in "$name"/runtime/bin/*; do
+		patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN/../lib/server' "$f"
+	done
+	for f in "$name"/runtime/lib/*.so; do
+		patchelf --set-rpath '$ORIGIN:$ORIGIN/server' "$f"
+	done
+	patchelf --set-rpath '$ORIGIN:$ORIGIN/..' "$name/runtime/lib/server/libjvm.so"
+	sudo "$(command -v pkgin)" -y remove patchelf >&2
+fi
 tar czf "out/$name.tar.gz" "$name"
 ls -l "out/$name.tar.gz"
 
