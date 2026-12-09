@@ -211,6 +211,12 @@ textarea { width: 100%; box-sizing: border-box; }
 form.fields { display: grid; grid-template-columns: 170px 1fr; gap: 10px 15px; align-items: center; max-width: 680px; }
 form.fields label { text-align: right; font-weight: bold; color: var(--text); }
 form.fields .actions { grid-column: 2; }
+form.fields label.check, label.check { display: inline-flex; align-items: center; gap: 6px; font-weight: normal; text-align: left; }
+form.fields .inline { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+form.fields .inline input[type=number] { width: 120px; }
+.token-out { margin-top: 12px; }
+pre.codes.token { white-space: pre-wrap; word-break: break-all; user-select: all; columns: auto; column-count: 1; max-width: 100%; }
+form.fields textarea { width: 100%; max-width: 380px; box-sizing: border-box; }
 form.fields input[type=text], form.fields input[type=password], form.fields input[type=number], form.fields input[type=email], form.fields select { width: 100%; box-sizing: border-box; max-width: 380px; }
 .hint { color: var(--muted); font-size: 12px; margin-top: 3px; }
 
