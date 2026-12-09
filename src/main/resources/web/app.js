@@ -502,7 +502,7 @@
           ["Expires", fmtTime(status.caExpires)],
           ["Download", h("a", { href: "/api/ca.pem" }, "ca.pem")],
         ]))));
-    if (me.admin) out.append(await controlPanel(), await systemPanels());
+    if (me.admin) out.append(await controlPanel(), await updatesPanel(), await systemPanels());
     return out;
   }
 
@@ -520,6 +520,45 @@
     }
     flash(note, "notice", "Still working. Check back in a minute.");
     return null;
+  }
+
+  async function updatesPanel() {
+    const u = await api("GET", "/api/update").catch(() => null);
+    if (!u) return h("div");
+    const note = h("div");
+    const auto = h("input", { type: "checkbox", checked: !!u.settings.auto });
+    const hour = h("select", null, Array.from({ length: 24 }, (_, i) => h("option", { value: i, selected: i === u.settings.hour }, String(i).padStart(2, "0") + ":00")));
+    const wrap = fn => async () => { try { await fn(); } catch (ex) { flash(note, "error", ex.message); } };
+    const latest = u.latest ? (u.url ? h("a", { href: u.url, target: "_blank", rel: "noopener" }, u.latest) : u.latest) : u.checked ? "Unknown" : "Not checked yet";
+    return panel("Updates", h("div", { class: "body" }, note,
+      u.blocked ? message("notice", "This server does not update itself: " + u.blocked + ".") : null,
+      kv([
+        ["Installed", u.current],
+        ["Newest release", latest],
+        u.published ? ["Released", fmtTime(u.published)] : null,
+        ["Last check", u.checked ? fmtTime(u.checked) : "Never"],
+        u.error ? ["Last error", u.error] : null,
+      ]),
+      h("p", { class: "actions" },
+        btn("refresh", "Check now", { onclick: wrap(async () => { await api("POST", "/api/update/check"); route(); }) }), " ",
+        u.available && !u.blocked ? btn("download", "Install " + u.latest, { class: "primary", onclick: wrap(async () => {
+          if (!confirm("Download JTAK Server " + u.latest + ", check it, and restart into it?")) return;
+          flash(note, "notice", "Downloading and checking the release...");
+          const r = await api("POST", "/api/update/install");
+          flash(note, "ok", "Version " + r.version + " is installing. The server restarts and this page reloads when it is back.");
+        }) }) : null),
+      h("form", { class: "fields", onsubmit: e => {
+        e.preventDefault();
+        wrap(async () => {
+          const c = await api("GET", "/api/config");
+          c.updates = Object.assign({}, c.updates || {}, { auto: auto.checked, hour: Number(hour.value) });
+          await api("PUT", "/api/config", c);
+          flash(note, "ok", "Update settings saved.");
+        })();
+      } },
+        field("Automatic updates", h("label", { class: "check" }, auto, " Install new releases on their own")),
+        field("At", hour, "The hour of day, server time, when an automatic update may restart the server."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save")))));
   }
 
   async function controlPanel() {

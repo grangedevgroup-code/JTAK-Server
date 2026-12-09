@@ -320,7 +320,7 @@ public final class Agent implements Runnable {
         return new Outcome(r.ok(), r.ok() ? "the host is rebooting" : "reboot failed", r.output());
     }
 
-    static String sha256(Path p) throws IOException {
+    public static String sha256(Path p) throws IOException {
         try (InputStream in = Files.newInputStream(p)) {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             byte[] buf = new byte[64 * 1024];

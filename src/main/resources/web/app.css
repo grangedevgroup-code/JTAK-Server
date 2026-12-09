@@ -170,6 +170,7 @@ table.data td.num { text-align: right; }
 table.data td.mono, .mono { font-family: Menlo, Monaco, Consolas, "Courier New", monospace; font-size: 12px; word-break: break-all; }
 table.kv tbody tr:first-child th, table.kv tbody tr:first-child td { border-top: 0; }
 table.kv th { width: 160px; }
+table.kv td { overflow-wrap: anywhere; }
 table.kv + form.fields { margin-top: 20px; }
 
 .empty { color: var(--muted); padding: 8px 10px; }

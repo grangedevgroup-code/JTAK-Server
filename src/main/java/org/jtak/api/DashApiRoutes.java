@@ -63,6 +63,18 @@ final class DashApiRoutes {
             return v == null ? Response.text(404, "not found") : Response.text(200, v);
         });
         r.add("GET", "/api/letsencrypt", ADMIN, q -> Response.json(api.server.letsEncrypt.status()));
+        r.add("GET", "/api/update", ADMIN, q -> Response.json(api.server.updates.status()));
+        r.add("POST", "/api/update/check", ADMIN, q -> {
+            api.server.updates.check();
+            return Response.json(api.server.updates.status());
+        });
+        r.add("POST", "/api/update/install", ADMIN, q -> {
+            try {
+                return Response.json(Json.map("ok", true, "version", api.server.updates.install(Api.who(q).name())));
+            } catch (IOException e) {
+                return Response.json(409, Json.map("error", e.getMessage()));
+            }
+        });
         r.add("POST", "/api/letsencrypt", ADMIN, q -> {
             if (!api.server.letsEncrypt.enabled()) {
                 return Response.json(400, Json.map("error", "turn on Let's Encrypt first"));
