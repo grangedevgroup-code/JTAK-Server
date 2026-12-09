@@ -65,6 +65,37 @@ final class DashApiRoutes {
         r.add("GET", "/api/letsencrypt", ADMIN, q -> Response.json(api.server.letsEncrypt.status()));
         r.add("GET", "/api/update", ADMIN, q -> Response.json(api.server.updates.status()));
         r.add("GET", "/api/telegram", ADMIN, q -> Response.json(api.server.telegram.status()));
+        r.add("GET", "/api/cluster", ADMIN, q -> Response.json(api.server.cluster.status()));
+        r.add("POST", "/api/cluster/invite", ADMIN, q -> linkCall(() -> Json.map("code", api.server.cluster.invite())));
+        r.add("POST", "/api/cluster/join", ADMIN, q -> linkCall(() -> {
+            api.server.cluster.join(Json.str(Json.parseObject(q.bodyText()), "code", ""));
+            boolean agent = api.server.agentFiles.agentStatus() != null;
+            if (agent) {
+                api.server.agentFiles.request("restart", Map.of(), Api.who(q).name());
+            }
+            return Json.map("ok", true, "restarting", agent, "message", agent ? "Joined. The server is restarting with the cluster's certificate authority."
+                    : "Joined. Restart JTAK Server to finish; it will then use the cluster's certificate authority.");
+        }));
+        r.add("POST", "/api/cluster/leave", ADMIN, q -> {
+            api.server.cluster.leave();
+            return Response.json(Json.map("ok", true));
+        });
+        r.add("GET", "/api/cluster/ws", PUBLIC, q -> api.server.cluster.authorized(q.header("authorization"))
+                ? org.jtak.http.WebSocket.accept(q, null, 64 << 20, api.server.cluster::accept) : Response.text(403, "forbidden"));
+        r.add("GET", "/api/cluster/blob/{hash}", PUBLIC, q -> {
+            if (!api.server.cluster.authorized(q.header("authorization"))) {
+                return Response.text(403, "forbidden");
+            }
+            java.nio.file.Path p = api.server.cluster.blob("files", q.param("hash"));
+            return p == null ? Response.text(404, "no such file") : Response.file(p, "application/octet-stream");
+        });
+        r.add("GET", "/api/cluster/blob/{dir}/{hash}", PUBLIC, q -> {
+            if (!api.server.cluster.authorized(q.header("authorization"))) {
+                return Response.text(403, "forbidden");
+            }
+            java.nio.file.Path p = api.server.cluster.blob(q.param("dir"), q.param("hash"));
+            return p == null ? Response.text(404, "no such file") : Response.file(p, "application/octet-stream");
+        });
         r.add("GET", "/api/video/streams", SIGNED_IN, q -> {
             Map<String, Object> v = api.config().video;
             String host = api.hostOf(q);

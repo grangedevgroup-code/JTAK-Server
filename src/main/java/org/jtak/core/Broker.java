@@ -32,6 +32,8 @@ public final class Broker {
     private final Map<String, Message> latest = new ConcurrentHashMap<>();
     private final Map<String, Message> repeating = new ConcurrentHashMap<>();
     private final List<Consumer<Message>> listeners = new CopyOnWriteArrayList<>();
+    private final List<Consumer<Message>> routeOnly = new CopyOnWriteArrayList<>();
+    private final List<Consumer<Client>> leaveListeners = new CopyOnWriteArrayList<>();
     private final List<Consumer<Client>> connectListeners = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("broker-timer").daemon().factory());
@@ -67,6 +69,16 @@ public final class Broker {
     /** Adds a hook for direct messages whose recipient is not connected. */
     public void onUndelivered(java.util.function.BiConsumer<Message, CotEvent.Dest> l) {
         undelivered.add(l);
+    }
+
+    /** Adds a listener for messages delivered with route alone, without going through publish. */
+    public void onRouteOnly(Consumer<Message> l) {
+        routeOnly.add(l);
+    }
+
+    /** Adds a listener told when a registered client disconnects. */
+    public void onLeave(Consumer<Client> l) {
+        leaveListeners.add(l);
     }
 
     /** Adds a hook that runs when a client first reports its uid. */
@@ -177,6 +189,13 @@ public final class Broker {
         }
         if (clients.remove(c.id) == null) {
             return;
+        }
+        for (Consumer<Client> l : leaveListeners) {
+            try {
+                l.accept(c);
+            } catch (RuntimeException ex) {
+                LOG.log(java.util.logging.Level.WARNING, "leave listener failed", ex);
+            }
         }
         List<String> gone = new ArrayList<>(c.relayed.keySet());
         if (!c.uid.isEmpty()) {
@@ -427,6 +446,7 @@ public final class Broker {
 
     /** Publishes a message to listeners, caches and clients. */
     public void publish(Message m) {
+        m.viaPublish = true;
         for (Consumer<Message> l : listeners) {
             try {
                 l.accept(m);
@@ -454,6 +474,15 @@ public final class Broker {
 
     /** Delivers a message to the clients that may read it. */
     public void route(Message m) {
+        if (!m.viaPublish) {
+            for (Consumer<Message> l : routeOnly) {
+                try {
+                    l.accept(m);
+                } catch (RuntimeException ex) {
+                    LOG.log(java.util.logging.Level.WARNING, "route listener failed", ex);
+                }
+            }
+        }
         List<CotEvent.Dest> dests = m.event.destinations();
         boolean direct = false;
         List<Client> targets = new ArrayList<>();

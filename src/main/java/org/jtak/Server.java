@@ -66,6 +66,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.Telegram telegram;
     public final org.jtak.store.Collection videoConnections;
     public final org.jtak.core.LiveVideo liveVideo;
+    public org.jtak.core.Cluster cluster;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -151,6 +152,7 @@ public final class Server implements AutoCloseable {
                 java.util.concurrent.TimeUnit.SECONDS);
         broker.addListener(history::record);
         loadServerCert();
+        this.cluster = new org.jtak.core.Cluster(this);
     }
 
     /** The name of a data feed, or null when no feed has that uid. */
@@ -496,6 +498,7 @@ public final class Server implements AutoCloseable {
         telegram.apply();
         liveVideo.start();
         plugins.start();
+        cluster.start();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
@@ -574,6 +577,7 @@ public final class Server implements AutoCloseable {
         links.close();
         telegram.close();
         liveVideo.close();
+        cluster.close();
         for (AutoCloseable l : listeners) {
             try {
                 l.close();

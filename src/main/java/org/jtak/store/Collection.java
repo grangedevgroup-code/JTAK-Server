@@ -24,6 +24,15 @@ public final class Collection {
     private final Map<String, Map<String, Object>> data = new LinkedHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger OPEN = new java.util.concurrent.atomic.AtomicInteger();
 
+    /** Called after a local write to a collection, for replication between cluster nodes. */
+    public interface ChangeHook {
+        void changed(String collection, String key, Map<String, Object> value, boolean deleted);
+    }
+
+    private static final Map<Path, Map<String, Collection>> BY_DIR = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<Path, ChangeHook> HOOKS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ThreadLocal<Boolean> REMOTE = ThreadLocal.withInitial(() -> false);
+
     private BufferedWriter out;
     private boolean closed;
     private int writes;
@@ -58,6 +67,59 @@ public final class Collection {
         }
         compact();
         OPEN.incrementAndGet();
+        BY_DIR.computeIfAbsent(dirKey(path), k -> new java.util.concurrent.ConcurrentHashMap<>()).put(name(), this);
+    }
+
+    private static Path dirKey(Path p) {
+        return p.toAbsolutePath().normalize().getParent();
+    }
+
+    /** The file name this collection is known by between cluster nodes. */
+    public String name() {
+        return path.getFileName().toString();
+    }
+
+    /** The open collection with this file name in a data folder, or null. */
+    public static Collection find(Path dbDir, String name) {
+        Map<String, Collection> m = BY_DIR.get(dbDir.toAbsolutePath().normalize());
+        return m == null ? null : m.get(name);
+    }
+
+    /** Sets or clears the hook told about local writes to collections in this folder. */
+    public static void hook(Path dbDir, ChangeHook h) {
+        if (h == null) {
+            HOOKS.remove(dbDir.toAbsolutePath().normalize());
+        } else {
+            HOOKS.put(dbDir.toAbsolutePath().normalize(), h);
+        }
+    }
+
+    /** Writes a change that came from another node without reporting it back as a local change. */
+    public void applyRemote(String key, Map<String, Object> value, boolean deleted) {
+        REMOTE.set(true);
+        try {
+            if (deleted) {
+                delete(key);
+            } else {
+                put(key, value);
+            }
+        } finally {
+            REMOTE.set(false);
+        }
+    }
+
+    private void changed(String key, Map<String, Object> value, boolean deleted) {
+        if (REMOTE.get()) {
+            return;
+        }
+        ChangeHook h = HOOKS.get(dirKey(path));
+        if (h != null) {
+            try {
+                h.changed(name(), key, value, deleted);
+            } catch (RuntimeException e) {
+                LOG.log(java.util.logging.Level.WARNING, "replication hook failed for " + name(), e);
+            }
+        }
     }
 
     /** Number of collections opened in this process and not yet closed. */
@@ -98,6 +160,7 @@ public final class Collection {
         data.remove(key);
         data.put(key, v);
         append(Json.map("k", key, "v", v));
+        changed(key, v, false);
     }
 
     /** Reads, changes and writes back one record in a single step, starting from an empty record when missing. */
@@ -111,6 +174,7 @@ public final class Collection {
             return false;
         }
         append(Json.map("k", key, "d", true));
+        changed(key, null, true);
         return true;
     }
 
@@ -157,6 +221,10 @@ public final class Collection {
         if (!closed) {
             closed = true;
             OPEN.decrementAndGet();
+            Map<String, Collection> m = BY_DIR.get(dirKey(path));
+            if (m != null) {
+                m.remove(name(), this);
+            }
         }
     }
 }

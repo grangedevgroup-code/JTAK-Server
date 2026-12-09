@@ -22,6 +22,8 @@ public final class Message {
     public String feed = "";
     /** Kept out of history while still cached and routed, for feeds that do not archive. */
     public boolean noHistory;
+    /** Set once the message has gone through publish, so route hooks skip it. */
+    public volatile boolean viaPublish;
     /** Federation hops the message has already made, zero for local messages. */
     public long hops;
 
