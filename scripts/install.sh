@@ -112,7 +112,11 @@ system_java() {
 	bestv=0
 	for j in "${JAVA_HOME:-}/bin/java" java /usr/lib/jvm/*/bin/java /usr/lib64/jvm/*/bin/java /usr/local/openjdk*/bin/java \
 		/usr/local/jdk-*/bin/java /usr/pkg/java/openjdk*/bin/java /opt/java/*/bin/java; do
-		if [ -x "$j" ] || have "$j"; then
+		case "$j" in
+			/*) ;;
+			*) j="$(command -v "$j" 2>/dev/null || true)" ;;
+		esac
+		if [ -n "$j" ] && [ -x "$j" ]; then
 			v="$(java_major "$j" 2>/dev/null || true)"
 			if [ -n "$v" ] && [ "$v" -ge "$MIN_JAVA" ] && [ "$v" -gt "$bestv" ]; then
 				best="$j"
@@ -326,6 +330,7 @@ main() {
 		say "Using $("$j" -version 2>&1 | head -n 1)"
 		mkdir -p "$src/runtime/bin"
 		ln -s "$j" "$src/runtime/bin/java"
+		"$src/runtime/bin/java" -version >/dev/null 2>&1 || die "the Java runtime at $j does not start"
 	fi
 
 	"$src/bin/jtak" version >/dev/null || die "the downloaded program does not run on this system ($target)"

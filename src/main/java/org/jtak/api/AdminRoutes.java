@@ -101,6 +101,10 @@ final class AdminRoutes {
         if (id == null) {
             return Response.json(401, Json.map("error", "wrong user name or password"));
         }
+        Response second = api.registration.startSecondStep(id);
+        if (second != null) {
+            return second;
+        }
         String sid = api.newSession(id);
         return Response.json(Json.map("name", id.name(), "admin", id.admin()))
                 .cookie(api.sessionCookie(q, sid, 12 * 3600));
@@ -243,7 +247,12 @@ final class AdminRoutes {
     private Response users(Request q) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Directory.User u : api.server.directory.users()) {
-            out.add(u.toJson(false));
+            Map<String, Object> m = u.toJson(false);
+            org.jtak.auth.Accounts.Account a = api.server.accounts.get(u.name());
+            m.put("email", a.email());
+            m.put("pending", a.pending());
+            m.put("twoFactor", a.twoFactor());
+            out.add(m);
         }
         return Response.json(out);
     }

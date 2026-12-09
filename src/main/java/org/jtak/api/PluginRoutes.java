@@ -108,8 +108,9 @@ final class PluginRoutes {
             r.add("POST", "/Marti/api/plugins/info/" + p, ADMIN, this::martiToggle);
         }
         r.add("POST", "/Marti/api/plugins/info/archive", ADMIN, q -> Response.apiResult("java.lang.Boolean", false));
-        r.add("POST", "/Marti/api/plugins/{name}/submit", PUBLIC, q -> proxy(q, q.param("name"), "submit"));
-        r.add("PUT", "/Marti/api/plugins/{name}/submit", PUBLIC, q -> proxy(q, q.param("name"), "submit"));
+        for (String m : List.of("GET", "POST", "PUT", "DELETE")) {
+            r.add(m, "/Marti/api/plugins/{name}/submit", PUBLIC, q -> proxy(q, q.param("name"), "submit"));
+        }
         r.add("PUT", "/Marti/api/plugins/{name}/submit/result", PUBLIC, q -> proxy(q, q.param("name"), "submit/result"));
 
         r.add("GET", "/api/plugins/intercept", SIGNED_IN, this::intercept);
@@ -190,11 +191,11 @@ final class PluginRoutes {
     private Response proxy(Request q, String name, String rest) throws Exception {
         ServerPlugins.Def def = plugins().def(name);
         if (def == null || !plugins().enabled(def)) {
-            return Response.text(404, "not found");
+            return Response.json(404, Json.map("error", "no such plugin"));
         }
         Map<String, Object> man = plugins().manifest(def);
         if (!Json.bool(man, "http", false)) {
-            return Response.text(404, "not found");
+            return Response.json(404, Json.map("error", "the plugin has no web interface"));
         }
         boolean open = Json.bool(man, "public", false) && (rest.equals("public") || rest.startsWith("public/"));
         if (!open) {

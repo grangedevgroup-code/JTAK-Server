@@ -211,7 +211,7 @@ textarea { width: 100%; box-sizing: border-box; }
 form.fields { display: grid; grid-template-columns: 170px 1fr; gap: 10px 15px; align-items: center; max-width: 680px; }
 form.fields label { text-align: right; font-weight: bold; color: var(--text); }
 form.fields .actions { grid-column: 2; }
-form.fields input[type=text], form.fields input[type=password], form.fields input[type=number], form.fields select { width: 100%; box-sizing: border-box; max-width: 380px; }
+form.fields input[type=text], form.fields input[type=password], form.fields input[type=number], form.fields input[type=email], form.fields select { width: 100%; box-sizing: border-box; max-width: 380px; }
 .hint { color: var(--muted); font-size: 12px; margin-top: 3px; }
 
 .notice { border: 1px solid var(--notice-line); background: var(--notice-bg); color: var(--notice-text); padding: 10px 15px; margin-bottom: 15px; }
@@ -275,7 +275,7 @@ canvas.chart { display: block; width: 100%; height: 120px; border: 1px solid var
 .chat-input { flex: 1; min-width: 200px; }
 
 @media (pointer: coarse) {
-  button, .button, input[type=text], input[type=password], input[type=number], input[type=datetime-local], select { min-height: 44px; }
+  button, .button, input[type=text], input[type=password], input[type=number], input[type=email], input[type=datetime-local], select { min-height: 44px; }
   button, .button { min-width: 44px; }
   input[type=checkbox] { width: 44px; height: 44px; margin: 0; }
   .navmenu.view-list .items a { min-height: 44px; box-sizing: border-box; }
@@ -332,3 +332,10 @@ form.inline textarea { flex: 1; min-width: 220px; }
 .qr-out img.qr { width: 240px; height: 240px; border: 1px solid var(--line-2); background: #fff; image-rendering: pixelated; }
 .qr-out > div { flex: 1 1 260px; min-width: 0; }
 .muted { color: var(--muted); }
+.loginlinks { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; }
+.loginlinks a { display: inline-flex; align-items: center; min-height: 44px; }
+.login input { min-height: 44px; }
+.login p { margin: 0; color: var(--text); }
+.login .hint { margin: 0; }
+.body img.qr { display: block; width: 200px; height: 200px; margin: 10px 0; border: 1px solid var(--line-2); background: #fff; image-rendering: pixelated; }
+pre.codes { font-family: ui-monospace, monospace; background: var(--surface-2); border: 1px solid var(--line); border-left: 3px solid var(--tan); padding: 10px 14px; columns: 2; max-width: 360px; user-select: all; }

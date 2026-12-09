@@ -40,6 +40,7 @@ public final class Server implements AutoCloseable {
     private volatile Config config;
     public final CertAuthority ca;
     public final Directory directory;
+    public final org.jtak.auth.Accounts accounts;
     public final Broker broker;
     public final org.jtak.core.Qos qos;
     public final Files files;
@@ -83,6 +84,12 @@ public final class Server implements AutoCloseable {
         this.directory = new Directory(dataDir.resolve("db"), this::config);
         this.broker = new Broker(this::config);
         directory.onUserChanged(this::refreshUser);
+        this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));
+        directory.onUserChanged(name -> {
+            if (directory.user(name) == null) {
+                accounts.delete(name);
+            }
+        });
         this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
         this.broker.qos(qos);
         broker.setRepeaterSeconds(config.repeaterSeconds);

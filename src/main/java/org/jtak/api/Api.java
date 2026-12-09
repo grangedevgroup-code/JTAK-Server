@@ -54,6 +54,7 @@ public final class Api {
         new ControlRoutes(this).register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
+        registration.register(router);
         new MapRoutes(this).register(router);
         new ChatRoutes(this).register(router);
         new LegacyRoutes(this).register(router);
@@ -64,6 +65,7 @@ public final class Api {
     }
 
     final PluginRoutes pluginRoutes = new PluginRoutes(this);
+    final RegistrationRoutes registration = new RegistrationRoutes(this);
 
     public Router router() {
         return router;
@@ -158,7 +160,7 @@ public final class Api {
                     return null;
                 }
                 r.attrs.put("via", "oauth");
-                return server.directory.identity(u, "oauth");
+                return passwordOnly(server.directory.identity(u, "oauth"));
             }
         }
         if (auth != null && auth.regionMatches(true, 0, "Basic ", 0, 6)) {
@@ -176,7 +178,7 @@ public final class Api {
                     }
                 }
                 if (c > 0) {
-                    Identity id = server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1));
+                    Identity id = passwordOnly(server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1)));
                     if (id != null) {
                         r.attrs.put("via", "basic");
                         return id;
@@ -190,9 +192,10 @@ public final class Api {
         String sid = r.cookies().get(SESSION_COOKIE);
         if (sid != null) {
             Session s = sessions.get(sid);
-            if (s != null && s.expires.isAfter(Instant.now())) {
+            Identity id = s != null && s.expires.isAfter(Instant.now()) ? current(s.identity) : null;
+            if (id != null) {
                 r.attrs.put("via", "session");
-                return s.identity;
+                return id;
             }
             sessions.remove(sid);
         }
@@ -202,6 +205,28 @@ public final class Api {
             return Identity.anonymous(c.anonymousGroup);
         }
         return null;
+    }
+
+    /** The identity a session stands for now, or null when its local user was deleted or disabled. */
+    private Identity current(Identity id) {
+        org.jtak.auth.Directory.User u = server.directory.user(id.name());
+        if (u == null) {
+            return "password".equals(id.via()) ? null : id;
+        }
+        return u.disabled() ? null : server.directory.identity(u, id.via());
+    }
+
+    /** Drops administrator rights from a password-only sign-in to an account that uses two-step sign-in. */
+    Identity passwordOnly(Identity id) {
+        if (id == null || !id.admin() || server.accounts.get(id.name()).twoFactor().isEmpty()) {
+            return id;
+        }
+        return new Identity(id.name(), false, id.inGroups(), id.outGroups(), id.via());
+    }
+
+    /** Ends every dashboard session of a user. */
+    void endSessions(String user) {
+        sessions.values().removeIf(s -> s.identity.name().equalsIgnoreCase(user));
     }
 
     String newSession(Identity id) {

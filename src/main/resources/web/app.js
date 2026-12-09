@@ -56,6 +56,8 @@
     return el;
   }
 
+  const PUBLIC_API = ["/login", "/api/login/verify", "/api/password/forgot", "/api/password/reset", "/api/register", "/api/register/verify", "/api/auth/options"];
+
   async function api(method, path, body) {
     const opt = { method, credentials: "same-origin", headers: {} };
     if (body !== undefined) {
@@ -63,7 +65,7 @@
       opt.body = JSON.stringify(body);
     }
     const r = await fetch(path, opt);
-    if (r.status === 401 && path !== "/login") {
+    if (r.status === 401 && !PUBLIC_API.includes(path)) {
       const wasSignedIn = me !== null;
       me = null;
       renderLogin(wasSignedIn ? "Your session has ended. Sign in again." : null);
@@ -72,7 +74,7 @@
     const text = await r.text();
     let data = text;
     if ((r.headers.get("Content-Type") || "").includes("json") && text) data = JSON.parse(text);
-    if (!r.ok) throw new Error(typeof data === "string" && data ? data : (data && data.error) || "request failed (" + r.status + ")");
+    if (!r.ok) throw new Error(typeof data === "string" && data ? data : (data && (data.error || (data.type === "error" && data.data))) || "request failed (" + r.status + ")");
     return data;
   }
 
@@ -184,17 +186,35 @@
       h("div", { class: "actions" }, h("a", { class: "button", href: p.url, target: "_blank", rel: "noopener" }, "Open in a new tab")));
   }
 
-  function renderLogin(note) {
+  function loginFrame(...content) {
     clearInterval(timer);
+    document.body.classList.remove("menu-docked", "page-full");
+    app.replaceChildren(
+      h("div", { class: "loginbar" }, themeToggle()),
+      h("div", { class: "login" },
+        h("div", { class: "head" }, "JTAK Server Administration"),
+        h("div", { class: "crest" }, h("img", { src: "/web/logo.png", alt: "JTAK", width: 160, height: 160 })),
+        ...content),
+      h("div", { class: "footer" }, "Authorized users only. Activity on this system is logged."));
+    applyTheme(theme());
+  }
+
+  function loginLink(text, hash) {
+    return h("a", { href: hash }, text);
+  }
+
+  function renderLogin(note) {
     const err = h("div");
     if (note) err.append(message("notice", note));
     const user = h("input", { type: "text", name: "username", autocomplete: "username", required: true });
     const pass = h("input", { type: "password", name: "password", autocomplete: "current-password", required: true });
+    const links = h("div", { class: "loginlinks" });
     const form = h("form", {
       onsubmit: async e => {
         e.preventDefault();
         try {
-          await api("POST", "/login", { username: user.value, password: pass.value });
+          const r = await api("POST", "/login", { username: user.value, password: pass.value });
+          if (r && r.challenge) { renderSecondStep(r); return; }
           await start();
         } catch (ex) {
           flash(err, "error", ex.message);
@@ -206,17 +226,136 @@
       err,
       h("label", null, "User name"), user,
       h("label", null, "Password"), pass,
-      h("div", null, h("button", { class: "primary", type: "submit" }, "Sign in")));
-    document.body.classList.remove("menu-docked", "page-full");
-    app.replaceChildren(
-      h("div", { class: "loginbar" }, themeToggle()),
-      h("div", { class: "login" },
-        h("div", { class: "head" }, "JTAK Server Administration"),
-        h("div", { class: "crest" }, h("img", { src: "/web/logo.png", alt: "JTAK", width: 160, height: 160 })),
-        form),
-      h("div", { class: "footer" }, "Authorized users only. Activity on this system is logged."));
-    applyTheme(theme());
+      h("div", null, h("button", { class: "primary", type: "submit" }, "Sign in")),
+      links);
+    loginFrame(form);
     user.focus();
+    api("GET", "/api/auth/options").then(o => {
+      if (o.passwordReset) links.append(loginLink("Forgot your password?", "#/forgot"));
+      if (o.registration) links.append(loginLink("Create an account", "#/register"));
+    }).catch(() => { });
+  }
+
+  function renderSecondStep(r) {
+    const err = h("div");
+    const code = h("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", required: true, maxlength: 11 });
+    const how = r.twoFactor === "email" ? "Enter the 6-digit code we emailed you." : "Enter the 6-digit code from your authenticator app.";
+    loginFrame(h("form", {
+      onsubmit: async e => {
+        e.preventDefault();
+        try {
+          await api("POST", "/api/login/verify", { challenge: r.challenge, code: code.value });
+          await start();
+        } catch (ex) {
+          flash(err, "error", ex.message);
+          code.value = "";
+          code.focus();
+        }
+      },
+    },
+      err,
+      h("p", null, how),
+      h("label", null, "Code"), code,
+      h("p", { class: "hint" }, "Lost your device? Enter one of your recovery codes instead."),
+      h("div", null, h("button", { class: "primary", type: "submit" }, "Verify")),
+      h("div", { class: "loginlinks" }, loginLink("Start over", "#/"))));
+    code.focus();
+  }
+
+  function renderForgot() {
+    const err = h("div");
+    const login = h("input", { type: "text", autocomplete: "username", required: true });
+    loginFrame(h("form", {
+      onsubmit: async e => {
+        e.preventDefault();
+        try {
+          const r = await api("POST", "/api/password/forgot", { login: login.value.trim() });
+          flash(err, "ok", r.message);
+        } catch (ex) {
+          flash(err, "error", ex.message);
+        }
+      },
+    },
+      err,
+      h("label", null, "User name or email address"), login,
+      h("div", null, h("button", { class: "primary", type: "submit" }, "Send a reset link")),
+      h("div", { class: "loginlinks" }, loginLink("Back to sign in", "#/"))));
+    login.focus();
+  }
+
+  function renderReset(token) {
+    const err = h("div");
+    const pw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 8 });
+    const again = h("input", { type: "password", autocomplete: "new-password", required: true });
+    loginFrame(h("form", {
+      onsubmit: async e => {
+        e.preventDefault();
+        if (pw.value !== again.value) { flash(err, "error", "The passwords do not match."); return; }
+        try {
+          await api("POST", "/api/password/reset", { token, password: pw.value });
+          history.replaceState(null, "", "#/");
+          renderLogin("Your password was changed. Sign in with the new one.");
+        } catch (ex) {
+          flash(err, "error", ex.message);
+        }
+      },
+    },
+      err,
+      h("label", null, "New password"), pw,
+      h("label", null, "New password again"), again,
+      h("div", null, h("button", { class: "primary", type: "submit" }, "Change password")),
+      h("div", { class: "loginlinks" }, loginLink("Back to sign in", "#/"))));
+    pw.focus();
+  }
+
+  function renderRegister() {
+    const err = h("div");
+    const user = h("input", { type: "text", autocomplete: "username", required: true, pattern: "[A-Za-z0-9._@\\-]{1,64}" });
+    const email = h("input", { type: "email", autocomplete: "email", required: true });
+    const pw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 8 });
+    const token = h("input", { type: "text", autocomplete: "off" });
+    loginFrame(h("form", {
+      onsubmit: async e => {
+        e.preventDefault();
+        try {
+          const r = await api("POST", "/api/register", { username: user.value.trim(), email: email.value.trim(), password: pw.value, token: token.value.trim() });
+          flash(err, "ok", r.message);
+        } catch (ex) {
+          flash(err, "error", ex.message);
+        }
+      },
+    },
+      err,
+      h("label", null, "User name"), user,
+      h("label", null, "Email address"), email,
+      h("label", null, "Password"), pw,
+      h("label", null, "Invitation code (if you have one)"), token,
+      h("div", null, h("button", { class: "primary", type: "submit" }, "Create account")),
+      h("div", { class: "loginlinks" }, loginLink("Back to sign in", "#/"))));
+    user.focus();
+  }
+
+  async function renderVerify(token) {
+    loginFrame(h("div", { class: "empty" }, "Confirming..."));
+    let note;
+    try {
+      note = (await api("POST", "/api/register/verify", { token })).message;
+    } catch (ex) {
+      note = ex.message;
+    }
+    history.replaceState(null, "", "#/");
+    renderLogin(note);
+  }
+
+  /** Shows a screen that works without signing in, returning true when the address asked for one. */
+  function publicScreen() {
+    const [id, arg] = location.hash.replace(/^#\//, "").split("/");
+    if (id === "reset" && arg) { renderReset(arg); return true; }
+    if (id === "verify" && arg) { renderVerify(arg); return true; }
+    if (me) return false;
+    if (id === "forgot") { renderForgot(); return true; }
+    if (id === "register") { renderRegister(); return true; }
+    return false;
   }
 
   function renderShell() {
@@ -707,10 +846,19 @@
         ["Role", r => r.admin ? "Administrator" : "User"],
         ["Groups (in)", r => r.inGroups.join(", ")],
         ["Groups (out)", r => r.outGroups.join(", ")],
-        ["State", r => r.disabled ? h("span", { class: "status-alert" }, "Disabled") : h("span", { class: "status-on" }, "Active")],
+        ["Email", r => r.email || ""],
+        ["Two-step", r => r.twoFactor === "totp" ? "App" : r.twoFactor === "email" ? "Email" : "Off"],
+        ["State", r => r.pending === "verify" ? h("span", { class: "status-alert" }, "Email not confirmed")
+          : r.pending === "approval" ? h("span", { class: "status-alert" }, "Waiting for approval")
+            : r.disabled ? h("span", { class: "status-alert" }, "Disabled") : h("span", { class: "status-on" }, "Active")],
         ["Created", r => fmtTime(r.created)],
         ["", r => [
+          r.pending ? [h("button", { class: "primary", onclick: () => userAction(note, "POST", r.name, "approve") }, "Approve"), " "] : "",
           h("button", { onclick: () => edit(r) }, "Edit"), " ",
+          r.twoFactor ? [h("button", {
+            onclick: () => confirm("Turn off two-step sign-in for " + r.name + "? They can sign in with the password alone until they turn it on again.")
+              && userAction(note, "DELETE", r.name, "2fa"),
+          }, "Reset two-step"), " "] : "",
           h("button", {
             onclick: async () => {
               await api("POST", "/api/users/" + encodeURIComponent(r.name) + "/disabled", { disabled: !r.disabled });
@@ -731,7 +879,42 @@
           field("Password", pw, "At least 8 characters."),
           field("Groups", grp, "Comma separated. Empty uses the default groups."),
           field("Administrator", admin),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save account"))))));
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save account"))))),
+      invitePanel());
+  }
+
+  async function userAction(note, method, name, action) {
+    try {
+      await api(method, "/api/users/" + encodeURIComponent(name) + "/" + action);
+      route();
+    } catch (ex) {
+      flash(note, "error", ex.message);
+    }
+  }
+
+  function invitePanel() {
+    const note = h("div");
+    const email = h("input", { type: "email", autocomplete: "off" });
+    const groups = h("input", { type: "text" });
+    return panel("Invite by email", h("div", { class: "body" }, note,
+      h("p", { class: "hint" }, "Sends a link that creates the account. The link works once, for 7 days. Email must be set up under Configuration."),
+      h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          const q = new URLSearchParams({ emailAddress: email.value.trim() });
+          for (const g of groups.value.split(",").map(x => x.trim()).filter(Boolean)) q.append("group", g);
+          try {
+            await api("POST", "/register/admin/invite?" + q);
+            flash(note, "ok", "Invitation sent to " + email.value.trim() + ".");
+            email.value = "";
+          } catch (ex) {
+            flash(note, "error", ex.message);
+          }
+        },
+      },
+        field("Email address", email),
+        field("Groups", groups, "Comma separated. Empty uses the anonymous group."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Send invitation")))));
   }
 
   async function pageGroups() {
@@ -852,6 +1035,7 @@
           field("Keep history (days)", f.historyDays),
           field("Keep files (days)", f.fileDays, "0 keeps files until deleted."),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save settings"))))),
+      emailSettings(cfg, submit),
       panel("All settings (config.json)", h("div", { class: "body" },
         h("p", { class: "hint" }, "Passwords are not shown and are kept when left out."),
         raw,
@@ -862,6 +1046,73 @@
             submit(c);
           },
         }, "Save all settings")))));
+  }
+
+  function emailSettings(cfg, submit) {
+    const em = cfg.email || {};
+    const list = v => (v || []).join(", ");
+    const split = v => v.split(",").map(x => x.trim()).filter(Boolean);
+    const input = (type, value, extra) => h("input", Object.assign({ type, value: value == null ? "" : value }, extra || {}));
+    const f = {
+      enabled: h("input", { type: "checkbox", checked: !!em.enabled }),
+      host: input("text", em.host),
+      port: input("number", em.port || "", { min: 0, max: 65535, placeholder: "587, or 465 for TLS" }),
+      security: h("select", null, [["starttls", "STARTTLS"], ["tls", "TLS"], ["none", "None (local relay only)"]]
+        .map(([v, t]) => h("option", { value: v, selected: em.security === v }, t))),
+      username: input("text", em.username, { autocomplete: "off" }),
+      password: input("password", "", { autocomplete: "new-password", placeholder: "Unchanged" }),
+      from: input("text", em.from, { placeholder: "JTAK Server <tak@example.com>" }),
+      publicUrl: input("text", em.publicUrl, { placeholder: "https://tak.example.com:8443" }),
+      allowReg: h("input", { type: "checkbox", checked: !!em.allowRegistration }),
+      approve: h("input", { type: "checkbox", checked: !!em.approveRegistrations }),
+      allowed: input("text", list(em.allowedDomains)),
+      blocked: input("text", list(em.blockedDomains)),
+      groups: input("text", list(em.registrationGroups)),
+    };
+    const note = h("div");
+    const testTo = input("email", "", { autocomplete: "email" });
+    return panel("Email and sign-up", h("div", { class: "body" }, note,
+      h("form", {
+        class: "fields", onsubmit: e => {
+          e.preventDefault();
+          const email = {
+            enabled: f.enabled.checked, host: f.host.value.trim(), port: Number(f.port.value) || 0,
+            security: f.security.value, username: f.username.value.trim(), from: f.from.value.trim(),
+            publicUrl: f.publicUrl.value.trim(), allowRegistration: f.allowReg.checked,
+            approveRegistrations: f.approve.checked, allowedDomains: split(f.allowed.value),
+            blockedDomains: split(f.blocked.value), registrationGroups: split(f.groups.value),
+          };
+          if (f.password.value) email.password = f.password.value;
+          submit({ email });
+        },
+      },
+        field("Send email", f.enabled),
+        field("Mail server", f.host),
+        field("Port", f.port, "Empty uses 587, or 465 with TLS."),
+        field("Encryption", f.security),
+        field("User name", f.username),
+        field("Password", f.password, "Leave empty to keep the saved password."),
+        field("From address", f.from),
+        field("Public address", f.publicUrl, "Where links in emails point. Empty uses the address the request came in on."),
+        field("Allow sign-up", f.allowReg, "Anyone with an allowed email address can create an account."),
+        field("Approve new accounts", f.approve, "An administrator approves each new account before it can sign in."),
+        field("Allowed domains", f.allowed, "Comma separated. Empty allows every domain not blocked."),
+        field("Blocked domains", f.blocked),
+        field("Groups for new accounts", f.groups),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save email settings"))),
+      h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            await api("POST", "/api/settings/email/test", { to: testTo.value.trim() });
+            flash(note, "ok", "Test message sent to " + testTo.value.trim() + ".");
+          } catch (ex) {
+            flash(note, "error", ex.message);
+          }
+        },
+      },
+        field("Send a test to", testTo, "Save the settings first."),
+        h("div", { class: "actions" }, h("button", { type: "submit" }, "Send test message")))));
   }
 
   async function pageLogs() {
@@ -886,6 +1137,8 @@
 
   async function pageAccount() {
     const info = await api("GET", "/api/me");
+    let acct = null;
+    try { acct = await api("GET", "/api/account"); } catch (ex) { acct = null; }
     const note = h("div");
     const cur = h("input", { type: "password", autocomplete: "current-password" });
     const nw = h("input", { type: "password", autocomplete: "new-password" });
@@ -915,7 +1168,107 @@
           field("Current password", cur),
           field("New password", nw, "At least 8 characters."),
           field("New password again", again),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Change password"))))));
+          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Change password"))))),
+      acct ? emailPanel(acct) : null,
+      acct ? twoStepPanel(acct) : null);
+  }
+
+  function emailPanel(acct) {
+    const note = h("div");
+    const email = h("input", { type: "email", autocomplete: "email", value: acct.email });
+    const pw = h("input", { type: "password", autocomplete: "current-password" });
+    return panel("Email address", h("div", { class: "body" }, note,
+      h("p", { class: "hint" }, acct.emailEnabled ? "Used for password reset links and emailed sign-in codes."
+        : "This server does not send email yet, so the address is only kept on file."),
+      h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            await api("PUT", "/api/account/email", { email: email.value.trim(), password: pw.value });
+            pw.value = "";
+            flash(note, "ok", email.value.trim() ? "Email address saved." : "Email address removed.");
+          } catch (ex) {
+            flash(note, "error", ex.message);
+          }
+        },
+      },
+        field("Email address", email, "Leave empty to remove it."),
+        field("Current password", pw),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save email address")))));
+  }
+
+  function recoveryList(codes) {
+    return h("div", null,
+      h("p", null, "Save these recovery codes somewhere safe. Each one signs you in once if you lose your device. They are not shown again."),
+      h("pre", { class: "codes" }, codes.join("\n")));
+  }
+
+  function twoStepPanel(acct) {
+    const note = h("div");
+    const body = h("div", { class: "body" }, note);
+    if (acct.twoFactor) {
+      const pw = h("input", { type: "password", autocomplete: "current-password" });
+      body.append(
+        kv([["Method", acct.twoFactor === "totp" ? "Authenticator app" : "Emailed code"],
+          ["Recovery codes left", String(acct.recoveryCodes)]]),
+        h("form", {
+          class: "fields", onsubmit: async e => {
+            e.preventDefault();
+            if (!confirm("Turn off two-step sign-in?")) return;
+            try {
+              await api("DELETE", "/api/account/2fa", { password: pw.value });
+              route();
+            } catch (ex) {
+              flash(note, "error", ex.message);
+            }
+          },
+        },
+          field("Current password", pw),
+          h("div", { class: "actions" }, h("button", { class: "danger", type: "submit" }, "Turn off two-step sign-in"))));
+      return panel("Two-step sign-in", body);
+    }
+    const area = h("div");
+    const confirmForm = (method, intro) => {
+      const code = h("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6 });
+      return h("form", {
+        class: "fields", onsubmit: async e => {
+          e.preventDefault();
+          try {
+            const r = await api("POST", "/api/account/2fa/enable", { method, code: code.value.trim() });
+            area.replaceChildren(recoveryList(r.recoveryCodes), h("div", { class: "actions" }, h("button", { onclick: () => route() }, "Done")));
+            flash(note, "ok", "Two-step sign-in is on.");
+          } catch (ex) {
+            flash(note, "error", ex.message);
+          }
+        },
+      }, intro, field("Code", code), h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Turn on")));
+    };
+    const useApp = async () => {
+      try {
+        const r = await api("POST", "/api/account/2fa/totp");
+        const qr = h("img", { class: "qr", alt: "QR code for the authenticator app", src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.qr) });
+        area.replaceChildren(confirmForm("totp", h("div", null,
+          h("p", null, "Scan this with an authenticator app, then enter the 6-digit code it shows."), qr,
+          kv([["Key", h("span", { class: "mono" }, r.secret)]]))));
+      } catch (ex) {
+        flash(note, "error", ex.message);
+      }
+    };
+    const useEmail = async () => {
+      try {
+        await api("POST", "/api/account/2fa/enable", { method: "email" });
+        area.replaceChildren(confirmForm("email", h("p", null, "We emailed a 6-digit code to " + acct.email + ". Enter it to turn this on.")));
+      } catch (ex) {
+        flash(note, "error", ex.message);
+      }
+    };
+    body.append(
+      h("p", null, "Two-step sign-in asks for a code after your password. Without the code, the password alone does not give administrator rights."),
+      h("div", { class: "actions" },
+        h("button", { onclick: useApp }, "Use an authenticator app"), " ",
+        acct.emailEnabled && acct.email ? h("button", { onclick: useEmail }, "Use emailed codes") : null),
+      area);
+    return panel("Two-step sign-in", body);
   }
 
   function btn(iconName, label, attrs) {
@@ -1775,6 +2128,7 @@
   }
 
   async function start() {
+    if (publicScreen()) return;
     try {
       me = await api("GET", "/api/me");
     } catch (ex) {
@@ -1796,6 +2150,9 @@
     }, 5000);
   }
 
-  window.addEventListener("hashchange", route);
+  window.addEventListener("hashchange", () => {
+    if (!me) { if (!publicScreen()) renderLogin(); return; }
+    route();
+  });
   start();
 })();

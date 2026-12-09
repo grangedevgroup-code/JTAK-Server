@@ -43,6 +43,11 @@ public final class Response {
         return this;
     }
 
+    public Response status(int code) {
+        this.status = code;
+        return this;
+    }
+
     public Response type(String ct) {
         return header("Content-Type", ct);
     }

@@ -84,6 +84,28 @@ public final class Config {
                 missionStrictUidMembership);
     }
 
+    public boolean emailEnabled = false;
+    public String emailHost = "";
+    public int emailPort = 0;
+    public String emailUsername = "";
+    public String emailPassword = "";
+    public String emailFrom = "";
+    /** One of starttls, tls or none. */
+    public String emailSecurity = "starttls";
+    public String emailPublicUrl = "";
+    public boolean allowRegistration = false;
+    public boolean approveRegistrations = false;
+    public List<String> allowedDomains = new ArrayList<>();
+    public List<String> blockedDomains = new ArrayList<>();
+    public List<String> registrationGroups = new ArrayList<>();
+    /** Sign-up rules, each with an optional domain, token, group list and private group flag. */
+    public List<Map<String, Object>> registrationWhitelist = new ArrayList<>();
+
+    /** True when outgoing email is set up. */
+    public boolean emailReady() {
+        return emailEnabled && !emailHost.isBlank() && !emailFrom.isBlank();
+    }
+
     public List<String> ldapUrls = new ArrayList<>();
     public String ldapBindDn = "";
     public String ldapBindPassword = "";
@@ -184,6 +206,39 @@ public final class Config {
         missionDeleteRequiresOwner = Json.bool(mp, "deleteRequiresOwner", missionDeleteRequiresOwner);
         missionAllowGroupChange = Json.bool(mp, "allowGroupChange", missionAllowGroupChange);
         missionStrictUidMembership = Json.bool(mp, "strictUidMembership", missionStrictUidMembership);
+        Map<String, Object> em = Json.obj(m, "email");
+        emailEnabled = Json.bool(em, "enabled", emailEnabled);
+        emailHost = Json.str(em, "host", emailHost).strip();
+        emailPort = port(em, "port", emailPort);
+        emailUsername = Json.str(em, "username", emailUsername);
+        emailPassword = Json.str(em, "password", emailPassword);
+        emailFrom = Json.str(em, "from", emailFrom).strip();
+        String sec = Json.str(em, "security", emailSecurity);
+        emailSecurity = List.of("starttls", "tls", "none").contains(sec) ? sec : emailSecurity;
+        emailPublicUrl = Json.str(em, "publicUrl", emailPublicUrl).strip();
+        allowRegistration = Json.bool(em, "allowRegistration", allowRegistration);
+        approveRegistrations = Json.bool(em, "approveRegistrations", approveRegistrations);
+        if (em.get("allowedDomains") instanceof List<?>) {
+            allowedDomains = new ArrayList<>(Json.strings(em, "allowedDomains"));
+        }
+        if (em.get("blockedDomains") instanceof List<?>) {
+            blockedDomains = new ArrayList<>(Json.strings(em, "blockedDomains"));
+        }
+        if (em.get("registrationGroups") instanceof List<?>) {
+            registrationGroups = new ArrayList<>(Json.strings(em, "registrationGroups"));
+        }
+        if (em.get("whitelist") instanceof List<?> wl) {
+            registrationWhitelist = new ArrayList<>();
+            for (Object o : wl) {
+                if (o instanceof Map<?, ?> w) {
+                    Map<String, Object> rule = new java.util.LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : w.entrySet()) {
+                        rule.put(String.valueOf(e.getKey()), e.getValue());
+                    }
+                    registrationWhitelist.add(rule);
+                }
+            }
+        }
     }
 
     private static int port(Map<String, Object> m, String k, int def) {
@@ -217,7 +272,13 @@ public final class Config {
                                 "byNoSubscriptionActivity", archiveBySubscription)),
                 "missionPolicy", Json.map("createGroupsRegex", missionCreateGroupsRegex,
                         "deleteRequiresOwner", missionDeleteRequiresOwner, "allowGroupChange", missionAllowGroupChange,
-                        "strictUidMembership", missionStrictUidMembership));
+                        "strictUidMembership", missionStrictUidMembership),
+                "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
+                        "username", emailUsername, "password", emailPassword, "from", emailFrom,
+                        "security", emailSecurity, "publicUrl", emailPublicUrl,
+                        "allowRegistration", allowRegistration, "approveRegistrations", approveRegistrations,
+                        "allowedDomains", allowedDomains, "blockedDomains", blockedDomains,
+                        "registrationGroups", registrationGroups, "whitelist", registrationWhitelist));
     }
 
     /** Settings safe to show to signed-in users, without passwords. */
@@ -225,6 +286,7 @@ public final class Config {
         Map<String, Object> m = toJson();
         Json.obj(m, "certificates").remove("password");
         Json.obj(Json.obj(m, "auth"), "ldap").remove("bindPassword");
+        Json.obj(m, "email").remove("password");
         return m;
     }
 }
