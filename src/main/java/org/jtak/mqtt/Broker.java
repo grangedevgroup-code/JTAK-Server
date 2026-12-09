@@ -1,0 +1,276 @@
+package org.jtak.mqtt;
+
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+import static org.jtak.mqtt.Packets.encode;
+import static org.jtak.mqtt.Packets.u16;
+
+/** A small MQTT broker with QoS 0 delivery, enough for Meshtastic gateways and similar devices. */
+public final class Broker implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(Broker.class.getName());
+
+    /** Decides whether a client may connect. */
+    public interface Auth {
+        boolean allow(String clientId, String user, String pass, String remote);
+    }
+
+    public volatile Auth auth;
+    public volatile Consumer<Packets.Message> onPublish;
+    public volatile int maxPacket = 256 << 10;
+    private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
+    private ServerSocket server;
+    private volatile boolean closed;
+
+    final class Session {
+        final Socket socket;
+        final String id;
+        final List<String> subs = new CopyOnWriteArrayList<>();
+        final BlockingQueue<byte[]> out = new ArrayBlockingQueue<>(512);
+        volatile boolean done;
+
+        Session(Socket socket, String id) {
+            this.socket = socket;
+            this.id = id;
+        }
+
+        boolean subscribed(String topic) {
+            for (String f : subs) {
+                if (Packets.match(f, topic)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void send(byte[] p) {
+            try {
+                if (!done && !out.offer(p, 5, TimeUnit.SECONDS)) {
+                    close();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        void close() {
+            done = true;
+            try {
+                socket.close();
+            } catch (IOException e) {
+                LOG.finest("mqtt close failed");
+            }
+        }
+
+        void writer() {
+            try (OutputStream os = socket.getOutputStream()) {
+                while (!done) {
+                    byte[] p = out.poll(1, TimeUnit.SECONDS);
+                    if (p != null) {
+                        os.write(p);
+                        os.flush();
+                    }
+                }
+            } catch (IOException | InterruptedException e) {
+                close();
+            }
+        }
+    }
+
+    /** Listens on a port and returns the port it got. */
+    public int listen(String host, int port) throws IOException {
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new InetSocketAddress(host == null || host.isEmpty() ? null : InetAddress.getByName(host), port));
+        server = ss;
+        Thread.ofPlatform().daemon().name("mqtt-accept").start(() -> {
+            while (!ss.isClosed()) {
+                try {
+                    Socket s = ss.accept();
+                    Thread.ofPlatform().daemon().name("mqtt-conn").start(() -> handle(s));
+                } catch (IOException e) {
+                    if (ss.isClosed()) {
+                        return;
+                    }
+                }
+            }
+        });
+        return ss.getLocalPort();
+    }
+
+    public int clients() {
+        return sessions.size();
+    }
+
+    /** Sends a message to every subscribed client. */
+    public void publish(String topic, byte[] payload) {
+        deliver(new Packets.Message(topic, payload, ""), null);
+    }
+
+    private void deliver(Packets.Message m, Session from) {
+        byte[] pkt = Packets.publish(m.topic(), m.payload());
+        for (Session s : sessions) {
+            if (s != from && s.subscribed(m.topic()) && !s.out.offer(pkt)) {
+                LOG.fine("mqtt client " + s.id + " is too slow; dropped a message");
+            }
+        }
+    }
+
+    private void handle(Socket c) {
+        Session s = null;
+        try {
+            c.setSoTimeout(20_000);
+            InputStream in = new BufferedInputStream(c.getInputStream());
+            Packets.Packet p = Packets.read(in, maxPacket);
+            if (p.kind() != Packets.CONNECT) {
+                c.close();
+                return;
+            }
+            Packets.Reader rd = new Packets.Reader(p.body());
+            String proto = rd.string();
+            int level = rd.u8();
+            int flags = rd.u8();
+            int keepAlive = rd.u16();
+            String clientId = rd.string();
+            if ((flags & 0x04) != 0) {
+                rd.string();
+                rd.bytes();
+            }
+            String user = (flags & 0x80) != 0 ? rd.string() : "";
+            String pass = (flags & 0x40) != 0 ? new String(rd.bytes(), java.nio.charset.StandardCharsets.UTF_8) : "";
+            if (!proto.equals("MQTT") && !proto.equals("MQIsdp")) {
+                c.close();
+                return;
+            }
+            OutputStream raw = c.getOutputStream();
+            if (level != 3 && level != 4) {
+                raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 1}));
+                c.close();
+                return;
+            }
+            Auth a = auth;
+            if (a != null && !a.allow(clientId, user, pass, String.valueOf(c.getRemoteSocketAddress()))) {
+                raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 5}));
+                LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + c.getRemoteSocketAddress());
+                c.close();
+                return;
+            }
+            s = new Session(c, clientId);
+            sessions.add(s);
+            Session ses = s;
+            Thread.ofPlatform().daemon().name("mqtt-out").start(ses::writer);
+            s.send(encode(Packets.CONNACK, 0, new byte[] {0, 0}));
+            LOG.info("mqtt client connected client=" + clientId + " remote=" + c.getRemoteSocketAddress());
+            c.setSoTimeout(keepAlive == 0 ? 30 * 60_000 : keepAlive * 1500);
+            while (!s.done && !closed) {
+                p = Packets.read(in, maxPacket);
+                switch (p.kind()) {
+                    case Packets.PUBLISH -> {
+                        int qos = p.flags() >> 1 & 3;
+                        Packets.Reader r = new Packets.Reader(p.body());
+                        String topic = r.string();
+                        int id = qos > 0 ? r.u16() : 0;
+                        if (qos > 2 || !Packets.validTopic(topic)) {
+                            return;
+                        }
+                        byte[] payload = r.rest();
+                        if (qos == 1) {
+                            s.send(encode(Packets.PUBACK, 0, u16(id)));
+                        } else if (qos == 2) {
+                            s.send(encode(Packets.PUBREC, 0, u16(id)));
+                        }
+                        Packets.Message m = new Packets.Message(topic, payload, clientId);
+                        deliver(m, s);
+                        Consumer<Packets.Message> cb = onPublish;
+                        if (cb != null) {
+                            cb.accept(m);
+                        }
+                    }
+                    case Packets.PUBREL -> s.send(encode(Packets.PUBCOMP, 0, u16(new Packets.Reader(p.body()).u16())));
+                    case Packets.SUBSCRIBE -> {
+                        Packets.Reader r = new Packets.Reader(p.body());
+                        int id = r.u16();
+                        java.io.ByteArrayOutputStream codes = new java.io.ByteArrayOutputStream();
+                        while (r.more()) {
+                            String f = r.string();
+                            r.u8();
+                            if (!Packets.validFilter(f)) {
+                                codes.write(0x80);
+                                continue;
+                            }
+                            if (!s.subs.contains(f)) {
+                                s.subs.add(f);
+                            }
+                            codes.write(0);
+                        }
+                        if (codes.size() == 0) {
+                            return;
+                        }
+                        s.send(encode(Packets.SUBACK, 0, u16(id), codes.toByteArray()));
+                    }
+                    case Packets.UNSUBSCRIBE -> {
+                        Packets.Reader r = new Packets.Reader(p.body());
+                        int id = r.u16();
+                        while (r.more()) {
+                            s.subs.remove(r.string());
+                        }
+                        s.send(encode(Packets.UNSUBACK, 0, u16(id)));
+                    }
+                    case Packets.PINGREQ -> s.send(encode(Packets.PINGRESP, 0));
+                    case Packets.DISCONNECT -> {
+                        return;
+                    }
+                    case Packets.PUBACK, Packets.PUBREC, Packets.PUBCOMP -> {
+                    }
+                    default -> {
+                        return;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "mqtt client dropped", e);
+        } finally {
+            if (s != null) {
+                sessions.remove(s);
+                s.close();
+            } else {
+                try {
+                    c.close();
+                } catch (IOException e) {
+                    LOG.finest("mqtt close failed");
+                }
+            }
+        }
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        try {
+            if (server != null) {
+                server.close();
+            }
+        } catch (IOException e) {
+            LOG.finest("mqtt listener close failed");
+        }
+        for (Session s : sessions) {
+            s.close();
+        }
+    }
+}

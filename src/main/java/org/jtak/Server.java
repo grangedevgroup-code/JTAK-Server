@@ -68,6 +68,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.LiveVideo liveVideo;
     public org.jtak.core.Cluster cluster;
     public final org.jtak.core.CloudWatch cloudWatch;
+    public final org.jtak.core.MeshBridge mesh;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -128,6 +129,7 @@ public final class Server implements AutoCloseable {
         this.links = new org.jtak.core.Links(this);
         this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
         this.cloudWatch = new org.jtak.core.CloudWatch(this::config);
+        this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config);
         this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
         this.videoConnections = store("video-connections.jsonl");
         this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
@@ -173,6 +175,7 @@ public final class Server implements AutoCloseable {
         config = c;
         broker.setRepeaterSeconds(c.repeaterSeconds);
         telegram.apply();
+        mesh.apply();
     }
 
     /** Prunes history and removes expired or old files, returning what was removed. */
@@ -500,6 +503,7 @@ public final class Server implements AutoCloseable {
         subscriptions.start();
         links.start();
         telegram.apply();
+        mesh.apply();
         liveVideo.start();
         plugins.start();
         cluster.start();
@@ -580,6 +584,7 @@ public final class Server implements AutoCloseable {
         subscriptions.close();
         links.close();
         telegram.close();
+        mesh.close();
         liveVideo.close();
         cluster.close();
         for (AutoCloseable l : listeners) {

@@ -1,0 +1,717 @@
+package org.jtak.core;
+
+import org.jtak.Config;
+import org.jtak.auth.Directory;
+import org.jtak.cot.CotEvent;
+import org.jtak.cot.GeoChat;
+import org.jtak.mesh.Meshtastic;
+import org.jtak.mqtt.Broker;
+import org.jtak.mqtt.MqttClient;
+import org.jtak.mqtt.Packets;
+import org.jtak.util.Json;
+import org.jtak.util.Xml;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
+
+/** Bridges Meshtastic radios to TAK through an MQTT broker: node positions, names and chat in, TAK positions and chat out. */
+public final class MeshBridge {
+    private static final Logger LOG = Logger.getLogger(MeshBridge.class.getName());
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final Supplier<Config> config;
+    private final org.jtak.core.Broker tak;
+    private final Directory directory;
+    private volatile Run run;
+
+    /** A radio seen on the mesh. */
+    static final class Node {
+        final long num;
+        String longName = "";
+        String shortName = "";
+        double lat;
+        double lon;
+        double alt;
+        boolean hasAlt;
+        boolean hasPos;
+        int battery;
+        double speed;
+        double course;
+        boolean hasTrack;
+        String takUid = "";
+        String callsign = "";
+        String team = "";
+        String role = "";
+        Instant lastSeen = Instant.now();
+        Instant lastPub = Instant.EPOCH;
+
+        Node(long num) {
+            this.num = num;
+        }
+    }
+
+    record Key(String name, byte[] key) {
+    }
+
+    /** One running bridge with its settings. */
+    final class Run {
+        final Map<String, Object> cfg;
+        final long nodeNum;
+        final String root;
+        final Map<String, byte[]> keys = new LinkedHashMap<>();
+        final Map<Integer, List<Key>> byHash = new LinkedHashMap<>();
+        final Key down;
+        final Map<Long, Node> nodes = new ConcurrentHashMap<>();
+        final Map<Long, Instant> seen = new ConcurrentHashMap<>();
+        final Map<String, Instant> lastSent = new ConcurrentHashMap<>();
+        final AtomicLong in = new AtomicLong();
+        final AtomicLong out = new AtomicLong();
+        final AtomicLong bad = new AtomicLong();
+        final BlockingQueue<Message> outbox = new ArrayBlockingQueue<>(512);
+        final Consumer<Message> tap = this::offer;
+        Broker broker;
+        int brokerPort;
+        String brokerError = "";
+        volatile MqttClient up;
+        volatile String upState = "";
+        volatile String upError = "";
+        volatile boolean stop;
+
+        Run(Map<String, Object> cfg) {
+            this.cfg = cfg;
+            long n = Json.num(cfg, "nodeNum", 0);
+            if (n <= 0) {
+                n = (config.get().nodeId.hashCode() & 0x7fffffffL) | 0x10000000L;
+            }
+            this.nodeNum = n & 0xffffffffL;
+            this.root = Json.str(cfg, "root", "msh/US").replaceAll("/+$", "");
+            List<Map<String, Object>> channels = Json.objects(cfg, "channels");
+            if (channels.isEmpty()) {
+                channels = List.of(Json.map("name", "LongFast", "key", "AQ=="));
+            }
+            for (Map<String, Object> ch : channels) {
+                String name = Json.str(ch, "name", "").strip();
+                if (name.isEmpty()) {
+                    throw new IllegalArgumentException("every Meshtastic channel needs a name");
+                }
+                byte[] k = Meshtastic.parseKey(Json.str(ch, "key", ""));
+                keys.put(name, k);
+                byHash.computeIfAbsent(Meshtastic.channelHash(name, k), x -> new ArrayList<>()).add(new Key(name, k));
+            }
+            String dn = Json.str(cfg, "downlinkChannel", "");
+            if (dn.isEmpty() || !keys.containsKey(dn)) {
+                dn = keys.keySet().iterator().next();
+            }
+            this.down = new Key(dn, keys.get(dn));
+        }
+
+        String opt(String k) {
+            return Json.str(cfg, k, "");
+        }
+
+        Set<String> groups() {
+            return opt("group").isEmpty() ? Set.of() : Set.of(opt("group"));
+        }
+
+        void offer(Message m) {
+            if (!Json.bool(cfg, "downlink", false) || m.feed.equals("meshtastic") || m.event.uid.startsWith("MESHTASTIC-")) {
+                return;
+            }
+            CotEvent e = m.event;
+            boolean sa = org.jtak.core.Broker.isSa(e);
+            boolean chat = e.type.equals("b-t-f") && Telegram.toEveryone(e) && !fromMesh(e);
+            if (!sa && !chat) {
+                return;
+            }
+            if (!opt("group").isEmpty() && !m.everyone && !m.groups.contains(opt("group"))) {
+                return;
+            }
+            outbox.offer(m);
+        }
+    }
+
+    public MeshBridge(org.jtak.core.Broker tak, Directory directory, Supplier<Config> config) {
+        this.tak = tak;
+        this.directory = directory;
+        this.config = config;
+    }
+
+    static boolean fromMesh(CotEvent e) {
+        Xml c = e.detail.child("__chat");
+        Xml g = c == null ? null : c.child("chatgrp");
+        return g != null && g.attr("uid0").startsWith("MESHTASTIC-");
+    }
+
+    private Map<String, Object> cfg() {
+        return config.get().meshtastic;
+    }
+
+    /** Starts, restarts or stops the bridge to match the settings. */
+    public synchronized void apply() {
+        Map<String, Object> cfg = cfg();
+        Run cur = run;
+        if (cur != null && cur.cfg.equals(cfg)) {
+            return;
+        }
+        if (cur != null) {
+            stop(cur);
+            run = null;
+        }
+        if (!Json.bool(cfg, "enabled", false)) {
+            return;
+        }
+        Run r;
+        try {
+            r = new Run(Map.copyOf(cfg));
+        } catch (IllegalArgumentException e) {
+            LOG.warning("Meshtastic bridge not started: " + e.getMessage());
+            return;
+        }
+        if (!r.opt("group").isEmpty() && Directory.validGroup(r.opt("group"))) {
+            directory.ensureGroup(r.opt("group"));
+        }
+        int port = (int) Json.num(cfg, "brokerPort", 1883);
+        if (port > 0) {
+            Broker b = new Broker();
+            b.auth = (id, user, pass, remote) -> Json.bool(r.cfg, "brokerAnonymous", false)
+                    || !user.isEmpty() && directory.authenticate(user, pass) != null;
+            b.onPublish = m -> inbound(r, m);
+            try {
+                r.brokerPort = b.listen(config.get().bind, port);
+                r.broker = b;
+                LOG.info("Meshtastic MQTT broker listening on " + r.brokerPort);
+            } catch (IOException e) {
+                r.brokerError = "port " + port + " is not available: " + e.getMessage();
+                LOG.warning("Meshtastic MQTT broker not started: " + r.brokerError);
+            }
+        }
+        if (!r.opt("upstream").isEmpty()) {
+            Thread.ofVirtual().name("mesh-upstream").start(() -> upstream(r));
+        }
+        tak.addListener(r.tap);
+        Thread.ofVirtual().name("mesh-down").start(() -> downlink(r));
+        Thread.ofVirtual().name("mesh-maint").start(() -> maintain(r));
+        run = r;
+    }
+
+    private void stop(Run r) {
+        r.stop = true;
+        tak.removeListener(r.tap);
+        if (r.broker != null) {
+            r.broker.close();
+        }
+        MqttClient c = r.up;
+        if (c != null) {
+            c.close();
+        }
+    }
+
+    public synchronized void close() {
+        Run r = run;
+        if (r != null) {
+            stop(r);
+            run = null;
+        }
+    }
+
+    private void upstream(Run r) {
+        long delay = 1000;
+        while (!r.stop) {
+            r.upState = "connecting";
+            try {
+                MqttClient c = MqttClient.connect(r.opt("upstream"), "jtak-" + Meshtastic.nodeId(r.nodeNum).substring(1), "", "");
+                c.subscribe(r.root + "/2/#");
+                r.up = c;
+                r.upState = "connected";
+                r.upError = "";
+                delay = 1000;
+                LOG.info("Meshtastic upstream broker connected");
+                while (!r.stop && !c.isClosed()) {
+                    Packets.Message m = c.messages.poll(1, TimeUnit.SECONDS);
+                    if (m != null) {
+                        inbound(r, m);
+                    }
+                }
+                r.up = null;
+                r.upState = "waiting";
+                r.upError = "connection lost";
+            } catch (IOException e) {
+                r.upState = "waiting";
+                r.upError = e.getMessage();
+                LOG.fine("Meshtastic upstream broker unavailable: " + e.getMessage());
+            } catch (InterruptedException e) {
+                return;
+            }
+            try {
+                Thread.sleep(delay);
+            } catch (InterruptedException e) {
+                return;
+            }
+            delay = Math.min(delay * 2, 60_000);
+        }
+    }
+
+    private void maintain(Run r) {
+        while (!r.stop) {
+            try {
+                Thread.sleep(60_000);
+            } catch (InterruptedException e) {
+                return;
+            }
+            Instant now = Instant.now();
+            r.seen.values().removeIf(t -> t.isBefore(now.minus(Duration.ofMinutes(10))));
+            r.nodes.values().removeIf(n -> n.lastSeen.isBefore(now.minus(Duration.ofHours(48))));
+            r.lastSent.values().removeIf(t -> t.isBefore(now.minus(Duration.ofHours(1))));
+        }
+    }
+
+    void inbound(Run r, Packets.Message m) {
+        String t = m.topic();
+        if (t.contains("/2/e/") || t.contains("/2/c/")) {
+            try {
+                Meshtastic.Envelope env = Meshtastic.Envelope.parse(m.payload());
+                handle(r, env.packet, env.channelId);
+            } catch (IllegalArgumentException e) {
+                r.bad.incrementAndGet();
+            }
+        } else if (t.contains("/2/json/")) {
+            handleJson(r, m.payload());
+        }
+    }
+
+    static boolean knownPort(int p) {
+        return List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 32, 33, 34, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 256, 257).contains(p);
+    }
+
+    private Meshtastic.Data decrypt(Run r, Meshtastic.Packet p, String channelId) {
+        byte[] k = r.keys.get(channelId);
+        if (k != null) {
+            Meshtastic.Data d = tryKey(k, p);
+            if (d != null) {
+                return d;
+            }
+        }
+        for (Key mk : r.byHash.getOrDefault((int) p.channel, List.of())) {
+            if (!mk.name().equals(channelId)) {
+                Meshtastic.Data d = tryKey(mk.key(), p);
+                if (d != null) {
+                    return d;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Meshtastic.Data tryKey(byte[] key, Meshtastic.Packet p) {
+        try {
+            Meshtastic.Data d = Meshtastic.Data.parse(Meshtastic.crypt(key, p.id, p.from, p.encrypted));
+            return knownPort(d.portnum) ? d : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static boolean printable(String s) {
+        return s != null && !s.isEmpty() && s.codePoints().noneMatch(c -> Character.isISOControl(c) || !Character.isDefined(c));
+    }
+
+    static boolean validUid(String s) {
+        return s.length() <= 128 && s.chars().noneMatch(c -> c == '<' || c == '>' || c == '"' || c == '&' || Character.isWhitespace(c));
+    }
+
+    void handle(Run r, Meshtastic.Packet p, String channelId) {
+        if (p == null || p.from == 0 || p.from == r.nodeNum) {
+            return;
+        }
+        if (p.id != 0 && r.seen.put(p.from << 32 | p.id, Instant.now()) != null) {
+            return;
+        }
+        Meshtastic.Data data = p.decoded;
+        if (data == null && p.encrypted != null && p.encrypted.length > 0) {
+            data = decrypt(r, p, channelId);
+            if (data == null) {
+                r.bad.incrementAndGet();
+                return;
+            }
+        }
+        if (data == null) {
+            return;
+        }
+        r.in.incrementAndGet();
+        Node n = r.nodes.computeIfAbsent(p.from, Node::new);
+        CotEvent ev = null;
+        CotEvent chatEv = null;
+        synchronized (n) {
+            n.lastSeen = Instant.now();
+            boolean publish = false;
+            String chat = "";
+            try {
+                switch (data.portnum) {
+                    case Meshtastic.PORT_NODEINFO -> {
+                        Meshtastic.User u = Meshtastic.User.parse(data.payload);
+                        if (printable(u.longName)) {
+                            n.longName = u.longName;
+                        }
+                        if (printable(u.shortName)) {
+                            n.shortName = u.shortName;
+                        }
+                        publish = n.hasPos;
+                    }
+                    case Meshtastic.PORT_POSITION -> {
+                        Meshtastic.Position pos = Meshtastic.Position.parse(data.payload);
+                        if (pos.hasPosition && Math.abs(pos.lat()) <= 90 && Math.abs(pos.lon()) <= 180) {
+                            n.lat = pos.lat();
+                            n.lon = pos.lon();
+                            n.hasPos = true;
+                            n.alt = pos.altitude;
+                            n.hasAlt = pos.hasAltitude;
+                            if (pos.hasTrack) {
+                                n.course = pos.course();
+                                n.hasTrack = true;
+                            }
+                            if (pos.hasSpeed) {
+                                n.speed = pos.groundSpeed;
+                                n.hasTrack = true;
+                            }
+                            publish = true;
+                        }
+                    }
+                    case Meshtastic.PORT_TELEMETRY -> {
+                        int b = Meshtastic.battery(data.payload);
+                        if (b >= 0) {
+                            n.battery = Math.min(b, 100);
+                        }
+                    }
+                    case Meshtastic.PORT_TEXT -> {
+                        String s = new String(data.payload, StandardCharsets.UTF_8);
+                        if (p.to == Meshtastic.BROADCAST && !s.contains("�")) {
+                            chat = s.strip();
+                        }
+                    }
+                    case Meshtastic.PORT_ATAK -> {
+                        Meshtastic.TakPacket t = Meshtastic.TakPacket.parse(data.payload);
+                        if (!t.compressed) {
+                            if (printable(t.callsign)) {
+                                n.callsign = t.callsign;
+                            }
+                            if (printable(t.deviceCallsign) && validUid(t.deviceCallsign)) {
+                                n.takUid = t.deviceCallsign;
+                            }
+                        }
+                        if (t.team > 0) {
+                            n.team = Meshtastic.teamName(t.team);
+                        }
+                        if (t.role > 0) {
+                            n.role = Meshtastic.roleName(t.role);
+                        }
+                        if (t.battery > 0) {
+                            n.battery = Math.min(t.battery, 100);
+                        }
+                        if (t.hasPli && !(t.latI == 0 && t.lonI == 0) && Math.abs(t.latI / 1e7) <= 90 && Math.abs(t.lonI / 1e7) <= 180) {
+                            n.lat = t.latI / 1e7;
+                            n.lon = t.lonI / 1e7;
+                            n.hasPos = true;
+                            n.alt = t.altitude;
+                            n.hasAlt = true;
+                            n.speed = t.speed;
+                            n.course = t.course;
+                            n.hasTrack = true;
+                            publish = true;
+                        }
+                        if (t.hasChat && !t.compressed && printable(t.message)) {
+                            chat = t.message;
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                r.bad.incrementAndGet();
+                return;
+            }
+            if (publish && n.lastPub.plusSeconds(2).isBefore(Instant.now())) {
+                n.lastPub = Instant.now();
+                ev = nodeEvent(n);
+            }
+            if (!chat.isEmpty()) {
+                chatEv = GeoChat.message(callsign(n), uid(n), GeoChat.ALL, GeoChat.ALL, chat.length() > 2000 ? chat.substring(0, 2000) : chat);
+            }
+        }
+        if (ev != null) {
+            publish(r, ev, false);
+        }
+        if (chatEv != null) {
+            publish(r, chatEv, true);
+        }
+    }
+
+    static String uid(Node n) {
+        return n.takUid.isEmpty() ? "MESHTASTIC-" + Meshtastic.nodeId(n.num) : n.takUid;
+    }
+
+    static String callsign(Node n) {
+        for (String s : new String[] {n.callsign, n.longName, n.shortName}) {
+            if (!s.isEmpty()) {
+                return s;
+            }
+        }
+        return Meshtastic.nodeId(n.num);
+    }
+
+    static CotEvent nodeEvent(Node n) {
+        CotEvent e = CotEvent.create(uid(n), "a-f-G-U-C", 900);
+        e.how = "m-g";
+        e.lat = n.lat;
+        e.lon = n.lon;
+        if (n.hasAlt) {
+            e.hae = n.alt;
+        }
+        e.detail.add("contact").attr("callsign", callsign(n));
+        e.detail.add("__group").attr("name", n.team.isEmpty() ? "Cyan" : n.team).attr("role", n.role.isEmpty() ? "Team Member" : n.role);
+        e.detail.add("takv").attr("platform", "Meshtastic").attr("device", "Meshtastic").attr("os", "").attr("version", "");
+        if (n.battery > 0) {
+            e.detail.add("status").attr("battery", Integer.toString(n.battery));
+        }
+        if (n.hasTrack) {
+            e.detail.add("track").attr("speed", Double.toString(n.speed)).attr("course", Double.toString(n.course));
+        }
+        e.detail.add("remarks").text = "Meshtastic node " + Meshtastic.nodeId(n.num) + (n.shortName.isEmpty() ? "" : " (" + n.shortName + ")");
+        return e;
+    }
+
+    private void publish(Run r, CotEvent e, boolean chat) {
+        Set<String> groups = new LinkedHashSet<>(r.groups());
+        Message m = new Message(e, null, groups);
+        m.everyone = groups.isEmpty();
+        m.noCache = chat;
+        m.feed = "meshtastic";
+        tak.publish(m);
+    }
+
+    private void handleJson(Run r, byte[] raw) {
+        Map<String, Object> j;
+        try {
+            j = Json.parseObject(new String(raw, StandardCharsets.UTF_8));
+        } catch (RuntimeException e) {
+            return;
+        }
+        long from = Json.num(j, "from", 0) & 0xffffffffL;
+        if (from == 0) {
+            return;
+        }
+        Map<String, Object> pl = Json.obj(j, "payload");
+        Meshtastic.Data d = new Meshtastic.Data();
+        switch (Json.str(j, "type", "")) {
+            case "text" -> {
+                d.portnum = Meshtastic.PORT_TEXT;
+                d.payload = Json.str(pl, "text", "").getBytes(StandardCharsets.UTF_8);
+            }
+            case "position" -> {
+                Meshtastic.Position pos = new Meshtastic.Position();
+                pos.latI = (int) Json.num(pl, "latitude_i", 0);
+                pos.lonI = (int) Json.num(pl, "longitude_i", 0);
+                pos.altitude = (int) Json.num(pl, "altitude", 0);
+                pos.groundSpeed = Json.num(pl, "ground_speed", 0);
+                pos.groundTrack = Json.num(pl, "ground_track", 0);
+                d.portnum = Meshtastic.PORT_POSITION;
+                d.payload = pos.marshal();
+            }
+            case "nodeinfo" -> {
+                Meshtastic.User u = new Meshtastic.User();
+                u.id = Json.str(pl, "id", "");
+                u.longName = Json.str(pl, "longname", "");
+                u.shortName = Json.str(pl, "shortname", "");
+                u.hwModel = Json.num(pl, "hardware", 0);
+                d.portnum = Meshtastic.PORT_NODEINFO;
+                d.payload = u.marshal();
+            }
+            default -> {
+                return;
+            }
+        }
+        Meshtastic.Packet p = new Meshtastic.Packet();
+        p.from = from;
+        p.to = Json.num(j, "to", 0) & 0xffffffffL;
+        p.id = Json.num(j, "id", 0) & 0xffffffffL;
+        p.decoded = d;
+        handle(r, p, "");
+    }
+
+    /** Sends one decoded payload to the mesh on the downlink channel, through the local broker and the upstream one. */
+    void send(Run r, Meshtastic.Data d) {
+        long id = (RANDOM.nextInt() & 0xffffffffL) | 1;
+        Meshtastic.Packet p = new Meshtastic.Packet();
+        p.from = r.nodeNum;
+        p.to = Meshtastic.BROADCAST;
+        p.id = id;
+        p.hopLimit = 3;
+        p.hopStart = 3;
+        p.channel = Meshtastic.channelHash(r.down.name(), r.down.key());
+        if (r.down.key().length == 0) {
+            p.decoded = d;
+        } else {
+            p.encrypted = Meshtastic.crypt(r.down.key(), id, r.nodeNum, d.marshal());
+        }
+        String gw = Meshtastic.nodeId(r.nodeNum);
+        Meshtastic.Envelope env = new Meshtastic.Envelope();
+        env.packet = p;
+        env.channelId = r.down.name();
+        env.gatewayId = gw;
+        String topic = r.root + "/2/e/" + r.down.name() + "/" + gw;
+        byte[] payload = env.marshal();
+        if (r.broker != null) {
+            r.broker.publish(topic, payload);
+        }
+        MqttClient up = r.up;
+        if (up != null) {
+            try {
+                up.publish(topic, payload);
+            } catch (IOException e) {
+                r.upError = e.getMessage();
+            }
+        }
+        r.out.incrementAndGet();
+    }
+
+    private void announce(Run r) {
+        String name = config.get().name;
+        Meshtastic.User u = new Meshtastic.User();
+        u.id = Meshtastic.nodeId(r.nodeNum);
+        u.longName = name.length() > 36 ? name.substring(0, 36) : name;
+        u.shortName = "TAK";
+        Meshtastic.Data d = new Meshtastic.Data();
+        d.portnum = Meshtastic.PORT_NODEINFO;
+        d.payload = u.marshal();
+        send(r, d);
+    }
+
+    private void downlink(Run r) {
+        boolean down = Json.bool(r.cfg, "downlink", false);
+        Instant nextInfo = Instant.now().plusSeconds(20);
+        long interval = Math.max(5, Json.num(r.cfg, "intervalSec", 60));
+        while (!r.stop) {
+            Message m;
+            try {
+                m = r.outbox.poll(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (down && Instant.now().isAfter(nextInfo)) {
+                announce(r);
+                nextInfo = Instant.now().plus(Duration.ofHours(3));
+            }
+            if (m == null) {
+                continue;
+            }
+            CotEvent e = m.event;
+            if (e.type.equals("b-t-f")) {
+                Xml remarks = e.detail.child("remarks");
+                String text = remarks == null ? "" : remarks.text.strip();
+                if (text.isEmpty()) {
+                    continue;
+                }
+                Xml c = e.detail.child("__chat");
+                String from = c != null && !c.attr("senderCallsign").isEmpty() ? c.attr("senderCallsign") : e.callsign();
+                String msg = (from.isEmpty() ? "TAK" : from) + ": " + text;
+                byte[] b = msg.getBytes(StandardCharsets.UTF_8);
+                if (b.length > 200) {
+                    msg = new String(b, 0, 200, StandardCharsets.UTF_8).replace("�", "");
+                }
+                Meshtastic.Data d = new Meshtastic.Data();
+                d.portnum = Meshtastic.PORT_TEXT;
+                d.payload = msg.getBytes(StandardCharsets.UTF_8);
+                send(r, d);
+                continue;
+            }
+            if (e.lat == 0 && e.lon == 0) {
+                continue;
+            }
+            Instant last = r.lastSent.get(e.uid);
+            if (last != null && last.plusSeconds(interval).isAfter(Instant.now())) {
+                continue;
+            }
+            r.lastSent.put(e.uid, Instant.now());
+            Meshtastic.TakPacket t = new Meshtastic.TakPacket();
+            t.callsign = e.callsign();
+            t.deviceCallsign = e.uid;
+            Xml g = e.detail.child("__group");
+            t.team = Meshtastic.teamNumber(g == null ? "" : g.attr("name"));
+            t.role = Meshtastic.roleNumber(g == null ? "" : g.attr("role"));
+            Xml st = e.detail.child("status");
+            if (st != null) {
+                try {
+                    int bat = Integer.parseInt(st.attr("battery").strip());
+                    if (bat > 0) {
+                        t.battery = Math.min(bat, 100);
+                    }
+                } catch (NumberFormatException ex) {
+                    LOG.finest("no battery level");
+                }
+            }
+            t.hasPli = true;
+            t.latI = (int) Math.round(e.lat * 1e7);
+            t.lonI = (int) Math.round(e.lon * 1e7);
+            if (e.hae < 9_999_999 && e.hae > -1000) {
+                t.altitude = (int) e.hae;
+            }
+            Xml tr = e.detail.child("track");
+            if (tr != null) {
+                double sp = num(tr.attr("speed"));
+                double co = num(tr.attr("course"));
+                if (sp > 0) {
+                    t.speed = (long) sp;
+                }
+                if (co > 0 && co < 360) {
+                    t.course = (long) co;
+                }
+            }
+            Meshtastic.Data d = new Meshtastic.Data();
+            d.portnum = Meshtastic.PORT_ATAK;
+            d.payload = t.marshal();
+            send(r, d);
+        }
+    }
+
+    static double num(String s) {
+        try {
+            double d = Double.parseDouble(s.strip());
+            return Double.isFinite(d) ? d : 0;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    public Map<String, Object> status() {
+        Run r = run;
+        if (r == null) {
+            return Json.map("enabled", Json.bool(cfg(), "enabled", false), "nodes", List.of());
+        }
+        List<Map<String, Object>> nodes = new ArrayList<>();
+        for (Node n : r.nodes.values()) {
+            nodes.add(Json.map("id", Meshtastic.nodeId(n.num), "name", n.longName, "short", n.shortName, "callsign", n.callsign,
+                    "lat", n.lat, "lon", n.lon, "battery", n.battery, "lastSeen", n.lastSeen.toString()));
+        }
+        nodes.sort((a, b) -> Json.str(b, "lastSeen", "").compareTo(Json.str(a, "lastSeen", "")));
+        return Json.map("enabled", true, "gatewayId", Meshtastic.nodeId(r.nodeNum), "brokerPort", r.brokerPort,
+                "brokerClients", r.broker == null ? 0 : r.broker.clients(), "brokerError", r.brokerError,
+                "upstream", r.opt("upstream").replaceAll("//[^@/]*@", "//"), "upstreamState", r.upState, "upstreamError", r.upError,
+                "packetsIn", r.in.get(), "packetsOut", r.out.get(), "undecryptable", r.bad.get(), "nodes", nodes);
+    }
+}
