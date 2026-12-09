@@ -511,7 +511,7 @@ public final class Main {
     static boolean isAdmin() {
         if (org.jtak.install.Installer.os().equals("windows")) {
             try {
-                Process p = new ProcessBuilder("net", "session").redirectErrorStream(true).start();
+                Process p = new ProcessBuilder(org.jtak.util.Proc.windowsTool("net"), "session").redirectErrorStream(true).start();
                 p.getInputStream().readAllBytes();
                 return p.waitFor() == 0;
             } catch (IOException e) {

@@ -779,17 +779,17 @@ public final class Installer {
             case WINDOWS -> {
                 for (String cmd : List.of("agent", "run")) {
                     String task = cmd.equals("run") ? "JTAK Server" : "JTAK Server Control";
-                    run("schtasks", "/End", "/TN", task);
+                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
                     Path xml = layout.data.resolve(cmd.equals("run") ? "jtak-task.xml" : "jtak-agent-task.xml");
                     actions.add("write " + xml);
                     if (!dryRun) {
                         Files.createDirectories(layout.data);
                         Files.write(xml, taskXmlBytes(windowsTaskXml(layout, cmd)));
                     }
-                    if (run("schtasks", "/Create", "/F", "/TN", task, "/XML", xml.toString()) != 0) {
+                    if (run(org.jtak.util.Proc.windowsTool("schtasks"), "/Create", "/F", "/TN", task, "/XML", xml.toString()) != 0) {
                         throw new IOException("could not create the startup task " + task);
                     }
-                    run("schtasks", "/Run", "/TN", task);
+                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/Run", "/TN", task);
                 }
             }
             case NONE -> {
@@ -945,8 +945,8 @@ public final class Installer {
             }
             case WINDOWS -> {
                 for (String task : List.of("JTAK Server", "JTAK Server Control")) {
-                    run("schtasks", "/End", "/TN", task);
-                    run("schtasks", "/Delete", "/F", "/TN", task);
+                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
+                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/Delete", "/F", "/TN", task);
                 }
             }
             case NONE -> actions.add("no service manager, stop the background process by hand");

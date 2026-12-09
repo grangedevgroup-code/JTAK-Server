@@ -294,8 +294,10 @@ public final class Agent implements Runnable {
             case OPENBSD_RC -> new String[] {"rcctl", "restart", "jtak"};
             case NETBSD_RC -> new String[] {"/etc/rc.d/jtak", "restart"};
             case LAUNCHD -> new String[] {"launchctl", "kickstart", "-k", "system/org.jtak.server"};
-            case WINDOWS -> new String[] {"cmd", "/c",
-                    "schtasks /End /TN \"JTAK Server\" & timeout /t 3 /nobreak & schtasks /Run /TN \"JTAK Server\""};
+            case WINDOWS -> new String[] {org.jtak.util.Proc.windowsTool("cmd"), "/c",
+                    "\"" + org.jtak.util.Proc.windowsTool("schtasks") + "\" /End /TN \"JTAK Server\" & \""
+                            + org.jtak.util.Proc.windowsTool("timeout") + "\" /t 3 /nobreak & \""
+                            + org.jtak.util.Proc.windowsTool("schtasks") + "\" /Run /TN \"JTAK Server\""};
             case NONE -> null;
         };
         if (cmd == null) {

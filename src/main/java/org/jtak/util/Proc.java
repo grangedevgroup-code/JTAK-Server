@@ -22,6 +22,12 @@ public final class Proc {
         }
     }
 
+    /** The full path of a Windows system tool, so a same-named program in the working folder is never run instead. */
+    public static String windowsTool(String name) {
+        String root = System.getenv().getOrDefault("SystemRoot", "C:\\Windows");
+        return root + "\\System32\\" + name + ".exe";
+    }
+
     public static Result run(long seconds, List<String> cmd) throws IOException, InterruptedException {
         Path out = Files.createTempFile("jtak-proc", ".out");
         try {

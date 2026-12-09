@@ -99,10 +99,10 @@ public final class Firewall {
         switch (k) {
             case NETSH -> {
                 close(in, os);
-                in.run("netsh", "advfirewall", "firewall", "add", "rule", "name=JTAK Server TCP", "dir=in",
+                in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "add", "rule", "name=JTAK Server TCP", "dir=in",
                         "action=allow", "protocol=TCP", "localport=" + join(tcp, ","));
                 if (udp.length > 0) {
-                    in.run("netsh", "advfirewall", "firewall", "add", "rule", "name=JTAK Server UDP", "dir=in",
+                    in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "add", "rule", "name=JTAK Server UDP", "dir=in",
                             "action=allow", "protocol=UDP", "localport=" + join(udp, ","));
                 }
             }
@@ -246,8 +246,8 @@ public final class Firewall {
         Kind k = detect(in, os);
         switch (k) {
             case NETSH -> {
-                in.run("netsh", "advfirewall", "firewall", "delete", "rule", "name=JTAK Server TCP");
-                in.run("netsh", "advfirewall", "firewall", "delete", "rule", "name=JTAK Server UDP");
+                in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "delete", "rule", "name=JTAK Server TCP");
+                in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "delete", "rule", "name=JTAK Server UDP");
             }
             case FIREWALLD -> {
                 int[][] ports = in.ports();
