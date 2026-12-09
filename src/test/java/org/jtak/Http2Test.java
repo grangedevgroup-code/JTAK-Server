@@ -71,6 +71,7 @@ class Http2Test {
     }
 
     private static void echo(int socketBuffer, int size) throws Exception {
+        Thread dog = watchdog("echo " + socketBuffer, 40);
         try (ServerSocket ss = new ServerSocket()) {
             if (socketBuffer > 0) {
                 ss.setReceiveBufferSize(socketBuffer);
@@ -122,11 +123,13 @@ class Http2Test {
                 }
             }
         }
+        dog.interrupt();
     }
 
     @Test
     @org.junit.jupiter.api.Timeout(60)
     void manyStreamsUnderTheStreamCreditThresholdDoNotStallTheConnection() throws Exception {
+        Thread dog = watchdog("many streams", 40);
         try (ServerSocket ss = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
             Thread.ofVirtual().start(() -> {
                 try (Socket s = ss.accept()) {
@@ -161,5 +164,36 @@ class Http2Test {
                 }
             }
         }
+        dog.interrupt();
+    }
+
+    /** Prints every thread, virtual ones included, if a test is still running after the given seconds. */
+    private static Thread watchdog(String name, int seconds) {
+        Thread caller = Thread.currentThread();
+        return Thread.ofPlatform().daemon().start(() -> {
+            try {
+                Thread.sleep(seconds * 1000L);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (!caller.isAlive()) {
+                return;
+            }
+            try {
+                java.nio.file.Path f = java.nio.file.Files.createTempFile("http2-dump", ".txt");
+                java.nio.file.Files.delete(f);
+                java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class)
+                        .dumpThreads(f.toString(), com.sun.management.HotSpotDiagnosticMXBean.ThreadDumpFormat.TEXT_PLAIN);
+                StringBuilder b = new StringBuilder("THREAD DUMP " + name + "\n");
+                for (String block : java.nio.file.Files.readString(f).split("\\R\\R")) {
+                    if (block.contains("org.jtak")) {
+                        b.append(block).append("\n\n");
+                    }
+                }
+                System.err.println(b);
+            } catch (Exception e) {
+                System.err.println("thread dump failed " + e);
+            }
+        });
     }
 }

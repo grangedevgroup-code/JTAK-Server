@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "org.jtak"
-version = providers.gradleProperty("jtakVersion").getOrElse("0.1.33")
+version = providers.gradleProperty("jtakVersion").getOrElse("0.1.34")
 
 repositories {
     mavenCentral()
@@ -61,7 +61,7 @@ tasks.test {
     systemProperty("junit.jupiter.execution.timeout.threaddump.enabled", "true")
     testLogging {
         if (System.getenv("CI") != null) {
-            events("started", "failed")
+            events("started", "failed", "standard_error")
         } else {
             events("failed")
         }
