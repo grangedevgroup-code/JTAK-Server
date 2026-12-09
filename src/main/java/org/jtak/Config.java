@@ -118,6 +118,7 @@ public final class Config {
     public Map<String, Object> acme = new java.util.LinkedHashMap<>();
     public Map<String, Object> updates = new java.util.LinkedHashMap<>();
     public Map<String, Object> telegram = new java.util.LinkedHashMap<>();
+    public Map<String, Object> video = new java.util.LinkedHashMap<>();
 
     public static Config load(Path file) throws IOException {
         Config c = new Config();
@@ -164,6 +165,9 @@ public final class Config {
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        if (m.get("video") instanceof Map<?, ?>) {
+            video = new java.util.LinkedHashMap<>(Json.obj(m, "video"));
         }
         if (m.get("telegram") instanceof Map<?, ?>) {
             telegram = new java.util.LinkedHashMap<>(Json.obj(m, "telegram"));
@@ -296,6 +300,7 @@ public final class Config {
                 "acme", new java.util.LinkedHashMap<>(acme),
                 "updates", new java.util.LinkedHashMap<>(updates),
                 "telegram", new java.util.LinkedHashMap<>(telegram),
+                "video", new java.util.LinkedHashMap<>(video),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,

@@ -1,0 +1,245 @@
+package org.jtak.media;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+
+/** The live video streams being published on this server, by path. */
+public final class Registry {
+    public static final String NO_STREAM = "no stream is being published at that path";
+
+    public volatile int maxStreams;
+    public volatile Consumer<Stream> onPublish;
+    public volatile Consumer<Stream> onUnpublish;
+    public volatile BiConsumer<Stream, byte[]> onMetadata;
+    private final Map<String, Stream> streams = new LinkedHashMap<>();
+
+    /** A reader's queue of packets, which drops packets instead of slowing the publisher. */
+    public static final class Subscriber {
+        public final BlockingQueue<Packet> queue;
+        public final AtomicLong dropped = new AtomicLong();
+        public final CountDownLatch done = new CountDownLatch(1);
+
+        Subscriber(int buffer) {
+            queue = new ArrayBlockingQueue<>(buffer);
+        }
+
+        void close() {
+            done.countDown();
+            queue.offer(new Packet(-1, false, new byte[0]));
+        }
+
+        public boolean isDone() {
+            return done.getCount() == 0;
+        }
+    }
+
+    /** One published stream and the readers subscribed to it. */
+    public static final class Stream {
+        public final String name;
+        public final Sdp.Description desc;
+        public final String publisher;
+        public final String source;
+        public final Instant started = Instant.now();
+        public final AtomicLong packetsIn = new AtomicLong();
+        public final AtomicLong bytesIn = new AtomicLong();
+        private final Set<Subscriber> subs = ConcurrentHashMap.newKeySet();
+        private final AtomicBoolean closed = new AtomicBoolean();
+        public final CountDownLatch done = new CountDownLatch(1);
+        private final Map<String, Object> meta = new ConcurrentHashMap<>();
+        private volatile long lastPacket;
+        private final int klvTrack;
+        private final BiConsumer<Stream, byte[]> klvSink;
+        private final java.io.ByteArrayOutputStream klvBuf = new java.io.ByteArrayOutputStream();
+
+        Stream(String name, Sdp.Description desc, String publisher, String source, BiConsumer<Stream, byte[]> klvSink) {
+            this.name = name;
+            this.desc = desc;
+            this.publisher = publisher;
+            this.source = source;
+            int k = -1;
+            if (klvSink != null && desc != null) {
+                for (int i = 0; i < desc.tracks.size(); i++) {
+                    if (desc.tracks.get(i).codec.equalsIgnoreCase("SMPTE336M")) {
+                        k = i;
+                        break;
+                    }
+                }
+            }
+            this.klvTrack = k;
+            this.klvSink = klvSink;
+        }
+
+        /** Hands a packet to every reader without waiting on slow ones. */
+        public void write(Packet p) {
+            packetsIn.incrementAndGet();
+            bytesIn.addAndGet(p.data().length);
+            lastPacket = System.currentTimeMillis();
+            if (p.track() == klvTrack && !p.rtcp()) {
+                klv(p.data());
+            }
+            for (Subscriber s : subs) {
+                if (!s.queue.offer(p)) {
+                    s.dropped.incrementAndGet();
+                }
+            }
+        }
+
+        private void klv(byte[] pkt) {
+            Rtp.Parsed r = Rtp.parse(pkt);
+            if (r == null) {
+                return;
+            }
+            byte[] out = null;
+            synchronized (klvBuf) {
+                klvBuf.writeBytes(r.payload());
+                if (r.header().marker() || klvBuf.size() > 1 << 16) {
+                    out = klvBuf.toByteArray();
+                    klvBuf.reset();
+                }
+            }
+            if (out != null && out.length > 0) {
+                klvSink.accept(this, out);
+            }
+        }
+
+        public Instant lastPacket() {
+            long t = lastPacket;
+            return t == 0 ? null : Instant.ofEpochMilli(t);
+        }
+
+        /** Adds a reader with this many packets of buffer, or returns null when the stream has ended. */
+        public Subscriber subscribe(int buffer) {
+            Subscriber s = new Subscriber(buffer);
+            subs.add(s);
+            if (closed.get()) {
+                subs.remove(s);
+                return null;
+            }
+            return s;
+        }
+
+        public void unsubscribe(Subscriber s) {
+            subs.remove(s);
+            s.close();
+        }
+
+        public int readers() {
+            return subs.size();
+        }
+
+        public boolean isClosed() {
+            return closed.get();
+        }
+
+        public Object meta(String k) {
+            return meta.get(k);
+        }
+
+        public void setMeta(String k, Object v) {
+            meta.put(k, v);
+        }
+
+        public Object metaIfAbsent(String k, Object v) {
+            Object old = meta.putIfAbsent(k, v);
+            return old == null ? v : old;
+        }
+
+        void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            done.countDown();
+            for (Subscriber s : subs) {
+                s.close();
+            }
+            subs.clear();
+        }
+    }
+
+    /** The path in canonical form, or null when it has characters or segments streams may not use. */
+    public static String cleanPath(String p) {
+        String s = p == null ? "" : p.replaceAll("^/+|/+$", "");
+        if (s.isEmpty() || s.length() > 200) {
+            return null;
+        }
+        for (String seg : s.split("/", -1)) {
+            if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) {
+                return null;
+            }
+        }
+        return s.matches("[A-Za-z0-9_.~/-]+") ? s : null;
+    }
+
+    /** Starts a stream at a free path, or throws with the reason it cannot. */
+    public Stream publish(String path, Sdp.Description desc, String publisher, String source) {
+        String name = cleanPath(path);
+        if (name == null) {
+            throw new IllegalArgumentException("stream paths use letters, numbers, dashes, dots, underscores and slashes");
+        }
+        Stream s;
+        synchronized (streams) {
+            if (streams.containsKey(name)) {
+                throw new IllegalStateException("another stream is already being published at that path");
+            }
+            if (maxStreams > 0 && streams.size() >= maxStreams) {
+                throw new IllegalStateException("the server has reached its stream limit");
+            }
+            s = new Stream(name, desc, publisher, source, onMetadata);
+            streams.put(name, s);
+        }
+        Consumer<Stream> cb = onPublish;
+        if (cb != null) {
+            cb.accept(s);
+        }
+        return s;
+    }
+
+    public void unpublish(Stream s) {
+        synchronized (streams) {
+            streams.remove(s.name, s);
+        }
+        s.close();
+        Consumer<Stream> cb = onUnpublish;
+        if (cb != null) {
+            cb.accept(s);
+        }
+    }
+
+    public Stream get(String path) {
+        String name = cleanPath(path);
+        if (name == null) {
+            return null;
+        }
+        synchronized (streams) {
+            return streams.get(name);
+        }
+    }
+
+    public List<Stream> list() {
+        List<Stream> out;
+        synchronized (streams) {
+            out = new ArrayList<>(streams.values());
+        }
+        out.sort(Comparator.comparing(s -> s.name));
+        return out;
+    }
+
+    public void closeAll() {
+        for (Stream s : list()) {
+            unpublish(s);
+        }
+    }
+}

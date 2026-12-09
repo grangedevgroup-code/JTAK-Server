@@ -1,0 +1,784 @@
+package org.jtak.media;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketAddress;
+import java.net.SocketException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/** An RTSP (RFC 2326) server that takes published streams with ANNOUNCE and RECORD and plays them to readers. */
+public final class RtspServer implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(RtspServer.class.getName());
+    private static final int MAX_HEADER = 64 << 10;
+    private static final int MAX_BODY = 256 << 10;
+    private static final String METHODS = "OPTIONS, DESCRIBE, ANNOUNCE, SETUP, PLAY, RECORD, PAUSE, GET_PARAMETER, SET_PARAMETER, TEARDOWN";
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Map<Integer, String> REASONS = Map.ofEntries(Map.entry(200, "OK"), Map.entry(400, "Bad Request"),
+            Map.entry(401, "Unauthorized"), Map.entry(403, "Forbidden"), Map.entry(404, "Not Found"),
+            Map.entry(405, "Method Not Allowed"), Map.entry(453, "Not Enough Bandwidth"), Map.entry(454, "Session Not Found"),
+            Map.entry(455, "Method Not Valid in This State"), Map.entry(461, "Unsupported Transport"),
+            Map.entry(500, "Internal Server Error"), Map.entry(503, "Service Unavailable"));
+
+    /** Thrown by an authorizer when the client must sign in. */
+    public static final class Unauthorized extends Exception {
+        public Unauthorized() {
+            super("sign in required");
+        }
+    }
+
+    /** Thrown by an authorizer when the signed-in user may not do this. */
+    public static final class Forbidden extends Exception {
+        public Forbidden() {
+            super("forbidden");
+        }
+    }
+
+    /** Decides who may publish or read a path and returns the user's name. */
+    public interface Auth {
+        String check(String user, String pass, boolean publish, String path, String remote) throws Unauthorized, Forbidden;
+    }
+
+    public final Registry registry;
+    public volatile Auth auth;
+    public volatile int idleSeconds = 120;
+    public volatile int maxConns = 500;
+
+    private final Set<Conn> conns = ConcurrentHashMap.newKeySet();
+    private final Map<SocketAddress, Route> udpPubs = new ConcurrentHashMap<>();
+    private final AtomicInteger active = new AtomicInteger();
+    private final List<ServerSocket> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private DatagramSocket udpRtp;
+    private DatagramSocket udpRtcp;
+    private int rtpPort;
+    private volatile boolean closed;
+
+    record Route(Session sess, int track, boolean rtcp) {
+    }
+
+    static final class SessTrack {
+        boolean tcp;
+        int[] channels = {-1, -1};
+        InetSocketAddress clientRtp;
+        InetSocketAddress clientRtcp;
+    }
+
+    static final class Session {
+        final String id;
+        final Conn conn;
+        String path = "";
+        boolean publish;
+        Sdp.Description desc;
+        final Map<Integer, SessTrack> tracks = new LinkedHashMap<>();
+        volatile Registry.Stream stream;
+        volatile Registry.Subscriber sub;
+        String user = "";
+        volatile boolean playing;
+
+        Session(String id, Conn conn) {
+            this.id = id;
+            this.conn = conn;
+        }
+    }
+
+    record Request(String method, String url, Map<String, String> header, byte[] body) {
+        String get(String k) {
+            return header.getOrDefault(k.toLowerCase(Locale.ROOT), "");
+        }
+    }
+
+    public RtspServer(Registry registry) {
+        this.registry = registry;
+    }
+
+    /** Opens the RTP and RTCP UDP ports for clients that do not interleave over TCP. */
+    public void listenUdp(String host, int port) throws IOException {
+        if (port <= 0) {
+            return;
+        }
+        if (port % 2 != 0) {
+            throw new IOException("the RTP port must be even, not " + port);
+        }
+        InetAddress addr = host == null || host.isEmpty() ? null : InetAddress.getByName(host);
+        udpRtp = new DatagramSocket(new InetSocketAddress(addr, port));
+        try {
+            udpRtcp = new DatagramSocket(new InetSocketAddress(addr, port + 1));
+        } catch (IOException e) {
+            udpRtp.close();
+            throw e;
+        }
+        udpRtp.setReceiveBufferSize(4 << 20);
+        rtpPort = port;
+        Thread.ofPlatform().daemon().name("rtsp-udp-rtp").start(() -> readUdp(udpRtp, false));
+        Thread.ofPlatform().daemon().name("rtsp-udp-rtcp").start(() -> readUdp(udpRtcp, true));
+    }
+
+    private void readUdp(DatagramSocket s, boolean rtcp) {
+        byte[] buf = new byte[65536];
+        while (!s.isClosed()) {
+            DatagramPacket p = new DatagramPacket(buf, buf.length);
+            try {
+                s.receive(p);
+            } catch (IOException e) {
+                if (s.isClosed()) {
+                    return;
+                }
+                continue;
+            }
+            Route r = udpPubs.get(p.getSocketAddress());
+            if (r != null && r.sess.stream != null) {
+                r.sess.stream.write(new Packet(r.track, rtcp, java.util.Arrays.copyOfRange(buf, 0, p.getLength())));
+            }
+        }
+    }
+
+    /** Accepts RTSP connections on this address until closed. */
+    public int listen(String host, int port) throws IOException {
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new InetSocketAddress(host == null || host.isEmpty() ? null : InetAddress.getByName(host), port));
+        listeners.add(ss);
+        Thread.ofPlatform().daemon().name("rtsp-accept-" + ss.getLocalPort()).start(() -> accept(ss));
+        return ss.getLocalPort();
+    }
+
+    private void accept(ServerSocket ss) {
+        while (!ss.isClosed()) {
+            Socket s;
+            try {
+                s = ss.accept();
+            } catch (IOException e) {
+                if (ss.isClosed()) {
+                    return;
+                }
+                continue;
+            }
+            if (active.get() >= maxConns || closed) {
+                closeQuietly(s);
+                continue;
+            }
+            Conn c = new Conn(s);
+            conns.add(c);
+            active.incrementAndGet();
+            Thread.ofPlatform().daemon().name("rtsp-conn").start(c::serve);
+        }
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        for (ServerSocket l : listeners) {
+            closeQuietly(l);
+        }
+        for (Conn c : conns) {
+            closeQuietly(c.socket);
+        }
+        if (udpRtp != null) {
+            udpRtp.close();
+            udpRtcp.close();
+        }
+    }
+
+    static void closeQuietly(AutoCloseable c) {
+        try {
+            if (c != null) {
+                c.close();
+            }
+        } catch (Exception e) {
+            LOG.log(Level.FINEST, "close failed", e);
+        }
+    }
+
+    static String newId() {
+        byte[] b = new byte[8];
+        RANDOM.nextBytes(b);
+        return HexFormat.of().formatHex(b);
+    }
+
+    static String readLine(InputStream in, int[] total) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream(128);
+        while (true) {
+            int c = in.read();
+            if (c < 0) {
+                throw new EOFException();
+            }
+            if (++total[0] > MAX_HEADER) {
+                throw new IOException("rtsp header too large");
+            }
+            if (c == '\n') {
+                String s = b.toString(StandardCharsets.UTF_8);
+                return s.endsWith("\r") ? s.substring(0, s.length() - 1) : s;
+            }
+            b.write(c);
+        }
+    }
+
+    static Request readRequest(InputStream in) throws IOException {
+        int[] total = {0};
+        String first = "";
+        while (first.isEmpty()) {
+            first = readLine(in, total);
+        }
+        Map<String, String> h = new HashMap<>();
+        for (String line; !(line = readLine(in, total)).isEmpty(); ) {
+            int colon = line.indexOf(':');
+            if (colon > 0) {
+                h.put(line.substring(0, colon).strip().toLowerCase(Locale.ROOT), line.substring(colon + 1).strip());
+            }
+        }
+        String[] f = first.trim().split("\\s+");
+        if (f.length != 3 || !f[2].startsWith("RTSP/")) {
+            throw new IOException("bad rtsp request line");
+        }
+        byte[] body = new byte[0];
+        String cl = h.get("content-length");
+        if (cl != null) {
+            int n;
+            try {
+                n = Integer.parseInt(cl.strip());
+            } catch (NumberFormatException e) {
+                throw new IOException("bad rtsp content length");
+            }
+            if (n < 0 || n > MAX_BODY) {
+                throw new IOException("bad rtsp content length");
+            }
+            body = in.readNBytes(n);
+            if (body.length != n) {
+                throw new EOFException();
+            }
+        }
+        return new Request(f[0].toUpperCase(Locale.ROOT), f[1], h, body);
+    }
+
+    static int[] parseRange(String v) {
+        String[] p = v.split("-", 2);
+        try {
+            int a = Integer.parseInt(p[0].strip());
+            if (p.length < 2) {
+                return new int[] {a, a + 1};
+            }
+            try {
+                return new int[] {a, Integer.parseInt(p[1].strip())};
+            } catch (NumberFormatException e) {
+                return new int[] {a, a + 1};
+            }
+        } catch (NumberFormatException e) {
+            return new int[] {-1, -1};
+        }
+    }
+
+    /** The first unicast RTP transport a client offers, as tcp flag, channels, client ports and record mode. */
+    static Object[] parseTransport(String v) {
+        for (String opt : v.split(",")) {
+            String[] parts = opt.strip().split(";");
+            String proto = parts[0].toUpperCase(Locale.ROOT);
+            if (!proto.startsWith("RTP/AVP")) {
+                continue;
+            }
+            boolean tcp = proto.endsWith("/TCP");
+            int[] ch = {-1, -1};
+            int[] ports = {0, 0};
+            boolean multicast = false;
+            for (int i = 1; i < parts.length; i++) {
+                String[] kv = parts[i].split("=", 2);
+                String val = kv.length > 1 ? kv[1] : "";
+                switch (kv[0].strip().toLowerCase(Locale.ROOT)) {
+                    case "interleaved" -> ch = parseRange(val);
+                    case "client_port" -> ports = parseRange(val);
+                    case "multicast" -> multicast = true;
+                    default -> {
+                    }
+                }
+            }
+            if (!multicast) {
+                return new Object[] {tcp, ch, ports};
+            }
+        }
+        return null;
+    }
+
+    static String urlPath(String raw) {
+        try {
+            URI u = URI.create(raw);
+            String p = u.getRawPath() == null || u.getRawPath().isEmpty() ? u.getRawSchemeSpecificPart() : u.getRawPath();
+            return p == null ? "" : p.replaceAll("^/+|/+$", "");
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static String[] splitControl(String p) {
+        int i = p.lastIndexOf('/');
+        if (i >= 0) {
+            String last = p.substring(i + 1);
+            if (last.startsWith("trackID=") || last.startsWith("streamid=") || last.startsWith("track") || last.startsWith("stream=")) {
+                return new String[] {p.substring(0, i), last};
+            }
+        }
+        return new String[] {p, ""};
+    }
+
+    static byte[] interleaved(int ch, byte[] data) {
+        byte[] out = new byte[4 + data.length];
+        out[0] = '$';
+        out[1] = (byte) ch;
+        out[2] = (byte) (data.length >> 8);
+        out[3] = (byte) data.length;
+        System.arraycopy(data, 0, out, 4, data.length);
+        return out;
+    }
+
+    /** One client connection with its RTSP sessions. */
+    final class Conn {
+        final Socket socket;
+        final Object writeLock = new Object();
+        OutputStream out;
+        String user = "";
+        Sdp.Description announce;
+        String annPath = "";
+        final Map<String, Session> sessions = new HashMap<>();
+        final Map<Integer, Route> channels = new ConcurrentHashMap<>();
+
+        Conn(Socket socket) {
+            this.socket = socket;
+        }
+
+        void serve() {
+            try {
+                socket.setSoTimeout(idleSeconds * 1000);
+                socket.setTcpNoDelay(true);
+                BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 64 << 10);
+                out = new BufferedOutputStream(socket.getOutputStream(), 64 << 10);
+                while (!socket.isClosed()) {
+                    in.mark(1);
+                    int b = in.read();
+                    if (b < 0) {
+                        return;
+                    }
+                    if (b == '$') {
+                        int ch = in.read();
+                        int hi = in.read();
+                        int lo = in.read();
+                        if (lo < 0) {
+                            return;
+                        }
+                        byte[] data = in.readNBytes(hi << 8 | lo);
+                        Route r = channels.get(ch);
+                        if (r != null && r.sess.stream != null) {
+                            r.sess.stream.write(new Packet(r.track, r.rtcp, data));
+                        }
+                        continue;
+                    }
+                    in.reset();
+                    handle(readRequest(in));
+                }
+            } catch (SocketException | EOFException e) {
+                LOG.finest("rtsp connection ended");
+            } catch (IOException | RuntimeException e) {
+                LOG.log(Level.FINE, "rtsp connection failed", e);
+            } finally {
+                for (Session s : sessions.values()) {
+                    closeSession(s);
+                }
+                closeQuietly(socket);
+                conns.remove(this);
+                active.decrementAndGet();
+            }
+        }
+
+        void write(byte[] b, boolean flush) throws IOException {
+            synchronized (writeLock) {
+                out.write(b);
+                if (flush) {
+                    out.flush();
+                }
+            }
+        }
+
+        void respond(Request req, int status, Map<String, String> h, byte[] body) throws IOException {
+            StringBuilder b = new StringBuilder("RTSP/1.0 ").append(status).append(' ')
+                    .append(REASONS.getOrDefault(status, "Error")).append("\r\nCSeq: ").append(req.get("cseq"))
+                    .append("\r\nServer: JTAK Server\r\nDate: ")
+                    .append(DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC))).append("\r\n");
+            if (h != null) {
+                for (Map.Entry<String, String> e : h.entrySet()) {
+                    b.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+                }
+            }
+            if (body != null && body.length > 0) {
+                b.append("Content-Length: ").append(body.length).append("\r\n");
+            }
+            b.append("\r\n");
+            synchronized (writeLock) {
+                out.write(b.toString().getBytes(StandardCharsets.UTF_8));
+                if (body != null) {
+                    out.write(body);
+                }
+                out.flush();
+            }
+        }
+
+        /** Checks the client's sign-in for a path, answering 401 or 403 and returning false when it may not go on. */
+        boolean authorize(Request req, boolean publish, String path) throws IOException {
+            Auth a = auth;
+            if (a == null) {
+                return true;
+            }
+            String user = "";
+            String pass = "";
+            String h = req.get("authorization");
+            if (h.regionMatches(true, 0, "basic ", 0, 6)) {
+                try {
+                    String dec = new String(Base64.getDecoder().decode(h.substring(6).strip()), StandardCharsets.UTF_8);
+                    int c = dec.indexOf(':');
+                    if (c >= 0) {
+                        user = dec.substring(0, c);
+                        pass = dec.substring(c + 1);
+                    }
+                } catch (IllegalArgumentException e) {
+                    LOG.finest("bad rtsp basic auth");
+                }
+            }
+            try {
+                String name = a.check(user, pass, publish, path, socket.getRemoteSocketAddress().toString());
+                if (name != null && !name.isEmpty()) {
+                    this.user = name;
+                }
+                return true;
+            } catch (Unauthorized e) {
+                respond(req, 401, Map.of("WWW-Authenticate", "Basic realm=\"JTAK Server\""), null);
+            } catch (Forbidden e) {
+                respond(req, 403, null, null);
+            }
+            return false;
+        }
+
+        Session sessionFor(Request req) {
+            String id = req.get("session").split(";", 2)[0].strip();
+            return sessions.get(id);
+        }
+
+        Map<String, String> sessionHeader(Session s) {
+            Map<String, String> h = new LinkedHashMap<>();
+            h.put("Session", s.id + ";timeout=" + idleSeconds / 2);
+            return h;
+        }
+
+        void handle(Request req) throws IOException {
+            switch (req.method()) {
+                case "OPTIONS" -> respond(req, 200, Map.of("Public", METHODS), null);
+                case "GET_PARAMETER", "SET_PARAMETER" -> {
+                    Session s = sessionFor(req);
+                    respond(req, 200, s == null ? Map.of() : sessionHeader(s), null);
+                }
+                case "DESCRIBE" -> describe(req);
+                case "ANNOUNCE" -> announce(req);
+                case "SETUP" -> setup(req);
+                case "PLAY" -> play(req);
+                case "RECORD" -> record(req);
+                case "PAUSE" -> {
+                    Session s = sessionFor(req);
+                    if (s == null) {
+                        respond(req, 454, null, null);
+                        return;
+                    }
+                    if (s.sub != null && s.stream != null) {
+                        s.stream.unsubscribe(s.sub);
+                        s.sub = null;
+                        s.playing = false;
+                    }
+                    respond(req, 200, sessionHeader(s), null);
+                }
+                case "TEARDOWN" -> {
+                    Session s = sessionFor(req);
+                    if (s != null) {
+                        closeSession(s);
+                        sessions.remove(s.id);
+                    }
+                    respond(req, 200, null, null);
+                }
+                default -> respond(req, 405, Map.of("Allow", METHODS), null);
+            }
+        }
+
+        void describe(Request req) throws IOException {
+            String p = urlPath(req.url());
+            if (p == null) {
+                respond(req, 400, null, null);
+                return;
+            }
+            p = splitControl(p)[0];
+            if (!authorize(req, false, p)) {
+                return;
+            }
+            Registry.Stream st = registry.get(p);
+            if (st == null) {
+                respond(req, 404, null, null);
+                return;
+            }
+            String base = req.url().replaceAll("/+$", "") + "/";
+            respond(req, 200, Map.of("Content-Type", "application/sdp", "Content-Base", base), st.desc.marshal(st.name));
+        }
+
+        void announce(Request req) throws IOException {
+            String raw = urlPath(req.url());
+            String p = raw == null ? null : Registry.cleanPath(raw);
+            if (p == null) {
+                respond(req, 400, null, null);
+                return;
+            }
+            if (!authorize(req, true, p)) {
+                return;
+            }
+            Sdp.Description d;
+            try {
+                d = Sdp.parse(req.body());
+            } catch (IllegalArgumentException e) {
+                respond(req, 400, null, null);
+                return;
+            }
+            if (registry.get(p) != null) {
+                respond(req, 453, null, null);
+                return;
+            }
+            announce = d;
+            annPath = p;
+            respond(req, 200, null, null);
+        }
+
+        int trackFor(Session s, String control) {
+            int count = s.desc.tracks.size();
+            if (s.publish) {
+                for (int i = 0; i < count; i++) {
+                    String c = s.desc.tracks.get(i).control;
+                    if (!control.isEmpty() && (c.equals(control) || c.endsWith("/" + control))) {
+                        return i;
+                    }
+                }
+            } else if (control.startsWith("trackID=")) {
+                try {
+                    int n = Integer.parseInt(control.substring(8));
+                    if (n >= 0 && n < count) {
+                        return n;
+                    }
+                } catch (NumberFormatException e) {
+                    LOG.finest("bad track id");
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                if (!s.tracks.containsKey(i)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        void setup(Request req) throws IOException {
+            String full = urlPath(req.url());
+            Object[] tr = parseTransport(req.get("transport"));
+            if (full == null) {
+                respond(req, 400, null, null);
+                return;
+            }
+            if (tr == null || !(boolean) tr[0] && udpRtp == null) {
+                respond(req, 461, null, null);
+                return;
+            }
+            Session s = sessionFor(req);
+            if (s == null) {
+                if (!req.get("session").isEmpty()) {
+                    respond(req, 454, null, null);
+                    return;
+                }
+                s = new Session(newId(), this);
+                if (announce != null && (full.startsWith(annPath + "/") || full.equals(annPath))) {
+                    s.publish = true;
+                    s.desc = announce;
+                    s.path = annPath;
+                } else {
+                    String p = splitControl(full)[0];
+                    if (!authorize(req, false, p)) {
+                        return;
+                    }
+                    Registry.Stream st = registry.get(p);
+                    if (st == null) {
+                        respond(req, 404, null, null);
+                        return;
+                    }
+                    s.path = st.name;
+                    s.desc = st.desc;
+                    s.stream = st;
+                }
+                s.user = user;
+                sessions.put(s.id, s);
+            }
+            if (s.playing || s.publish && s.stream != null) {
+                respond(req, 455, null, null);
+                return;
+            }
+            String control = full.startsWith(s.path) ? full.substring(s.path.length()).replaceAll("^/+", "") : "";
+            int idx = trackFor(s, control);
+            if (idx < 0) {
+                respond(req, 404, null, null);
+                return;
+            }
+            SessTrack t = new SessTrack();
+            t.tcp = (boolean) tr[0];
+            String reply;
+            if (t.tcp) {
+                int[] ch = (int[]) tr[1];
+                if (ch[0] < 0 || ch[0] > 254) {
+                    ch = new int[] {idx * 2, idx * 2 + 1};
+                }
+                t.channels = ch;
+                reply = "RTP/AVP/TCP;unicast;interleaved=" + ch[0] + "-" + ch[1];
+            } else {
+                int[] ports = (int[]) tr[2];
+                if (ports[0] <= 0) {
+                    respond(req, 461, null, null);
+                    return;
+                }
+                InetAddress ip = socket.getInetAddress();
+                t.clientRtp = new InetSocketAddress(ip, ports[0]);
+                t.clientRtcp = new InetSocketAddress(ip, ports[1]);
+                reply = "RTP/AVP;unicast;client_port=" + ports[0] + "-" + ports[1] + ";server_port=" + rtpPort + "-" + (rtpPort + 1);
+            }
+            s.tracks.put(idx, t);
+            Map<String, String> h = sessionHeader(s);
+            h.put("Transport", reply);
+            respond(req, 200, h, null);
+        }
+
+        void record(Request req) throws IOException {
+            Session s = sessionFor(req);
+            if (s == null || !s.publish) {
+                respond(req, 454, null, null);
+                return;
+            }
+            if (s.tracks.isEmpty()) {
+                respond(req, 455, null, null);
+                return;
+            }
+            Registry.Stream st;
+            try {
+                st = registry.publish(s.path, s.desc, s.user.isEmpty() ? "anonymous" : s.user,
+                        "rtsp " + socket.getRemoteSocketAddress());
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                respond(req, 453, null, null);
+                return;
+            }
+            s.stream = st;
+            st.setMeta("kick", (Runnable) () -> closeQuietly(socket));
+            for (Map.Entry<Integer, SessTrack> e : s.tracks.entrySet()) {
+                SessTrack t = e.getValue();
+                if (t.tcp) {
+                    channels.put(t.channels[0], new Route(s, e.getKey(), false));
+                    channels.put(t.channels[1], new Route(s, e.getKey(), true));
+                } else {
+                    udpPubs.put(t.clientRtp, new Route(s, e.getKey(), false));
+                    udpPubs.put(t.clientRtcp, new Route(s, e.getKey(), true));
+                }
+            }
+            LOG.info("video stream started path=" + st.name + " user=" + st.publisher + " remote=" + socket.getRemoteSocketAddress());
+            respond(req, 200, sessionHeader(s), null);
+        }
+
+        void play(Request req) throws IOException {
+            Session s = sessionFor(req);
+            if (s == null || s.publish) {
+                respond(req, 454, null, null);
+                return;
+            }
+            if (s.tracks.isEmpty()) {
+                respond(req, 455, null, null);
+                return;
+            }
+            if (s.playing) {
+                respond(req, 200, sessionHeader(s), null);
+                return;
+            }
+            Registry.Subscriber sub = s.stream.subscribe(1024);
+            if (sub == null) {
+                respond(req, 404, null, null);
+                return;
+            }
+            s.sub = sub;
+            s.playing = true;
+            Map<String, String> h = sessionHeader(s);
+            h.put("Range", "npt=0.000-");
+            respond(req, 200, h, null);
+            Session play = s;
+            Thread.ofVirtual().name("rtsp-play").start(() -> forward(play, sub));
+        }
+
+        void forward(Session s, Registry.Subscriber sub) {
+            try {
+                while (!sub.isDone()) {
+                    Packet p = sub.queue.poll(1, TimeUnit.SECONDS);
+                    if (p == null || p.track() < 0) {
+                        continue;
+                    }
+                    SessTrack t = s.tracks.get(p.track());
+                    if (t == null) {
+                        continue;
+                    }
+                    if (t.tcp) {
+                        write(interleaved(p.rtcp() ? t.channels[1] : t.channels[0], p.data()), sub.queue.isEmpty());
+                    } else {
+                        DatagramSocket ds = p.rtcp() ? udpRtcp : udpRtp;
+                        ds.send(new DatagramPacket(p.data(), p.data().length, p.rtcp() ? t.clientRtcp : t.clientRtp));
+                    }
+                }
+                if (s.stream != null && s.stream.isClosed()) {
+                    closeQuietly(socket);
+                }
+            } catch (IOException e) {
+                closeQuietly(socket);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    void closeSession(Session s) {
+        if (s.publish) {
+            udpPubs.values().removeIf(r -> r.sess == s);
+            if (s.stream != null) {
+                LOG.info("video stream stopped path=" + s.stream.name);
+                registry.unpublish(s.stream);
+            }
+            return;
+        }
+        if (s.sub != null && s.stream != null) {
+            s.stream.unsubscribe(s.sub);
+        }
+    }
+}

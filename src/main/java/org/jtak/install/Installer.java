@@ -146,8 +146,28 @@ public final class Installer {
                 tcp.add(p);
             }
         }
-        int[] udp = c.udpPort > 0 ? new int[] {c.udpPort} : new int[0];
-        return new int[][] {tcp.stream().mapToInt(Integer::intValue).toArray(), udp};
+        List<Integer> udp = new ArrayList<>();
+        if (c.udpPort > 0) {
+            udp.add(c.udpPort);
+        }
+        if (org.jtak.util.Json.bool(c.video, "enabled", true)) {
+            long rtsp = org.jtak.util.Json.num(c.video, "rtspPort", 8554);
+            long rtp = org.jtak.util.Json.num(c.video, "rtpPort", 8000);
+            if (rtsp > 0 && rtsp < 65536 && !tcp.contains((int) rtsp)) {
+                tcp.add((int) rtsp);
+            }
+            if (rtp > 0 && rtp < 65535) {
+                udp.add((int) rtp);
+                udp.add((int) rtp + 1);
+            }
+        }
+        if (org.jtak.util.Json.bool(c.acme, "enabled", false)) {
+            long acme = org.jtak.util.Json.num(c.acme, "challengePort", 80);
+            if (acme > 0 && acme < 65536 && !tcp.contains((int) acme)) {
+                tcp.add((int) acme);
+            }
+        }
+        return new int[][] {tcp.stream().mapToInt(Integer::intValue).toArray(), udp.stream().distinct().mapToInt(Integer::intValue).toArray()};
     }
 
     /** The federation ports that are turned on in federation.json, read without writing anything. */

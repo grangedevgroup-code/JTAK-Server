@@ -34,11 +34,7 @@ final class AuthVideoRoutes {
 
     AuthVideoRoutes(Api api) {
         this.api = api;
-        try {
-            this.videos = api.server.store("video-connections.jsonl");
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        this.videos = api.server.videoConnections;
     }
 
     private static final String STATE_COOKIE = "jtak_oidc";

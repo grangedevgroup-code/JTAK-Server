@@ -64,6 +64,8 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.Links links;
     public final org.jtak.core.Updates updates;
     public final org.jtak.core.Telegram telegram;
+    public final org.jtak.store.Collection videoConnections;
+    public final org.jtak.core.LiveVideo liveVideo;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -124,6 +126,8 @@ public final class Server implements AutoCloseable {
         this.links = new org.jtak.core.Links(this);
         this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
         this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
+        this.videoConnections = store("video-connections.jsonl");
+        this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost);
         broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
         backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
         backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
@@ -485,6 +489,7 @@ public final class Server implements AutoCloseable {
         subscriptions.start();
         links.start();
         telegram.apply();
+        liveVideo.start();
         plugins.start();
         startLocalAgentIfPrivileged();
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
@@ -563,6 +568,7 @@ public final class Server implements AutoCloseable {
         subscriptions.close();
         links.close();
         telegram.close();
+        liveVideo.close();
         for (AutoCloseable l : listeners) {
             try {
                 l.close();

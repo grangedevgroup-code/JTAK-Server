@@ -60,11 +60,20 @@ final class DashApiRoutes {
         r.add("GET", "/locate", PUBLIC, q -> WebRoutes.asset("locate.html"));
         r.add("GET", "/.well-known/acme-challenge/{token}", PUBLIC, q -> {
             String v = api.server.letsEncrypt.challenge(q.param("token"));
-            return v == null ? Response.text(404, "not found") : Response.text(200, v);
+            return v == null ? Response.text(404, "no such challenge") : Response.text(200, v);
         });
         r.add("GET", "/api/letsencrypt", ADMIN, q -> Response.json(api.server.letsEncrypt.status()));
         r.add("GET", "/api/update", ADMIN, q -> Response.json(api.server.updates.status()));
         r.add("GET", "/api/telegram", ADMIN, q -> Response.json(api.server.telegram.status()));
+        r.add("GET", "/api/video/streams", SIGNED_IN, q -> {
+            Map<String, Object> v = api.config().video;
+            String host = api.hostOf(q);
+            return Response.json(Json.map("enabled", api.server.liveVideo.running(), "rtspPort", api.server.liveVideo.rtspPort(),
+                    "rtpPort", Json.num(v, "rtpPort", 8000), "streams", api.server.liveVideo.streams(Api.who(q), host),
+                    "publishURL", "rtsp://" + host + ":" + api.server.liveVideo.rtspPort() + "/live/NAME"));
+        });
+        r.add("DELETE", "/api/video/streams/{path*}", ADMIN, q -> api.server.liveVideo.stop(q.param("path"))
+                ? Response.empty(204) : Response.json(404, Json.map("error", "no live stream at that path")));
         r.add("POST", "/api/telegram", ADMIN, q -> {
             try {
                 api.server.telegram.test(api.config().name);

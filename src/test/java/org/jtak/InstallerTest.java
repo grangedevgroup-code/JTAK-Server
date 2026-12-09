@@ -107,8 +107,14 @@ class InstallerTest {
         Config c = new Config();
         Path data = Files.createTempDirectory("jtak-fw");
         int[][] p = Installer.ports(c, data);
-        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort}, p[0]);
+        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 8554}, p[0]);
+        assertArrayEquals(new int[] {c.udpPort, 8000, 8001}, p[1]);
+        c.video.put("enabled", false);
+        c.acme.put("enabled", true);
+        p = Installer.ports(c, data);
+        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 80}, p[0]);
         assertArrayEquals(new int[] {c.udpPort}, p[1]);
+        c.acme.put("enabled", false);
         Files.writeString(data.resolve("federation.json"), "{\"enabled\":false,\"v1Port\":9000,\"v2Port\":9001}");
         assertEquals(5, Installer.ports(c, data)[0].length);
         Files.writeString(data.resolve("federation.json"),
