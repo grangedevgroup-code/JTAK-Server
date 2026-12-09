@@ -58,6 +58,18 @@ final class DashApiRoutes {
                 "history", api.server.metrics.series(), "system", api.server.system.snapshot())));
         r.add("GET", "/api/logs/stream", ADMIN, this::logStream);
         r.add("GET", "/locate", PUBLIC, q -> WebRoutes.asset("locate.html"));
+        r.add("GET", "/.well-known/acme-challenge/{token}", PUBLIC, q -> {
+            String v = api.server.letsEncrypt.challenge(q.param("token"));
+            return v == null ? Response.text(404, "not found") : Response.text(200, v);
+        });
+        r.add("GET", "/api/letsencrypt", ADMIN, q -> Response.json(api.server.letsEncrypt.status()));
+        r.add("POST", "/api/letsencrypt", ADMIN, q -> {
+            if (!api.server.letsEncrypt.enabled()) {
+                return Response.json(400, Json.map("error", "turn on Let's Encrypt first"));
+            }
+            Thread.ofVirtual().name("letsencrypt").start(() -> api.server.letsEncrypt.renew(true));
+            return Response.json(202, Json.map("ok", true));
+        });
     }
 
     private interface LinkCall {

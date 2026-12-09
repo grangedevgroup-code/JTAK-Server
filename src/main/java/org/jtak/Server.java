@@ -69,6 +69,9 @@ public final class Server implements AutoCloseable {
     private PrivateKey serverKey;
     private SSLContext sslContext;
     private Tls.Keys serverKeys;
+    private Tls.Keys enrollKeys;
+    private SSLContext enrollContext;
+    public org.jtak.core.LetsEncrypt letsEncrypt;
     private final List<AutoCloseable> listeners = new ArrayList<>();
     private final List<org.jtak.store.Collection> stores = new ArrayList<>();
     private final Instant started = Instant.now();
@@ -124,7 +127,16 @@ public final class Server implements AutoCloseable {
         backgroundJobs.register("missionarchive", "Archive inactive missions", "on the mission archive schedule",
                 this::runMissionArchive);
         backgroundJobs.register("repeated", "Send repeated objects", "every minute", repeated::repeatAll);
+        backgroundJobs.register("letsencrypt", "Renew the Let's Encrypt certificate", "every 12 hours", () -> {
+            if (letsEncrypt != null && letsEncrypt.enabled()) {
+                String err = letsEncrypt.renew(false);
+                if (!err.isEmpty()) {
+                    throw new java.io.IOException(err);
+                }
+            }
+        });
         jobs.scheduleAtFixedRate(() -> backgroundJobs.run("metrics"), 10, 10, java.util.concurrent.TimeUnit.SECONDS);
+        jobs.scheduleAtFixedRate(() -> backgroundJobs.run("letsencrypt"), 1, 12 * 60, java.util.concurrent.TimeUnit.MINUTES);
         jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
                 java.util.concurrent.TimeUnit.SECONDS);
         broker.addListener(history::record);
@@ -391,8 +403,12 @@ public final class Server implements AutoCloseable {
         if (serverKeys == null) {
             serverKeys = new Tls.Keys(serverKey, chain);
             sslContext = Tls.context(serverKeys, List.of(ca.cert()));
+            enrollKeys = new Tls.Keys(serverKey, chain);
+            enrollContext = Tls.context(enrollKeys, List.of(ca.cert()));
+            letsEncrypt = new org.jtak.core.LetsEncrypt(dataDir.resolve("certs"), this::config, enrollKeys);
         } else {
             serverKeys.set(serverKey, chain);
+            enrollKeys.set(serverKey, chain);
         }
     }
 
@@ -450,7 +466,7 @@ public final class Server implements AutoCloseable {
             listeners.add(h);
         }
         if (c.enrollPort > 0) {
-            HttpServer h = HttpServer.tls(c.bind, c.enrollPort, sslContext, HttpServer.ClientAuth.NONE, api::handle,
+            HttpServer h = HttpServer.tls(c.bind, c.enrollPort, enrollContext, HttpServer.ClientAuth.NONE, api::handle,
                     () -> maxBody);
             h.start();
             listeners.add(h);

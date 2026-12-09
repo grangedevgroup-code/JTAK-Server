@@ -115,6 +115,7 @@ public final class Config {
     public String ldapUserFilter = "(sAMAccountName={username})";
     public String ldapGroupPrefix = "";
     public Map<String, Object> oauth = new java.util.LinkedHashMap<>();
+    public Map<String, Object> acme = new java.util.LinkedHashMap<>();
 
     public static Config load(Path file) throws IOException {
         Config c = new Config();
@@ -161,6 +162,9 @@ public final class Config {
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
+        }
+        if (m.get("acme") instanceof Map<?, ?>) {
+            acme = new java.util.LinkedHashMap<>(Json.obj(m, "acme"));
         }
         if (m.get("oauth") instanceof Map<?, ?>) {
             oauth = new java.util.LinkedHashMap<>(Json.obj(m, "oauth"));
@@ -281,6 +285,7 @@ public final class Config {
                         "strictUidMembership", missionStrictUidMembership),
                 "metrics", Json.map("enabled", metricsEnabled, "token", metricsToken),
                 "oauth", new java.util.LinkedHashMap<>(oauth),
+                "acme", new java.util.LinkedHashMap<>(acme),
                 "email", Json.map("enabled", emailEnabled, "host", emailHost, "port", emailPort,
                         "username", emailUsername, "password", emailPassword, "from", emailFrom,
                         "security", emailSecurity, "publicUrl", emailPublicUrl,

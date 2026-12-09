@@ -1727,6 +1727,7 @@
           field("Anonymous group", f.anonGroup),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save security settings"))))),
       oidcPanel(cfg),
+      await acmePanel(cfg),
       panel("Test the directory", h("div", { class: "body" }, tnote,
         h("form", {
           class: "fields", onsubmit: async e => {
@@ -1737,6 +1738,37 @@
         },
           field("User name", tu), field("Password", tp, "Leave empty to only look the user up."),
           h("div", { class: "actions" }, h("button", { type: "submit" }, "Test"))))));
+  }
+
+  async function acmePanel(cfg) {
+    const a = cfg.acme || {};
+    const st = await api("GET", "/api/letsencrypt").catch(() => ({}));
+    const note = h("div");
+    const on = h("input", { type: "checkbox", checked: !!a.enabled });
+    const email = h("input", { type: "email", value: a.email || "", placeholder: "ops@example.org" });
+    const domains = h("input", { type: "text", value: (a.domains || []).join(", "), placeholder: "tak.example.org" });
+    const port = h("input", { type: "number", min: 1, max: 65535, value: a.challengePort || 80 });
+    const state = st.expires ? h("span", { class: "status-on" }, "Valid until " + fmtTime(st.expires) + " for " + (st.names || []).join(", "))
+      : st.running ? "Requesting a certificate" : "No certificate yet";
+    return panel("Let's Encrypt", h("div", { class: "body" }, note,
+      h("p", null, "Gets a free, publicly trusted certificate for the enrollment port, so browsers and devices that open it by name see no warning. TAK clients that connect by address keep using this server's own certificate authority. The names must point at this server, and the challenge port must be reachable from the internet."),
+      kv([["Status", state], ["Last error", st.error || "None"]]),
+      h("form", { class: "fields", onsubmit: async e => {
+        e.preventDefault();
+        const c = JSON.parse(JSON.stringify(cfg));
+        c.acme = Object.assign({}, a, { enabled: on.checked, email: email.value.trim(), challengePort: Number(port.value) || 80,
+          domains: domains.value.split(/[\s,]+/).map(d => d.trim()).filter(Boolean) });
+        try { await api("PUT", "/api/config", c); flash(note, "ok", "Let's Encrypt settings saved."); } catch (ex) { flash(note, "error", ex.message); }
+      } },
+        field("Let's Encrypt", h("label", { class: "check" }, on, " Turned on")),
+        field("Email", email, "Let's Encrypt writes here before a certificate expires."),
+        field("Names", domains, "DNS names for this server, separated by commas."),
+        field("Challenge port", port, "Let's Encrypt checks port 80. Change it only when port 80 is forwarded to another port here."),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save"), " ",
+          btn("refresh", "Request now", { onclick: async () => {
+            try { await api("POST", "/api/letsencrypt"); flash(note, "ok", "Requesting a certificate. Reload this page in a minute to see the result."); }
+            catch (ex) { flash(note, "error", ex.message); }
+          } })))));
   }
 
   function oidcPanel(cfg) {

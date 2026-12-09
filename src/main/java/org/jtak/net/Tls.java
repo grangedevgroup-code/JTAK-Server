@@ -10,7 +10,12 @@ import java.net.Socket;
 import java.security.Principal;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.ExtendedSSLSession;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SNIServerName;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509ExtendedKeyManager;
 
@@ -24,8 +29,11 @@ public final class Tls {
     /** The server key and certificate chain, which can be replaced while listeners keep running. */
     public static final class Keys extends X509ExtendedKeyManager {
         private static final String ALIAS = "server";
+        private static final String PUBLIC = "public";
         private volatile PrivateKey key;
         private volatile X509Certificate[] chain;
+        private volatile PrivateKey publicKey;
+        private volatile X509Certificate[] publicChain;
 
         public Keys(PrivateKey key, X509Certificate[] chain) {
             set(key, chain);
@@ -35,6 +43,12 @@ public final class Tls {
         public void set(PrivateKey newKey, X509Certificate[] newChain) {
             this.chain = newChain.clone();
             this.key = newKey;
+        }
+
+        /** Sets a publicly trusted certificate shown to clients that ask for one of its names, or clears it with nulls. */
+        public void setPublic(PrivateKey newKey, X509Certificate[] newChain) {
+            this.publicChain = newChain == null ? null : newChain.clone();
+            this.publicKey = newKey;
         }
 
         @Override
@@ -59,22 +73,65 @@ public final class Tls {
 
         @Override
         public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
-            return keyType == null || keyType.equalsIgnoreCase(key.getAlgorithm()) ? ALIAS : null;
+            SSLSession hs = socket instanceof SSLSocket ss ? ss.getHandshakeSession() : null;
+            return choose(keyType, hs);
         }
 
         @Override
         public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
-            return chooseServerAlias(keyType, issuers, null);
+            return choose(keyType, engine == null ? null : engine.getHandshakeSession());
+        }
+
+        private String choose(String keyType, SSLSession hs) {
+            PrivateKey pk = publicKey;
+            X509Certificate[] pc = publicChain;
+            if (pk != null && pc != null && (keyType == null || keyType.equalsIgnoreCase(pk.getAlgorithm()))
+                    && hs instanceof ExtendedSSLSession es && covers(pc[0], es.getRequestedServerNames())) {
+                return PUBLIC;
+            }
+            return keyType == null || keyType.equalsIgnoreCase(key.getAlgorithm()) ? ALIAS : null;
+        }
+
+        public static boolean covers(X509Certificate c, List<SNIServerName> names) {
+            try {
+                c.checkValidity();
+                for (SNIServerName n : names) {
+                    if (n instanceof SNIHostName h && matches(c, h.getAsciiName())) {
+                        return true;
+                    }
+                }
+            } catch (java.security.cert.CertificateException e) {
+                return false;
+            }
+            return false;
+        }
+
+        static boolean matches(X509Certificate c, String host) throws java.security.cert.CertificateParsingException {
+            var sans = c.getSubjectAlternativeNames();
+            if (sans == null) {
+                return false;
+            }
+            String h = host.toLowerCase(java.util.Locale.ROOT);
+            for (List<?> san : sans) {
+                if (san.size() > 1 && Integer.valueOf(2).equals(san.get(0)) && san.get(1) instanceof String dns) {
+                    String d = dns.toLowerCase(java.util.Locale.ROOT);
+                    if (d.equals(h) || d.startsWith("*.") && h.endsWith(d.substring(1)) && h.indexOf('.') == h.length() - d.length() + 1) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         @Override
         public X509Certificate[] getCertificateChain(String alias) {
-            return ALIAS.equals(alias) ? chain.clone() : null;
+            X509Certificate[] pc = publicChain;
+            return ALIAS.equals(alias) ? chain.clone() : PUBLIC.equals(alias) && pc != null ? pc.clone() : null;
         }
 
         @Override
         public PrivateKey getPrivateKey(String alias) {
-            return ALIAS.equals(alias) ? key : null;
+            return ALIAS.equals(alias) ? key : PUBLIC.equals(alias) ? publicKey : null;
         }
     }
 
