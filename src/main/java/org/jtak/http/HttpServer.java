@@ -32,9 +32,13 @@ import javax.net.ssl.SSLSocket;
 /** HTTP/1.1 server with keep-alive, chunked bodies and protocol upgrades, one virtual thread per connection. */
 public final class HttpServer implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(HttpServer.class.getName());
-    private static final int MAX_LINE = 16 * 1024;
+    private static final int MAX_LINE_BYTES = 16 * 1024;
     private static final int MAX_HEADERS = 100;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
+    private static final int COPY_BUFFER_BYTES = 8192;
+    private static final int HEADER_START_CHARS = 256;
+    // After an early reply, the rest of the request is read and dropped for this long so the client sees the reply.
+    private static final int DRAIN_TIMEOUT_MS = 2000;
     private static final int IDLE_TIMEOUT_MS = 60_000;
     private static final ThreadLocal<Socket> CURRENT = new ThreadLocal<>();
 
@@ -59,7 +63,7 @@ public final class HttpServer implements AutoCloseable {
             throws IOException {
         ServerSocket s = new ServerSocket();
         s.setReuseAddress(true);
-        s.bind(new InetSocketAddress(bind, port), 512);
+        org.jtak.net.Ports.bind(s, new InetSocketAddress(bind, port), org.jtak.net.Ports.BACKLOG, "HTTP");
         return new HttpServer(s, handler, maxBody, false);
     }
 
@@ -73,7 +77,7 @@ public final class HttpServer implements AutoCloseable {
         } else if (auth == ClientAuth.WANT) {
             s.setWantClientAuth(true);
         }
-        s.bind(new InetSocketAddress(bind, port), 512);
+        org.jtak.net.Ports.bind(s, new InetSocketAddress(bind, port), org.jtak.net.Ports.BACKLOG, "HTTPS");
         return new HttpServer(s, handler, maxBody, true);
     }
 
@@ -129,7 +133,7 @@ public final class HttpServer implements AutoCloseable {
         }
     }
 
-    /** Sends what is buffered, then reads and drops the rest of the request briefly so the client sees the reply instead of a reset. */
+    /** Sends the buffered reply, then drains the request briefly so the client sees the reply and not a reset. */
     private static void lingerClose(Socket s, InputStream in, OutputStream out) {
         if (s instanceof SSLSocket) {
             return;
@@ -137,8 +141,8 @@ public final class HttpServer implements AutoCloseable {
         try {
             out.flush();
             s.shutdownOutput();
-            s.setSoTimeout(2000);
-            byte[] buf = new byte[8192];
+            s.setSoTimeout(DRAIN_TIMEOUT_MS);
+            byte[] buf = new byte[COPY_BUFFER_BYTES];
             long left = 1 << 20;
             int n;
             while (left > 0 && (n = in.read(buf)) > 0) {
@@ -271,7 +275,7 @@ public final class HttpServer implements AutoCloseable {
 
     private static boolean drain(InputStream body) {
         try {
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[COPY_BUFFER_BYTES];
             long total = 0;
             int n;
             while ((n = body.read(buf)) > 0) {
@@ -282,6 +286,7 @@ public final class HttpServer implements AutoCloseable {
             }
             return true;
         } catch (IOException | RuntimeException e) {
+            // The connection is closed when the rest of the request cannot be read.
             return false;
         }
     }
@@ -289,7 +294,7 @@ public final class HttpServer implements AutoCloseable {
     private static final DateTimeFormatter DATE = DateTimeFormatter.RFC_1123_DATE_TIME;
 
     private void writeResponse(OutputStream out, String method, Response r, boolean keepAlive) throws IOException {
-        StringBuilder h = new StringBuilder(256);
+        StringBuilder h = new StringBuilder(HEADER_START_CHARS);
         h.append("HTTP/1.1 ").append(r.status).append(' ').append(reason(r.status)).append("\r\n");
         h.append("Date: ").append(DATE.format(ZonedDateTime.now(ZoneOffset.UTC))).append("\r\n");
         h.append("Server: JTAK\r\n");
@@ -375,7 +380,7 @@ public final class HttpServer implements AutoCloseable {
                 }
                 return b.toString();
             }
-            if (b.length() >= MAX_LINE) {
+            if (b.length() >= MAX_LINE_BYTES) {
                 throw new IOException("line too long");
             }
             b.append((char) c);

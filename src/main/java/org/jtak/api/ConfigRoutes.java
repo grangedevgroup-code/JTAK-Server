@@ -22,6 +22,8 @@ import static org.jtak.api.Api.USER;
 
 /** The official QoS, security and authentication config, server config and small utility APIs. */
 final class ConfigRoutes {
+    // Client certificates may be valid for up to ten years.
+    private static final int MAX_VALIDITY_DAYS = 3650;
     private final Api api;
     private final Map<String, AtomicLong> sequences = new ConcurrentHashMap<>();
 
@@ -69,11 +71,36 @@ final class ConfigRoutes {
         if (!(v instanceof Boolean on)) {
             return Response.text(400, "send true or false");
         }
-        api.server.qos.update(s -> switch (which) {
-            case "delivery" -> new Qos.Settings(on, s.deliveryRules(), s.readEnabled(), s.readRules(), s.dosEnabled(), s.dosIntervalSeconds(), s.dosRules());
-            case "read" -> new Qos.Settings(s.deliveryEnabled(), s.deliveryRules(), on, s.readRules(), s.dosEnabled(), s.dosIntervalSeconds(), s.dosRules());
-            default -> new Qos.Settings(s.deliveryEnabled(), s.deliveryRules(), s.readEnabled(), s.readRules(), on, s.dosIntervalSeconds(), s.dosRules());
-        });
+        api.server.qos.update(s ->
+                switch (which) {
+                    case "delivery" ->
+                            new Qos.Settings(
+                                    on,
+                                    s.deliveryRules(),
+                                    s.readEnabled(),
+                                    s.readRules(),
+                                    s.dosEnabled(),
+                                    s.dosIntervalSeconds(),
+                                    s.dosRules());
+                    case "read" ->
+                            new Qos.Settings(
+                                    s.deliveryEnabled(),
+                                    s.deliveryRules(),
+                                    on,
+                                    s.readRules(),
+                                    s.dosEnabled(),
+                                    s.dosIntervalSeconds(),
+                                    s.dosRules());
+                    default ->
+                            new Qos.Settings(
+                                    s.deliveryEnabled(),
+                                    s.deliveryRules(),
+                                    s.readEnabled(),
+                                    s.readRules(),
+                                    on,
+                                    s.dosIntervalSeconds(),
+                                    s.dosRules());
+                });
         return Response.apiResult("java.lang.Boolean", on);
     }
 
@@ -84,9 +111,24 @@ final class ConfigRoutes {
         } catch (IllegalArgumentException e) {
             return Response.text(400, e.getMessage());
         }
-        api.server.qos.update(s -> delivery
-                ? new Qos.Settings(s.deliveryEnabled(), rules, s.readEnabled(), s.readRules(), s.dosEnabled(), s.dosIntervalSeconds(), s.dosRules())
-                : new Qos.Settings(s.deliveryEnabled(), s.deliveryRules(), s.readEnabled(), rules, s.dosEnabled(), s.dosIntervalSeconds(), s.dosRules()));
+        api.server.qos.update(s ->
+                delivery
+                        ? new Qos.Settings(
+                                s.deliveryEnabled(),
+                                rules,
+                                s.readEnabled(),
+                                s.readRules(),
+                                s.dosEnabled(),
+                                s.dosIntervalSeconds(),
+                                s.dosRules())
+                        : new Qos.Settings(
+                                s.deliveryEnabled(),
+                                s.deliveryRules(),
+                                s.readEnabled(),
+                                rules,
+                                s.dosEnabled(),
+                                s.dosIntervalSeconds(),
+                                s.dosRules()));
         return qosConf();
     }
 
@@ -126,8 +168,8 @@ final class ConfigRoutes {
             c.allowAnonymous = Json.bool(m, "x509addAnon", c.allowAnonymous);
         }
         long days = Json.num(m, "validityDays", c.clientDays);
-        if (days < 1 || days > 3650) {
-            return Response.text(400, "validityDays must be 1 to 3650");
+        if (days < 1 || days > MAX_VALIDITY_DAYS) {
+            return Response.text(400, "validityDays must be 1 to " + MAX_VALIDITY_DAYS);
         }
         c.clientDays = (int) days;
         api.server.updateConfig(c);
@@ -205,7 +247,7 @@ final class ConfigRoutes {
         } catch (NumberFormatException e) {
             return Response.text(400, "latitude and longitude are required numbers");
         }
-        if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        if (!org.jtak.util.Geo.isOnGlobe(lat, lon)) {
             return Response.text(400, "latitude or longitude out of range");
         }
         String name = q.query("name", "Locate").strip();

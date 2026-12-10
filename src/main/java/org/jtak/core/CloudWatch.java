@@ -24,6 +24,11 @@ import java.util.logging.Logger;
 
 /** Sends the server's metrics to Amazon CloudWatch on a schedule. */
 public final class CloudWatch {
+    private static final int REQUEST_TIMEOUT_SECONDS = 20;
+    // CloudWatch takes up to 1000 metrics per request and 30 dimensions per metric.
+    private static final int DEFAULT_BATCH = 20;
+    private static final int MAX_BATCH = 1000;
+    private static final int MAX_DIMENSIONS = 30;
     private static final Logger LOG = Logger.getLogger(CloudWatch.class.getName());
 
     /** One measurement as the Prometheus page shows it, with label names and values alternating. */
@@ -35,7 +40,10 @@ public final class CloudWatch {
 
     private final Supplier<Config> config;
     public volatile Supplier<List<Sample>> samples = List::of;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).build();
+    private final HttpClient http =
+            HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                    .build();
     private final Map<String, Double> last = new HashMap<>();
     private Aws.Provider provider;
     private Aws.Credentials providerFor;
@@ -144,7 +152,7 @@ public final class CloudWatch {
         if (endpoint.isEmpty()) {
             endpoint = "https://monitoring." + region + ".amazonaws.com/";
         }
-        int batch = (int) Math.min(1000, Math.max(1, Json.num(cfg(), "batchSize", 20)));
+        int batch = (int) Math.min(MAX_BATCH, Math.max(1, Json.num(cfg(), "batchSize", DEFAULT_BATCH)));
         String namespace = Json.str(cfg(), "namespace", "").isEmpty() ? "takserver" : Json.str(cfg(), "namespace", "");
         String name = Json.str(cfg(), "name", "");
         Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
@@ -158,8 +166,11 @@ public final class CloudWatch {
                 Datum d = part.get(j);
                 String pre = "MetricData.member." + (j + 1) + ".";
                 form.put(pre + "MetricName", d.name());
-                form.put(pre + "Value", d.value() == Math.rint(d.value()) && Math.abs(d.value()) < 1e15 ? Long.toString((long) d.value())
-                        : Double.toString(d.value()));
+                form.put(
+                        pre + "Value",
+                        d.value() == Math.rint(d.value()) && Math.abs(d.value()) < 1e15
+                                ? Long.toString((long) d.value())
+                                : Double.toString(d.value()));
                 form.put(pre + "Unit", d.unit());
                 form.put(pre + "Timestamp", now.toString());
                 int n = 0;
@@ -168,7 +179,7 @@ public final class CloudWatch {
                     form.put(pre + "Dimensions.member." + n + ".Name", "Name");
                     form.put(pre + "Dimensions.member." + n + ".Value", name);
                 }
-                for (int k = 0; k + 1 < d.labels().size() && n < 30; k += 2) {
+                for (int k = 0; k + 1 < d.labels().size() && n < MAX_DIMENSIONS; k += 2) {
                     n++;
                     form.put(pre + "Dimensions.member." + n + ".Name", d.labels().get(k));
                     form.put(pre + "Dimensions.member." + n + ".Value", d.labels().get(k + 1).isEmpty() ? "-" : d.labels().get(k + 1));
@@ -185,8 +196,11 @@ public final class CloudWatch {
             byte[] body = b.toString().getBytes(StandardCharsets.UTF_8);
             URI uri = URI.create(endpoint);
             String ct = "application/x-www-form-urlencoded; charset=utf-8";
-            HttpRequest.Builder rb = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(20)).header("Content-Type", ct)
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+            HttpRequest.Builder rb =
+                    HttpRequest.newBuilder(uri)
+                            .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                            .header("Content-Type", ct)
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(body));
             Aws.sign("POST", uri, Map.of("content-type", ct), body, creds, region, "monitoring", now).forEach(rb::header);
             HttpResponse<String> r;
             try {

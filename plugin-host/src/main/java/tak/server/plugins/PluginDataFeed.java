@@ -16,8 +16,15 @@ public class PluginDataFeed implements Serializable {
     private boolean federated;
     private boolean binaryPayloadWebsocketOnly;
 
-    public PluginDataFeed(String uuid, String name, List<String> tags, boolean archive, boolean sync, List<String> filterGroups,
-            boolean federated, boolean binaryPayloadWebsocketOnly) {
+    public PluginDataFeed(
+            String uuid,
+            String name,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            List<String> filterGroups,
+            boolean federated,
+            boolean binaryPayloadWebsocketOnly) {
         this.uuid = uuid;
         this.name = name;
         this.tags = tags == null ? new ArrayList<>() : tags;
@@ -28,12 +35,24 @@ public class PluginDataFeed implements Serializable {
         this.binaryPayloadWebsocketOnly = binaryPayloadWebsocketOnly;
     }
 
-    public PluginDataFeed(String uuid, String name, List<String> tags, boolean archive, boolean sync, List<String> filterGroups,
+    public PluginDataFeed(
+            String uuid,
+            String name,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            List<String> filterGroups,
             boolean federated) {
         this(uuid, name, tags, archive, sync, filterGroups, federated, false);
     }
 
-    public PluginDataFeed(String uuid, String name, List<String> tags, boolean archive, boolean sync, boolean federated) {
+    public PluginDataFeed(
+            String uuid,
+            String name,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            boolean federated) {
         this(uuid, name, tags, archive, sync, null, federated, false);
     }
 

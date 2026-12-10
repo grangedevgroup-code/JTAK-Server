@@ -26,6 +26,11 @@ import static org.jtak.api.Api.SIGNED_IN;
 
 /** GeoChat history and sending for the dashboard. */
 final class ChatRoutes {
+    // Chat history requests cover a day by default and at most a month.
+    private static final int DEFAULT_HISTORY_HOURS = 24;
+    private static final int MAX_HISTORY_HOURS = 720;
+    private static final int MAX_HISTORY_MESSAGES = 5000;
+    private static final int MAX_MESSAGE_CHARS = 4000;
     static final String ALL = "All Chat Rooms";
     private final Api api;
 
@@ -51,10 +56,17 @@ final class ChatRoutes {
 
     private Response history(Request q) throws IOException {
         Identity id = Api.who(q);
-        int hours = (int) Math.max(1, Math.min(720, MartiRoutes.parseLong(q.query("hours"), 24)));
+        int hours =
+                (int)
+                        Math.max(
+                                1,
+                                Math.min(
+                                        MAX_HISTORY_HOURS,
+                                        MartiRoutes.parseLong(
+                                                q.query("hours"), DEFAULT_HISTORY_HOURS)));
         Instant to = Instant.now();
         List<History.Entry> hits = api.server.history.search(to.minus(Duration.ofHours(hours)), to,
-                rec -> Json.str(rec, "type", "").startsWith("b-t-f"), 5000);
+                rec -> Json.str(rec, "type", "").startsWith("b-t-f"), MAX_HISTORY_MESSAGES);
         List<Map<String, Object>> out = new ArrayList<>();
         String mine = webUid(id.name());
         for (History.Entry e : hits) {
@@ -80,7 +92,12 @@ final class ChatRoutes {
         }
         Xml grp = chat.child("chatgrp");
         Xml link = ev.detail.child("link");
-        String senderUid = link != null ? link.attr("uid") : grp != null ? grp.attr("uid0") : "";
+        String senderUid = "";
+        if (link != null) {
+            senderUid = link.attr("uid");
+        } else if (grp != null) {
+            senderUid = grp.attr("uid0");
+        }
         String room = chat.attr("chatroom");
         String toUid = chat.attr("id");
         return Json.map("uid", ev.uid, "time", ev.time.toString(),
@@ -109,7 +126,7 @@ final class ChatRoutes {
         Identity id = Api.who(q);
         Map<String, Object> body = Json.parseObject(q.bodyText());
         String text = Json.str(body, "text", "").strip();
-        if (text.isEmpty() || text.length() > 4000) {
+        if (text.isEmpty() || text.length() > MAX_MESSAGE_CHARS) {
             return Response.text(400, "write a message of up to 4000 characters");
         }
         String toUid = Json.str(body, "toUid", "");

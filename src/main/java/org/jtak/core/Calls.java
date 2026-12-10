@@ -26,6 +26,13 @@ import java.util.regex.Pattern;
 
 /** Voice and video calls between dashboard users: WebRTC signaling rooms plus a STUN and TURN relay. */
 public final class Calls implements AutoCloseable {
+    // The standard STUN and TURN port, and the UDP ports relayed media uses unless settings say otherwise.
+    public static final int DEFAULT_TURN_PORT = 3478;
+    private static final int[] DEFAULT_RELAY_PORTS = {
+        org.jtak.net.Turn.DEFAULT_RELAY_PORT_MIN, org.jtak.net.Turn.DEFAULT_RELAY_PORT_MAX
+    };
+    private static final java.time.Duration RELAY_CREDENTIAL_LIFE = java.time.Duration.ofHours(12);
+    private static final int MAX_SIGNAL_BYTES = 60000;
     private static final Logger LOG = Logger.getLogger(Calls.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
     static final int MAX_ROOM = 8;
@@ -78,7 +85,13 @@ public final class Calls implements AutoCloseable {
     /** The relay's UDP port, where a negative value turns the relay off and an unset value means 3478. */
     int turnPort() {
         long p = Json.num(cfg(), "turnPort", 0);
-        return p < 0 ? 0 : p == 0 ? 3478 : (int) Math.min(p, 65535);
+        if (p < 0) {
+            return 0;
+        }
+        if (p == 0) {
+            return DEFAULT_TURN_PORT;
+        }
+        return (int) Math.min(p, org.jtak.net.Ports.MAX_PORT);
     }
 
     /** The relayed port range from a "low-high" setting, or 49160 to 49200 when it is unset or invalid. */
@@ -87,13 +100,14 @@ public final class Calls implements AutoCloseable {
         try {
             int a = Integer.parseInt(parts[0].trim());
             int b = Integer.parseInt(parts[1].trim());
-            if (a >= 1024 && b <= 65535 && b >= a) {
+            if (a >= 1024 && b <= org.jtak.net.Ports.MAX_PORT && b >= a) {
                 return new int[] {a, b};
             }
         } catch (RuntimeException e) {
-            return new int[] {49160, 49200};
+            // A range that does not parse falls back to the default relay ports.
+            return DEFAULT_RELAY_PORTS.clone();
         }
-        return new int[] {49160, 49200};
+        return DEFAULT_RELAY_PORTS.clone();
     }
 
     /** Starts, restarts or stops the relay to match the settings. */
@@ -101,7 +115,20 @@ public final class Calls implements AutoCloseable {
         Config c = config.get();
         String relayAddress = Json.str(cfg(), "relayAddress", "").trim();
         int[] range = relayRange(Json.str(cfg(), "relayPorts", ""));
-        String key = enabled() + "|" + turnPort() + "|" + range[0] + "-" + range[1] + "|" + relayAddress + "|" + c.bind + "|" + c.address;
+        String key =
+                enabled()
+                        + "|"
+                        + turnPort()
+                        + "|"
+                        + range[0]
+                        + "-"
+                        + range[1]
+                        + "|"
+                        + relayAddress
+                        + "|"
+                        + c.bind
+                        + "|"
+                        + c.address;
         if (key.equals(turnKey)) {
             return;
         }
@@ -123,10 +150,15 @@ public final class Calls implements AutoCloseable {
             }
         }
         try {
-            turn = Turn.listen(c.bind, turnPort(), new Turn.Settings("jtak", secret, relayIp, range[0], range[1], 10, null));
+            turn =
+                    Turn.listen(
+                            c.bind,
+                            turnPort(),
+                            new Turn.Settings(
+                                    "jtak", secret, relayIp, range[0], range[1], 10, null));
             LOG.info("call relay (STUN/TURN) listening on UDP " + turnPort() + ", relay " + relayIp + " ports " + range[0] + "-" + range[1]);
         } catch (IOException e) {
-            LOG.warning("call relay (TURN) not started on UDP " + turnPort() + ": " + e.getMessage());
+            LOG.warning("call relay not started: " + e.getMessage());
         }
     }
 
@@ -181,11 +213,11 @@ public final class Calls implements AutoCloseable {
         List<String> stun = new ArrayList<>();
         List<String> relay = new ArrayList<>();
         for (String h : hosts) {
-            String hh = h.contains(":") ? "[" + h + "]" : h;
+            String hh = org.jtak.util.Hosts.forUrl(h);
             stun.add("stun:" + hh + ":" + port);
             relay.add("turn:" + hh + ":" + port + "?transport=udp");
         }
-        String[] cred = Turn.credentials(secret, user, Duration.ofHours(12));
+        String[] cred = Turn.credentials(secret, user, RELAY_CREDENTIAL_LIFE);
         return List.of(Json.map("urls", stun), Json.map("urls", relay, "username", cred[0], "credential", cred[1]));
     }
 
@@ -339,7 +371,7 @@ public final class Calls implements AutoCloseable {
 
     private void signal(Conn c, Map<String, Object> m, int size) {
         Room room = rooms.get(c.room);
-        if (room == null || size > 60000 || !(m.get("data") instanceof Map<?, ?>)) {
+        if (room == null || size > MAX_SIGNAL_BYTES || !(m.get("data") instanceof Map<?, ?>)) {
             return;
         }
         String to = Json.str(m, "to", "");

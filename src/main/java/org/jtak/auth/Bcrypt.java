@@ -10,7 +10,20 @@ import java.util.Arrays;
 public final class Bcrypt {
     private static final String ALPHABET = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     private static final int[] DECODE = new int[128];
-    private static final int[] PI_WORDS = piWords(18 + 1024);
+    // Blowfish keeps an 18-word P array and four S-boxes of 256 words, all started from the digits of pi.
+    private static final int P_WORDS = 18;
+    private static final int S_BOX_WORDS = 256;
+    private static final int S_WORDS = S_BOX_WORDS * 4;
+    private static final int[] PI_WORDS = piWords(P_WORDS + S_WORDS);
+    // Bcrypt reads at most 72 password bytes and stores a 16-byte salt and a 23-byte hash.
+    public static final int MAX_PASSWORD_BYTES = 72;
+    private static final int SALT_BYTES = 16;
+    private static final int HASH_BYTES = 23;
+    private static final int MIN_COST = 4;
+    private static final int MAX_COST = 31;
+    // A setting reads like $2b$12$ followed by the 22-character salt.
+    private static final int PREFIX_CHARS = 7;
+    private static final int SETTING_CHARS = 29;
     private static final int[] MAGIC = words("OrpheanBeholderScryDoubt".getBytes(StandardCharsets.US_ASCII));
     private static final SecureRandom RNG = new SecureRandom();
     public static final int DEFAULT_COST = 10;
@@ -22,15 +35,17 @@ public final class Bcrypt {
         }
     }
 
-    private final int[] p = new int[18];
-    private final int[] s = new int[1024];
+    private final int[] p = new int[P_WORDS];
+    private final int[] s = new int[S_WORDS];
 
     private Bcrypt() {
-        System.arraycopy(PI_WORDS, 0, p, 0, 18);
-        System.arraycopy(PI_WORDS, 18, s, 0, 1024);
+        System.arraycopy(PI_WORDS, 0, p, 0, P_WORDS);
+        System.arraycopy(PI_WORDS, P_WORDS, s, 0, S_WORDS);
     }
 
     /** Computes the fractional hexadecimal digits of pi that seed Blowfish. */
+    // Computes the hexadecimal digits of pi with Machin's formula, which Blowfish uses as its starting state.
+    @SuppressWarnings("checkstyle:magicnumber")
     static int[] piWords(int count) {
         int bits = count * 32 + 64;
         BigInteger one = BigInteger.ONE.shiftLeft(bits);
@@ -66,10 +81,14 @@ public final class Bcrypt {
         return w;
     }
 
+    // The Blowfish round function, mixing one word through the four S-boxes.
+    @SuppressWarnings("checkstyle:magicnumber")
     private int f(int x) {
         return ((s[x >>> 24] + s[256 | ((x >>> 16) & 0xff)]) ^ s[512 | ((x >>> 8) & 0xff)]) + s[768 | (x & 0xff)];
     }
 
+    // Runs the 16 Blowfish rounds on one 64-bit block.
+    @SuppressWarnings("checkstyle:magicnumber")
     private void encipher(int[] lr, int off) {
         int l = lr[off];
         int r = lr[off + 1];
@@ -91,6 +110,8 @@ public final class Bcrypt {
         return w;
     }
 
+    // Mixes the salt and key into the cipher state as the bcrypt setup step defines.
+    @SuppressWarnings("checkstyle:magicnumber")
     private void expand(byte[] salt, byte[] key) {
         int[] kp = {0};
         for (int k = 0; k < 18; k++) {
@@ -118,6 +139,8 @@ public final class Bcrypt {
         }
     }
 
+    // Runs the expensive bcrypt setup and encrypts the fixed text 64 times.
+    @SuppressWarnings("checkstyle:magicnumber")
     private static byte[] raw(byte[] password, byte[] salt, int cost) {
         Bcrypt b = new Bcrypt();
         b.expand(salt, password);
@@ -201,8 +224,8 @@ public final class Bcrypt {
 
     private static byte[] keyBytes(String password) {
         byte[] pw = password.getBytes(StandardCharsets.UTF_8);
-        byte[] key = Arrays.copyOf(pw, Math.min(pw.length + 1, 72));
-        if (pw.length < 72) {
+        byte[] key = Arrays.copyOf(pw, Math.min(pw.length + 1, MAX_PASSWORD_BYTES));
+        if (pw.length < MAX_PASSWORD_BYTES) {
             key[pw.length] = 0;
         }
         return key;
@@ -213,14 +236,17 @@ public final class Bcrypt {
     }
 
     public static String hash(String password, int cost) {
-        byte[] salt = new byte[16];
+        byte[] salt = new byte[SALT_BYTES];
         RNG.nextBytes(salt);
-        return hash(password, "$2b$" + (cost < 10 ? "0" : "") + cost + "$" + encode(salt, 16));
+        return hash(password, "$2b$" + (cost < 10 ? "0" : "") + cost + "$" + encode(salt, SALT_BYTES));
     }
 
     /** Hashes a password with the version, cost and salt of an existing hash or salt string. */
     public static String hash(String password, String setting) {
-        if (setting.length() < 29 || setting.charAt(0) != '$' || setting.charAt(1) != '2' || setting.charAt(3) != '$'
+        if (setting.length() < SETTING_CHARS
+                || setting.charAt(0) != '$'
+                || setting.charAt(1) != '2'
+                || setting.charAt(3) != '$'
                 || setting.charAt(6) != '$') {
             throw new IllegalArgumentException("not a bcrypt hash");
         }
@@ -229,13 +255,13 @@ public final class Bcrypt {
             throw new IllegalArgumentException("unsupported bcrypt version");
         }
         int cost = Integer.parseInt(setting.substring(4, 6));
-        if (cost < 4 || cost > 31) {
+        if (cost < MIN_COST || cost > MAX_COST) {
             throw new IllegalArgumentException("bcrypt cost out of range");
         }
-        String saltText = setting.substring(7, 29);
-        byte[] salt = decode(saltText, 16);
+        String saltText = setting.substring(PREFIX_CHARS, SETTING_CHARS);
+        byte[] salt = decode(saltText, SALT_BYTES);
         byte[] h = raw(keyBytes(password), salt, cost);
-        return setting.substring(0, 7) + encode(salt, 16) + encode(h, 23);
+        return setting.substring(0, PREFIX_CHARS) + encode(salt, SALT_BYTES) + encode(h, HASH_BYTES);
     }
 
     public static boolean isHash(String s) {

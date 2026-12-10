@@ -20,6 +20,17 @@ import java.util.logging.Logger;
 
 /** The built-in live video server, its sign-in rules and the video feeds it lists for TAK clients. */
 public final class LiveVideo {
+    // ATAK players give up on a stream after this long without data.
+    private static final int PLAYER_NETWORK_TIMEOUT_MS = 5000;
+    private static final java.time.Duration STREAM_START_WAIT = java.time.Duration.ofSeconds(20);
+    private static final int DEFAULT_RECORD_MINUTES = 30;
+    // Recordings sit in folders by stream path, which are never deeper than this.
+    private static final int MAX_RECORDING_DEPTH = 12;
+    // Ports the video server uses when its settings leave them out.
+    public static final int DEFAULT_RTSP_PORT = 8554;
+    public static final int DEFAULT_RTP_PORT = 8000;
+    public static final int DEFAULT_RTMP_PORT = 1935;
+
     private static final Logger LOG = Logger.getLogger(LiveVideo.class.getName());
 
     public final Registry registry = new Registry();
@@ -28,7 +39,8 @@ public final class LiveVideo {
     private final Collection videos;
     private final Supplier<String> publicHost;
     private final java.nio.file.Path recordingsDir;
-    private final Map<String, java.util.concurrent.atomic.AtomicBoolean> recorders = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, java.util.concurrent.atomic.AtomicBoolean> recorders =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private RtspServer rtsp;
     private org.jtak.media.RtmpServer rtmp;
     private volatile int rtspPort;
@@ -67,8 +79,8 @@ public final class LiveVideo {
         RtspServer s = new RtspServer(registry);
         s.auth = this::check;
         s.maxConns = c.maxClients;
-        int port = (int) Json.num(cfg(), "rtspPort", 8554);
-        int rtp = (int) Json.num(cfg(), "rtpPort", 8000);
+        int port = (int) Json.num(cfg(), "rtspPort", DEFAULT_RTSP_PORT);
+        int rtp = (int) Json.num(cfg(), "rtpPort", DEFAULT_RTP_PORT);
         if (port <= 0) {
             return;
         }
@@ -87,7 +99,7 @@ public final class LiveVideo {
             }
         }
         rtsp = s;
-        int rtmpWanted = (int) Json.num(cfg(), "rtmpPort", 1935);
+        int rtmpWanted = (int) Json.num(cfg(), "rtmpPort", DEFAULT_RTMP_PORT);
         if (rtmpWanted > 0) {
             org.jtak.media.RtmpServer r = new org.jtak.media.RtmpServer(registry);
             r.auth = this::check;
@@ -162,11 +174,11 @@ public final class LiveVideo {
         List<String> groups = u == null ? List.of() : new ArrayList<>(u.inGroups());
         st.setMeta("groups", groups);
         String host = publicHost.get();
-        String url = "rtsp://" + (host.contains(":") ? "[" + host + "]" : host) + ":" + rtspPort + "/" + st.name;
+        String url = "rtsp://" + org.jtak.util.Hosts.forUrl(host) + ":" + rtspPort + "/" + st.name;
         String uid = feedUid(st.name);
         videos.put(uid, Json.map("uuid", uid, "alias", st.name, "active", true, "owner", st.publisher, "groups", groups,
                 "live", true, "feeds", List.of(Json.map("uuid", uid + "-feed", "alias", st.name, "url", url,
-                        "rtspReliable", 1, "networkTimeout", 5000, "bufferTime", -1, "active", true)),
+                        "rtspReliable", 1, "networkTimeout", PLAYER_NETWORK_TIMEOUT_MS, "bufferTime", -1, "active", true)),
                 "updated", Instant.now().toString()));
         LOG.info("live video stream available path=" + st.name + " by " + st.publisher + " from " + st.source);
         if (shouldRecord(st.name)) {
@@ -245,7 +257,7 @@ public final class LiveVideo {
         org.jtak.media.Live live;
         try {
             live = org.jtak.media.Live.of(st);
-            String wait = live.await(java.time.Duration.ofSeconds(20));
+            String wait = live.await(STREAM_START_WAIT);
             if (!wait.isEmpty()) {
                 LOG.warning("stream " + st.name + " cannot be recorded: " + wait);
                 return;
@@ -268,16 +280,22 @@ public final class LiveVideo {
     }
 
     /** Records one file and returns true when recording should end rather than roll over to a new file. */
-    private boolean recordSegment(Registry.Stream st, org.jtak.media.Live live, java.util.concurrent.atomic.AtomicBoolean stop) {
+    private boolean recordSegment(
+            Registry.Stream st,
+            org.jtak.media.Live live,
+            java.util.concurrent.atomic.AtomicBoolean stop) {
         Object[] params = live.params();
         if (params == null) {
             return true;
         }
         org.jtak.media.H264.SpsInfo info = (org.jtak.media.H264.SpsInfo) params[2];
         Instant start = Instant.now();
-        long minutes = Math.max(1, Json.num(cfg(), "recordMinutes", 30));
+        long minutes = Math.max(1, Json.num(cfg(), "recordMinutes", DEFAULT_RECORD_MINUTES));
         Instant end = start.plus(java.time.Duration.ofMinutes(minutes));
-        String stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(java.time.ZoneOffset.UTC).format(start);
+        String stamp =
+                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+                        .withZone(java.time.ZoneOffset.UTC)
+                        .format(start);
         java.nio.file.Path file = recordingsDir.resolve(st.name).resolve(stamp + ".mp4").normalize();
         if (!file.startsWith(recordingsDir.normalize())) {
             LOG.warning("refused to record " + st.name + " outside the recordings folder");
@@ -324,9 +342,28 @@ public final class LiveVideo {
             return ended;
         }
         try {
-            Map<String, Object> meta = Json.map("path", st.name, "file", file.getFileName().toString(), "start", start.toString(),
-                    "end", Instant.now().toString(), "duration", Math.round(dur * 1000) / 1000.0, "size", java.nio.file.Files.size(file),
-                    "publisher", st.publisher, "groups", groups(st), "width", info.width(), "height", info.height());
+            Map<String, Object> meta =
+                    Json.map(
+                            "path",
+                            st.name,
+                            "file",
+                            file.getFileName().toString(),
+                            "start",
+                            start.toString(),
+                            "end",
+                            Instant.now().toString(),
+                            "duration",
+                            org.jtak.util.Numbers.round(dur, 3),
+                            "size",
+                            java.nio.file.Files.size(file),
+                            "publisher",
+                            st.publisher,
+                            "groups",
+                            groups(st),
+                            "width",
+                            info.width(),
+                            "height",
+                            info.height());
             java.nio.file.Files.writeString(file.resolveSibling(file.getFileName() + ".json"), Json.write(meta));
         } catch (IOException e) {
             LOG.warning("could not save recording details for " + st.name + ": " + e.getMessage());
@@ -340,7 +377,7 @@ public final class LiveVideo {
         if (!java.nio.file.Files.isDirectory(recordingsDir)) {
             return out;
         }
-        try (var walk = java.nio.file.Files.walk(recordingsDir, 12)) {
+        try (var walk = java.nio.file.Files.walk(recordingsDir, MAX_RECORDING_DEPTH)) {
             for (java.nio.file.Path p : walk.filter(x -> x.toString().endsWith(".mp4.json")).toList()) {
                 try {
                     out.add(Json.parseObject(java.nio.file.Files.readString(p)));
@@ -401,6 +438,7 @@ public final class LiveVideo {
             java.nio.file.Files.deleteIfExists(full.resolveSibling(full.getFileName() + ".json"));
             return a;
         } catch (IOException e) {
+            // Returns false so the caller can tell the recording was not deleted.
             return false;
         }
     }

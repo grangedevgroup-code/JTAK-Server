@@ -29,6 +29,22 @@ import java.util.logging.Logger;
 
 /** Relays chat, alerts and shared locations between TAK and one Telegram chat through a bot. */
 public final class Telegram {
+    private static final int MAX_RETRY_DELAY_MS = 120_000;
+
+    private static final int CONNECT_TIMEOUT_SECONDS = 15;
+    private static final int REQUEST_TIMEOUT_SECONDS = 30;
+    private static final int TEST_MESSAGE_TIMEOUT_SECONDS = 20;
+    // Telegram holds a getUpdates request open this long, so the client waits a little longer before giving up.
+    private static final int LONG_POLL_SECONDS = 25;
+    private static final int LONG_POLL_TIMEOUT_SECONDS = 50;
+    private static final int OUTBOX_MESSAGES = 256;
+    // Shared locations last as long as Telegram's live period, at most a day, or ten minutes for a single pin.
+    private static final long MAX_LIVE_SECONDS = 86400;
+    private static final int PIN_STALE_SECONDS = 600;
+    private static final int MAX_CHAT_CHARS = 2000;
+    // Stands in for a missing coordinate so the range check rejects it.
+    private static final double NO_COORDINATE = 999;
+
     private static final Logger LOG = Logger.getLogger(Telegram.class.getName());
     private static final String UID_PREFIX = "telegram-";
     private static final Map<String, String> ALERTS = Map.of("b-a-o-tbl", "911 alert", "b-a-o-pan", "Ring the bell",
@@ -37,7 +53,10 @@ public final class Telegram {
     private final Broker broker;
     private final Directory directory;
     private final Supplier<Config> config;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    private final HttpClient http =
+            HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
+                    .build();
     private final AtomicLong in = new AtomicLong();
     private final AtomicLong out = new AtomicLong();
     private final Map<String, Instant> seenAlerts = new ConcurrentHashMap<>();
@@ -48,7 +67,7 @@ public final class Telegram {
     /** One running bridge with its own settings, threads and outgoing queue. */
     final class Run {
         final Map<String, Object> cfg;
-        final BlockingQueue<String> outbox = new ArrayBlockingQueue<>(256);
+        final BlockingQueue<String> outbox = new ArrayBlockingQueue<>(OUTBOX_MESSAGES);
         final Consumer<Message> tap = this::offer;
         volatile boolean stop;
         Thread poller;
@@ -220,7 +239,7 @@ public final class Telegram {
 
     private void poll(Run r) {
         try {
-            if (call(r, "getMe", Map.of(), Duration.ofSeconds(30)) instanceof Map<?, ?> me) {
+            if (call(r, "getMe", Map.of(), Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS)) instanceof Map<?, ?> me) {
                 botName = String.valueOf(me.get("username"));
             }
         } catch (IOException e) {
@@ -231,8 +250,8 @@ public final class Telegram {
         while (!r.stop) {
             Object res;
             try {
-                res = call(r, "getUpdates", Json.map("offset", offset, "timeout", 25,
-                        "allowed_updates", List.of("message", "edited_message")), Duration.ofSeconds(50));
+                res = call(r, "getUpdates", Json.map("offset", offset, "timeout", LONG_POLL_SECONDS,
+                        "allowed_updates", List.of("message", "edited_message")), Duration.ofSeconds(LONG_POLL_TIMEOUT_SECONDS));
                 setError("");
                 delay = 1000;
             } catch (IOException e) {
@@ -245,7 +264,7 @@ public final class Telegram {
                 } catch (InterruptedException ie) {
                     return;
                 }
-                delay = Math.min(delay * 2, 120_000);
+                delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
                 continue;
             }
             if (!(res instanceof List<?> ups)) {
@@ -292,13 +311,13 @@ public final class Telegram {
             if (!r.flag("locations", true)) {
                 return;
             }
-            double lat = Json.dbl(loc, "latitude", 999);
-            double lon = Json.dbl(loc, "longitude", 999);
-            if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+            double lat = Json.dbl(loc, "latitude", NO_COORDINATE);
+            double lon = Json.dbl(loc, "longitude", NO_COORDINATE);
+            if (!org.jtak.util.Geo.isOnGlobe(lat, lon)) {
                 return;
             }
             long live = Json.num(loc, "live_period", 0);
-            CotEvent e = CotEvent.create(uid, "a-f-G-U-C", live > 0 ? Math.min(live, 86400) : 600);
+            CotEvent e = CotEvent.create(uid, "a-f-G-U-C", live > 0 ? Math.min(live, MAX_LIVE_SECONDS) : PIN_STALE_SECONDS);
             e.how = "m-g";
             e.lat = lat;
             e.lon = lon;
@@ -319,8 +338,8 @@ public final class Telegram {
         if (text.isEmpty() || text.startsWith("/") || !r.flag("chat", true)) {
             return;
         }
-        if (text.length() > 2000) {
-            text = text.substring(0, 2000);
+        if (text.length() > MAX_CHAT_CHARS) {
+            text = text.substring(0, MAX_CHAT_CHARS);
         }
         publish(r, GeoChat.message(name, uid, GeoChat.ALL, GeoChat.ALL, text), true);
     }
@@ -338,7 +357,7 @@ public final class Telegram {
         while (!r.stop) {
             String text;
             try {
-                text = r.outbox.poll(30, TimeUnit.SECONDS);
+                text = r.outbox.poll(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 return;
             }
@@ -347,7 +366,7 @@ public final class Telegram {
             }
             try {
                 call(r, "sendMessage", Json.map("chat_id", r.opt("chatId"), "text", text, "disable_web_page_preview", true),
-                        Duration.ofSeconds(30));
+                        Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS));
                 out.incrementAndGet();
             } catch (IOException e) {
                 setError(e.getMessage());
@@ -361,7 +380,7 @@ public final class Telegram {
         if (r == null) {
             throw new IOException("turn on the Telegram bridge and save its bot token and chat id first");
         }
-        call(r, "sendMessage", Json.map("chat_id", r.opt("chatId"), "text", "Test message from " + serverName), Duration.ofSeconds(20));
+        call(r, "sendMessage", Json.map("chat_id", r.opt("chatId"), "text", "Test message from " + serverName), Duration.ofSeconds(TEST_MESSAGE_TIMEOUT_SECONDS));
     }
 
     public Map<String, Object> status() {

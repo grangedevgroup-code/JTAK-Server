@@ -26,6 +26,10 @@ import static org.jtak.api.Api.USER;
 
 /** The OAuth token endpoint, token and sign-in helpers, and the video connection manager. */
 final class AuthVideoRoutes {
+    private static final int MAX_REDIRECT_CHARS = 512;
+    private static final int MAX_ALIAS_CHARS = 200;
+    // A video feed announcement stays on the map for a day.
+    private static final int VIDEO_ANNOUNCE_STALE_SECONDS = 86400;
     private static final Logger LOG = Logger.getLogger(AuthVideoRoutes.class.getName());
     private static final String VIDEO_TYPE = "com.bbn.marti.video.VideoConnection";
 
@@ -42,7 +46,7 @@ final class AuthVideoRoutes {
     /** A path on this server to return to after sign-in, never another site. */
     static String localPath(String next) {
         return next != null && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\")
-                && next.length() < 512 && next.chars().noneMatch(ch -> ch < 0x20) ? next : "/";
+                && next.length() < MAX_REDIRECT_CHARS && next.chars().noneMatch(ch -> ch < 0x20) ? next : "/";
     }
 
     private String redirectUri(Request q) {
@@ -90,7 +94,7 @@ final class AuthVideoRoutes {
         String next = org.jtak.util.Xml.escape(p.next());
         return Response.html("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url="
                 + next + "\"><title>Signed in</title></head><body><a href=\"" + next + "\">Continue</a></body></html>")
-                .header("Content-Security-Policy", "default-src 'none'").cookie(clear).cookie(api.sessionCookie(q, sid, 12 * 3600));
+                .header("Content-Security-Policy", "default-src 'none'").cookie(clear).cookie(api.sessionCookie(q, sid, Api.SESSION_SECONDS));
     }
 
     void register(Router r) {
@@ -103,8 +107,18 @@ final class AuthVideoRoutes {
         r.add("GET", "/login/refresh", PUBLIC, q -> Response.redirect("/login/auth?next=" + java.net.URLEncoder.encode(
                 localPath(q.query("next", "")), java.nio.charset.StandardCharsets.UTF_8)));
         for (String p : List.of("/login/.well-known/openid-configuration", "/.well-known/openid-configuration")) {
-            r.add("GET", p, PUBLIC, q -> Response.bytes(200, "application/json",
-                    api.server.oidc.openIdConfiguration(api.baseUrl(q)).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            r.add(
+                    "GET",
+                    p,
+                    PUBLIC,
+                    q ->
+                            Response.bytes(
+                                    200,
+                                    "application/json",
+                                    api.server
+                                            .oidc
+                                            .openIdConfiguration(api.baseUrl(q))
+                                            .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         }
         r.add("GET", "/logout", PUBLIC, q -> {
             api.endSession(q);
@@ -212,7 +226,7 @@ final class AuthVideoRoutes {
     /** Checks a video connection body and fills in its ids, returning an error text or null. */
     private static String clean(Map<String, Object> v) {
         String alias = Json.str(v, "alias", "").strip();
-        if (alias.isEmpty() || alias.length() > 200) {
+        if (alias.isEmpty() || alias.length() > MAX_ALIAS_CHARS) {
             return "a video connection needs an alias up to 200 characters";
         }
         List<Map<String, Object>> feeds = Json.objects(v, "feeds");
@@ -446,7 +460,12 @@ final class AuthVideoRoutes {
             }
             org.jtak.util.Xml uid = fx.child("uid");
             org.jtak.util.Xml alias = fx.child("alias");
-            String err = saveLegacy(id, f, uid == null ? "" : uid.text.strip(), alias == null ? "" : alias.text.strip());
+            String err =
+                    saveLegacy(
+                            id,
+                            f,
+                            uid == null ? "" : uid.text.strip(),
+                            alias == null ? "" : alias.text.strip());
             if (err != null && !err.equals("address is required")) {
                 return Response.text(err.startsWith("only") ? 403 : 400, err);
             }
@@ -533,7 +552,7 @@ final class AuthVideoRoutes {
     /** The b-i-v event that puts a video feed on clients' maps and in their video lists. */
     org.jtak.cot.CotEvent videoEvent(Map<String, Object> v) {
         Map<String, Object> f = Json.objects(v, "feeds").isEmpty() ? Map.of() : Json.objects(v, "feeds").getFirst();
-        org.jtak.cot.CotEvent e = org.jtak.cot.CotEvent.create(Json.str(v, "uuid", ""), "b-i-v", 86400);
+        org.jtak.cot.CotEvent e = org.jtak.cot.CotEvent.create(Json.str(v, "uuid", ""), "b-i-v", VIDEO_ANNOUNCE_STALE_SECONDS);
         e.how = "m-g";
         try {
             e.lat = Double.parseDouble(Json.str(f, "latitude", "0"));
@@ -579,8 +598,12 @@ final class AuthVideoRoutes {
         java.net.URI u = parseUri(url);
         String alias = Json.str(b, "alias", "").strip();
         if (alias.isEmpty()) {
-            alias = u == null ? url : u.getRawPath() != null && u.getRawPath().length() > 1 ? u.getRawPath().substring(1)
-                    : u.getHost() == null ? url : u.getHost();
+            alias = url;
+            if (u != null && u.getRawPath() != null && u.getRawPath().length() > 1) {
+                alias = u.getRawPath().substring(1);
+            } else if (u != null && u.getHost() != null) {
+                alias = u.getHost();
+            }
         }
         List<String> groups = Json.strings(b, "groups");
         if (groups.isEmpty()) {

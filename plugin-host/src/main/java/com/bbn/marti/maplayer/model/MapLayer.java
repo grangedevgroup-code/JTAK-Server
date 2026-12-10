@@ -298,7 +298,13 @@ public class MapLayer implements Serializable, Comparable<MapLayer> {
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof MapLayer x && Objects.equals(id, x.id) && Objects.equals(name, x.name) && Objects.equals(description, x.description) && Objects.equals(type, x.type) && Objects.equals(url, x.url) && Objects.equals(uid, x.uid);
+        return o instanceof MapLayer x
+                && Objects.equals(id, x.id)
+                && Objects.equals(name, x.name)
+                && Objects.equals(description, x.description)
+                && Objects.equals(type, x.type)
+                && Objects.equals(url, x.url)
+                && Objects.equals(uid, x.uid);
     }
 
     @Override
@@ -308,7 +314,25 @@ public class MapLayer implements Serializable, Comparable<MapLayer> {
 
     @Override
     public String toString() {
-        return "MapLayer [" + "id=" + id + ", " + "name=" + name + ", " + "description=" + description + ", " + "type=" + type + ", " + "url=" + url + ", " + "uid=" + uid + "]";
+        return "MapLayer ["
+                + "id="
+                + id
+                + ", "
+                + "name="
+                + name
+                + ", "
+                + "description="
+                + description
+                + ", "
+                + "type="
+                + type
+                + ", "
+                + "url="
+                + url
+                + ", "
+                + "uid="
+                + uid
+                + "]";
     }
 
 }

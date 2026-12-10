@@ -39,6 +39,15 @@ import javax.net.ssl.SSLSocket;
 
 /** Two-way links to other TAK servers that connect as a client with a certificate from a link code. */
 public final class Links {
+    private static final int LINK_READ_TIMEOUT_MS = 5 * 60_000;
+
+    private static final int MAX_SLUG_CHARS = 40;
+    // Reconnects wait from 5 seconds, doubling up to 5 minutes.
+    private static final int MIN_BACKOFF_SECONDS = 5;
+    private static final int MAX_BACKOFF_SECONDS = 300;
+    // A link sends a ping every 30 seconds, halfway between presence updates.
+    private static final int PING_EVERY_SECONDS = 30;
+    private static final int PING_OFFSET_SECONDS = 15;
     private static final Logger LOG = Logger.getLogger(Links.class.getName());
     public static final String CODE_PREFIX = "jtak-link:";
     private static final List<String> ACCEPTED_PREFIXES = List.of(CODE_PREFIX, "golangtakserver-link:", "golangtak-link:");
@@ -87,8 +96,8 @@ public final class Links {
     static String slug(String s) {
         String out = s == null ? "" : s.strip().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]+", "-");
         out = org.jtak.util.Trim.ends(out, "-._");
-        if (out.length() > 40) {
-            out = org.jtak.util.Trim.end(out.substring(0, 40), "-._");
+        if (out.length() > MAX_SLUG_CHARS) {
+            out = org.jtak.util.Trim.end(out.substring(0, MAX_SLUG_CHARS), "-._");
         }
         return out;
     }
@@ -108,18 +117,35 @@ public final class Links {
         if (existing != null && !isLinkUser(user)) {
             throw new IllegalArgumentException("a user named " + user + " already exists and is not a server link; choose another name");
         }
-        List<String> g = groups == null || groups.isEmpty() ? (existing != null ? existing.inGroups() : cfg.defaultGroups) : groups;
+        List<String> g;
+        if (groups != null && !groups.isEmpty()) {
+            g = groups;
+        } else if (existing != null) {
+            g = existing.inGroups();
+        } else {
+            g = cfg.defaultGroups;
+        }
         server.directory.putUser(user, existing != null ? "" : org.jtak.auth.Accounts.secret(24) + "Aa1", false, g, g);
         invites.put(user, Json.map("user", user, "name", name.strip(), "created", Instant.now().toString()));
         CertAuthority.Issued is = server.ca.issueClient(user, Duration.ofDays(Math.max(1, cfg.clientDays)));
         server.directory.recordCert(is.cert(), user, "", "link");
         String host = server.publicHost();
-        String url = "tls://" + (host.contains(":") ? "[" + host + "]" : host) + ":" + cfg.tlsPort;
+        String url = "tls://" + org.jtak.util.Hosts.forUrl(host) + ":" + cfg.tlsPort;
         String body = Json.write(Json.map("v", 1, "server", cfg.name, "url", url,
                 "cert", Pem.certificate(is.cert()) + Pem.privateKey(is.key()), "ca", Pem.certificate(server.ca.cert())));
         LOG.info("server link code created for " + user + " at " + url);
-        return Json.map("code", CODE_PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(body.getBytes(StandardCharsets.UTF_8)),
-                "user", user, "url", url, "expires", is.cert().getNotAfter().toInstant().toString());
+        return Json.map(
+                "code",
+                CODE_PREFIX
+                        + Base64.getUrlEncoder()
+                                .withoutPadding()
+                                .encodeToString(body.getBytes(StandardCharsets.UTF_8)),
+                "user",
+                user,
+                "url",
+                url,
+                "expires",
+                is.cert().getNotAfter().toInstant().toString());
     }
 
     /** Adds a link from a code made by this or another compatible server and starts it. */
@@ -289,7 +315,10 @@ public final class Links {
             throw new IllegalArgumentException("link addresses look like tls://host:8089 or tcp://host:8087");
         }
         boolean tls = scheme.equals("tls") || scheme.equals("ssl");
-        int port = u.getPort() > 0 ? u.getPort() : tls ? 8089 : 8087;
+        int port = u.getPort();
+        if (port <= 0) {
+            port = tls ? org.jtak.Config.DEFAULT_TLS_PORT : org.jtak.Config.DEFAULT_TCP_PORT;
+        }
         String host = u.getHost().startsWith("[") ? u.getHost().substring(1, u.getHost().length() - 1) : u.getHost();
         return new Target(tls ? "tls" : "tcp", host, port);
     }
@@ -328,7 +357,7 @@ public final class Links {
                 r.since = Instant.now();
                 LOG.log(Level.FINE, "server link " + name + " failed", e);
             }
-            backoff = Math.min(Math.max(5, backoff * 2), 300);
+            backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
             try {
                 for (long waited = 0; waited < backoff * 10 && !r.stop.get() && !closed.get(); waited++) {
                     Thread.sleep(100);
@@ -347,7 +376,7 @@ public final class Links {
         if (t.scheme().equals("tls")) {
             SSLSocket ss = (SSLSocket) context(r.cfg).getSocketFactory().createSocket();
             r.socket = ss;
-            ss.connect(new InetSocketAddress(t.host(), t.port()), 15_000);
+            ss.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
             ss.setEnabledProtocols(Tls.PROTOCOLS);
             javax.net.ssl.SSLParameters p = ss.getSSLParameters();
             p.setEndpointIdentificationAlgorithm("HTTPS");
@@ -357,10 +386,10 @@ public final class Links {
         } else {
             s = new Socket();
             r.socket = s;
-            s.connect(new InetSocketAddress(t.host(), t.port()), 15_000);
+            s.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         }
         s.setTcpNoDelay(true);
-        s.setSoTimeout(5 * 60_000);
+        s.setSoTimeout(LINK_READ_TIMEOUT_MS);
         OutputStream out = s.getOutputStream();
         Object writeLock = new Object();
         String direction = Json.str(r.cfg, "direction", "both");
@@ -410,8 +439,8 @@ public final class Links {
                     if (tick % 60 == 0 && presence) {
                         writeRaw(out, writeLock, presence().toXmlString());
                     }
-                    if (tick % 30 == 15) {
-                        CotEvent ping = CotEvent.create(c.uid + "-ping", "t-x-c-t", 20);
+                    if (tick % PING_EVERY_SECONDS == PING_OFFSET_SECONDS) {
+                        CotEvent ping = CotEvent.create(c.uid + "-ping", "t-x-c-t", CotEvent.CONTROL_STALE_SECONDS);
                         ping.how = "h-g-i-g-o";
                         writeRaw(out, writeLock, ping.toXmlString());
                     }
@@ -434,6 +463,7 @@ public final class Links {
                 try {
                     e = f.protobuf() ? TakProto.decode(f.data()).event() : CotEvent.parse(f.data());
                 } catch (RuntimeException ex) {
+                    // An event that does not parse is skipped and the link stays open.
                     continue;
                 }
                 if (e == null || direction.equals("out") || e.type.startsWith("t-x-")) {

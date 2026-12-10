@@ -211,7 +211,9 @@ public final class Grpc {
         }
 
         /** Starts a call to a method path such as /package.Service/Method. */
-        public static ClientCall open(Http2 conn, String authority, String path, List<Hpack.Field> extra, int max) throws IOException {
+        public static ClientCall open(
+                Http2 conn, String authority, String path, List<Hpack.Field> extra, int max)
+                throws IOException {
             List<Hpack.Field> h = Http2.fields(":method", "POST", ":scheme", "https", ":path", path, ":authority", authority,
                     "content-type", "application/grpc+proto", "te", "trailers", "grpc-accept-encoding", "gzip",
                     "user-agent", "grpc-java-jtak/1.0");
@@ -272,7 +274,14 @@ public final class Grpc {
     }
 
     /** Makes one request and returns the single response, canceling it after the timeout. */
-    public static byte[] unary(Http2 conn, String authority, String path, List<Hpack.Field> extra, byte[] req, int max, long seconds)
+    public static byte[] unary(
+            Http2 conn,
+            String authority,
+            String path,
+            List<Hpack.Field> extra,
+            byte[] req,
+            int max,
+            long seconds)
             throws IOException {
         ClientCall c = ClientCall.open(conn, authority, path, extra, max);
         CompletableFuture<byte[]> f = new CompletableFuture<>();

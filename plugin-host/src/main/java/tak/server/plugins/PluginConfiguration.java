@@ -109,7 +109,8 @@ public class PluginConfiguration {
         return parseConfigToObject(objectType, new ObjectMapper(new YAMLFactory()));
     }
 
-    public <T> T parseConfigToObject(Class<T> objectType, ObjectMapper customMapper) throws DatabindException, IOException, StreamReadException {
+    public <T> T parseConfigToObject(Class<T> objectType, ObjectMapper customMapper)
+            throws DatabindException, IOException, StreamReadException {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
         mapper.configure(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY, true);
         if (file == null) {

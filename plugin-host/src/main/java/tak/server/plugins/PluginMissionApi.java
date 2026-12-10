@@ -14,13 +14,42 @@ public interface PluginMissionApi {
 
     Mission readMission(String name, boolean changes, boolean logs, Long secago, Date start, Date end) throws Exception;
 
-    Mission createMission(String name, String creatorUid, String[] groupNames, String description, String chatRoom, String baseLayer,
-            String bbox, List<String> boundingPolygon, String path, String classification, String tool, String password, String role,
-            Long expiration, byte[] missionPackage) throws Exception;
+    Mission createMission(
+            String name,
+            String creatorUid,
+            String[] groupNames,
+            String description,
+            String chatRoom,
+            String baseLayer,
+            String bbox,
+            List<String> boundingPolygon,
+            String path,
+            String classification,
+            String tool,
+            String password,
+            String role,
+            Long expiration,
+            byte[] missionPackage)
+            throws Exception;
 
-    Mission createMission(String name, String creatorUid, String[] groupNames, String description, String chatRoom, String baseLayer,
-            String bbox, List<String> boundingPolygon, String path, String classification, String tool, String password, String role,
-            Long expiration, Boolean inviteOnly, byte[] missionPackage) throws Exception;
+    Mission createMission(
+            String name,
+            String creatorUid,
+            String[] groupNames,
+            String description,
+            String chatRoom,
+            String baseLayer,
+            String bbox,
+            List<String> boundingPolygon,
+            String path,
+            String classification,
+            String tool,
+            String password,
+            String role,
+            Long expiration,
+            Boolean inviteOnly,
+            byte[] missionPackage)
+            throws Exception;
 
     Mission deleteMission(String name, String creatorUid, boolean deepDelete) throws Exception;
 
@@ -42,7 +71,13 @@ public interface PluginMissionApi {
 
     Mission getParent(String parentName) throws Exception;
 
-    void addFeed(String missionName, String creatorUid, String dataFeedUid, String filterBbox, List<String> filterCotTypes, String filterCallsign);
+    void addFeed(
+            String missionName,
+            String creatorUid,
+            String dataFeedUid,
+            String filterBbox,
+            List<String> filterCotTypes,
+            String filterCallsign);
 
     void removeFeed(String missionName, String feedUid, String creatorUid);
 

@@ -17,6 +17,8 @@ import java.util.logging.Logger;
 
 /** Map objects an admin chose to resend every minute and to every client that connects. */
 public final class Repeated {
+    // Repeated objects stay on maps for five minutes after each send unless their record says otherwise.
+    private static final int DEFAULT_LIFETIME_SECONDS = 300;
     private static final Logger LOG = Logger.getLogger(Repeated.class.getName());
     private final Collection db;
     private final Broker broker;
@@ -49,7 +51,7 @@ public final class Repeated {
             return false;
         }
         db.delete(uid);
-        CotEvent del = CotEvent.create(CotEvent.newUid(), "t-x-d-d", 20);
+        CotEvent del = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         del.detail.add("link").attr("uid", uid).attr("relation", "none").attr("type", Json.str(rec, "type", ""));
         del.detail.add("__forcedelete");
         Message m = new Message(del, null, new LinkedHashSet<>(Json.strings(rec, "groups")));
@@ -77,7 +79,7 @@ public final class Repeated {
         Instant now = Instant.now();
         e.time = now;
         e.start = now;
-        e.stale = now.plusSeconds(Json.num(rec, "lifetimeSec", 300));
+        e.stale = now.plusSeconds(Json.num(rec, "lifetimeSec", DEFAULT_LIFETIME_SECONDS));
         Message m = new Message(e, null, new LinkedHashSet<>(Json.strings(rec, "groups")));
         m.everyone = Json.bool(rec, "everyone", false) || Json.strings(rec, "groups").isEmpty();
         m.noCache = true;

@@ -114,7 +114,13 @@ public class LogEntry implements Serializable, Comparable<LogEntry> {
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof LogEntry x && Objects.equals(id, x.id) && Objects.equals(content, x.content) && Objects.equals(creatorUid, x.creatorUid) && Objects.equals(missionNames, x.missionNames) && Objects.equals(servertime, x.servertime) && Objects.equals(entryUid, x.entryUid);
+        return o instanceof LogEntry x
+                && Objects.equals(id, x.id)
+                && Objects.equals(content, x.content)
+                && Objects.equals(creatorUid, x.creatorUid)
+                && Objects.equals(missionNames, x.missionNames)
+                && Objects.equals(servertime, x.servertime)
+                && Objects.equals(entryUid, x.entryUid);
     }
 
     @Override
@@ -124,7 +130,25 @@ public class LogEntry implements Serializable, Comparable<LogEntry> {
 
     @Override
     public String toString() {
-        return "LogEntry [" + "id=" + id + ", " + "content=" + content + ", " + "creatorUid=" + creatorUid + ", " + "missionNames=" + missionNames + ", " + "servertime=" + servertime + ", " + "entryUid=" + entryUid + "]";
+        return "LogEntry ["
+                + "id="
+                + id
+                + ", "
+                + "content="
+                + content
+                + ", "
+                + "creatorUid="
+                + creatorUid
+                + ", "
+                + "missionNames="
+                + missionNames
+                + ", "
+                + "servertime="
+                + servertime
+                + ", "
+                + "entryUid="
+                + entryUid
+                + "]";
     }
 
 }

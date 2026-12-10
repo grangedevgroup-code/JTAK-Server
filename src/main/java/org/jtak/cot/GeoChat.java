@@ -6,6 +6,8 @@ import java.util.UUID;
 
 /** Builds GeoChat messages the way ATAK sends them. */
 public final class GeoChat {
+    // A chat message stays valid for a day.
+    private static final int CHAT_STALE_SECONDS = 86400;
     public static final String ALL = "All Chat Rooms";
 
     private GeoChat() {
@@ -14,7 +16,7 @@ public final class GeoChat {
     /** A chat message from a sender to a room, where All Chat Rooms reaches everyone. */
     public static CotEvent message(String callsign, String senderUid, String room, String roomId, String text) {
         String msgId = UUID.randomUUID().toString();
-        CotEvent ev = CotEvent.create("GeoChat." + senderUid + "." + roomId + "." + msgId, "b-t-f", 86400);
+        CotEvent ev = CotEvent.create("GeoChat." + senderUid + "." + roomId + "." + msgId, "b-t-f", CHAT_STALE_SECONDS);
         ev.how = "h-g-i-g-o";
         ev.lat = 0;
         ev.lon = 0;

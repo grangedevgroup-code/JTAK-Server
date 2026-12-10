@@ -67,9 +67,20 @@ class TurnTest {
         try (DatagramSocket probe = new DatagramSocket(0)) {
             relayPort = probe.getLocalPort();
         }
-        try (Turn t = Turn.listen("127.0.0.1", 0, new Turn.Settings("jtak", SECRET, InetAddress.getLoopbackAddress(), relayPort, relayPort, 2, ip -> true));
-             DatagramSocket client = new DatagramSocket(0, InetAddress.getLoopbackAddress());
-             DatagramSocket peer = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+        try (Turn t =
+                        Turn.listen(
+                                "127.0.0.1",
+                                0,
+                                new Turn.Settings(
+                                        "jtak",
+                                        SECRET,
+                                        InetAddress.getLoopbackAddress(),
+                                        relayPort,
+                                        relayPort,
+                                        2,
+                                        ip -> true));
+                DatagramSocket client = new DatagramSocket(0, InetAddress.getLoopbackAddress());
+                DatagramSocket peer = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
             client.setSoTimeout(3000);
             peer.setSoTimeout(3000);
             InetSocketAddress server = new InetSocketAddress(InetAddress.getLoopbackAddress(), t.port());
@@ -86,15 +97,38 @@ class TurnTest {
             assertNotNull(nonce);
 
             String[] wrong = Turn.credentials("other-secret".getBytes(StandardCharsets.UTF_8), "alice", Duration.ofHours(1));
-            Turn.Msg refused = call(client, server, authed(Turn.ALLOCATE, wrong, nonce).add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}), wrong, nonce);
+            Turn.Msg refused =
+                    call(
+                            client,
+                            server,
+                            authed(Turn.ALLOCATE, wrong, nonce)
+                                    .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
+                            wrong,
+                            nonce);
             assertEquals(Turn.ERROR, refused.cls, "a password signed with another secret was accepted");
 
             String[] expired = Turn.credentials(SECRET, "alice", Duration.ofHours(-1));
-            assertEquals(Turn.ERROR, call(client, server, authed(Turn.ALLOCATE, expired, nonce).add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}), expired, nonce).cls,
+            assertEquals(
+                    Turn.ERROR,
+                    call(
+                                    client,
+                                    server,
+                                    authed(Turn.ALLOCATE, expired, nonce)
+                                            .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
+                                    expired,
+                                    nonce)
+                            .cls,
                     "expired credentials were accepted");
 
             String[] cred = Turn.credentials(SECRET, "alice", Duration.ofHours(1));
-            Turn.Msg alloc = call(client, server, authed(Turn.ALLOCATE, cred, nonce).add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}), cred, nonce);
+            Turn.Msg alloc =
+                    call(
+                            client,
+                            server,
+                            authed(Turn.ALLOCATE, cred, nonce)
+                                    .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
+                            cred,
+                            nonce);
             assertEquals(Turn.SUCCESS, alloc.cls, () -> "allocation refused with error " + errorCode(alloc));
             byte[] key = Turn.longTermKey(cred[0], "jtak", cred[1]);
             assertTrue(Turn.checkIntegrity(alloc, key), "the server's reply is not signed with the long-term key");
@@ -103,15 +137,32 @@ class TurnTest {
 
             InetSocketAddress peerAddr = (InetSocketAddress) peer.getLocalSocketAddress();
             byte[] stx = tx();
-            client.send(packet(new Turn.Builder(Turn.SEND, Turn.INDICATION, stx).add(Turn.A_PEER, Turn.xorAddr(peerAddr, stx))
-                    .add(Turn.A_DATA, "blocked".getBytes(StandardCharsets.UTF_8)).fingerprint(), server));
+            client.send(
+                    packet(
+                            new Turn.Builder(Turn.SEND, Turn.INDICATION, stx)
+                                    .add(Turn.A_PEER, Turn.xorAddr(peerAddr, stx))
+                                    .add(Turn.A_DATA, "blocked".getBytes(StandardCharsets.UTF_8))
+                                    .fingerprint(),
+                            server));
             assertNull(receive(peer, 500), "data went to a peer without a permission");
 
-            Turn.Msg perm = call(client, server, authed(Turn.CREATE_PERMISSION, cred, nonce).add(Turn.A_PEER, Turn.xorAddr(peerAddr, lastTx)), cred, nonce);
+            Turn.Msg perm =
+                    call(
+                            client,
+                            server,
+                            authed(Turn.CREATE_PERMISSION, cred, nonce)
+                                    .add(Turn.A_PEER, Turn.xorAddr(peerAddr, lastTx)),
+                            cred,
+                            nonce);
             assertEquals(Turn.SUCCESS, perm.cls);
             stx = tx();
-            client.send(packet(new Turn.Builder(Turn.SEND, Turn.INDICATION, stx).add(Turn.A_PEER, Turn.xorAddr(peerAddr, stx))
-                    .add(Turn.A_DATA, "hello peer".getBytes(StandardCharsets.UTF_8)).fingerprint(), server));
+            client.send(
+                    packet(
+                            new Turn.Builder(Turn.SEND, Turn.INDICATION, stx)
+                                    .add(Turn.A_PEER, Turn.xorAddr(peerAddr, stx))
+                                    .add(Turn.A_DATA, "hello peer".getBytes(StandardCharsets.UTF_8))
+                                    .fingerprint(),
+                            server));
             DatagramPacket got = receive(peer, 3000);
             assertNotNull(got, "the send indication was not relayed");
             assertEquals("hello peer", new String(got.getData(), 0, got.getLength(), StandardCharsets.UTF_8));
@@ -122,8 +173,15 @@ class TurnTest {
             assertEquals(Turn.DATA, data.method);
             assertEquals("hello client", new String(data.get(Turn.A_DATA), StandardCharsets.UTF_8));
 
-            Turn.Msg bind = call(client, server, authed(Turn.CHANNEL_BIND, cred, nonce).add(Turn.A_CHANNEL, new byte[] {0x40, 0x01, 0, 0})
-                    .add(Turn.A_PEER, Turn.xorAddr(peerAddr, lastTx)), cred, nonce);
+            Turn.Msg bind =
+                    call(
+                            client,
+                            server,
+                            authed(Turn.CHANNEL_BIND, cred, nonce)
+                                    .add(Turn.A_CHANNEL, new byte[] {0x40, 0x01, 0, 0})
+                                    .add(Turn.A_PEER, Turn.xorAddr(peerAddr, lastTx)),
+                            cred,
+                            nonce);
             assertEquals(Turn.SUCCESS, bind.cls);
             client.send(packet(new byte[] {0x40, 0x01, 0, 3, 'a', 'b', 'c'}, server));
             got = receive(peer, 3000);
@@ -132,10 +190,23 @@ class TurnTest {
             DatagramPacket cd = receive(client, 3000);
             assertArrayEquals(new byte[] {0x40, 0x01, 0, 2, 'x', 'y'}, Arrays.copyOf(cd.getData(), cd.getLength()));
 
-            Turn.Msg again = call(client, server, authed(Turn.ALLOCATE, cred, nonce).add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}), cred, nonce);
+            Turn.Msg again =
+                    call(
+                            client,
+                            server,
+                            authed(Turn.ALLOCATE, cred, nonce)
+                                    .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
+                            cred,
+                            nonce);
             assertEquals(Turn.ERROR, again.cls, "a second allocation from the same address was accepted");
 
-            Turn.Msg gone = call(client, server, authed(Turn.REFRESH, cred, nonce).add(Turn.A_LIFETIME, new byte[4]), cred, nonce);
+            Turn.Msg gone =
+                    call(
+                            client,
+                            server,
+                            authed(Turn.REFRESH, cred, nonce).add(Turn.A_LIFETIME, new byte[4]),
+                            cred,
+                            nonce);
             assertEquals(Turn.SUCCESS, gone.cls);
             assertEquals(0, t.allocations());
         }
@@ -159,11 +230,15 @@ class TurnTest {
     }
 
     private Turn.Builder authed(int method, String[] cred, byte[] nonce) {
-        return new Turn.Builder(method, Turn.REQUEST, tx()).add(Turn.A_USERNAME, cred[0].getBytes(StandardCharsets.UTF_8))
-                .add(Turn.A_REALM, "jtak".getBytes(StandardCharsets.UTF_8)).add(Turn.A_NONCE, nonce);
+        return new Turn.Builder(method, Turn.REQUEST, tx())
+                .add(Turn.A_USERNAME, cred[0].getBytes(StandardCharsets.UTF_8))
+                .add(Turn.A_REALM, "jtak".getBytes(StandardCharsets.UTF_8))
+                .add(Turn.A_NONCE, nonce);
     }
 
-    private static Turn.Msg call(DatagramSocket s, InetSocketAddress to, Turn.Builder b, String[] cred, byte[] nonce) throws Exception {
+    private static Turn.Msg call(
+            DatagramSocket s, InetSocketAddress to, Turn.Builder b, String[] cred, byte[] nonce)
+            throws Exception {
         return call(s, to, b.integrity(Turn.longTermKey(cred[0], "jtak", cred[1])).fingerprint());
     }
 

@@ -21,6 +21,8 @@ import java.util.logging.Logger;
 
 /** The built-in Mumble voice server: TAK accounts sign in and each TAK group is a channel. */
 public final class Voice implements AutoCloseable {
+    // The standard Mumble port.
+    public static final int DEFAULT_PORT = 64738;
     private static final Logger LOG = Logger.getLogger(Voice.class.getName());
 
     private final Supplier<Config> config;
@@ -46,15 +48,29 @@ public final class Voice implements AutoCloseable {
     }
 
     int configuredPort() {
-        long p = Json.num(cfg(), "port", 64738);
-        return p > 0 && p <= 65535 ? (int) p : 0;
+        long p = Json.num(cfg(), "port", DEFAULT_PORT);
+        return p > 0 && p <= org.jtak.net.Ports.MAX_PORT ? (int) p : 0;
     }
 
     /** Starts, restarts or stops the voice server to match the settings. */
     public synchronized void apply() {
         Config c = config.get();
-        String next = enabled() + "|" + configuredPort() + "|" + c.bind + "|" + Json.bool(cfg(), "anonymous", false) + "|"
-                + Json.num(cfg(), "maxUsers", 200) + "|" + Json.str(cfg(), "welcome", "") + "|" + c.name + "|" + c.anonymousGroup;
+        String next =
+                enabled()
+                        + "|"
+                        + configuredPort()
+                        + "|"
+                        + c.bind
+                        + "|"
+                        + Json.bool(cfg(), "anonymous", false)
+                        + "|"
+                        + Json.num(cfg(), "maxUsers", org.jtak.voice.Mumble.DEFAULT_MAX_USERS)
+                        + "|"
+                        + Json.str(cfg(), "welcome", "")
+                        + "|"
+                        + c.name
+                        + "|"
+                        + c.anonymousGroup;
         if (next.equals(key)) {
             refreshChannels();
             return;
@@ -70,15 +86,22 @@ public final class Voice implements AutoCloseable {
             s.setEnabledProtocols(Tls.PROTOCOLS);
             s.setNeedClientAuth(false);
             s.setWantClientAuth(false);
-            s.bind(new InetSocketAddress(c.bind, configuredPort()), 128);
-            server = Mumble.start(c.name, this::check, (int) Json.num(cfg(), "maxUsers", 200), Json.str(cfg(), "welcome", ""),
-                    s, c.bind, configuredPort());
+            org.jtak.net.Ports.bind(s, new InetSocketAddress(c.bind, configuredPort()), 128, "voice");
+            server =
+                    Mumble.start(
+                            c.name,
+                            this::check,
+                            (int) Json.num(cfg(), "maxUsers", org.jtak.voice.Mumble.DEFAULT_MAX_USERS),
+                            Json.str(cfg(), "welcome", ""),
+                            s,
+                            c.bind,
+                            configuredPort());
             port = s.getLocalPort();
             lastGroups = List.of();
             refreshChannels();
             LOG.info("voice server listening on " + port);
         } catch (IOException e) {
-            LOG.warning("voice server could not start on port " + configuredPort() + ", change it under Configuration: " + e.getMessage());
+            LOG.warning("voice server not started: " + e.getMessage());
         }
     }
 
@@ -142,7 +165,7 @@ public final class Voice implements AutoCloseable {
         }
         int p = port > 0 ? port : configuredPort();
         String h = host == null || host.isBlank() ? "localhost" : host;
-        String hh = h.contains(":") ? "[" + h + "]" : h;
+        String hh = org.jtak.util.Hosts.forUrl(h);
         return Json.map("enabled", server != null, "port", p, "address", h, "url", "mumble://" + hh + ":" + p + "/",
                 "anonymous", Json.bool(cfg(), "anonymous", false), "users", users, "packets", packets);
     }

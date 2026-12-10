@@ -27,6 +27,8 @@ import javax.crypto.spec.SecretKeySpec;
 
 /** AWS Signature Version 4 signing and the standard credential chain, without the AWS SDK. */
 public final class Aws {
+    // Temporary credentials are fetched again when they have under five minutes left.
+    private static final int CREDENTIAL_REFRESH_SECONDS = 300;
     static final String IMDS = "http://169.254.169.254";
     static final String ECS = "http://169.254.170.2";
 
@@ -36,8 +38,11 @@ public final class Aws {
     /** An access key, its secret, an optional session token and when temporary keys expire. */
     public record Credentials(String accessKeyId, String secretAccessKey, String sessionToken, Instant expires) {
         public boolean valid() {
-            return accessKeyId != null && !accessKeyId.isEmpty() && secretAccessKey != null && !secretAccessKey.isEmpty()
-                    && (expires == null || expires.isAfter(Instant.now().plusSeconds(300)));
+            return accessKeyId != null
+                    && !accessKeyId.isEmpty()
+                    && secretAccessKey != null
+                    && !secretAccessKey.isEmpty()
+                    && (expires == null || expires.isAfter(Instant.now().plusSeconds(CREDENTIAL_REFRESH_SECONDS)));
         }
     }
 
@@ -66,12 +71,14 @@ public final class Aws {
         return hmac(k, "aws4_request");
     }
 
+    // Characters SigV4 leaves unencoded.
+    private static final String UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
+
     static String uriEncode(String s, boolean path) {
         StringBuilder b = new StringBuilder();
         for (byte by : s.getBytes(StandardCharsets.UTF_8)) {
             int c = by & 0xff;
-            if (c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '~'
-                    || path && c == '/') {
+            if (UNRESERVED.indexOf(c) >= 0 || path && c == '/') {
                 b.append((char) c);
             } else {
                 b.append('%').append(String.format("%02X", c));
@@ -102,13 +109,29 @@ public final class Aws {
         for (Map.Entry<String, String> e : headers.entrySet()) {
             h.append(e.getKey()).append(':').append(e.getValue().strip().replaceAll("\\s+", " ")).append('\n');
         }
-        return method + "\n" + path + "\n" + canonicalQuery(uri.getRawQuery()) + "\n" + h + "\n" + String.join(";", headers.keySet())
-                + "\n" + payloadHash;
+        return method
+                + "\n"
+                + path
+                + "\n"
+                + canonicalQuery(uri.getRawQuery())
+                + "\n"
+                + h
+                + "\n"
+                + String.join(";", headers.keySet())
+                + "\n"
+                + payloadHash;
     }
 
-    /** The headers to add to a request so AWS accepts it: X-Amz-Date, the session token when present, and Authorization. */
-    public static Map<String, String> sign(String method, URI uri, Map<String, String> headers, byte[] body, Credentials c,
-            String region, String service, Instant now) {
+    /** The date, session token and Authorization headers that make AWS accept a request. */
+    public static Map<String, String> sign(
+            String method,
+            URI uri,
+            Map<String, String> headers,
+            byte[] body,
+            Credentials c,
+            String region,
+            String service,
+            Instant now) {
         String amzDate = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC).format(now);
         String date = amzDate.substring(0, 8);
         TreeMap<String, String> signed = new TreeMap<>();
@@ -134,7 +157,7 @@ public final class Aws {
         return out;
     }
 
-    /** Finds credentials from settings, the environment, the shared credentials file, a container role or an instance role. */
+    /** Finds credentials in settings, the environment, the credentials file, or a container or instance role. */
     public static final class Provider {
         private final Credentials fixed;
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -326,6 +349,7 @@ public final class Aws {
             try {
                 return get(IMDS + "/latest/meta-data/placement/region", Map.of("X-aws-ec2-metadata-token", imdsToken())).strip();
             } catch (IOException | RuntimeException e) {
+                // Outside AWS there is no instance region to read.
                 return "";
             }
         }

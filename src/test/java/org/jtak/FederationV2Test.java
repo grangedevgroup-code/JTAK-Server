@@ -65,7 +65,9 @@ class FederationV2Test {
         });
         d.federation.apply();
         try {
-            FederationTest.await(() -> c.federation.connectedCount() == 1 && d.federation.connectedCount() == 1, 15_000);
+            FederationTest.await(
+                    () -> c.federation.connectedCount() == 1 && d.federation.connectedCount() == 1,
+                    15_000);
         } catch (AssertionError e) {
             throw new AssertionError("link " + d.federation.linkStatus("Charlie"), e);
         }
@@ -176,7 +178,9 @@ class FederationV2Test {
         java.security.KeyStore ts = java.security.KeyStore.getInstance("PKCS12");
         ts.load(null, null);
         ts.setCertificateEntry("ca", ca);
-        javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        javax.net.ssl.TrustManagerFactory tmf =
+                javax.net.ssl.TrustManagerFactory.getInstance(
+                        javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
         tmf.init(ts);
         javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
         ctx.init(null, tmf.getTrustManagers(), null);
@@ -193,18 +197,51 @@ class FederationV2Test {
         byte[] blob = FigProto.encodeBlob(new FigProto.Blob(1, d.serverCert().getEncoded(), ""));
         String svc = "/com.atakmap.FederatedChannel/";
         try (Http2 h = Http2.client(h2(d.federationContext(List.of(c.ca.cert())), c.federation.v2Port()))) {
-            Grpc.Status no = assertThrows(Grpc.Status.class, () -> Grpc.unary(h, "x", svc + "GetAuthTokenByX509", List.of(), blob, 1 << 20, 5));
+            Grpc.Status no =
+                    assertThrows(
+                            Grpc.Status.class,
+                            () ->
+                                    Grpc.unary(
+                                            h,
+                                            "x",
+                                            svc + "GetAuthTokenByX509",
+                                            List.of(),
+                                            blob,
+                                            1 << 20,
+                                            5));
             assertEquals(Grpc.PERMISSION_DENIED, no.code);
             byte[] other = FigProto.encodeBlob(new FigProto.Blob(1, c.serverCert().getEncoded(), ""));
             c.federation.config.update(x -> FedConfig.list(x, "federateCAs").add(Json.map("fingerprint", dCaFp, "allowTokenAuth", true, "tokenAuthDays", 1)));
-            Grpc.Status wrong = assertThrows(Grpc.Status.class, () -> Grpc.unary(h, "x", svc + "GetAuthTokenByX509", List.of(), other, 1 << 20, 5));
+            Grpc.Status wrong =
+                    assertThrows(
+                            Grpc.Status.class,
+                            () ->
+                                    Grpc.unary(
+                                            h,
+                                            "x",
+                                            svc + "GetAuthTokenByX509",
+                                            List.of(),
+                                            other,
+                                            1 << 20,
+                                            5));
             assertEquals(Grpc.UNAUTHENTICATED, wrong.code);
             String token = FigProto.decodeToken(Grpc.unary(h, "x", svc + "GetAuthTokenByX509", List.of(), blob, 1 << 20, 5));
             assertEquals(3, token.split("\\.").length);
 
             try (Http2 t = Http2.client(h2(trustOnly(c.ca.cert()), tokenPort))) {
                 byte[] health = FigProto.encodeHealth(FigProto.SERVING);
-                Grpc.Status none = assertThrows(Grpc.Status.class, () -> Grpc.unary(t, "x", svc + "HealthCheck", List.of(), health, 1 << 20, 5));
+                Grpc.Status none =
+                        assertThrows(
+                                Grpc.Status.class,
+                                () ->
+                                        Grpc.unary(
+                                                t,
+                                                "x",
+                                                svc + "HealthCheck",
+                                                List.of(),
+                                                health,
+                                                1 << 20,
+                                                5));
                 assertEquals(Grpc.UNAUTHENTICATED, none.code);
                 String forged = token.substring(0, token.lastIndexOf('.') + 1) + "AAAA";
                 Grpc.Status bad = assertThrows(Grpc.Status.class, () -> Grpc.unary(t, "x", svc + "HealthCheck",

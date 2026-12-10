@@ -64,7 +64,12 @@ public class MinimalMission implements Serializable, Comparable<MinimalMission> 
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof MinimalMission x && Objects.equals(name, x.name) && Objects.equals(tool, x.tool) && Objects.equals(boundingPolygon, x.boundingPolygon) && Objects.equals(bbox, x.bbox) && Objects.equals(id, x.id);
+        return o instanceof MinimalMission x
+                && Objects.equals(name, x.name)
+                && Objects.equals(tool, x.tool)
+                && Objects.equals(boundingPolygon, x.boundingPolygon)
+                && Objects.equals(bbox, x.bbox)
+                && Objects.equals(id, x.id);
     }
 
     @Override

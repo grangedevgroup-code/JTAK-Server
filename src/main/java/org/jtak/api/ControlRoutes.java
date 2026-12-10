@@ -17,7 +17,7 @@ import static org.jtak.api.Api.ADMIN;
 /** Administrator routes that ask the root agent to restart, reboot, update or join a VPN. */
 final class ControlRoutes {
     private static final Logger LOG = Logger.getLogger("jtak.control");
-    private static final long MAX_UPDATE = 512L << 20;
+    private static final long MAX_UPDATE_BYTES = 512L << 20;
     private final Api api;
 
     ControlRoutes(Api api) {
@@ -86,7 +86,7 @@ final class ControlRoutes {
         }
         String name;
         try {
-            name = api.server.agentFiles.stage(SyncRoutes.openUpload(q).in(), MAX_UPDATE);
+            name = api.server.agentFiles.stage(SyncRoutes.openUpload(q).in(), MAX_UPDATE_BYTES);
         } catch (IOException e) {
             return error(400, e.getMessage());
         }

@@ -41,6 +41,7 @@ public final class Main {
             }
             return p.getProperty("version", "dev");
         } catch (IOException e) {
+            // A build without version details reports itself as a development build.
             return "dev";
         }
     }
@@ -126,7 +127,9 @@ public final class Main {
         }
     }
 
-    private static int command(String cmd, Path data, List<String> rest, Map<String, String> opts, List<String> flags) throws Exception {
+    private static int command(
+            String cmd, Path data, List<String> rest, Map<String, String> opts, List<String> flags)
+            throws Exception {
         return switch (cmd) {
             case "run" -> run(data);
             case "init" -> init(data);
@@ -156,18 +159,20 @@ public final class Main {
         for (var h : root.getHandlers()) {
             root.removeHandler(h);
         }
-        java.util.logging.StreamHandler h = new java.util.logging.StreamHandler(System.out, new java.util.logging.SimpleFormatter()) {
-            @Override
-            public synchronized void publish(LogRecord r) {
-                super.publish(r);
-                flush();
-            }
+        java.util.logging.StreamHandler h =
+                new java.util.logging.StreamHandler(
+                        System.out, new java.util.logging.SimpleFormatter()) {
+                    @Override
+                    public synchronized void publish(LogRecord r) {
+                        super.publish(r);
+                        flush();
+                    }
 
-            @Override
-            public synchronized void close() {
-                flush();
-            }
-        };
+                    @Override
+                    public synchronized void close() {
+                        flush();
+                    }
+                };
         String level = System.getenv("JTAK_LOG");
         Level lv = Level.INFO;
         if ("debug".equalsIgnoreCase(level)) {
@@ -511,10 +516,14 @@ public final class Main {
     static boolean isAdmin() {
         if (org.jtak.install.Installer.os().equals("windows")) {
             try {
-                Process p = new ProcessBuilder(org.jtak.util.Proc.windowsTool("net"), "session").redirectErrorStream(true).start();
+                Process p =
+                        new ProcessBuilder(org.jtak.util.Proc.windowsTool("net"), "session")
+                                .redirectErrorStream(true)
+                                .start();
                 p.getInputStream().readAllBytes();
                 return p.waitFor() == 0;
             } catch (IOException e) {
+                // When the check cannot run, the process is treated as not elevated.
                 return false;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -599,7 +608,7 @@ public final class Main {
     /** Prints QR codes for the dashboard and for iTAK so a phone can connect straight from the terminal. */
     static void printQrCodes(Config c, String host) {
         OUT.flush();
-        String h = host.indexOf(':') != host.lastIndexOf(':') ? "[" + host + "]" : host;
+        String h = org.jtak.util.Hosts.forUrl(host);
         OUT.println();
         PrintStream utf8 = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true,
                 java.nio.charset.StandardCharsets.UTF_8);

@@ -31,8 +31,24 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
-/** Bridges Meshtastic radios to TAK through an MQTT broker: node positions, names and chat in, TAK positions and chat out. */
+/** Bridges positions and chat between Meshtastic radios and TAK through an MQTT broker. */
 public final class MeshBridge {
+    private static final int MAX_RETRY_DELAY_MS = 60_000;
+    private static final int RECONNECT_PAUSE_MS = 60_000;
+    // Altitudes below this are treated as bad readings rather than real heights.
+    private static final double MIN_ALTITUDE_METERS = -1000;
+
+    private static final int DEFAULT_MQTT_PORT = 1883;
+    private static final int OUTBOX_MESSAGES = 512;
+    private static final int FORGET_NODES_AFTER_HOURS = 48;
+    private static final int NODE_STALE_SECONDS = 900;
+    private static final int FIRST_ANNOUNCE_DELAY_SECONDS = 20;
+    // Radio messages stay short, so chat sent to the mesh is cut to this many bytes and names to this many characters.
+    private static final int MAX_MESH_TEXT_BYTES = 200;
+    private static final int MAX_LONG_NAME_CHARS = 36;
+    private static final int MAX_TAK_CHAT_CHARS = 2000;
+    private static final int MAX_UID_CHARS = 128;
+
     private static final Logger LOG = Logger.getLogger(MeshBridge.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -84,7 +100,7 @@ public final class MeshBridge {
         final AtomicLong in = new AtomicLong();
         final AtomicLong out = new AtomicLong();
         final AtomicLong bad = new AtomicLong();
-        final BlockingQueue<Message> outbox = new ArrayBlockingQueue<>(512);
+        final BlockingQueue<Message> outbox = new ArrayBlockingQueue<>(OUTBOX_MESSAGES);
         final Consumer<Message> tap = this::offer;
         Broker broker;
         int brokerPort;
@@ -187,7 +203,7 @@ public final class MeshBridge {
         if (!r.opt("group").isEmpty() && Directory.validGroup(r.opt("group"))) {
             directory.ensureGroup(r.opt("group"));
         }
-        int port = (int) Json.num(cfg, "brokerPort", 1883);
+        int port = (int) Json.num(cfg, "brokerPort", DEFAULT_MQTT_PORT);
         if (port > 0) {
             Broker b = new Broker();
             b.auth = (id, user, pass, remote) -> Json.bool(r.cfg, "brokerAnonymous", false)
@@ -264,20 +280,20 @@ public final class MeshBridge {
             } catch (InterruptedException e) {
                 return;
             }
-            delay = Math.min(delay * 2, 60_000);
+            delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
         }
     }
 
     private void maintain(Run r) {
         while (!r.stop) {
             try {
-                Thread.sleep(60_000);
+                Thread.sleep(RECONNECT_PAUSE_MS);
             } catch (InterruptedException e) {
                 return;
             }
             Instant now = Instant.now();
             r.seen.values().removeIf(t -> t.isBefore(now.minus(Duration.ofMinutes(10))));
-            r.nodes.values().removeIf(n -> n.lastSeen.isBefore(now.minus(Duration.ofHours(48))));
+            r.nodes.values().removeIf(n -> n.lastSeen.isBefore(now.minus(Duration.ofHours(FORGET_NODES_AFTER_HOURS))));
             r.lastSent.values().removeIf(t -> t.isBefore(now.minus(Duration.ofHours(1))));
         }
     }
@@ -297,7 +313,10 @@ public final class MeshBridge {
     }
 
     static boolean knownPort(int p) {
-        return List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 32, 33, 34, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 256, 257).contains(p);
+        return List.of(
+                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 32, 33, 34, 64, 65, 66, 67, 68, 69, 70, 71,
+                        72, 73, 74, 256, 257)
+                .contains(p);
     }
 
     private Meshtastic.Data decrypt(Run r, Meshtastic.Packet p, String channelId) {
@@ -329,11 +348,21 @@ public final class MeshBridge {
     }
 
     static boolean printable(String s) {
-        return s != null && !s.isEmpty() && s.codePoints().noneMatch(c -> Character.isISOControl(c) || !Character.isDefined(c));
+        return s != null
+                && !s.isEmpty()
+                && s.codePoints()
+                        .noneMatch(c -> Character.isISOControl(c) || !Character.isDefined(c));
     }
 
     static boolean validUid(String s) {
-        return s.length() <= 128 && s.chars().noneMatch(c -> c == '<' || c == '>' || c == '"' || c == '&' || Character.isWhitespace(c));
+        return s.length() <= MAX_UID_CHARS
+                && s.chars()
+                        .noneMatch(c ->
+                                c == '<'
+                                        || c == '>'
+                                        || c == '"'
+                                        || c == '&'
+                                        || Character.isWhitespace(c));
     }
 
     void handle(Run r, Meshtastic.Packet p, String channelId) {
@@ -376,7 +405,7 @@ public final class MeshBridge {
                     }
                     case Meshtastic.PORT_POSITION -> {
                         Meshtastic.Position pos = Meshtastic.Position.parse(data.payload);
-                        if (pos.hasPosition && Math.abs(pos.lat()) <= 90 && Math.abs(pos.lon()) <= 180) {
+                        if (pos.hasPosition && org.jtak.util.Geo.isOnGlobe(pos.lat(), pos.lon())) {
                             n.lat = pos.lat();
                             n.lon = pos.lon();
                             n.hasPos = true;
@@ -424,9 +453,13 @@ public final class MeshBridge {
                         if (t.battery > 0) {
                             n.battery = Math.min(t.battery, 100);
                         }
-                        if (t.hasPli && !(t.latI == 0 && t.lonI == 0) && Math.abs(t.latI / 1e7) <= 90 && Math.abs(t.lonI / 1e7) <= 180) {
-                            n.lat = t.latI / 1e7;
-                            n.lon = t.lonI / 1e7;
+                        if (t.hasPli
+                                && !(t.latI == 0 && t.lonI == 0)
+                                && org.jtak.util.Geo.isOnGlobe(
+                                        t.latI / org.jtak.mesh.Meshtastic.DEGREE_SCALE,
+                                        t.lonI / org.jtak.mesh.Meshtastic.DEGREE_SCALE)) {
+                            n.lat = t.latI / org.jtak.mesh.Meshtastic.DEGREE_SCALE;
+                            n.lon = t.lonI / org.jtak.mesh.Meshtastic.DEGREE_SCALE;
                             n.hasPos = true;
                             n.alt = t.altitude;
                             n.hasAlt = true;
@@ -451,7 +484,13 @@ public final class MeshBridge {
                 ev = nodeEvent(n);
             }
             if (!chat.isEmpty()) {
-                chatEv = GeoChat.message(callsign(n), uid(n), GeoChat.ALL, GeoChat.ALL, chat.length() > 2000 ? chat.substring(0, 2000) : chat);
+                chatEv =
+                        GeoChat.message(
+                                callsign(n),
+                                uid(n),
+                                GeoChat.ALL,
+                                GeoChat.ALL,
+                                chat.length() > MAX_TAK_CHAT_CHARS ? chat.substring(0, MAX_TAK_CHAT_CHARS) : chat);
             }
         }
         if (ev != null) {
@@ -476,7 +515,7 @@ public final class MeshBridge {
     }
 
     static CotEvent nodeEvent(Node n) {
-        CotEvent e = CotEvent.create(uid(n), "a-f-G-U-C", 900);
+        CotEvent e = CotEvent.create(uid(n), "a-f-G-U-C", NODE_STALE_SECONDS);
         e.how = "m-g";
         e.lat = n.lat;
         e.lon = n.lon;
@@ -594,7 +633,7 @@ public final class MeshBridge {
         String name = config.get().name;
         Meshtastic.User u = new Meshtastic.User();
         u.id = Meshtastic.nodeId(r.nodeNum);
-        u.longName = name.length() > 36 ? name.substring(0, 36) : name;
+        u.longName = name.length() > MAX_LONG_NAME_CHARS ? name.substring(0, MAX_LONG_NAME_CHARS) : name;
         u.shortName = "TAK";
         Meshtastic.Data d = new Meshtastic.Data();
         d.portnum = Meshtastic.PORT_NODEINFO;
@@ -604,7 +643,7 @@ public final class MeshBridge {
 
     private void downlink(Run r) {
         boolean down = Json.bool(r.cfg, "downlink", false);
-        Instant nextInfo = Instant.now().plusSeconds(20);
+        Instant nextInfo = Instant.now().plusSeconds(FIRST_ANNOUNCE_DELAY_SECONDS);
         long interval = Math.max(5, Json.num(r.cfg, "intervalSec", 60));
         while (!r.stop) {
             Message m;
@@ -631,8 +670,8 @@ public final class MeshBridge {
                 String from = c != null && !c.attr("senderCallsign").isEmpty() ? c.attr("senderCallsign") : e.callsign();
                 String msg = (from.isEmpty() ? "TAK" : from) + ": " + text;
                 byte[] b = msg.getBytes(StandardCharsets.UTF_8);
-                if (b.length > 200) {
-                    msg = new String(b, 0, 200, StandardCharsets.UTF_8).replace("�", "");
+                if (b.length > MAX_MESH_TEXT_BYTES) {
+                    msg = new String(b, 0, MAX_MESH_TEXT_BYTES, StandardCharsets.UTF_8).replace("�", "");
                 }
                 Meshtastic.Data d = new Meshtastic.Data();
                 d.portnum = Meshtastic.PORT_TEXT;
@@ -666,9 +705,9 @@ public final class MeshBridge {
                 }
             }
             t.hasPli = true;
-            t.latI = (int) Math.round(e.lat * 1e7);
-            t.lonI = (int) Math.round(e.lon * 1e7);
-            if (e.hae < 9_999_999 && e.hae > -1000) {
+            t.latI = (int) Math.round(e.lat * org.jtak.mesh.Meshtastic.DEGREE_SCALE);
+            t.lonI = (int) Math.round(e.lon * org.jtak.mesh.Meshtastic.DEGREE_SCALE);
+            if (e.hae < CotEvent.UNKNOWN && e.hae > MIN_ALTITUDE_METERS) {
                 t.altitude = (int) e.hae;
             }
             Xml tr = e.detail.child("track");

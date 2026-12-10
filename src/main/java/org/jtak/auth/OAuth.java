@@ -20,6 +20,8 @@ import java.util.Map;
 
 /** Issues, checks and revokes the signed bearer tokens handed out by the OAuth token endpoint. */
 public final class OAuth {
+    private static final int TOKEN_ID_BYTES = 12;
+    private static final int MAX_TRACKED_TOKENS = 5000;
     public static final Duration ACCESS_LIFE = Duration.ofHours(12);
     public static final Duration REFRESH_LIFE = Duration.ofDays(30);
     private static final String HEADER = Base64.getUrlEncoder().withoutPadding()
@@ -40,14 +42,20 @@ public final class OAuth {
 
     /** Signs a token of the given use (access or refresh) for a user. */
     public Issued issue(String user, String use, Duration life) {
-        byte[] raw = new byte[12];
+        byte[] raw = new byte[TOKEN_ID_BYTES];
         RANDOM.nextBytes(raw);
         String jti = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
         Instant now = Instant.now();
         Instant exp = now.plus(life);
         Map<String, Object> claims = Json.map("jti", jti, "iat", now.getEpochSecond(), "exp", exp.getEpochSecond(),
                 "sub", user, "user_name", user, "iss", "JTAK-Server", "use", use, "scope", List.of("read", "write"));
-        String body = HEADER + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(Json.write(claims).getBytes(StandardCharsets.UTF_8));
+        String body =
+                HEADER
+                        + "."
+                        + Base64.getUrlEncoder()
+                                .withoutPadding()
+                                .encodeToString(
+                                        Json.write(claims).getBytes(StandardCharsets.UTF_8));
         String token = body + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(body));
         issued.put(jti, Json.map("jti", jti, "user", user, "use", use, "issued", now.toString(), "expires", exp.toString()));
         prune(now);
@@ -67,7 +75,11 @@ public final class OAuth {
             if (!MessageDigest.isEqual(Base64.getUrlDecoder().decode(parts[2]), hmac(parts[0] + "." + parts[1]))) {
                 return null;
             }
-            Map<String, Object> c = Json.parseObject(new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
+            Map<String, Object> c =
+                    Json.parseObject(
+                            new String(
+                                    Base64.getUrlDecoder().decode(parts[1]),
+                                    StandardCharsets.UTF_8));
             if (!use.equals(Json.str(c, "use", "")) || Json.num(c, "exp", 0) < Instant.now().getEpochSecond()
                     || !issued.has(Json.str(c, "jti", ""))) {
                 return null;
@@ -96,7 +108,7 @@ public final class OAuth {
     }
 
     private void prune(Instant now) {
-        if (issued.size() < 5000) {
+        if (issued.size() < MAX_TRACKED_TOKENS) {
             return;
         }
         for (Map<String, Object> t : issued.values()) {

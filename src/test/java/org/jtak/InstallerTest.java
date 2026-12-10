@@ -52,7 +52,9 @@ class InstallerTest {
     @Test
     void windowsTaskXmlIsLittleEndianUtf16() {
         byte[] b = Installer.taskXmlBytes("<?xml");
-        org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[] {(byte) 0xFF, (byte) 0xFE, '<', 0, '?', 0}, java.util.Arrays.copyOf(b, 6));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new byte[] {(byte) 0xFF, (byte) 0xFE, '<', 0, '?', 0},
+                java.util.Arrays.copyOf(b, 6));
     }
 
     @Test

@@ -15,6 +15,9 @@ import org.jtak.util.Proc;
 public final class Installer {
     static final String NAME = "jtak";
     private static final PrintStream OUT = System.out;
+    // Install steps such as package installs may take minutes, while status queries should answer quickly.
+    private static final int COMMAND_TIMEOUT_SECONDS = 600;
+    private static final int QUERY_TIMEOUT_SECONDS = 30;
 
     /** Where things go on this machine. */
     public record Layout(Path home, Path launcher, Path data, Path log, String os) {
@@ -92,7 +95,7 @@ public final class Installer {
         if (dryRun) {
             return 0;
         }
-        Proc.Result r = Proc.run(600, cmd);
+        Proc.Result r = Proc.run(COMMAND_TIMEOUT_SECONDS, cmd);
         if (r.code() == -1) {
             throw new IOException("timed out: " + String.join(" ", cmd));
         }
@@ -108,7 +111,7 @@ public final class Installer {
         if (dryRun) {
             return 0;
         }
-        Proc.Result r = Proc.run(600, cmd);
+        Proc.Result r = Proc.run(COMMAND_TIMEOUT_SECONDS, cmd);
         if (r.code() == -1) {
             throw new IOException("timed out: " + String.join(" ", cmd));
         }
@@ -117,9 +120,10 @@ public final class Installer {
 
     String output(String... cmd) {
         try {
-            Proc.Result r = Proc.run(30, cmd);
+            Proc.Result r = Proc.run(QUERY_TIMEOUT_SECONDS, cmd);
             return r.ok() ? r.output() : "";
         } catch (IOException e) {
+            // A query that cannot run is treated as finding nothing.
             return "";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -164,27 +168,30 @@ public final class Installer {
             udp.add(c.udpPort);
         }
         if (org.jtak.util.Json.bool(c.video, "enabled", true)) {
-            long rtsp = org.jtak.util.Json.num(c.video, "rtspPort", 8554);
-            long rtp = org.jtak.util.Json.num(c.video, "rtpPort", 8000);
-            if (rtsp > 0 && rtsp < 65536 && !tcp.contains((int) rtsp)) {
+            long rtsp = org.jtak.util.Json.num(c.video, "rtspPort", org.jtak.core.LiveVideo.DEFAULT_RTSP_PORT);
+            long rtp = org.jtak.util.Json.num(c.video, "rtpPort", org.jtak.core.LiveVideo.DEFAULT_RTP_PORT);
+            if (rtsp > 0 && rtsp <= org.jtak.net.Ports.MAX_PORT && !tcp.contains((int) rtsp)) {
                 tcp.add((int) rtsp);
             }
-            long rtmp = org.jtak.util.Json.num(c.video, "rtmpPort", 1935);
-            if (rtmp > 0 && rtmp < 65536 && !tcp.contains((int) rtmp)) {
+            long rtmp = org.jtak.util.Json.num(c.video, "rtmpPort", org.jtak.core.LiveVideo.DEFAULT_RTMP_PORT);
+            if (rtmp > 0 && rtmp <= org.jtak.net.Ports.MAX_PORT && !tcp.contains((int) rtmp)) {
                 tcp.add((int) rtmp);
             }
-            if (rtp > 0 && rtp < 65535) {
+            if (rtp > 0 && rtp < org.jtak.net.Ports.MAX_PORT) {
                 udp.add((int) rtp);
                 udp.add((int) rtp + 1);
             }
         }
         if (org.jtak.util.Json.bool(c.acme, "enabled", false)) {
-            long acme = org.jtak.util.Json.num(c.acme, "challengePort", 80);
-            if (acme > 0 && acme < 65536 && !tcp.contains((int) acme)) {
+            long acme = org.jtak.util.Json.num(c.acme, "challengePort", org.jtak.core.LetsEncrypt.DEFAULT_CHALLENGE_PORT);
+            if (acme > 0 && acme <= org.jtak.net.Ports.MAX_PORT && !tcp.contains((int) acme)) {
                 tcp.add((int) acme);
             }
         }
-        return new int[][] {tcp.stream().mapToInt(Integer::intValue).toArray(), udp.stream().distinct().mapToInt(Integer::intValue).toArray()};
+        return new int[][] {
+            tcp.stream().mapToInt(Integer::intValue).toArray(),
+            udp.stream().distinct().mapToInt(Integer::intValue).toArray()
+        };
     }
 
     /** The federation ports that are turned on in federation.json, read without writing anything. */
@@ -198,16 +205,22 @@ public final class Installer {
         try {
             m = org.jtak.util.Json.parseObject(Files.readString(f));
         } catch (IOException | RuntimeException e) {
+            // A settings file that cannot be read has no federation ports to open.
             return out;
         }
         if (!org.jtak.util.Json.bool(m, "enabled", false)) {
             return out;
         }
         java.util.Map<String, Object> tok = org.jtak.util.Json.obj(m, "tokenAuth");
-        long[] ports = {org.jtak.util.Json.num(m, "v1Port", 9000), org.jtak.util.Json.num(m, "v2Port", 9001),
-                org.jtak.util.Json.bool(tok, "enabled", false) ? org.jtak.util.Json.num(tok, "port", 9002) : 0};
+        long[] ports = {
+            org.jtak.util.Json.num(m, "v1Port", org.jtak.fed.FedConfig.DEFAULT_V1_PORT),
+            org.jtak.util.Json.num(m, "v2Port", org.jtak.fed.FedConfig.DEFAULT_V2_PORT),
+            org.jtak.util.Json.bool(tok, "enabled", false)
+                    ? org.jtak.util.Json.num(tok, "port", org.jtak.fed.FedConfig.DEFAULT_TOKEN_PORT)
+                    : 0
+        };
         for (long p : ports) {
-            if (p > 0 && p < 65536) {
+            if (p > 0 && p <= org.jtak.net.Ports.MAX_PORT) {
                 out.add((int) p);
             }
         }
@@ -372,23 +385,26 @@ public final class Installer {
                 .replace("<", "&lt;").replace("\"", "&quot;");
         String cmd = ("\"" + l.launcher.normalize() + "\"").replace("&", "&amp;").replace("<", "&lt;");
         return """
-                <?xml version="1.0" encoding="UTF-16"?>
-                <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-                  <RegistrationInfo><Description>JTAK Server</Description></RegistrationInfo>
-                  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
-                  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-                  <Settings>
-                    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-                    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-                    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-                    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-                    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
-                    <StartWhenAvailable>true</StartWhenAvailable>
-                    <Enabled>true</Enabled>
-                  </Settings>
-                  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
-                </Task>
-                """.formatted(cmd, args);
+        <?xml version="1.0" encoding="UTF-16"?>
+        <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+          <RegistrationInfo><Description>JTAK Server</Description></RegistrationInfo>
+          <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+          <Principals>
+            <Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>
+          </Principals>
+          <Settings>
+            <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+            <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+            <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+            <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+            <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+            <StartWhenAvailable>true</StartWhenAvailable>
+            <Enabled>true</Enabled>
+          </Settings>
+          <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
+        </Task>
+        """
+                .formatted(cmd, args);
     }
 
     /** Encodes task XML as UTF-16 little endian with a byte order mark, the form schtasks reads. */

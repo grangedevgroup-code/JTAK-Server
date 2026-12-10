@@ -23,6 +23,7 @@ import static org.jtak.api.Api.USER;
 
 /** Enterprise sync: data package and file upload, search, download and delete. */
 final class SyncRoutes {
+    private static final int MAX_FILE_NAME_CHARS = 200;
     private final Api api;
 
     SyncRoutes(Api api) {
@@ -92,7 +93,7 @@ final class SyncRoutes {
         if (s.isEmpty() || s.equals(".") || s.equals("..")) {
             return "";
         }
-        return s.length() > 200 ? s.substring(0, 200) : s;
+        return s.length() > MAX_FILE_NAME_CHARS ? s.substring(0, MAX_FILE_NAME_CHARS) : s;
     }
 
     /** Stores an uploaded file with the given metadata defaults and returns its record. */
@@ -118,8 +119,13 @@ final class SyncRoutes {
         if (Json.str(m, "mimeType", "").isEmpty()) {
             String guess = URLConnection.guessContentTypeFromName(name);
             String ct = up.contentType();
-            m.put("mimeType", !ct.isEmpty() && !ct.startsWith("multipart/") ? ct
-                    : guess != null ? guess : "application/octet-stream");
+            String mime = "application/octet-stream";
+            if (!ct.isEmpty() && !ct.startsWith("multipart/")) {
+                mime = ct;
+            } else if (guess != null) {
+                mime = guess;
+            }
+            m.put("mimeType", mime);
         }
         if (Json.str(m, "uid", "").isEmpty()) {
             m.put("uid", st.hash());

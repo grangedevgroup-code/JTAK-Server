@@ -76,7 +76,8 @@ class LinksTest {
 
     @Test
     void positionsCrossBothWaysAndCarryTheSendersFlowTag() throws Exception {
-        try (FederationTest.Tak ca = new FederationTest.Tak(aTcp); FederationTest.Tak cb = new FederationTest.Tak(bTcp)) {
+        try (FederationTest.Tak ca = new FederationTest.Tak(aTcp);
+                FederationTest.Tak cb = new FederationTest.Tak(bTcp)) {
             Thread.sleep(300);
             ca.sa("LINK-ALPHA-1", "AlphaOne");
             CotEvent got = cb.next("a-f-G-U-C", "LINK-ALPHA-1", 5000);
@@ -93,7 +94,8 @@ class LinksTest {
 
     @Test
     void eventsThatAlreadyPassedThroughAServerAreDroppedThere() throws Exception {
-        try (FederationTest.Tak ca = new FederationTest.Tak(aTcp); FederationTest.Tak cb = new FederationTest.Tak(bTcp)) {
+        try (FederationTest.Tak ca = new FederationTest.Tak(aTcp);
+                FederationTest.Tak cb = new FederationTest.Tak(bTcp)) {
             Thread.sleep(300);
             String looped = "<event version=\"2.0\" uid=\"LOOPED-1\" type=\"a-f-G-U-C\" how=\"m-g\" time=\"%1$s\" start=\"%1$s\""
                     + " stale=\"%2$s\"><point lat=\"1\" lon=\"2\" hae=\"0\" ce=\"9\" le=\"9\"/><detail>"

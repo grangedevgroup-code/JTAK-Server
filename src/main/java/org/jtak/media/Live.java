@@ -17,6 +17,10 @@ import java.util.concurrent.TimeUnit;
 
 /** Turns a stream's H.264 track into fragmented MP4 for browsers, as a live HLS playlist and as one endless MP4. */
 public final class Live {
+    // Room past one group of pictures so a slow viewer does not lose frames at once.
+    private static final int QUEUE_SLACK = 256;
+    private static final int SUBSCRIBER_QUEUE = 4096;
+    private static final int CHECK_EVERY_MS = 5000;
     static final int TIMESCALE = 90000;
     static final long HLS_TARGET = 2L * TIMESCALE;
     static final int HLS_KEEP = 7;
@@ -53,7 +57,7 @@ public final class Live {
 
     /** A browser watching the endless MP4, with its queue of fragments. */
     public static final class Viewer {
-        public final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(GOP_LIMIT + 256);
+        public final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(GOP_LIMIT + QUEUE_SLACK);
         volatile boolean waitKey;
         volatile boolean done;
 
@@ -103,7 +107,7 @@ public final class Live {
     }
 
     private boolean start() {
-        sub = stream.subscribe(4096);
+        sub = stream.subscribe(SUBSCRIBER_QUEUE);
         if (sub == null) {
             stopped = true;
             return false;
@@ -117,12 +121,12 @@ public final class Live {
     }
 
     private void run() {
-        long nextCheck = System.currentTimeMillis() + 5000;
+        long nextCheck = System.currentTimeMillis() + CHECK_EVERY_MS;
         try {
             while (!sub.isDone()) {
                 Packet p = sub.queue.poll(1, TimeUnit.SECONDS);
                 if (System.currentTimeMillis() > nextCheck) {
-                    nextCheck = System.currentTimeMillis() + 5000;
+                    nextCheck = System.currentTimeMillis() + CHECK_EVERY_MS;
                     if (viewers.isEmpty() && lastUsed.plus(IDLE).isBefore(Instant.now())) {
                         return;
                     }

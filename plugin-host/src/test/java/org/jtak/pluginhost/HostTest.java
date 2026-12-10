@@ -110,7 +110,8 @@ class HostTest {
         assertEquals(0, javac.run(null, null, null, args.toArray(String[]::new)), "the example plugins did not compile");
         Path lib = Files.createDirectories(dir.resolve("lib"));
         Path jar = lib.resolve("example-plugins.jar");
-        try (JarOutputStream j = new JarOutputStream(Files.newOutputStream(jar)); Stream<Path> s = Files.walk(classes)) {
+        try (JarOutputStream j = new JarOutputStream(Files.newOutputStream(jar));
+                Stream<Path> s = Files.walk(classes)) {
             for (Path p : s.filter(Files::isRegularFile).toList()) {
                 j.putNextEntry(new JarEntry(classes.relativize(p).toString().replace('\\', '/')));
                 j.write(Files.readAllBytes(p));
@@ -201,10 +202,31 @@ class HostTest {
                         .PUT(HttpRequest.BodyPublishers.ofString("abc")).build(), HttpResponse.BodyHandlers.ofString());
                 assertEquals("ABC", up.body());
 
-                assertEquals(403, hc.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + hp + "/official/toggle?name=Tagger&status=false"))
-                        .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
-                assertEquals(200, hc.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + hp + "/official/toggle?name=Tagger&status=false"))
-                        .header("X-JTAK-Admin", "true").POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+                assertEquals(
+                        403,
+                        hc.send(
+                                        HttpRequest.newBuilder(
+                                                        URI.create(
+                                                                "http://127.0.0.1:"
+                                                                        + hp
+                                                                        + "/official/toggle?name=Tagger&status=false"))
+                                                .POST(HttpRequest.BodyPublishers.noBody())
+                                                .build(),
+                                        HttpResponse.BodyHandlers.ofString())
+                                .statusCode());
+                assertEquals(
+                        200,
+                        hc.send(
+                                        HttpRequest.newBuilder(
+                                                        URI.create(
+                                                                "http://127.0.0.1:"
+                                                                        + hp
+                                                                        + "/official/toggle?name=Tagger&status=false"))
+                                                .header("X-JTAK-Admin", "true")
+                                                .POST(HttpRequest.BodyPublishers.noBody())
+                                                .build(),
+                                        HttpResponse.BodyHandlers.ofString())
+                                .statusCode());
                 a.send("ANDROID-PLAIN", "a-f-G-U-C", "Charlie");
                 CotEvent plain = b.next("ANDROID-PLAIN", 5000);
                 assertNotNull(plain);
@@ -215,7 +237,11 @@ class HostTest {
             md.set(com.bbn.marti.sync.Metadata.Field.Name, "notes.txt");
             md.set(com.bbn.marti.sync.Metadata.Field.MIMEType, "text/plain");
             md.set(com.bbn.marti.sync.Metadata.Field.Keywords, new String[] {"plugin"});
-            com.bbn.marti.sync.Metadata stored = rest.newFile(md, new java.io.ByteArrayInputStream("hello file".getBytes(StandardCharsets.UTF_8)));
+            com.bbn.marti.sync.Metadata stored =
+                    rest.newFile(
+                            md,
+                            new java.io.ByteArrayInputStream(
+                                    "hello file".getBytes(StandardCharsets.UTF_8)));
             String hash = stored.getHash();
             assertNotNull(hash, "newFile returned no hash");
             assertEquals("hello file", new String(rest.readFileContent(hash).readAllBytes(), StandardCharsets.UTF_8));

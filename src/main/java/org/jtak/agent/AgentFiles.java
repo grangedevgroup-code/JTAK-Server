@@ -23,6 +23,8 @@ import java.util.UUID;
 
 /** The request, result and staging folders shared by the server and the root agent. */
 public final class AgentFiles {
+    // An agent that has not checked in for this long counts as gone.
+    private static final int ALIVE_SECONDS = 30;
     private static final String GROUP = "jtak";
     private final Path base;
 
@@ -79,12 +81,15 @@ public final class AgentFiles {
             UserPrincipalLookupService l = java.nio.file.FileSystems.getDefault().getUserPrincipalLookupService();
             return l.lookupPrincipalByGroupName(GROUP);
         } catch (IOException | UnsupportedOperationException e) {
+            // The group is optional, so files fall back to owner-only access.
             return null;
         }
     }
 
     private static void perms(Path p, String mode, GroupPrincipal group) throws IOException {
-        PosixFileAttributeView v = Files.getFileAttributeView(p, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        PosixFileAttributeView v =
+                Files.getFileAttributeView(
+                        p, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
         if (v == null) {
             return;
         }
@@ -101,7 +106,7 @@ public final class AgentFiles {
             return null;
         }
         try {
-            if (Instant.parse(Json.str(s, "alive", "")).isBefore(Instant.now().minusSeconds(30))) {
+            if (Instant.parse(Json.str(s, "alive", "")).isBefore(Instant.now().minusSeconds(ALIVE_SECONDS))) {
                 return null;
             }
         } catch (java.time.format.DateTimeParseException e) {
@@ -193,6 +198,7 @@ public final class AgentFiles {
                 return Files.getLastModifiedTime(a, LinkOption.NOFOLLOW_LINKS)
                         .compareTo(Files.getLastModifiedTime(b, LinkOption.NOFOLLOW_LINKS));
             } catch (IOException e) {
+                // Files whose times cannot be read keep their current order.
                 return 0;
             }
         });

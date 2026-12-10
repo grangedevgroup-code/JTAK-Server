@@ -23,6 +23,13 @@ import java.util.logging.Logger;
 
 /** One HTTP/2 connection from RFC 9113, as the server or the client, over an already secured socket. */
 public final class Http2 implements AutoCloseable {
+    // HTTP/2 defaults for the header table and flow-control window, and the allowed range for frame sizes.
+    private static final int DEFAULT_HEADER_TABLE_BYTES = 4096;
+    private static final int DEFAULT_WINDOW_BYTES = 65535;
+    private static final int MIN_FRAME_SIZE_BYTES = 1 << 14;
+    private static final int MAX_FRAME_SIZE_BYTES = (1 << 24) - 1;
+    private static final int SETTINGS_INITIAL_WINDOW_SIZE = 0x4;
+    private static final int SETTINGS_MAX_FRAME_SIZE = 0x5;
     private static final Logger LOG = Logger.getLogger(Http2.class.getName());
     static final byte[] PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
 
@@ -53,9 +60,9 @@ public final class Http2 implements AutoCloseable {
     public static final int CANCEL = 8;
     public static final int COMPRESSION_ERROR = 9;
 
-    private static final int OUR_MAX_FRAME = 1 << 20;
-    private static final int RECV_WINDOW = 16 << 20;
-    private static final int MAX_HEADER_LIST = 1 << 20;
+    private static final int OUR_MAX_FRAME_BYTES = 1 << 20;
+    private static final int RECV_WINDOW_BYTES = 16 << 20;
+    private static final int MAX_HEADER_LIST_BYTES = 1 << 20;
     private static final int MAX_STREAMS = 256;
 
     /** Runs each request stream a client opens on a server connection. */
@@ -68,7 +75,7 @@ public final class Http2 implements AutoCloseable {
     private final OutputStream out;
     private final boolean server;
     private final Handler handler;
-    private final Hpack.Decoder decoder = new Hpack.Decoder(4096, MAX_HEADER_LIST);
+    private final Hpack.Decoder decoder = new Hpack.Decoder(DEFAULT_HEADER_TABLE_BYTES, MAX_HEADER_LIST_BYTES);
     private final Map<Integer, Stream> streams = new ConcurrentHashMap<>();
     private final ReentrantLock writeLock = new ReentrantLock();
     private final Object windowLock = new Object();
@@ -121,7 +128,7 @@ public final class Http2 implements AutoCloseable {
         }
     }
 
-    /** Starts the read loop on a platform thread so reads never share the virtual thread poller with writes, which loses wakeups on Windows. */
+    /** Starts the read loop on a platform thread because sharing the virtual thread poller loses wakeups on Windows. */
     private Thread platformReader(Runnable r) {
         return Thread.ofPlatform().daemon().name("http2-read").start(r);
     }
@@ -181,13 +188,13 @@ public final class Http2 implements AutoCloseable {
         ByteArrayOutputStream p = new ByteArrayOutputStream();
         setting(p, 0x2, 0);
         setting(p, 0x3, MAX_STREAMS);
-        setting(p, 0x4, RECV_WINDOW);
-        setting(p, 0x5, OUR_MAX_FRAME);
-        setting(p, 0x6, MAX_HEADER_LIST);
+        setting(p, 0x4, RECV_WINDOW_BYTES);
+        setting(p, 0x5, OUR_MAX_FRAME_BYTES);
+        setting(p, 0x6, MAX_HEADER_LIST_BYTES);
         writeLock.lock();
         try {
             frame(SETTINGS, 0, 0, p.toByteArray());
-            frame(WINDOW_UPDATE, 0, 0, int31(RECV_WINDOW - 65535));
+            frame(WINDOW_UPDATE, 0, 0, int31(RECV_WINDOW_BYTES - DEFAULT_WINDOW_BYTES));
             out.flush();
         } finally {
             writeLock.unlock();
@@ -245,8 +252,12 @@ public final class Http2 implements AutoCloseable {
                 int len = ((head[0] & 0xff) << 16) | ((head[1] & 0xff) << 8) | (head[2] & 0xff);
                 int type = head[3] & 0xff;
                 int flags = head[4] & 0xff;
-                int sid = ((head[5] & 0x7f) << 24) | ((head[6] & 0xff) << 16) | ((head[7] & 0xff) << 8) | (head[8] & 0xff);
-                if (len > OUR_MAX_FRAME) {
+                int sid =
+                        ((head[5] & 0x7f) << 24)
+                                | ((head[6] & 0xff) << 16)
+                                | ((head[7] & 0xff) << 8)
+                                | (head[8] & 0xff);
+                if (len > OUR_MAX_FRAME_BYTES) {
                     goAway(FRAME_SIZE_ERROR, "frame too large");
                     return;
                 }
@@ -330,7 +341,7 @@ public final class Http2 implements AutoCloseable {
             int id = ((p[i] & 0xff) << 8) | (p[i + 1] & 0xff);
             long v = readInt(p, i + 2) & 0xffffffffL;
             switch (id) {
-                case 0x4 -> {
+                case SETTINGS_INITIAL_WINDOW_SIZE -> {
                     if (v > Integer.MAX_VALUE) {
                         throw new ProtocolError(FLOW_CONTROL_ERROR, "window too large");
                     }
@@ -343,11 +354,11 @@ public final class Http2 implements AutoCloseable {
                         windowLock.notifyAll();
                     }
                 }
-                case 0x5 -> {
-                    if (v < 16384 || v > 16777215) {
+                case SETTINGS_MAX_FRAME_SIZE -> {
+                    if (v < MIN_FRAME_SIZE_BYTES || v > MAX_FRAME_SIZE_BYTES) {
                         throw new ProtocolError(PROTOCOL_ERROR, "bad frame size");
                     }
-                    peerMaxFrame = (int) Math.min(v, OUR_MAX_FRAME);
+                    peerMaxFrame = (int) Math.min(v, OUR_MAX_FRAME_BYTES);
                 }
                 default -> {
                 }
@@ -380,10 +391,6 @@ public final class Http2 implements AutoCloseable {
         }
     }
 
-    private byte[] pendingBlock;
-    private int pendingStream;
-    private int pendingFlags;
-
     private void onHeaders(int flags, int sid, byte[] p) throws IOException {
         if (sid == 0) {
             throw new ProtocolError(PROTOCOL_ERROR, "HEADERS on stream 0");
@@ -411,11 +418,11 @@ public final class Http2 implements AutoCloseable {
             int clen = ((head[0] & 0xff) << 16) | ((head[1] & 0xff) << 8) | (head[2] & 0xff);
             int ctype = head[3] & 0xff;
             int cid = ((head[5] & 0x7f) << 24) | ((head[6] & 0xff) << 16) | ((head[7] & 0xff) << 8) | (head[8] & 0xff);
-            if (ctype != CONTINUATION || cid != sid || clen > OUR_MAX_FRAME) {
+            if (ctype != CONTINUATION || cid != sid || clen > OUR_MAX_FRAME_BYTES) {
                 throw new ProtocolError(PROTOCOL_ERROR, "expected CONTINUATION");
             }
             block.writeBytes(in.readNBytes(clen));
-            if (block.size() > MAX_HEADER_LIST * 2) {
+            if (block.size() > MAX_HEADER_LIST_BYTES * 2) {
                 throw new ProtocolError(PROTOCOL_ERROR, "header block too large");
             }
             f = head[4] & 0xff;
@@ -494,7 +501,7 @@ public final class Http2 implements AutoCloseable {
                 throw new ProtocolError(PROTOCOL_ERROR, "bad DATA padding");
             }
         }
-        if (connRecvUnacked.addAndGet(p.length) > RECV_WINDOW) {
+        if (connRecvUnacked.addAndGet(p.length) > RECV_WINDOW_BYTES) {
             throw new ProtocolError(FLOW_CONTROL_ERROR, "the peer sent past the connection window");
         }
         Stream s = streams.get(sid);
@@ -514,7 +521,7 @@ public final class Http2 implements AutoCloseable {
     /** Returns connection flow control credit once a quarter of the window has been read or discarded. */
     private void connectionConsumed(long n) throws IOException {
         long total = connConsumed.addAndGet(n);
-        if (total < RECV_WINDOW / 4 || !connConsumed.compareAndSet(total, 0)) {
+        if (total < RECV_WINDOW_BYTES / 4 || !connConsumed.compareAndSet(total, 0)) {
             return;
         }
         connRecvUnacked.addAndGet(-total);
@@ -772,7 +779,7 @@ public final class Http2 implements AutoCloseable {
             int ack;
             synchronized (this) {
                 unacked += n;
-                if (unacked < RECV_WINDOW / 4 || remoteEnded) {
+                if (unacked < RECV_WINDOW_BYTES / 4 || remoteEnded) {
                     return;
                 }
                 ack = unacked;

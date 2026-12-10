@@ -24,6 +24,14 @@ import java.util.logging.Logger;
 
 /** Outgoing streaming subscriptions that send routed CoT to a TCP, TLS or UDP endpoint. */
 public final class Subscriptions {
+    private static final int MAX_UDP_PAYLOAD_BYTES = 65_000;
+
+    private static final int MAX_UID_CHARS = 200;
+    private static final int MAX_HOST_CHARS = 253;
+    // Reconnects wait from 5 seconds, doubling up to 5 minutes.
+    private static final int MIN_BACKOFF_SECONDS = 5;
+    private static final int MAX_BACKOFF_SECONDS = 300;
+    private static final int COPY_BUFFER_BYTES = 8192;
     private static final Logger LOG = Logger.getLogger(Subscriptions.class.getName());
     public static final List<String> PROTOCOLS = List.of("tcp", "stcp", "tls", "ssl", "udp");
 
@@ -61,13 +69,13 @@ public final class Subscriptions {
     /** Validates and saves a subscription, then starts it, returning an error text or null. */
     public String add(String uid, String protocol, String host, int port, List<String> groups) {
         String p = protocol.toLowerCase(Locale.ROOT).strip();
-        if (uid.isBlank() || uid.length() > 200) {
+        if (uid.isBlank() || uid.length() > MAX_UID_CHARS) {
             return "a subscription needs a uid up to 200 characters";
         }
         if (!PROTOCOLS.contains(p)) {
             return "protocol must be tcp, stcp, tls or udp";
         }
-        if (host.isBlank() || host.length() > 253 || port < 1 || port > 65535) {
+        if (host.isBlank() || host.length() > MAX_HOST_CHARS || port < 1 || port > org.jtak.net.Ports.MAX_PORT) {
             return "a subscription needs a host and a port from 1 to 65535";
         }
         if (store.has(uid) || server.broker.byUid(uid) != null) {
@@ -193,7 +201,7 @@ public final class Subscriptions {
                 }
                 closeQuietly(l.socket);
             }
-            backoff = Math.min(Math.max(5, backoff * 2), 300);
+            backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
             try {
                 for (long waited = 0; waited < backoff * 10 && !l.stop.get(); waited++) {
                     Thread.sleep(100);
@@ -211,14 +219,14 @@ public final class Subscriptions {
         if (proto.equals("tls") || proto.equals("ssl")) {
             SSLSocket ss = (SSLSocket) server.sslContext().getSocketFactory().createSocket();
             l.socket = ss;
-            ss.connect(new InetSocketAddress(host, port), 15_000);
+            ss.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
             ss.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
             ss.startHandshake();
             s = ss;
         } else {
             s = new Socket();
             l.socket = s;
-            s.connect(new InetSocketAddress(host, port), 15_000);
+            s.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         }
         s.setTcpNoDelay(true);
         OutputStream out = s.getOutputStream();
@@ -258,7 +266,7 @@ public final class Subscriptions {
         return new Client.Sink() {
             @Override
             public void write(byte[] data, boolean protobuf) throws IOException {
-                if (data.length <= 65_000) {
+                if (data.length <= MAX_UDP_PAYLOAD_BYTES) {
                     ds.send(new DatagramPacket(data, data.length, to));
                 }
             }
@@ -276,7 +284,7 @@ public final class Subscriptions {
 
     /** Reads and discards what the far end sends so the connection notices when it closes. */
     private static void drain(Socket s) {
-        byte[] buf = new byte[8192];
+        byte[] buf = new byte[COPY_BUFFER_BYTES];
         try {
             var in = s.getInputStream();
             while (in.read(buf) >= 0) {

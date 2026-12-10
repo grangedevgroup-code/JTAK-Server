@@ -97,9 +97,14 @@ class FederationRolTest {
     }
 
     static HttpResponse<String> call(int port, String method, String path, String body) throws Exception {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
-                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body))
-                .header("Authorization", ALICE);
+        HttpRequest.Builder b =
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                        .method(
+                                method,
+                                body == null
+                                        ? HttpRequest.BodyPublishers.noBody()
+                                        : HttpRequest.BodyPublishers.ofString(body))
+                        .header("Authorization", ALICE);
         if (body != null) {
             b.header("Content-Type", "application/json");
         }
@@ -163,7 +168,8 @@ class FederationRolTest {
                 .header("Authorization", ALICE).header("Content-Type", "application/zip")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(data)).build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, up.statusCode(), up.body());
-        try (FederationTest.Tak te = new FederationTest.Tak(TCP.get("Echo")); FederationTest.Tak tf = new FederationTest.Tak(TCP.get("Foxtrot"))) {
+        try (FederationTest.Tak te = new FederationTest.Tak(TCP.get("Echo"));
+                FederationTest.Tak tf = new FederationTest.Tak(TCP.get("Foxtrot"))) {
             te.sa("PKG-SENDER", "PkgSender");
             tf.sa("PKG-RECEIVER", "PkgReceiver");
             FederationTest.await(() -> e.broker.byCallsign("PkgReceiver") != null, 5000);

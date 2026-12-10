@@ -63,7 +63,7 @@ public final class FedHub {
     record Peer(String name, String id, String caFingerprint, String tokenGroup) {
     }
 
-    /** True when a link name matches a rule pattern, which may use * and ? and may name just the certificate's common name. */
+    /** True when a link name matches a rule pattern, which may use wildcards or the certificate's common name. */
     static boolean nameMatches(String pattern, String name) {
         String p = pattern == null ? "" : pattern.strip().toLowerCase(Locale.ROOT);
         String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
@@ -209,7 +209,7 @@ public final class FedHub {
         return c != null && (c.kind.equals("federate") || c.kind.equals("link"));
     }
 
-    /** True when a message may go to a target under the hub policy; it only limits traffic that came from a federate or link. */
+    /** True when the hub policy lets a message from a federate or link go to a target. */
     public boolean allows(Message m, Client target) {
         if (!enabled() || !isLink(m.from)) {
             return true;
@@ -283,7 +283,7 @@ public final class FedHub {
         return java.util.HexFormat.of().formatHex(b);
     }
 
-    /** Checks and fills in a policy, giving nodes without an id a new one, and throws with a reason when it is invalid. */
+    /** Checks a policy and gives nodes without an id a new one, throwing with a reason when it is invalid. */
     static Map<String, Object> validate(Map<String, Object> raw) {
         Map<String, Object> p = normalized(raw);
         Set<String> ids = new HashSet<>();
@@ -334,7 +334,7 @@ public final class FedHub {
         return p;
     }
 
-    /** Saves a new policy, keeping the tokens of token nodes the update leaves out, and drops federates it no longer admits. */
+    /** Saves a new policy, keeps tokens the update leaves out, and drops federates it no longer admits. */
     public Map<String, Object> setPolicy(Map<String, Object> in) throws IOException {
         Map<String, Object> next;
         synchronized (this) {
@@ -365,7 +365,8 @@ public final class FedHub {
     }
 
     /** Issues a token for a token node, returning the signed token or null when there is no such node. */
-    public synchronized Map<String, Object> createToken(String nodeId, String name, long expiresInSeconds) throws IOException {
+    public synchronized Map<String, Object> createToken(
+            String nodeId, String name, long expiresInSeconds) throws IOException {
         Map<String, Object> next = policy();
         for (Map<String, Object> n : Json.objects(next, "nodes")) {
             if (!Json.str(n, "id", "").equals(nodeId) || !Json.str(n, "type", "").equals("token")) {

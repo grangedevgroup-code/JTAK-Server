@@ -35,6 +35,14 @@ import static org.jtak.api.Api.USER;
 
 /** CoT search and export, retention, LDAP testing, backups, API tokens and metrics. */
 final class OpsRoutes {
+    // Event searches cover at most a month and return 1000 rows unless asked for more, up to 20000.
+    private static final java.time.Duration MAX_SEARCH_RANGE = java.time.Duration.ofDays(31);
+    private static final int DEFAULT_SEARCH_ROWS = 1000;
+    private static final int MAX_SEARCH_ROWS = 20000;
+    private static final int MAX_TOKEN_NAME_CHARS = 80;
+    // API tokens last 90 days unless asked otherwise, up to ten years, where 0 means never expire.
+    private static final int DEFAULT_TOKEN_DAYS = 90;
+    private static final int MAX_TOKEN_DAYS = 3650;
     private final Api api;
 
     OpsRoutes(Api api) {
@@ -161,7 +169,8 @@ final class OpsRoutes {
         p.metric("jvm_threads_live", "gauge", "Live threads.", Thread.activeCount());
         long gcCount = 0;
         long gcMillis = 0;
-        for (java.lang.management.GarbageCollectorMXBean gc : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+        for (java.lang.management.GarbageCollectorMXBean gc :
+                java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
             gcCount += Math.max(0, gc.getCollectionCount());
             gcMillis += Math.max(0, gc.getCollectionTime());
         }
@@ -190,10 +199,17 @@ final class OpsRoutes {
     private static Query query(Request q) {
         Instant to = MartiRoutes.parseTime(q.query("to"), Instant.now());
         Instant from = MartiRoutes.parseTime(q.query("from"), to.minus(Duration.ofHours(24)));
-        if (from.isBefore(to.minus(Duration.ofDays(31)))) {
-            from = to.minus(Duration.ofDays(31));
+        if (from.isBefore(to.minus(MAX_SEARCH_RANGE))) {
+            from = to.minus(MAX_SEARCH_RANGE);
         }
-        int limit = (int) Math.max(1, Math.min(20000, MartiRoutes.parseLong(q.query("limit"), 1000)));
+        int limit =
+                (int)
+                        Math.max(
+                                1,
+                                Math.min(
+                                        MAX_SEARCH_ROWS,
+                                        MartiRoutes.parseLong(
+                                                q.query("limit"), DEFAULT_SEARCH_ROWS)));
         return new Query(from, to, q.query("type", "").strip(), q.query("uid", "").strip(),
                 q.query("callsign", "").strip().toLowerCase(Locale.ROOT), limit);
     }
@@ -275,7 +291,7 @@ final class OpsRoutes {
         Map<String, List<CotEvent>> byUid = new java.util.LinkedHashMap<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
-            if (Math.abs(ev.lat) <= 90 && !(ev.lat == 0 && ev.lon == 0)) {
+            if (org.jtak.util.Geo.isLatitude(ev.lat) && !(ev.lat == 0 && ev.lon == 0)) {
                 byUid.computeIfAbsent(ev.uid, k -> new ArrayList<>()).add(ev);
             }
         }
@@ -307,7 +323,7 @@ final class OpsRoutes {
         for (History.Entry e : api.server.history.latestAll()) {
             CotEvent ev = e.event();
             if (ev.time.isBefore(since) || !Api.visible(id, List.copyOf(e.groups()), null)
-                    || Math.abs(ev.lat) > 90 || !org.jtak.core.Broker.isSa(ev)) {
+                    || !org.jtak.util.Geo.isLatitude(ev.lat) || !org.jtak.core.Broker.isSa(ev)) {
                 continue;
             }
             b.append("<Placemark><name>").append(Xml.escape(ev.callsign().isEmpty() ? ev.uid : ev.callsign()))
@@ -361,6 +377,7 @@ final class OpsRoutes {
             try {
                 Files.copy(p, zip);
             } catch (java.nio.file.NoSuchFileException e) {
+                // A file deleted while the backup runs is left out of it.
                 continue;
             } finally {
                 zip.closeEntry();
@@ -376,13 +393,13 @@ final class OpsRoutes {
         }
         Map<String, Object> m = Json.parseObject(q.bodyText());
         String name = Json.str(m, "name", "").strip();
-        if (name.isEmpty() || name.length() > 80) {
+        if (name.isEmpty() || name.length() > MAX_TOKEN_NAME_CHARS) {
             return Response.text(400, "give the token a name of up to 80 characters");
         }
         if (api.server.directory.user(id.name()) == null) {
             return Response.text(400, "tokens need an account stored on this server");
         }
-        int days = (int) Math.max(0, Math.min(3650, Json.num(m, "days", 90)));
+        int days = (int) Math.max(0, Math.min(MAX_TOKEN_DAYS, Json.num(m, "days", DEFAULT_TOKEN_DAYS)));
         org.jtak.auth.Tokens.Created c = api.server.tokens.create(id.name(), name, days);
         Map<String, Object> out = new java.util.LinkedHashMap<>(c.info());
         out.put("token", c.token());

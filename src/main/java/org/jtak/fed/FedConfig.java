@@ -15,6 +15,14 @@ import java.util.function.Consumer;
 
 /** The federation settings, federates, trusted CAs and outgoing links, kept in federation.json. */
 public final class FedConfig {
+    // Federation ports used when the settings leave them out.
+    public static final int DEFAULT_V1_PORT = 9000;
+    public static final int DEFAULT_V2_PORT = 9001;
+    public static final int DEFAULT_TOKEN_PORT = 9002;
+    // Outgoing links retry after this many seconds, doubling up to the longest wait.
+    public static final int DEFAULT_RECONNECT_SECONDS = 30;
+    public static final int MAX_RECONNECT_SECONDS = 300;
+
     private final Path file;
     private Map<String, Object> data;
 
@@ -22,7 +30,7 @@ public final class FedConfig {
         this.file = file;
         Map<String, Object> d = Files.exists(file) ? Json.parseObject(Files.readString(file)) : new LinkedHashMap<>();
         d.putIfAbsent("enabled", false);
-        d.putIfAbsent("v1Port", 9000);
+        d.putIfAbsent("v1Port", DEFAULT_V1_PORT);
         d.putIfAbsent("v2Port", defaultV2Port);
         d.putIfAbsent("maxHops", 4);
         d.putIfAbsent("groups", new ArrayList<>(List.of("__ANON__")));

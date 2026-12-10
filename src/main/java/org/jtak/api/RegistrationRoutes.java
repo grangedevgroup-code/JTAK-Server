@@ -28,6 +28,7 @@ import java.util.logging.Logger;
 
 /** Self sign-up, invitations, password reset by email and two-step sign-in. */
 final class RegistrationRoutes {
+    private static final int MAX_FORM_BYTES = 65536;
     private static final Logger LOG = Logger.getLogger(RegistrationRoutes.class.getName());
     private static final String USER_TYPE = "com.bbn.user.registration.model.User";
 
@@ -139,7 +140,7 @@ final class RegistrationRoutes {
         Identity id = api.server.directory.identity(u, "password");
         String sid = api.newSession(id);
         return Response.json(Json.map("name", id.name(), "admin", id.admin()))
-                .cookie(api.sessionCookie(q, sid, 12 * 3600));
+                .cookie(api.sessionCookie(q, sid, Api.SESSION_SECONDS));
     }
 
     private Response options(Request q) {
@@ -260,7 +261,7 @@ final class RegistrationRoutes {
 
     private Response disable(Request q) throws Exception {
         Identity id = Api.who(q);
-        String text = new String(q.body(65536), StandardCharsets.UTF_8);
+        String text = new String(q.body(MAX_FORM_BYTES), StandardCharsets.UTF_8);
         Map<String, Object> m = text.isBlank() ? Map.of() : Json.parseObject(text);
         if (api.server.directory.authenticate(id.name(), Json.str(m, "password", "")) == null) {
             return error(403, "the password is not correct");

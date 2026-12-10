@@ -18,6 +18,7 @@ import java.util.function.Consumer;
 
 /** The live video streams being published on this server, by path. */
 public final class Registry {
+    private static final int MAX_PATH_CHARS = 200;
     public static final String NO_STREAM = "no stream is being published at that path";
 
     public volatile int maxStreams;
@@ -193,7 +194,7 @@ public final class Registry {
     /** The path in canonical form, or null when it has characters or segments streams may not use. */
     public static String cleanPath(String p) {
         String s = trimSlashes(p);
-        if (s.isEmpty() || s.length() > 200) {
+        if (s.isEmpty() || s.length() > MAX_PATH_CHARS) {
             return null;
         }
         for (String seg : s.split("/", -1)) {

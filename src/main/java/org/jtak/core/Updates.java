@@ -23,15 +23,16 @@ import java.util.logging.Logger;
 
 /** Checks for newer releases and hands a verified release program to server control to install. */
 public final class Updates {
+    private static final int CONNECT_TIMEOUT_SECONDS = 15;
     private static final Logger LOG = Logger.getLogger(Updates.class.getName());
     private static final String REPO = System.getProperty("jtak.repo",
             System.getenv().getOrDefault("JTAK_REPO", "grangedevgroup-code/JTAK-Server"));
-    private static final long MAX_JAR = 512L << 20;
+    private static final long MAX_JAR_BYTES = 512L << 20;
 
     private final Supplier<Config> config;
     private final AgentFiles agent;
     private final String version;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
             .followRedirects(HttpClient.Redirect.NORMAL).build();
     private volatile Release latest;
     private volatile Instant checked;
@@ -97,9 +98,15 @@ public final class Updates {
 
     private HttpResponse<InputStream> get(String url, String accept) throws IOException {
         try {
-            HttpResponse<InputStream> r = http.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(10))
-                    .header("Accept", accept).header("User-Agent", "JTAK-Server/" + version).GET().build(),
-                    HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> r =
+                    http.send(
+                            HttpRequest.newBuilder(URI.create(url))
+                                    .timeout(Duration.ofMinutes(10))
+                                    .header("Accept", accept)
+                                    .header("User-Agent", "JTAK-Server/" + version)
+                                    .GET()
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofInputStream());
             if (r.statusCode() != 200) {
                 r.body().close();
                 String where = url.startsWith("https://api.github.com/repos/" + REPO + "/") ? "github.com/" + REPO + "/releases" : url;
@@ -183,7 +190,9 @@ public final class Updates {
             }
             String want = "";
             try (InputStream in = get(r.sumsUrl(), "application/octet-stream").body()) {
-                for (String line : new String(in.readNBytes(1 << 20), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                for (String line :
+                        new String(in.readNBytes(1 << 20), java.nio.charset.StandardCharsets.UTF_8)
+                                .split("\n")) {
                     String[] p = line.strip().split("\\s+");
                     if (p.length == 2 && p[1].replaceFirst("^\\*", "").equals("jtak-server-" + r.version() + ".jar")) {
                         want = p[0].toLowerCase(java.util.Locale.ROOT);
@@ -203,7 +212,7 @@ public final class Updates {
                     long total = 0;
                     for (int n; (n = in.read(buf)) > 0; ) {
                         total += n;
-                        if (total > MAX_JAR) {
+                        if (total > MAX_JAR_BYTES) {
                             throw new IOException("the release program is larger than the limit");
                         }
                         out.write(buf, 0, n);
@@ -217,7 +226,7 @@ public final class Updates {
                     throw new IOException("the downloaded program reports version " + (got.isEmpty() ? "none" : got) + ", not " + r.version());
                 }
                 try (InputStream in = Files.newInputStream(tmp)) {
-                    name = agent.stage(in, MAX_JAR);
+                    name = agent.stage(in, MAX_JAR_BYTES);
                 }
             } finally {
                 Files.deleteIfExists(tmp);

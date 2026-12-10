@@ -13,6 +13,10 @@ import java.util.UUID;
 /** One Cursor on Target event with the fields the server routes on. */
 public final class CotEvent {
     public static final double UNKNOWN = 9999999.0;
+    // Control messages such as deletes and pings only matter for a few seconds.
+    public static final int CONTROL_STALE_SECONDS = 20;
+    // A file share offer stays open for ten minutes.
+    public static final int FILE_SHARE_STALE_SECONDS = 600;
     private static final DateTimeFormatter TIME = DateTimeFormatter.ISO_INSTANT;
 
     public String version = "2.0";

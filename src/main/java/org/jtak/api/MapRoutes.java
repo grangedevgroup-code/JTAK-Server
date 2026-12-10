@@ -29,6 +29,18 @@ import static org.jtak.api.Api.SIGNED_IN;
 
 /** Map data for the dashboard: markers, shapes, tracks and cached base map tiles. */
 final class MapRoutes {
+    private static final int TILE_CONNECT_TIMEOUT_MS = 10_000;
+    private static final int TILE_READ_TIMEOUT_MS = 15_000;
+
+    // Track requests cover six hours by default and at most a week.
+    private static final int DEFAULT_TRACK_HOURS = 6;
+    private static final int MAX_TRACK_HOURS = 168;
+    private static final int MAX_TRACK_EVENTS = 5000;
+    private static final int MAX_TILE_ZOOM = 19;
+    // Zoom levels past 30 would overflow the tile count, so they are clamped before shifting.
+    private static final int MAX_SHIFT_ZOOM = 30;
+    private static final int MAX_SHAPE_POINTS = 2000;
+    private static final double MAX_COLOR_CHANNEL = 255.0;
     private static final Logger LOG = Logger.getLogger(MapRoutes.class.getName());
     private static final int MAX_TILE_BYTES = 2 << 20;
     private static final Duration TILE_MAX_AGE = Duration.ofDays(30);
@@ -96,7 +108,7 @@ final class MapRoutes {
             if (!Api.visible(id, List.copyOf(e.groups()), null) || ev.stale.isBefore(oldest)) {
                 continue;
             }
-            if (Math.abs(ev.lat) > 90 || Math.abs(ev.lon) > 180 || (ev.lat == 0 && ev.lon == 0)) {
+            if (!org.jtak.util.Geo.isOnGlobe(ev.lat, ev.lon) || (ev.lat == 0 && ev.lon == 0)) {
                 continue;
             }
             if (ev.type.startsWith("b-t-f") || ev.type.startsWith("b-f-t")) {
@@ -143,14 +155,21 @@ final class MapRoutes {
     private Response track(Request q) throws IOException {
         Identity id = Api.who(q);
         String uid = q.param("uid");
-        int hours = (int) Math.max(1, Math.min(168, MartiRoutes.parseLong(q.query("hours"), 6)));
+        int hours =
+                (int)
+                        Math.max(
+                                1,
+                                Math.min(
+                                        MAX_TRACK_HOURS,
+                                        MartiRoutes.parseLong(
+                                                q.query("hours"), DEFAULT_TRACK_HOURS)));
         Instant to = Instant.now();
         List<History.Entry> hits = api.server.history.search(to.minus(Duration.ofHours(hours)), to,
-                rec -> uid.equals(Json.str(rec, "uid", "")), 5000);
+                rec -> uid.equals(Json.str(rec, "uid", "")), MAX_TRACK_EVENTS);
         List<List<Object>> points = new ArrayList<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
-            if (!Api.visible(id, List.copyOf(e.groups()), null) || Math.abs(ev.lat) > 90) {
+            if (!Api.visible(id, List.copyOf(e.groups()), null) || !org.jtak.util.Geo.isLatitude(ev.lat)) {
                 continue;
             }
             points.add(List.of(ev.lat, ev.lon, ev.time.toString()));
@@ -167,11 +186,11 @@ final class MapRoutes {
             x = Long.parseLong(q.param("x"));
             y = Long.parseLong(q.param("y").replaceFirst("\\.(png|jpg|jpeg)$", ""));
         } catch (NumberFormatException e) {
-            return Response.text(400, "bad tile address");
+            return Response.text(400, "a tile address is /z/x/y with whole numbers, for example /12/654/1583.png");
         }
-        long n = 1L << Math.max(0, Math.min(z, 30));
-        if (z < 0 || z > 19 || x < 0 || y < 0 || x >= n || y >= n) {
-            return Response.text(400, "bad tile address");
+        long n = 1L << Math.max(0, Math.min(z, MAX_SHIFT_ZOOM));
+        if (z < 0 || z > MAX_TILE_ZOOM || x < 0 || y < 0 || x >= n || y >= n) {
+            return Response.text(400, "a tile address is /z/x/y with whole numbers, for example /12/654/1583.png");
         }
         Basemap layer = basemap(q.param("layer"));
         if (layer == null) {
@@ -205,8 +224,12 @@ final class MapRoutes {
     }
 
     private Response tileResponse(byte[] data) {
-        String type = data.length > 3 && (data[0] & 0xff) == 0xff && (data[1] & 0xff) == 0xd8 ? "image/jpeg"
-                : data.length > 4 && data[0] == 'R' && data[1] == 'I' ? "image/webp" : "image/png";
+        String type = "image/png";
+        if (data.length > 3 && (data[0] & 0xff) == 0xff && (data[1] & 0xff) == 0xd8) {
+            type = "image/jpeg";
+        } else if (data.length > 4 && data[0] == 'R' && data[1] == 'I') {
+            type = "image/webp";
+        }
         return Response.bytes(200, type, data).header("Cache-Control", "private, max-age=86400");
     }
 
@@ -217,8 +240,8 @@ final class MapRoutes {
             throw new IOException("tile address must be http or https");
         }
         HttpURLConnection c = (HttpURLConnection) uri.toURL().openConnection();
-        c.setConnectTimeout(10_000);
-        c.setReadTimeout(15_000);
+        c.setConnectTimeout(TILE_CONNECT_TIMEOUT_MS);
+        c.setReadTimeout(TILE_READ_TIMEOUT_MS);
         c.setInstanceFollowRedirects(true);
         c.setRequestProperty("User-Agent", "JTAK-Server/" + api.server.version + " (tile cache)");
         try {
@@ -317,7 +340,7 @@ final class MapRoutes {
             return null;
         }
         List<List<Double>> out = new ArrayList<>();
-        for (double[] p : pts.subList(0, Math.min(pts.size(), 2000))) {
+        for (double[] p : pts.subList(0, Math.min(pts.size(), MAX_SHAPE_POINTS))) {
             out.add(List.of(p[0], p[1]));
         }
         sv.put("points", out);
@@ -359,7 +382,7 @@ final class MapRoutes {
         }
         double lat = parse(f[0]);
         double lon = parse(f[1]);
-        if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+        if (!org.jtak.util.Geo.isOnGlobe(lat, lon)) {
             return null;
         }
         return new double[] {lat, lon};
@@ -376,17 +399,21 @@ final class MapRoutes {
             return "";
         }
         return String.format(Locale.ROOT, "rgba(%d,%d,%d,%.2f)", (u >> 16) & 0xff, (u >> 8) & 0xff, u & 0xff,
-                ((u >> 24) & 0xff) / 255.0);
+                ((u >> 24) & 0xff) / MAX_COLOR_CHANNEL);
     }
 
     static double[] destination(double lat, double lon, double meters, double bearingDeg) {
-        double r = 6371008.8;
-        double d = meters / r;
+        double earthRadiusMeters = 6371008.8;
+        double d = meters / earthRadiusMeters;
         double b = Math.toRadians(bearingDeg);
         double p1 = Math.toRadians(lat);
         double l1 = Math.toRadians(lon);
         double p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
-        double l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
-        return new double[] {Math.toDegrees(p2), ((Math.toDegrees(l2) + 540) % 360) - 180};
+        double l2 =
+                l1
+                        + Math.atan2(
+                                Math.sin(b) * Math.sin(d) * Math.cos(p1),
+                                Math.cos(d) - Math.sin(p1) * Math.sin(p2));
+        return new double[] {Math.toDegrees(p2), org.jtak.util.Geo.normalizeLongitude(Math.toDegrees(l2))};
     }
 }

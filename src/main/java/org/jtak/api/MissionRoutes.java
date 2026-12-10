@@ -37,6 +37,10 @@ import static org.jtak.api.Api.USER;
 
 /** The Marti mission API: data sync missions, subscriptions, roles, contents, logs, layers and invitations. */
 final class MissionRoutes {
+    // Mission, keyword and layer names may be up to 255 characters, the limit TAK clients use.
+    static final int MAX_NAME_CHARS = 255;
+    private static final int DEFAULT_PAGE_SIZE = 10;
+    private static final int MAX_PAGE_SIZE = 500;
     private static final Logger LOG = Logger.getLogger(MissionRoutes.class.getName());
     private static final List<String> LAYER_TYPES = List.of("GROUP", "UID", "CONTENTS", "MAPLAYER", "ITEM");
     private static final List<String> INVITE_TYPES = List.of("clientuid", "callsign", "username", "group", "team");
@@ -364,7 +368,10 @@ final class MissionRoutes {
     }
 
     private static boolean validName(String n) {
-        return n != null && !n.isBlank() && n.length() <= 255 && n.chars().noneMatch(c -> c == 0 || c == '\r' || c == '\n');
+        return n != null
+                && !n.isBlank()
+                && n.length() <= MAX_NAME_CHARS
+                && n.chars().noneMatch(c -> c == 0 || c == '\r' || c == '\n');
     }
 
     // Access rules.
@@ -683,8 +690,8 @@ final class MissionRoutes {
             cmp = cmp.reversed();
         }
         found.sort(cmp);
-        int size = (int) MartiRoutes.parseLong(first(q.query("pagesize"), q.query("limit")), 10);
-        size = Math.min(size <= 0 ? 10 : size, 500);
+        int size = (int) MartiRoutes.parseLong(first(q.query("pagesize"), q.query("limit")), DEFAULT_PAGE_SIZE);
+        size = Math.min(size <= 0 ? DEFAULT_PAGE_SIZE : size, MAX_PAGE_SIZE);
         int page = (int) Math.max(0, MartiRoutes.parseLong(q.query("page"), 0));
         int start = (int) Math.min((long) page * size, found.size());
         int end = Math.min(start + size, found.size());
@@ -1102,7 +1109,12 @@ final class MissionRoutes {
                 return error(400, "expected a JSON list of mission subscriptions");
             }
             Object r = e.get("role");
-            String role = r instanceof Map<?, ?> rm ? String.valueOf(rm.get("type")) : r == null ? "" : r.toString();
+            String role = "";
+            if (r instanceof Map<?, ?> rm) {
+                role = String.valueOf(rm.get("type"));
+            } else if (r != null) {
+                role = r.toString();
+            }
             role = Missions.normalizeRole(role);
             String uid = e.get("clientUid") == null ? "" : e.get("clientUid").toString();
             String user = e.get("username") == null ? "" : e.get("username").toString();
@@ -1854,7 +1866,7 @@ final class MissionRoutes {
                 }
                 String k = Json.str(body, "key", "");
                 String v = Json.str(body, "value", "");
-                if (k.isEmpty() || k.length() > 255 || v.length() > 64 << 10) {
+                if (k.isEmpty() || k.length() > MAX_NAME_CHARS || v.length() > 64 << 10) {
                     return error(400, "expected a key up to 255 characters and a value up to 64 KB");
                 }
                 String creator = first(q.query("creatorUid"), callerUid(q));
@@ -2201,7 +2213,7 @@ final class MissionRoutes {
             }
         }
         String nm = Json.str(l, "name", "").strip();
-        if (nm.isEmpty() || nm.length() > 255 || Json.str(l, "type", "").isEmpty()) {
+        if (nm.isEmpty() || nm.length() > MAX_NAME_CHARS || Json.str(l, "type", "").isEmpty()) {
             return error(400, "a map layer needs a name and a type");
         }
         String url = Json.str(l, "url", "");
@@ -2515,7 +2527,7 @@ final class MissionRoutes {
                 "tool", "public", "creatorUid", callerUid(q), "submitter", id.name(),
                 "groups", Json.strings(m, "groups"), "package", true));
         String url = api.baseUrl(q) + "/Marti/sync/content?hash=" + st.hash();
-        CotEvent e = CotEvent.create(st.hash(), "b-f-t-r", 600);
+        CotEvent e = CotEvent.create(st.hash(), "b-f-t-r", CotEvent.FILE_SHARE_STALE_SECONDS);
         e.how = "h-e";
         e.hae = 0;
         e.detail.add("fileshare").attr("filename", fileName).attr("senderUrl", url)
@@ -2535,7 +2547,7 @@ final class MissionRoutes {
     // Notifications to clients.
 
     CotEvent missionEvent(Map<String, Object> m, String cotType, String msgType, String author) {
-        CotEvent e = CotEvent.create(CotEvent.newUid(), cotType, 20);
+        CotEvent e = CotEvent.create(CotEvent.newUid(), cotType, CotEvent.CONTROL_STALE_SECONDS);
         e.how = "h-g-i-g-o";
         e.access = "Undefined";
         e.hae = 0;

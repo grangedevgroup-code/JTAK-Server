@@ -58,7 +58,7 @@ body {
   min-height: 100vh;
   background: var(--bg);
   color: var(--text-2);
-  font: 14px/1.42857 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font: 14px/1.4 "Helvetica Neue", Helvetica, Arial, sans-serif;
 }
 #app { min-height: 100vh; display: flex; flex-direction: column; }
 
@@ -182,7 +182,7 @@ button, .button {
   border: 1px solid var(--line-2);
   border-radius: 2px;
   padding: 6px 12px;
-  line-height: 1.42857;
+  line-height: 20px;
   color: var(--text);
   cursor: pointer;
   display: inline-block;

@@ -16,6 +16,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -32,8 +33,17 @@ import static org.jtak.api.Api.USER;
 
 /** The official map layer, iconset, injector, file config, VBM, COP, XMPP transfer and CoT search APIs. */
 final class ExtraRoutes {
+    private static final long MAX_UPLOAD_LIMIT_MB = 100_000;
+
+    private static final int MAX_NAME_CHARS = 200;
+    private static final int MAX_XML_CHARS = 8192;
+    private static final int MAX_ICONSET_ENTRIES = 5000;
+    private static final int MAX_HISTORY_EVENTS = 10000;
+    // Searches over history may cover at most a month.
+    private static final java.time.Duration MAX_HISTORY_RANGE = java.time.Duration.ofDays(31);
+
     private static final Pattern SAFE = Pattern.compile("(?!\\.)[A-Za-z0-9._ -]{1,128}");
-    private static final long ICONSET_LIMIT = 50L << 20;
+    private static final long MAX_ICONSET_BYTES = 50L << 20;
 
     private final Api api;
     private final Collection mapLayers;
@@ -115,7 +125,7 @@ final class ExtraRoutes {
         Map<String, Object> m = Json.parseObject(q.bodyText());
         String name = Json.str(m, "name", "").strip();
         String url = Json.str(m, "url", "").strip();
-        if (name.isEmpty() || name.length() > 200) {
+        if (name.isEmpty() || name.length() > MAX_NAME_CHARS) {
             return Response.text(400, "a map layer needs a name up to 200 characters");
         }
         if (!url.isEmpty() && !url.matches("(?i)https?://.{1,2000}")) {
@@ -187,7 +197,7 @@ final class ExtraRoutes {
         Map<String, Object> m = Json.parseObject(q.bodyText());
         String uid = Json.str(m, "uid", "");
         String x = Json.str(m, "toInject", "");
-        if (uid.isEmpty() || x.isEmpty() || x.length() > 8192) {
+        if (uid.isEmpty() || x.isEmpty() || x.length() > MAX_XML_CHARS) {
             return Response.text(400, "expected uid and toInject up to 8 KB");
         }
         try {
@@ -213,7 +223,7 @@ final class ExtraRoutes {
     }
 
     private Response uploadIconset(Request q) throws IOException {
-        byte[] body = q.body(ICONSET_LIMIT);
+        byte[] body = q.body(MAX_ICONSET_BYTES);
         Map<String, byte[]> entries = new LinkedHashMap<>();
         long total = 0;
         try (ZipInputStream zin = new ZipInputStream(new ByteArrayInputStream(body))) {
@@ -222,9 +232,9 @@ final class ExtraRoutes {
                 if (ze.isDirectory()) {
                     continue;
                 }
-                byte[] data = zin.readNBytes((int) Math.min(ICONSET_LIMIT, 10L << 20));
+                byte[] data = zin.readNBytes((int) Math.min(MAX_ICONSET_BYTES, 10L << 20));
                 total += data.length;
-                if (total > 2 * ICONSET_LIMIT || entries.size() > 5000) {
+                if (total > 2 * MAX_ICONSET_BYTES || entries.size() > MAX_ICONSET_ENTRIES) {
                     return Response.text(413, "the iconset is too large");
                 }
                 entries.put(ze.getName().replace('\\', '/'), data);
@@ -268,8 +278,16 @@ final class ExtraRoutes {
             return Response.text(404, "no such icon");
         }
         String n = name.toLowerCase(Locale.ROOT);
-        String type = n.endsWith(".png") ? "image/png" : n.endsWith(".svg") ? "image/svg+xml" : n.endsWith(".gif") ? "image/gif"
-                : n.endsWith(".bmp") ? "image/bmp" : "image/jpeg";
+        String type = "image/jpeg";
+        if (n.endsWith(".png")) {
+            type = "image/png";
+        } else if (n.endsWith(".svg")) {
+            type = "image/svg+xml";
+        } else if (n.endsWith(".gif")) {
+            type = "image/gif";
+        } else if (n.endsWith(".bmp")) {
+            type = "image/bmp";
+        }
         return Response.bytes(200, type, Files.readAllBytes(f)).header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
     }
 
@@ -294,7 +312,7 @@ final class ExtraRoutes {
     private Response setFileConfig(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
         long mb = Json.num(m, "uploadSizeLimit", -1);
-        if (mb < 1 || mb > 100_000) {
+        if (mb < 1 || mb > MAX_UPLOAD_LIMIT_MB) {
             return Response.text(400, "uploadSizeLimit must be 1 to 100000 (MB)");
         }
         org.jtak.Config c = api.editableConfig();
@@ -404,7 +422,10 @@ final class ExtraRoutes {
                     continue;
                 }
                 @SuppressWarnings("unchecked")
-                Map<String, Object> next = (Map<String, Object>) node.computeIfAbsent(part, k -> new LinkedHashMap<String, Object>());
+                Map<String, Object> next =
+                        (Map<String, Object>)
+                                node.computeIfAbsent(
+                                        part, k -> new LinkedHashMap<String, Object>());
                 node = next;
             }
             node.put(Json.str(m, "name", ""), Json.str(m, "guid", ""));
@@ -432,7 +453,8 @@ final class ExtraRoutes {
     private Response xmppGet(Request q) throws IOException {
         Path f = xmppFile(q);
         if (f == null) {
-            return Response.text(400, "bad uid or file name");
+            return Response.text(400, "the uid and file name must be 1 to 128 letters, digits, dots, dashes, underscores"
+                    + " or spaces, and the file name cannot start with a dot");
         }
         if (!Files.isRegularFile(f)) {
             return Response.text(404, "no such file");
@@ -444,7 +466,8 @@ final class ExtraRoutes {
     private Response xmppPut(Request q) throws IOException {
         Path f = xmppFile(q);
         if (f == null) {
-            return Response.text(400, "bad uid or file name");
+            return Response.text(400, "the uid and file name must be 1 to 128 letters, digits, dots, dashes, underscores"
+                    + " or spaces, and the file name cannot start with a dot");
         }
         Files.createDirectories(f.getParent());
         try (InputStream in = new ByteArrayInputStream(q.body((long) api.config().maxUploadMB << 20))) {
@@ -456,7 +479,7 @@ final class ExtraRoutes {
     private Response events(Request q, Instant from, Instant to, String uid) throws IOException {
         Identity id = Api.who(q);
         List<History.Entry> list = api.server.history.search(from, to,
-                rec -> uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")), 10000);
+                rec -> uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")), MAX_HISTORY_EVENTS);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (History.Entry e : list) {
             if (Api.visible(id, List.copyOf(e.groups()), null)) {
@@ -475,7 +498,7 @@ final class ExtraRoutes {
         Instant now = Instant.now();
         Instant from = parseTime(q.query("start", ""), now.minusSeconds(3600));
         Instant to = parseTime(q.query("end", ""), now);
-        if (to.isBefore(from) || to.getEpochSecond() - from.getEpochSecond() > 31L * 86400) {
+        if (to.isBefore(from) || Duration.between(from, to).compareTo(MAX_HISTORY_RANGE) > 0) {
             return Response.text(400, "start must come before end, at most 31 days apart");
         }
         return events(q, from, to, "");

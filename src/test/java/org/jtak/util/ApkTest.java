@@ -30,8 +30,14 @@ class ApkTest {
         }
         int start = 28 + strings.size() * 4;
         ByteBuffer h = le(28);
-        h.putShort((short) 1).putShort((short) 28).putInt(start + data.size()).putInt(strings.size()).putInt(0).putInt(0)
-                .putInt(start).putInt(0);
+        h.putShort((short) 1)
+                .putShort((short) 28)
+                .putInt(start + data.size())
+                .putInt(strings.size())
+                .putInt(0)
+                .putInt(0)
+                .putInt(start)
+                .putInt(0);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(h.array());
         out.writeBytes(offsets.array());
@@ -45,7 +51,12 @@ class ApkTest {
         b.putInt((int) NONE).putInt(name).putShort((short) 20).putShort((short) 20).putShort((short) attrs.length)
                 .putShort((short) 0).putShort((short) 0).putShort((short) 0);
         for (long[] a : attrs) {
-            b.putInt((int) NONE).putInt((int) a[0]).putInt((int) a[1]).putShort((short) 8).put((byte) 0).put((byte) a[2])
+            b.putInt((int) NONE)
+                    .putInt((int) a[0])
+                    .putInt((int) a[1])
+                    .putShort((short) 8)
+                    .put((byte) 0)
+                    .put((byte) a[2])
                     .putInt((int) a[3]);
         }
         return b.array();
@@ -75,7 +86,13 @@ class ApkTest {
 
     @Test
     void ignoresGarbage() {
-        assertEquals("", Apk.parse(new byte[] {3, 0, 8, 0, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x7f, 1, 2}).packageName());
+        assertEquals(
+                "",
+                Apk.parse(
+                                new byte[] {
+                                    3, 0, 8, 0, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x7f, 1, 2
+                                })
+                        .packageName());
         assertEquals("", Apk.parse(new byte[0]).packageName());
     }
 }

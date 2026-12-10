@@ -97,26 +97,53 @@ class OidcTest {
                 Json.map("kty", "EC", "kid", "e1", "crv", "P-256", "x", b64(unsigned(ep.getW().getAffineX(), 32)),
                         "y", b64(unsigned(ep.getW().getAffineY(), 32))))));
         idp.createContext("/jwks", x -> reply(x, jwks));
-        idp.createContext("/token", x -> {
-            Map<String, String> f = new HashMap<>();
-            for (String kv : new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8).split("&")) {
-                String[] p = kv.split("=", 2);
-                f.put(URLDecoder.decode(p[0], StandardCharsets.UTF_8), p.length > 1 ? URLDecoder.decode(p[1], StandardCharsets.UTF_8) : "");
-            }
-            try {
-                String sum = b64(MessageDigest.getInstance("SHA-256").digest(f.getOrDefault("code_verifier", "").getBytes(StandardCharsets.US_ASCII)));
-                if (!"good-code".equals(f.get("code")) || !challenges.containsValue(sum) || !"jtak".equals(f.get("client_id"))) {
-                    x.sendResponseHeaders(400, -1);
-                    x.close();
-                    return;
-                }
-                reply(x, Json.write(Json.map("access_token", "opaque", "id_token", jwt("RS256", "k1", rsa.getPrivate(),
-                        claims("olivia", List.of("/tak/Blue"))))));
-            } catch (Exception e) {
-                x.sendResponseHeaders(500, -1);
-                x.close();
-            }
-        });
+        idp.createContext(
+                "/token",
+                x -> {
+                    Map<String, String> f = new HashMap<>();
+                    for (String kv :
+                            new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)
+                                    .split("&")) {
+                        String[] p = kv.split("=", 2);
+                        f.put(
+                                URLDecoder.decode(p[0], StandardCharsets.UTF_8),
+                                p.length > 1
+                                        ? URLDecoder.decode(p[1], StandardCharsets.UTF_8)
+                                        : "");
+                    }
+                    try {
+                        String sum =
+                                b64(
+                                        MessageDigest.getInstance("SHA-256")
+                                                .digest(
+                                                        f.getOrDefault("code_verifier", "")
+                                                                .getBytes(
+                                                                        StandardCharsets
+                                                                                .US_ASCII)));
+                        if (!"good-code".equals(f.get("code"))
+                                || !challenges.containsValue(sum)
+                                || !"jtak".equals(f.get("client_id"))) {
+                            x.sendResponseHeaders(400, -1);
+                            x.close();
+                            return;
+                        }
+                        reply(
+                                x,
+                                Json.write(
+                                        Json.map(
+                                                "access_token",
+                                                "opaque",
+                                                "id_token",
+                                                jwt(
+                                                        "RS256",
+                                                        "k1",
+                                                        rsa.getPrivate(),
+                                                        claims("olivia", List.of("/tak/Blue"))))));
+                    } catch (Exception e) {
+                        x.sendResponseHeaders(500, -1);
+                        x.close();
+                    }
+                });
         idp.start();
 
         Path dir = Files.createTempDirectory("jtak-oidc");
@@ -231,7 +258,12 @@ class OidcTest {
         HttpResponse<String> evil = get("/login/auth?next=" + java.net.URLEncoder.encode("//evil.example/x", StandardCharsets.UTF_8), null, null);
         String st2 = evil.headers().allValues("set-cookie").get(0).replaceFirst("jtak_oidc=([^;]+);.*", "$1");
         URI to2 = URI.create(evil.headers().firstValue("location").orElse(""));
-        String ch2 = Arrays.stream(to2.getRawQuery().split("&")).filter(s -> s.startsWith("code_challenge=")).findFirst().orElse("=").split("=")[1];
+        String ch2 =
+                Arrays.stream(to2.getRawQuery().split("&"))
+                        .filter(s -> s.startsWith("code_challenge="))
+                        .findFirst()
+                        .orElse("=")
+                        .split("=")[1];
         challenges.put(st2, URLDecoder.decode(ch2, StandardCharsets.UTF_8));
         HttpResponse<String> back2 = get("/login/redirect?code=good-code&state=" + st2, "Cookie", "jtak_oidc=" + st2);
         assertTrue(back2.body().contains("url=/\"") && !back2.body().contains("evil"), back2.body());

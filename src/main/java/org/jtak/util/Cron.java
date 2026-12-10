@@ -7,6 +7,12 @@ import java.util.Map;
 
 /** A cron schedule with minute, hour, day, month and weekday fields, and an optional seconds field first. */
 public final class Cron {
+    // Allowed values of the five cron fields, minute, hour, day of month, month and day of week.
+    private static final int[] MINUTE = {0, 59};
+    private static final int[] HOUR = {0, 23};
+    private static final int[] DAY_OF_MONTH = {1, 31};
+    private static final int[] MONTH = {1, 12};
+    private static final int[] DAY_OF_WEEK = {0, 6};
     private static final Map<String, Integer> NAMES = Map.ofEntries(
             Map.entry("SUN", 0), Map.entry("MON", 1), Map.entry("TUE", 2), Map.entry("WED", 3), Map.entry("THU", 4),
             Map.entry("FRI", 5), Map.entry("SAT", 6), Map.entry("JAN", 1), Map.entry("FEB", 2), Map.entry("MAR", 3),
@@ -48,8 +54,9 @@ public final class Cron {
             throw new IllegalArgumentException(
                     "a schedule has 5 fields (minute hour day month weekday) or 6 with seconds first");
         }
-        return new Cron(field(f[0], 0, 59), field(f[1], 0, 23), field(f[2], 1, 31), field(f[3], 1, 12),
-                field(f[4], 0, 6));
+        return new Cron(field(f[0], MINUTE[0], MINUTE[1]), field(f[1], HOUR[0], HOUR[1]),
+                field(f[2], DAY_OF_MONTH[0], DAY_OF_MONTH[1]), field(f[3], MONTH[0], MONTH[1]),
+                field(f[4], DAY_OF_WEEK[0], DAY_OF_WEEK[1]));
     }
 
     /** True when the schedule is off or valid; otherwise throws with the reason. */

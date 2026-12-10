@@ -10,6 +10,81 @@ import java.util.Set;
 
 /** Converts CoT events to and from TAK protocol version 1 messages. */
 public final class TakProto {
+
+    // Field numbers of the TAK protocol messages, one class per message.
+    private static final class TakMessageField {
+        static final int TAK_CONTROL = 1;
+        static final int COT_EVENT = 2;
+        static final int SUBMISSION_TIME = 3;
+        static final int CREATION_TIME = 4;
+    }
+
+    private static final class TakControlField {
+        static final int MIN_VERSION = 1;
+        static final int MAX_VERSION = 2;
+    }
+
+    private static final class CotEventField {
+        static final int TYPE = 1;
+        static final int ACCESS = 2;
+        static final int QOS = 3;
+        static final int OPEX = 4;
+        static final int UID = 5;
+        static final int SEND_TIME = 6;
+        static final int START = 7;
+        static final int STALE = 8;
+        static final int HOW = 9;
+        static final int LAT = 10;
+        static final int LON = 11;
+        static final int HAE = 12;
+        static final int CE = 13;
+        static final int LE = 14;
+        static final int DETAIL = 15;
+        static final int CAVEAT = 16;
+        static final int RELEASABLE_TO = 17;
+    }
+
+    private static final class DetailField {
+        static final int XML = 1;
+        static final int CONTACT = 2;
+        static final int GROUP = 3;
+        static final int PRECISION_LOCATION = 4;
+        static final int STATUS = 5;
+        static final int TAKV = 6;
+        static final int TRACK = 7;
+    }
+
+    private static final class ContactField {
+        static final int ENDPOINT = 1;
+        static final int CALLSIGN = 2;
+    }
+
+    private static final class GroupField {
+        static final int NAME = 1;
+        static final int ROLE = 2;
+    }
+
+    private static final class PrecisionField {
+        static final int GEOPOINT_SOURCE = 1;
+        static final int ALTITUDE_SOURCE = 2;
+    }
+
+    private static final class StatusField {
+        static final int BATTERY = 1;
+    }
+
+    private static final class TakvField {
+        static final int DEVICE = 1;
+        static final int PLATFORM = 2;
+        static final int OS = 3;
+        static final int VERSION = 4;
+    }
+
+    private static final class TrackField {
+        static final int SPEED = 1;
+        static final int COURSE = 2;
+    }
+
     public static final int MAGIC = 0xbf;
     public static final int VERSION = 1;
 
@@ -72,9 +147,20 @@ public final class TakProto {
 
     public static byte[] encodeEvent(CotEvent e) {
         Wire.Writer ev = new Wire.Writer();
-        ev.str(1, e.type).str(2, e.access).str(3, e.qos).str(4, e.opex).str(5, e.uid)
-                .uint(6, e.time.toEpochMilli()).uint(7, e.start.toEpochMilli()).uint(8, e.stale.toEpochMilli())
-                .str(9, e.how).dbl(10, e.lat).dbl(11, e.lon).dbl(12, e.hae).dbl(13, e.ce).dbl(14, e.le);
+        ev.str(CotEventField.TYPE, e.type)
+                .str(CotEventField.ACCESS, e.access)
+                .str(CotEventField.QOS, e.qos)
+                .str(CotEventField.OPEX, e.opex)
+                .str(CotEventField.UID, e.uid)
+                .uint(CotEventField.SEND_TIME, e.time.toEpochMilli())
+                .uint(CotEventField.START, e.start.toEpochMilli())
+                .uint(CotEventField.STALE, e.stale.toEpochMilli())
+                .str(CotEventField.HOW, e.how)
+                .dbl(CotEventField.LAT, e.lat)
+                .dbl(CotEventField.LON, e.lon)
+                .dbl(CotEventField.HAE, e.hae)
+                .dbl(CotEventField.CE, e.ce)
+                .dbl(CotEventField.LE, e.le);
         Wire.Writer d = new Wire.Writer();
         StringBuilder xml = new StringBuilder();
         Xml contact = null;
@@ -131,37 +217,60 @@ public final class TakProto {
                 c.write(xml);
             }
         }
-        d.str(1, xml.toString());
+        d.str(DetailField.XML, xml.toString());
         if (contact != null) {
-            d.msg(2, new Wire.Writer().str(1, contact.attr("endpoint")).str(2, contact.attr("callsign")));
+            d.msg(
+                    DetailField.CONTACT,
+                    new Wire.Writer()
+                            .str(ContactField.ENDPOINT, contact.attr("endpoint"))
+                            .str(ContactField.CALLSIGN, contact.attr("callsign")));
         }
         if (group != null) {
-            d.msg(3, new Wire.Writer().str(1, group.attr("name")).str(2, group.attr("role")));
+            d.msg(
+                    DetailField.GROUP,
+                    new Wire.Writer()
+                            .str(GroupField.NAME, group.attr("name"))
+                            .str(GroupField.ROLE, group.attr("role")));
         }
         if (precision != null) {
-            d.msg(4, new Wire.Writer().str(1, precision.attr("geopointsrc")).str(2, precision.attr("altsrc")));
+            d.msg(
+                    DetailField.PRECISION_LOCATION,
+                    new Wire.Writer()
+                            .str(PrecisionField.GEOPOINT_SOURCE, precision.attr("geopointsrc"))
+                            .str(PrecisionField.ALTITUDE_SOURCE, precision.attr("altsrc")));
         }
         if (status != null) {
-            d.msg(5, new Wire.Writer().uint(1, Long.parseLong(status.attr("battery"))));
+            d.msg(DetailField.STATUS, new Wire.Writer().uint(StatusField.BATTERY, Long.parseLong(status.attr("battery"))));
         }
         if (takv != null) {
-            d.msg(6, new Wire.Writer().str(1, takv.attr("device")).str(2, takv.attr("platform"))
-                    .str(3, takv.attr("os")).str(4, takv.attr("version")));
+            d.msg(
+                    DetailField.TAKV,
+                    new Wire.Writer()
+                            .str(TakvField.DEVICE, takv.attr("device"))
+                            .str(TakvField.PLATFORM, takv.attr("platform"))
+                            .str(TakvField.OS, takv.attr("os"))
+                            .str(TakvField.VERSION, takv.attr("version")));
         }
         if (track != null) {
-            d.msg(7, new Wire.Writer().dbl(1, Double.parseDouble(track.attr("speed")))
-                    .dbl(2, Double.parseDouble(track.attr("course"))));
+            d.msg(DetailField.TRACK, new Wire.Writer().dbl(TrackField.SPEED, Double.parseDouble(track.attr("speed")))
+                    .dbl(TrackField.COURSE, Double.parseDouble(track.attr("course"))));
         }
         if (d.size() > 0) {
-            ev.bytes(15, d.toByteArray());
+            ev.bytes(CotEventField.DETAIL, d.toByteArray());
         }
-        ev.str(16, e.caveat).str(17, e.releasableTo);
-        return new Wire.Writer().msg(2, ev).toByteArray();
+        ev.str(CotEventField.CAVEAT, e.caveat).str(CotEventField.RELEASABLE_TO, e.releasableTo);
+        return new Wire.Writer().msg(TakMessageField.COT_EVENT, ev).toByteArray();
     }
 
     /** Encodes a TakControl-only message. */
     public static byte[] encodeControl(int min, int max) {
-        return new Wire.Writer().msg(1, new Wire.Writer().uint(1, min).uint(2, max)).toByteArray();
+        return new Wire.Writer()
+                .msg(
+                        TakMessageField.TAK_CONTROL,
+                        new Wire.Writer()
+                                .uint(TakControlField.MIN_VERSION, min)
+                                .uint(TakControlField.MAX_VERSION, max))
+                .toByteArray();
     }
 
     public static Message decode(byte[] data) {
@@ -173,21 +282,21 @@ public final class TakProto {
         long created = 0;
         while (r.next()) {
             switch (r.field) {
-                case 1 -> {
+                case TakMessageField.TAK_CONTROL -> {
                     Wire.Reader c = r.sub();
                     while (c.next()) {
-                        if (c.field == 1 && c.wireType == Wire.VARINT) {
+                        if (c.field == TakControlField.MIN_VERSION && c.wireType == Wire.VARINT) {
                             min = (int) c.varint();
-                        } else if (c.field == 2 && c.wireType == Wire.VARINT) {
+                        } else if (c.field == TakControlField.MAX_VERSION && c.wireType == Wire.VARINT) {
                             max = (int) c.varint();
                         } else {
                             c.skip();
                         }
                     }
                 }
-                case 2 -> ev = decodeEvent(r.sub());
-                case 3 -> sub = r.varint();
-                case 4 -> created = r.varint();
+                case TakMessageField.COT_EVENT -> ev = decodeEvent(r.sub());
+                case TakMessageField.SUBMISSION_TIME -> sub = r.varint();
+                case TakMessageField.CREATION_TIME -> created = r.varint();
                 default -> r.skip();
             }
         }
@@ -204,65 +313,43 @@ public final class TakProto {
         Xml[] parts = new Xml[8];
         while (r.next()) {
             switch (r.field) {
-                case 1 -> e.type = r.string();
-                case 2 -> e.access = r.string();
-                case 3 -> e.qos = r.string();
-                case 4 -> e.opex = r.string();
-                case 5 -> e.uid = r.string();
-                case 6 -> e.time = Instant.ofEpochMilli(r.varint());
-                case 7 -> e.start = Instant.ofEpochMilli(r.varint());
-                case 8 -> e.stale = Instant.ofEpochMilli(r.varint());
-                case 9 -> e.how = r.string();
-                case 10 -> e.lat = r.dbl();
-                case 11 -> e.lon = r.dbl();
-                case 12 -> e.hae = r.dbl();
-                case 13 -> e.ce = r.dbl();
-                case 14 -> e.le = r.dbl();
-                case 15 -> {
+                case CotEventField.TYPE -> e.type = r.string();
+                case CotEventField.ACCESS -> e.access = r.string();
+                case CotEventField.QOS -> e.qos = r.string();
+                case CotEventField.OPEX -> e.opex = r.string();
+                case CotEventField.UID -> e.uid = r.string();
+                case CotEventField.SEND_TIME -> e.time = Instant.ofEpochMilli(r.varint());
+                case CotEventField.START -> e.start = Instant.ofEpochMilli(r.varint());
+                case CotEventField.STALE -> e.stale = Instant.ofEpochMilli(r.varint());
+                case CotEventField.HOW -> e.how = r.string();
+                case CotEventField.LAT -> e.lat = r.dbl();
+                case CotEventField.LON -> e.lon = r.dbl();
+                case CotEventField.HAE -> e.hae = r.dbl();
+                case CotEventField.CE -> e.ce = r.dbl();
+                case CotEventField.LE -> e.le = r.dbl();
+                case CotEventField.DETAIL -> {
                     Wire.Reader d = r.sub();
                     while (d.next()) {
                         switch (d.field) {
-                            case 1 -> xmlDetail = d.string();
-                            case 2 -> parts[2] = strings(d.sub(), "contact", "endpoint", "callsign");
-                            case 3 -> parts[3] = strings(d.sub(), "__group", "name", "role");
-                            case 4 -> parts[4] = strings(d.sub(), "precisionlocation", "geopointsrc", "altsrc");
-                            case 5 -> {
-                                Wire.Reader s = d.sub();
-                                Xml st = new Xml("status");
-                                long battery = 0;
-                                while (s.next()) {
-                                    if (s.field == 1 && s.wireType == Wire.VARINT) {
-                                        battery = s.varint();
-                                    } else {
-                                        s.skip();
-                                    }
-                                }
-                                st.attr("battery", battery);
-                                parts[5] = st;
-                            }
-                            case 6 -> parts[6] = strings(d.sub(), "takv", "device", "platform", "os", "version");
-                            case 7 -> {
-                                Wire.Reader t = d.sub();
-                                double speed = 0;
-                                double course = 0;
-                                while (t.next()) {
-                                    if (t.field == 1) {
-                                        speed = t.dbl();
-                                    } else if (t.field == 2) {
-                                        course = t.dbl();
-                                    } else {
-                                        t.skip();
-                                    }
-                                }
-                                parts[7] = new Xml("track").attr("course", Double.toString(course))
-                                        .attr("speed", Double.toString(speed));
-                            }
+                            case DetailField.XML -> xmlDetail = d.string();
+                            case DetailField.CONTACT -> parts[DetailField.CONTACT] = strings(d.sub(), "contact", "endpoint", "callsign");
+                            case DetailField.GROUP -> parts[DetailField.GROUP] = strings(d.sub(), "__group", "name", "role");
+                            case DetailField.PRECISION_LOCATION ->
+                                    parts[DetailField.PRECISION_LOCATION] =
+                                            strings(
+                                                    d.sub(),
+                                                    "precisionlocation",
+                                                    "geopointsrc",
+                                                    "altsrc");
+                            case DetailField.STATUS -> parts[DetailField.STATUS] = status(d.sub());
+                            case DetailField.TAKV -> parts[DetailField.TAKV] = strings(d.sub(), "takv", "device", "platform", "os", "version");
+                            case DetailField.TRACK -> parts[DetailField.TRACK] = track(d.sub());
                             default -> d.skip();
                         }
                     }
                 }
-                case 16 -> e.caveat = r.string();
-                case 17 -> e.releasableTo = r.string();
+                case CotEventField.CAVEAT -> e.caveat = r.string();
+                case CotEventField.RELEASABLE_TO -> e.releasableTo = r.string();
                 default -> r.skip();
             }
         }
@@ -281,6 +368,35 @@ public final class TakProto {
             throw new Wire.WireException("event has no uid");
         }
         return e;
+    }
+
+    /** Decodes the status detail, which carries only the battery level. */
+    private static Xml status(Wire.Reader s) {
+        long battery = 0;
+        while (s.next()) {
+            if (s.field == StatusField.BATTERY && s.wireType == Wire.VARINT) {
+                battery = s.varint();
+            } else {
+                s.skip();
+            }
+        }
+        return new Xml("status").attr("battery", battery);
+    }
+
+    /** Decodes the track detail with its speed and course. */
+    private static Xml track(Wire.Reader t) {
+        double speed = 0;
+        double course = 0;
+        while (t.next()) {
+            if (t.field == TrackField.SPEED) {
+                speed = t.dbl();
+            } else if (t.field == TrackField.COURSE) {
+                course = t.dbl();
+            } else {
+                t.skip();
+            }
+        }
+        return new Xml("track").attr("course", Double.toString(course)).attr("speed", Double.toString(speed));
     }
 
     private static Xml strings(Wire.Reader r, String name, String... fields) {

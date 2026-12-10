@@ -34,6 +34,19 @@ import java.util.regex.Pattern;
 
 /** Runs the programs listed in plugins.json as supervised server plugins with their own API accounts. */
 public final class ServerPlugins implements AutoCloseable {
+    private static final int STOP_WAIT_MS = 10_000;
+    private static final int STOP_GRACE_MS = 15_000;
+    // A plugin that ran this long before exiting gets its restart backoff reset.
+    private static final long HEALTHY_RUN_MS = 60_000;
+    private static final long MAX_BACKOFF_MS = 60_000;
+
+    // Plugin output lines are cut to this length in the log.
+    private static final int MAX_LOG_LINE_CHARS = 2000;
+    // Plugin folders are checked for changes this often.
+    private static final int RELOAD_CHECK_MS = 2000;
+    private static final int MAX_SETTING_CHARS = 8192;
+    // After a plugin exits, its output reader gets this long to pass on the last lines.
+    private static final int READER_STOP_WAIT_MS = 2000;
     private static final Logger LOG = Logger.getLogger(ServerPlugins.class.getName());
     public static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,47}");
     public static final String SECRET_MASK = "********";
@@ -76,7 +89,10 @@ public final class ServerPlugins implements AutoCloseable {
         }
 
         synchronized void log(String line) {
-            logs.addLast(LocalDateTime.now().format(STAMP) + "  " + (line.length() > 2000 ? line.substring(0, 2000) : line));
+            logs.addLast(
+                    LocalDateTime.now().format(STAMP)
+                            + "  "
+                            + (line.length() > MAX_LOG_LINE_CHARS ? line.substring(0, MAX_LOG_LINE_CHARS) : line));
             while (logs.size() > LOG_LINES) {
                 logs.removeFirst();
             }
@@ -99,7 +115,7 @@ public final class ServerPlugins implements AutoCloseable {
         watcher = Thread.ofVirtual().name("plugins-watch").start(() -> {
             while (!closed) {
                 try {
-                    Thread.sleep(2000);
+                    Thread.sleep(RELOAD_CHECK_MS);
                     reload();
                 } catch (InterruptedException e) {
                     return;
@@ -186,7 +202,11 @@ public final class ServerPlugins implements AutoCloseable {
         } catch (IOException | UnsupportedOperationException | SecurityException e) {
             LOG.finest("plugins.json keeps its owner");
         }
-        Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        Files.move(
+                tmp,
+                file,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     /** Applies plugins.json by stopping removed or changed plugins and starting new ones. */
@@ -195,6 +215,7 @@ public final class ServerPlugins implements AutoCloseable {
         try {
             stamp = Files.exists(file) ? Files.getLastModifiedTime(file).toMillis() ^ Files.size(file) : 0;
         } catch (IOException e) {
+            // The next check tries again when the file cannot be read.
             return;
         }
         if (stamp == loadedStamp || closed) {
@@ -332,6 +353,7 @@ public final class ServerPlugins implements AutoCloseable {
             }
             return Json.parseObject(Files.readString(f));
         } catch (IOException | RuntimeException e) {
+            // A plugin without a readable plugin.json has no manifest.
             return new LinkedHashMap<>();
         }
     }
@@ -377,7 +399,7 @@ public final class ServerPlugins implements AutoCloseable {
         for (Map.Entry<String, Object> e : body.entrySet()) {
             String k = e.getKey();
             String v = e.getValue() == null ? "" : String.valueOf(e.getValue());
-            if (v.length() > 8192) {
+            if (v.length() > MAX_SETTING_CHARS) {
                 return "setting " + k + " is too long";
             }
             Map<String, Object> def = null;
@@ -513,7 +535,7 @@ public final class ServerPlugins implements AutoCloseable {
         if (t != null) {
             t.interrupt();
             try {
-                t.join(10_000);
+                t.join(STOP_WAIT_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -554,7 +576,7 @@ public final class ServerPlugins implements AutoCloseable {
             if (p.stop || closed) {
                 return;
             }
-            if (System.currentTimeMillis() - began >= 60_000) {
+            if (System.currentTimeMillis() - began >= HEALTHY_RUN_MS) {
                 backoff = 1000;
             }
             p.state = "restarting";
@@ -569,7 +591,7 @@ public final class ServerPlugins implements AutoCloseable {
             } catch (InterruptedException e) {
                 return;
             }
-            backoff = Math.min(backoff * 2, 60_000);
+            backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
         }
     }
 
@@ -615,7 +637,7 @@ public final class ServerPlugins implements AutoCloseable {
         LOG.info("server plugin " + d.name() + " started as process " + proc.pid());
         Thread reader = Thread.ofVirtual().start(() -> pipe(p, proc.getInputStream()));
         int code = proc.waitFor();
-        reader.join(2000);
+        reader.join(READER_STOP_WAIT_MS);
         p.process = null;
         if (p.stop || closed) {
             p.log("JTAK: plugin stopped");
@@ -629,7 +651,7 @@ public final class ServerPlugins implements AutoCloseable {
         Map<String, String> vars = new LinkedHashMap<>();
         Config c = server.config();
         String host = c.bind.equals("0.0.0.0") || c.bind.equals("::") || c.bind.isBlank() ? "127.0.0.1" : c.bind;
-        String hostPort = (host.contains(":") ? "[" + host + "]" : host) + ":";
+        String hostPort = org.jtak.util.Hosts.forUrl(host) + ":";
         vars.put("PLUGIN", d.name());
         vars.put("PLUGIN_DATA", pluginDir(d.name()).toString());
         vars.put("TOKEN", token(d));
@@ -731,7 +753,7 @@ public final class ServerPlugins implements AutoCloseable {
         }
         for (Thread t : waits) {
             try {
-                t.join(15_000);
+                t.join(STOP_GRACE_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

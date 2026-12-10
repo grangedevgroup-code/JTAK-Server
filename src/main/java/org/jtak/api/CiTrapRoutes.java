@@ -32,10 +32,12 @@ import static org.jtak.api.Api.USER;
 
 /** CI-TRAP incident reports uploaded from ATAK as zip files with a report.xml inside. */
 final class CiTrapRoutes {
+    private static final int SLOT_WAIT_SECONDS = 30;
+    private static final int MAX_ID_CHARS = 200;
     private static final Logger LOG = Logger.getLogger("jtak.citrap");
     static final String TOOL = "citrap";
     private static final int MAX_BYTES = 64 << 20;
-    private static final int MAX_REPORT_XML = 4 << 20;
+    private static final int MAX_REPORT_XML_BYTES = 4 << 20;
     private static final List<String> FIELDS = List.of("type", "title", "userCallsign", "userDescription",
             "dateTimeDescription", "location", "locationDescription", "eventScale", "importance", "status", "tags");
 
@@ -123,7 +125,7 @@ final class CiTrapRoutes {
                 if (e.isDirectory() || !e.getName().toLowerCase(Locale.ROOT).endsWith("report.xml")) {
                     continue;
                 }
-                byte[] data = readLimited(z, MAX_REPORT_XML);
+                byte[] data = readLimited(z, MAX_REPORT_XML_BYTES);
                 if (data == null) {
                     throw new HttpException(413, "report.xml is too large");
                 }
@@ -144,7 +146,7 @@ final class CiTrapRoutes {
     }
 
     private Response post(Request q) throws IOException, InterruptedException {
-        if (!slots.tryAcquire(30, java.util.concurrent.TimeUnit.SECONDS)) {
+        if (!slots.tryAcquire(SLOT_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)) {
             return error(503, "the server is busy with other reports");
         }
         try {
@@ -166,7 +168,7 @@ final class CiTrapRoutes {
         if (rid == null || rid.isEmpty()) {
             rid = report.attr("id");
         }
-        if (rid.isEmpty() || rid.length() > 200 || rid.contains("/") || rid.contains("\\")) {
+        if (rid.isEmpty() || rid.length() > MAX_ID_CHARS || rid.contains("/") || rid.contains("\\")) {
             rid = CotEvent.newUid();
         }
         String reportId = rid;

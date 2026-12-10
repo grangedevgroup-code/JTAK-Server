@@ -43,7 +43,10 @@ class MeshtasticTest {
         assertEquals("LongFast", env.channelId);
         assertEquals("!11223344", env.gatewayId);
         assertEquals(0xa1b2c3d4L, env.packet.from);
-        Meshtastic.Data d = Meshtastic.Data.parse(Meshtastic.crypt(key, env.packet.id, env.packet.from, env.packet.encrypted));
+        Meshtastic.Data d =
+                Meshtastic.Data.parse(
+                        Meshtastic.crypt(
+                                key, env.packet.id, env.packet.from, env.packet.encrypted));
         assertEquals(Meshtastic.PORT_POSITION, d.portnum);
         Meshtastic.Position p = Meshtastic.Position.parse(d.payload);
         assertEquals(45.5, p.lat(), 1e-9);

@@ -10,7 +10,9 @@ import java.util.Map;
 
 /** Streaming multipart/form-data reader that hands each part to the caller without buffering it. */
 public final class Multipart {
-    private static final int MAX_PART_HEADERS = 16 * 1024;
+    private static final int READ_BUFFER_BYTES = 8192;
+    private static final int MAX_BOUNDARY_CHARS = 200;
+    private static final int MAX_PART_HEADER_BYTES = 16 * 1024;
 
     private final PushbackInputStream in;
     private final byte[] delimiter;
@@ -47,7 +49,7 @@ public final class Multipart {
             if (done || len == 0) {
                 return done ? -1 : 0;
             }
-            int want = Math.min(len, 8192) + delimiter.length;
+            int want = Math.min(len, READ_BUFFER_BYTES) + delimiter.length;
             byte[] buf = new byte[want];
             int got = readSome(buf, want);
             if (got < delimiter.length) {
@@ -68,7 +70,7 @@ public final class Multipart {
         }
 
         void skipRest() throws IOException {
-            byte[] tmp = new byte[8192];
+            byte[] tmp = new byte[READ_BUFFER_BYTES];
             while (read(tmp, 0, tmp.length) >= 0) {
                 continue;
             }
@@ -86,7 +88,7 @@ public final class Multipart {
             return null;
         }
         String b = param(contentType, "boundary");
-        return b == null || b.isEmpty() || b.length() > 200 ? null : b;
+        return b == null || b.isEmpty() || b.length() > MAX_BOUNDARY_CHARS ? null : b;
     }
 
     static String param(String header, String name) {
@@ -128,7 +130,7 @@ public final class Multipart {
                 break;
             }
             total += line.length();
-            if (total > MAX_PART_HEADERS) {
+            if (total > MAX_PART_HEADER_BYTES) {
                 throw new IOException("multipart headers too large");
             }
             int c = line.indexOf(':');

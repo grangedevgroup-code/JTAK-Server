@@ -7,6 +7,7 @@ import java.util.List;
 
 /** A minimal protobuf reader and writer for Mumble control messages. */
 final class Pb {
+    private static final int MAX_FIELDS = 4096;
     private Pb() {
     }
 
@@ -157,7 +158,7 @@ final class Pb {
                     return null;
                 }
             }
-            if (m.fields.size() < 4096) {
+            if (m.fields.size() < MAX_FIELDS) {
                 m.fields.add(new Field(num, wire, v, bytes));
             }
         }

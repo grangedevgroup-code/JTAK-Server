@@ -81,18 +81,27 @@ class ClusterTest {
             assertNull(bb.directory.user("alice"), "a delete did not replicate");
             assertNotNull(a.directory.authenticate("bob", "bobpass123"), "a password set on one node does not work on the other");
 
-            try (FederationTest.Tak ta = new FederationTest.Tak(a.config().tcpPort); FederationTest.Tak tb = new FederationTest.Tak(bb.config().tcpPort)) {
+            try (FederationTest.Tak ta = new FederationTest.Tak(a.config().tcpPort);
+                    FederationTest.Tak tb = new FederationTest.Tak(bb.config().tcpPort)) {
                 Thread.sleep(400);
                 ta.sa("CLUSTER-A-1", "AlphaUser");
                 CotEvent seen = tb.next("a-f-G-U-C", "CLUSTER-A-1", 8000);
                 assertNotNull(seen, "a position on one node did not reach a device on the other");
                 tb.sa("CLUSTER-B-1", "BravoUser");
                 assertNotNull(ta.next("a-f-G-U-C", "CLUSTER-B-1", 8000), "traffic did not flow back");
-                FederationTest.await(() -> Json.objects(a.cluster.status(), "nodes").stream().anyMatch(n -> Json.num(n, "devices", 0) > 0), 8000);
+                FederationTest.await(
+                        () ->
+                                Json.objects(a.cluster.status(), "nodes").stream()
+                                        .anyMatch(n -> Json.num(n, "devices", 0) > 0),
+                        8000);
             }
 
             a.cluster.leave();
-            FederationTest.await(() -> Json.objects(bb.cluster.status(), "nodes").stream().noneMatch(n -> "connected".equals(n.get("state"))), 15_000);
+            FederationTest.await(
+                    () ->
+                            Json.objects(bb.cluster.status(), "nodes").stream()
+                                    .noneMatch(n -> "connected".equals(n.get("state"))),
+                    15_000);
             a.directory.putUser("carol", "carolpass1", false, List.of("Blue"), List.of("Blue"));
             Thread.sleep(1500);
             assertNull(bb.directory.user("carol"), "a node kept replicating after leaving");

@@ -117,7 +117,7 @@ class CallsTest {
     }
 
     @Test
-    void relaySettings() {
+    void parsesRelayRangeAndHost() {
         assertArrayEquals(new int[] {50000, 50010}, Calls.relayRange(" 50000 - 50010 "));
         assertArrayEquals(new int[] {49160, 49200}, Calls.relayRange("80-90"));
         assertArrayEquals(new int[] {49160, 49200}, Calls.relayRange("junk"));

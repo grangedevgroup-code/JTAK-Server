@@ -18,9 +18,18 @@ public interface PluginFileApi {
 
     void deleteFile(String hash) throws Exception;
 
-    SortedMap<String, List<Metadata>> search(Double minimumAltitude, Double maximumAltitude, Map<Metadata.Field, String> metadataConstraints,
-            Double[] latitudes, Double[] longitudes, Timestamp minimumTime, Timestamp maximumTime, Boolean latestOnly,
-            String missionName, String tool) throws Exception;
+    SortedMap<String, List<Metadata>> search(
+            Double minimumAltitude,
+            Double maximumAltitude,
+            Map<Metadata.Field, String> metadataConstraints,
+            Double[] latitudes,
+            Double[] longitudes,
+            Timestamp minimumTime,
+            Timestamp maximumTime,
+            Boolean latestOnly,
+            String missionName,
+            String tool)
+            throws Exception;
 
     InputStream readFileContent(String hash) throws Exception;
 }

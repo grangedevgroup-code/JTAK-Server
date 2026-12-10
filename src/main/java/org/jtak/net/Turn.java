@@ -30,6 +30,9 @@ import java.util.zip.CRC32;
 
 /** A STUN and TURN relay over UDP for browser calls, using time-limited credentials signed with a shared secret. */
 public final class Turn implements AutoCloseable {
+    private static final int JANITOR_INTERVAL_MS = 30_000;
+    private static final long FULL_WARNING_INTERVAL_MS = 60_000;
+
     private static final Logger LOG = Logger.getLogger(Turn.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -65,6 +68,23 @@ public final class Turn implements AutoCloseable {
     static final int A_SOFTWARE = 0x8022;
     static final int A_FINGERPRINT = 0x8028;
 
+    // A STUN header is a 2-byte type, a 2-byte length, the 4-byte magic cookie and a 12-byte transaction id.
+    // UDP ports relayed media uses unless settings say otherwise.
+    public static final int DEFAULT_RELAY_PORT_MIN = 49160;
+    public static final int DEFAULT_RELAY_PORT_MAX = 49200;
+    static final int TXID_OFFSET = 8;
+    static final int TXID_BYTES = 12;
+    // Message integrity is an HMAC-SHA1 of 20 bytes after its 4-byte attribute header.
+    private static final int INTEGRITY_BYTES = 20;
+    private static final int ATTRIBUTE_HEADER_BYTES = 4;
+    private static final int UDP_PACKET_BYTES = 65536;
+    private static final int ENCODE_START_BYTES = 256;
+    // Relayed transport must be UDP, which is IP protocol number 17.
+    private static final int UDP_PROTOCOL = 17;
+    // A nonce is a timestamp followed by 16 hex characters of its signature.
+    private static final int NONCE_MAC_BYTES = 8;
+    private static final int NONCE_MAC_CHARS = NONCE_MAC_BYTES * 2;
+
     private static final Duration DEFAULT_LIFE = Duration.ofMinutes(10);
     private static final Duration MAX_LIFE = Duration.ofHours(1);
     private static final Duration PERMISSION_LIFE = Duration.ofMinutes(5);
@@ -83,7 +103,7 @@ public final class Turn implements AutoCloseable {
     static final class Msg {
         int method;
         int cls;
-        byte[] txid = new byte[12];
+        byte[] txid = new byte[TXID_BYTES];
         List<Attr> attrs = new ArrayList<>();
         byte[] raw;
 
@@ -137,10 +157,12 @@ public final class Turn implements AutoCloseable {
 
     /** Opens the relay on the given address and port and starts serving. */
     public static Turn listen(String bind, int port, Settings s) throws IOException {
-        DatagramSocket sock = new DatagramSocket(new InetSocketAddress(bind == null || bind.isBlank() ? "0.0.0.0" : bind, port));
+        String host = bind == null || bind.isBlank() ? "0.0.0.0" : bind;
+        DatagramSocket sock = new DatagramSocket(null);
+        Ports.bind(sock, new InetSocketAddress(host, port), "call relay (TURN)");
         Turn t = new Turn(new Settings(s.realm == null || s.realm.isBlank() ? "jtak" : s.realm, s.secret, s.relayIp,
-                s.portMin > 0 && s.portMax >= s.portMin ? s.portMin : 49160,
-                s.portMin > 0 && s.portMax >= s.portMin ? s.portMax : 49200,
+                s.portMin > 0 && s.portMax >= s.portMin ? s.portMin : DEFAULT_RELAY_PORT_MIN,
+                s.portMin > 0 && s.portMax >= s.portMin ? s.portMax : DEFAULT_RELAY_PORT_MAX,
                 s.maxPerUser > 0 ? s.maxPerUser : 10, s.allowPeer), sock);
         Thread.ofVirtual().name("turn").start(t::serve);
         Thread.ofVirtual().name("turn-janitor").start(t::janitor);
@@ -158,7 +180,11 @@ public final class Turn implements AutoCloseable {
     /** Returns a user name and password that the relay accepts until the time to live runs out. */
     public static String[] credentials(byte[] secret, String user, Duration ttl) {
         String name = (Instant.now().plus(ttl).getEpochSecond()) + ":" + user;
-        return new String[] {name, Base64.getEncoder().encodeToString(hmac("HmacSHA1", secret, name.getBytes(StandardCharsets.UTF_8)))};
+        return new String[] {
+            name,
+            Base64.getEncoder()
+                    .encodeToString(hmac("HmacSHA1", secret, name.getBytes(StandardCharsets.UTF_8)))
+        };
     }
 
     @Override
@@ -174,7 +200,7 @@ public final class Turn implements AutoCloseable {
     private void janitor() {
         while (!closed) {
             try {
-                Thread.sleep(30_000);
+                Thread.sleep(JANITOR_INTERVAL_MS);
             } catch (InterruptedException e) {
                 return;
             }
@@ -190,7 +216,7 @@ public final class Turn implements AutoCloseable {
     }
 
     private void serve() {
-        byte[] buf = new byte[65536];
+        byte[] buf = new byte[UDP_PACKET_BYTES];
         while (!closed) {
             DatagramPacket p = new DatagramPacket(buf, buf.length);
             try {
@@ -250,7 +276,7 @@ public final class Turn implements AutoCloseable {
         int t = ((b[0] & 0xff) << 8) | (b[1] & 0xff);
         m.method = t & 0x000f | (t & 0x00e0) >> 1 | (t & 0x3e00) >> 2;
         m.cls = t & 0x0110;
-        System.arraycopy(b, 8, m.txid, 0, 12);
+        System.arraycopy(b, TXID_OFFSET, m.txid, 0, TXID_BYTES);
         int pos = HEADER;
         int end = HEADER + n;
         while (pos + 4 <= end) {
@@ -267,13 +293,13 @@ public final class Turn implements AutoCloseable {
 
     /** Builds a STUN message one attribute at a time. */
     static final class Builder {
-        private byte[] buf = new byte[256];
+        private byte[] buf = new byte[ENCODE_START_BYTES];
         private int len = HEADER;
 
         Builder(int method, int cls, byte[] txid) {
             put16(0, msgType(method, cls));
             put32(4, MAGIC);
-            System.arraycopy(txid, 0, buf, 8, 12);
+            System.arraycopy(txid, 0, buf, TXID_OFFSET, TXID_BYTES);
         }
 
         private void ensure(int n) {
@@ -363,7 +389,13 @@ public final class Turn implements AutoCloseable {
             return null;
         }
         int port = (((v[2] & 0xff) << 8) | (v[3] & 0xff)) ^ (MAGIC >>> 16);
-        int n = v[1] == 0x01 ? 4 : v[1] == 0x02 ? 16 : 0;
+        // Family 1 is an IPv4 address of 4 bytes and family 2 an IPv6 address of 16.
+        int n = 0;
+        if (v[1] == 0x01) {
+            n = 4;
+        } else if (v[1] == 0x02) {
+            n = 16;
+        }
         if (n == 0 || v.length < 4 + n) {
             return null;
         }
@@ -382,7 +414,8 @@ public final class Turn implements AutoCloseable {
 
     static byte[] longTermKey(String user, String realm, String pass) {
         try {
-            return MessageDigest.getInstance("MD5").digest((user + ":" + realm + ":" + pass).getBytes(StandardCharsets.UTF_8));
+            return MessageDigest.getInstance("MD5")
+                    .digest((user + ":" + realm + ":" + pass).getBytes(StandardCharsets.UTF_8));
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }
@@ -395,7 +428,7 @@ public final class Turn implements AutoCloseable {
             int t = ((raw[pos] & 0xff) << 8) | (raw[pos + 1] & 0xff);
             int l = ((raw[pos + 2] & 0xff) << 8) | (raw[pos + 3] & 0xff);
             if (t == A_INTEGRITY) {
-                if (l != 20 || pos + 24 > raw.length) {
+                if (l != INTEGRITY_BYTES || pos + ATTRIBUTE_HEADER_BYTES + INTEGRITY_BYTES > raw.length) {
                     return false;
                 }
                 byte[] cp = Arrays.copyOf(raw, pos);
@@ -415,15 +448,21 @@ public final class Turn implements AutoCloseable {
     }
 
     private String nonceMac(String ts) {
-        return HexFormat.of().formatHex(Arrays.copyOf(hmac("HmacSHA256", nonceKey, ts.getBytes(StandardCharsets.UTF_8)), 8));
+        return HexFormat.of()
+                .formatHex(
+                        Arrays.copyOf(
+                                hmac("HmacSHA256", nonceKey, ts.getBytes(StandardCharsets.UTF_8)),
+                                NONCE_MAC_BYTES));
     }
 
     boolean nonceOk(String n) {
-        if (n.length() < 17) {
+        if (n.length() <= NONCE_MAC_CHARS) {
             return false;
         }
-        String ts = n.substring(0, n.length() - 16);
-        if (!MessageDigest.isEqual(nonceMac(ts).getBytes(StandardCharsets.UTF_8), n.substring(n.length() - 16).getBytes(StandardCharsets.UTF_8))) {
+        String ts = n.substring(0, n.length() - NONCE_MAC_CHARS);
+        if (!MessageDigest.isEqual(
+                nonceMac(ts).getBytes(StandardCharsets.UTF_8),
+                n.substring(n.length() - 16).getBytes(StandardCharsets.UTF_8))) {
             return false;
         }
         try {
@@ -462,8 +501,14 @@ public final class Turn implements AutoCloseable {
 
     private void fail(InetSocketAddress to, Msg m, int code, String reason, byte[] key) {
         if (code == 401 || code == 438) {
-            reply(to, m, ERROR, key, new Attr(A_ERROR, errorCode(code, reason)),
-                    new Attr(A_REALM, cfg.realm.getBytes(StandardCharsets.UTF_8)), new Attr(A_NONCE, nonce().getBytes(StandardCharsets.UTF_8)));
+            reply(
+                    to,
+                    m,
+                    ERROR,
+                    key,
+                    new Attr(A_ERROR, errorCode(code, reason)),
+                    new Attr(A_REALM, cfg.realm.getBytes(StandardCharsets.UTF_8)),
+                    new Attr(A_NONCE, nonce().getBytes(StandardCharsets.UTF_8)));
         } else {
             reply(to, m, ERROR, key, new Attr(A_ERROR, errorCode(code, reason)));
         }
@@ -539,7 +584,7 @@ public final class Turn implements AutoCloseable {
             }
         }
         long now = System.currentTimeMillis();
-        if (now - lastFullWarning > 60_000) {
+        if (now - lastFullWarning > FULL_WARNING_INTERVAL_MS) {
             lastFullWarning = now;
             LOG.warning("no relay port free in " + cfg.portMin + "-" + cfg.portMax + "; other programs hold them or, on Windows, "
                     + "they fall in a reserved range (netsh int ipv4 show excludedportrange protocol=udp), so set calls.relayPorts to another range");
@@ -555,7 +600,7 @@ public final class Turn implements AutoCloseable {
             return;
         }
         byte[] tr = m.get(A_TRANSPORT);
-        if (tr == null || tr.length < 1 || tr[0] != 17) {
+        if (tr == null || tr.length < 1 || tr[0] != UDP_PROTOCOL) {
             fail(from, m, 442, "Unsupported Transport Protocol", key);
             return;
         }
@@ -606,7 +651,10 @@ public final class Turn implements AutoCloseable {
         if (cfg.allowPeer != null) {
             return cfg.allowPeer.test(ip);
         }
-        return !ip.isAnyLocalAddress() && !ip.isMulticastAddress() && !ip.isLoopbackAddress() && !ip.isLinkLocalAddress();
+        return !ip.isAnyLocalAddress()
+                && !ip.isMulticastAddress()
+                && !ip.isLoopbackAddress()
+                && !ip.isLinkLocalAddress();
     }
 
     private void createPermission(InetSocketAddress from, Msg m, byte[] key) {
@@ -716,12 +764,13 @@ public final class Turn implements AutoCloseable {
     }
 
     private void relayLoop(Allocation a) {
-        byte[] buf = new byte[65536];
+        byte[] buf = new byte[UDP_PACKET_BYTES];
         while (!a.relay.isClosed()) {
             DatagramPacket p = new DatagramPacket(buf, buf.length);
             try {
                 a.relay.receive(p);
             } catch (IOException e) {
+                // The relay socket was closed, which ends this loop.
                 return;
             }
             InetSocketAddress peer = (InetSocketAddress) p.getSocketAddress();
@@ -747,7 +796,7 @@ public final class Turn implements AutoCloseable {
                 send(a.client, out);
                 continue;
             }
-            byte[] txid = new byte[12];
+            byte[] txid = new byte[TXID_BYTES];
             RANDOM.nextBytes(txid);
             Builder bd = new Builder(DATA, INDICATION, txid);
             bd.add(A_PEER, xorAddr(peer, txid));

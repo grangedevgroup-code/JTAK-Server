@@ -10,8 +10,118 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
-/** The parts of the Meshtastic protocol a gateway bridge needs: channel keys, AES-CTR and the MQTT protobuf messages. */
+/** The parts of the Meshtastic protocol a gateway bridge needs, such as channel keys and MQTT messages. */
 public final class Meshtastic {
+    // Positions come as whole numbers of ten-millionths of a degree.
+    public static final double DEGREE_SCALE = 1e7;
+    // Ground track comes in hundredths of a degree, or in hundred-thousandths when the value is above a full turn.
+    private static final long MAX_HUNDREDTHS = 36000;
+    private static final double HUNDREDTHS_SCALE = 100;
+    private static final double FINE_TRACK_SCALE = 1e5;
+
+
+    // Wire types and field numbers of the Meshtastic protocol messages, one class per message.
+    private static final class WireType {
+        static final int VARINT = 0;
+        static final int FIXED64 = 1;
+        static final int LENGTH_DELIMITED = 2;
+        static final int FIXED32 = 5;
+    }
+
+    private static final class EnvelopeField {
+        static final int PACKET = 1;
+        static final int CHANNEL_ID = 2;
+        static final int GATEWAY_ID = 3;
+    }
+
+    private static final class PacketField {
+        static final int FROM = 1;
+        static final int TO = 2;
+        static final int CHANNEL = 3;
+        static final int DECODED = 4;
+        static final int ENCRYPTED = 5;
+        static final int ID = 6;
+        static final int RX_TIME = 7;
+        static final int HOP_LIMIT = 9;
+        static final int WANT_ACK = 10;
+        static final int VIA_MQTT = 14;
+        static final int HOP_START = 15;
+    }
+
+    private static final class DataField {
+        static final int PORTNUM = 1;
+        static final int PAYLOAD = 2;
+        static final int DEST = 4;
+        static final int SOURCE = 5;
+        static final int REQUEST_ID = 6;
+        static final int REPLY_ID = 7;
+        static final int EMOJI = 8;
+    }
+
+    private static final class PositionField {
+        static final int LATITUDE = 1;
+        static final int LONGITUDE = 2;
+        static final int ALTITUDE = 3;
+        static final int TIME = 4;
+        static final int GROUND_SPEED = 15;
+        static final int GROUND_TRACK = 16;
+        static final int SATS_IN_VIEW = 19;
+    }
+
+    private static final class UserField {
+        static final int ID = 1;
+        static final int LONG_NAME = 2;
+        static final int SHORT_NAME = 3;
+        static final int HW_MODEL = 5;
+        static final int ROLE = 7;
+    }
+
+    private static final class TelemetryField {
+        static final int DEVICE_METRICS = 2;
+    }
+
+    private static final class DeviceMetricsField {
+        static final int BATTERY_LEVEL = 1;
+    }
+
+    private static final class TakPacketField {
+        static final int COMPRESSED = 1;
+        static final int CONTACT = 2;
+        static final int GROUP = 3;
+        static final int STATUS = 4;
+        static final int PLI = 5;
+        static final int CHAT = 6;
+        static final int DETAIL = 7;
+    }
+
+    private static final class TakContactField {
+        static final int CALLSIGN = 1;
+        static final int DEVICE_CALLSIGN = 2;
+    }
+
+    private static final class TakGroupField {
+        static final int ROLE = 1;
+        static final int TEAM = 2;
+    }
+
+    private static final class TakStatusField {
+        static final int BATTERY = 1;
+    }
+
+    private static final class TakPliField {
+        static final int LATITUDE = 1;
+        static final int LONGITUDE = 2;
+        static final int ALTITUDE = 3;
+        static final int SPEED = 4;
+        static final int COURSE = 5;
+    }
+
+    private static final class TakChatField {
+        static final int MESSAGE = 1;
+        static final int TO = 2;
+        static final int TO_CALLSIGN = 3;
+    }
+
     public static final int PORT_TEXT = 1;
     public static final int PORT_POSITION = 3;
     public static final int PORT_NODEINFO = 4;
@@ -21,8 +131,24 @@ public final class Meshtastic {
     public static final int PORT_ATAK = 72;
     public static final int PORT_MAP_REPORT = 73;
     public static final long BROADCAST = 0xffffffffL;
-    static final byte[] DEFAULT_KEY = {(byte) 0xd4, (byte) 0xf1, (byte) 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59, (byte) 0xf0, (byte) 0xbc,
-        (byte) 0xff, (byte) 0xab, (byte) 0xcf, 0x4e, 0x69, 0x01};
+    static final byte[] DEFAULT_KEY = {
+        (byte) 0xd4,
+        (byte) 0xf1,
+        (byte) 0xbb,
+        0x3a,
+        0x20,
+        0x29,
+        0x07,
+        0x59,
+        (byte) 0xf0,
+        (byte) 0xbc,
+        (byte) 0xff,
+        (byte) 0xab,
+        (byte) 0xcf,
+        0x4e,
+        0x69,
+        0x01
+    };
     static final List<String> TEAMS = List.of("", "White", "Yellow", "Orange", "Magenta", "Red", "Maroon", "Purple", "Dark Blue",
             "Blue", "Cyan", "Teal", "Green", "Dark Green", "Brown");
     static final List<String> ROLES = List.of("", "Team Member", "Team Lead", "HQ", "Sniper", "Medic", "Forward Observer", "RTO", "K9");
@@ -30,14 +156,14 @@ public final class Meshtastic {
     private Meshtastic() {
     }
 
-    /** The AES key for a channel's pre-shared key, where one byte picks a variant of the default key and none means no encryption. */
+    /** The AES key for a channel's pre-shared key, where one byte picks a default key variant. */
     public static byte[] expandKey(byte[] psk) {
         if (psk.length == 0 || psk.length == 1 && psk[0] == 0) {
             return new byte[0];
         }
         if (psk.length == 1) {
             byte[] k = DEFAULT_KEY.clone();
-            k[15] += (byte) (psk[0] - 1);
+            k[k.length - 1] += (byte) (psk[0] - 1);
             return k;
         }
         if (psk.length <= 16) {
@@ -49,7 +175,7 @@ public final class Meshtastic {
         throw new IllegalArgumentException("meshtastic: channel key longer than 32 bytes");
     }
 
-    /** A channel key from settings: empty is the default public key, none turns encryption off, anything else is base64. */
+    /** A channel key from settings, where empty is the default key, none is no encryption and others are base64. */
     public static byte[] parseKey(String s) {
         String t = s == null ? "" : s.strip();
         if (t.isEmpty()) {
@@ -165,12 +291,12 @@ public final class Meshtastic {
                 throw new IllegalArgumentException("meshtastic: malformed message");
             }
             switch (wire) {
-                case 0 -> {
+                case WireType.VARINT -> {
                     long[] v = varint(b, p);
                     p = (int) v[1];
                     fn.accept(new Field(num, wire, v[0], null));
                 }
-                case 1 -> {
+                case WireType.FIXED64 -> {
                     need(b, p, 8);
                     long v = 0;
                     for (int i = 7; i >= 0; i--) {
@@ -179,13 +305,17 @@ public final class Meshtastic {
                     p += 8;
                     fn.accept(new Field(num, wire, v, null));
                 }
-                case 5 -> {
+                case WireType.FIXED32 -> {
                     need(b, p, 4);
-                    long v = (b[p] & 0xff) | (b[p + 1] & 0xff) << 8 | (b[p + 2] & 0xff) << 16 | (long) (b[p + 3] & 0xff) << 24;
+                    long v =
+                            (b[p] & 0xff)
+                                    | (b[p + 1] & 0xff) << 8
+                                    | (b[p + 2] & 0xff) << 16
+                                    | (long) (b[p + 3] & 0xff) << 24;
                     p += 4;
                     fn.accept(new Field(num, wire, v, null));
                 }
-                case 2 -> {
+                case WireType.LENGTH_DELIMITED -> {
                     long[] l = varint(b, p);
                     p = (int) l[1];
                     if (l[0] < 0 || l[0] > b.length - p) {
@@ -298,13 +428,13 @@ public final class Meshtastic {
             Envelope e = new Envelope();
             fields(b, f -> {
                 switch (f.num()) {
-                    case 1 -> {
-                        if (f.wire() == 2) {
+                    case EnvelopeField.PACKET -> {
+                        if (f.wire() == WireType.LENGTH_DELIMITED) {
                             e.packet = Packet.parse(f.bytes());
                         }
                     }
-                    case 2 -> e.channelId = str(f);
-                    case 3 -> e.gatewayId = str(f);
+                    case EnvelopeField.CHANNEL_ID -> e.channelId = str(f);
+                    case EnvelopeField.GATEWAY_ID -> e.gatewayId = str(f);
                     default -> {
                     }
                 }
@@ -316,7 +446,11 @@ public final class Meshtastic {
         }
 
         public byte[] marshal() {
-            return new Out().bytes(1, packet == null ? null : packet.marshal()).string(2, channelId).string(3, gatewayId).done();
+            return new Out()
+                    .bytes(EnvelopeField.PACKET, packet == null ? null : packet.marshal())
+                    .string(EnvelopeField.CHANNEL_ID, channelId)
+                    .string(EnvelopeField.GATEWAY_ID, gatewayId)
+                    .done();
         }
     }
 
@@ -338,21 +472,21 @@ public final class Meshtastic {
             Packet p = new Packet();
             fields(b, f -> {
                 switch (f.num()) {
-                    case 1 -> p.from = f.u() & 0xffffffffL;
-                    case 2 -> p.to = f.u() & 0xffffffffL;
-                    case 3 -> p.channel = f.u() & 0xffffffffL;
-                    case 4 -> {
-                        if (f.wire() == 2) {
+                    case PacketField.FROM -> p.from = f.u() & 0xffffffffL;
+                    case PacketField.TO -> p.to = f.u() & 0xffffffffL;
+                    case PacketField.CHANNEL -> p.channel = f.u() & 0xffffffffL;
+                    case PacketField.DECODED -> {
+                        if (f.wire() == WireType.LENGTH_DELIMITED) {
                             p.decoded = Data.parse(f.bytes());
                         }
                     }
-                    case 5 -> p.encrypted = f.bytes();
-                    case 6 -> p.id = f.u() & 0xffffffffL;
-                    case 7 -> p.rxTime = f.u() & 0xffffffffL;
-                    case 9 -> p.hopLimit = f.u();
-                    case 10 -> p.wantAck = f.u() != 0;
-                    case 14 -> p.viaMqtt = f.u() != 0;
-                    case 15 -> p.hopStart = f.u();
+                    case PacketField.ENCRYPTED -> p.encrypted = f.bytes();
+                    case PacketField.ID -> p.id = f.u() & 0xffffffffL;
+                    case PacketField.RX_TIME -> p.rxTime = f.u() & 0xffffffffL;
+                    case PacketField.HOP_LIMIT -> p.hopLimit = f.u();
+                    case PacketField.WANT_ACK -> p.wantAck = f.u() != 0;
+                    case PacketField.VIA_MQTT -> p.viaMqtt = f.u() != 0;
+                    case PacketField.HOP_START -> p.hopStart = f.u();
                     default -> {
                     }
                 }
@@ -361,13 +495,23 @@ public final class Meshtastic {
         }
 
         public byte[] marshal() {
-            Out o = new Out().fixed32Always(1, from).fixed32Always(2, to).varint(3, channel);
+            Out o =
+                    new Out()
+                            .fixed32Always(PacketField.FROM, from)
+                            .fixed32Always(PacketField.TO, to)
+                            .varint(PacketField.CHANNEL, channel);
             if (decoded != null) {
-                o.bytes(4, decoded.marshal());
+                o.bytes(PacketField.DECODED, decoded.marshal());
             } else {
-                o.bytes(5, encrypted);
+                o.bytes(PacketField.ENCRYPTED, encrypted);
             }
-            return o.fixed32(6, id).fixed32(7, rxTime).varint(9, hopLimit).bool(10, wantAck).bool(14, viaMqtt).varint(15, hopStart).done();
+            return o.fixed32(PacketField.ID, id)
+                    .fixed32(PacketField.RX_TIME, rxTime)
+                    .varint(PacketField.HOP_LIMIT, hopLimit)
+                    .bool(PacketField.WANT_ACK, wantAck)
+                    .bool(PacketField.VIA_MQTT, viaMqtt)
+                    .varint(PacketField.HOP_START, hopStart)
+                    .done();
         }
     }
 
@@ -385,13 +529,13 @@ public final class Meshtastic {
             Data d = new Data();
             fields(b, f -> {
                 switch (f.num()) {
-                    case 1 -> d.portnum = (int) f.u();
-                    case 2 -> d.payload = f.bytes() == null ? new byte[0] : f.bytes();
-                    case 4 -> d.dest = f.u() & 0xffffffffL;
-                    case 5 -> d.source = f.u() & 0xffffffffL;
-                    case 6 -> d.requestId = f.u() & 0xffffffffL;
-                    case 7 -> d.replyId = f.u() & 0xffffffffL;
-                    case 8 -> d.emoji = f.u() & 0xffffffffL;
+                    case DataField.PORTNUM -> d.portnum = (int) f.u();
+                    case DataField.PAYLOAD -> d.payload = f.bytes() == null ? new byte[0] : f.bytes();
+                    case DataField.DEST -> d.dest = f.u() & 0xffffffffL;
+                    case DataField.SOURCE -> d.source = f.u() & 0xffffffffL;
+                    case DataField.REQUEST_ID -> d.requestId = f.u() & 0xffffffffL;
+                    case DataField.REPLY_ID -> d.replyId = f.u() & 0xffffffffL;
+                    case DataField.EMOJI -> d.emoji = f.u() & 0xffffffffL;
                     default -> {
                     }
                 }
@@ -400,8 +544,15 @@ public final class Meshtastic {
         }
 
         public byte[] marshal() {
-            return new Out().varint(1, portnum).bytes(2, payload).fixed32(4, dest).fixed32(5, source).fixed32(6, requestId)
-                    .fixed32(7, replyId).fixed32(8, emoji).done();
+            return new Out()
+                    .varint(DataField.PORTNUM, portnum)
+                    .bytes(DataField.PAYLOAD, payload)
+                    .fixed32(DataField.DEST, dest)
+                    .fixed32(DataField.SOURCE, source)
+                    .fixed32(DataField.REQUEST_ID, requestId)
+                    .fixed32(DataField.REPLY_ID, replyId)
+                    .fixed32(DataField.EMOJI, emoji)
+                    .done();
         }
     }
 
@@ -424,28 +575,28 @@ public final class Meshtastic {
             boolean[] has = new boolean[2];
             fields(b, f -> {
                 switch (f.num()) {
-                    case 1 -> {
+                    case PositionField.LATITUDE -> {
                         p.latI = (int) f.u();
                         has[0] = true;
                     }
-                    case 2 -> {
+                    case PositionField.LONGITUDE -> {
                         p.lonI = (int) f.u();
                         has[1] = true;
                     }
-                    case 3 -> {
+                    case PositionField.ALTITUDE -> {
                         p.altitude = (int) f.u();
                         p.hasAltitude = true;
                     }
-                    case 4 -> p.time = f.u() & 0xffffffffL;
-                    case 15 -> {
+                    case PositionField.TIME -> p.time = f.u() & 0xffffffffL;
+                    case PositionField.GROUND_SPEED -> {
                         p.groundSpeed = f.u() & 0xffffffffL;
                         p.hasSpeed = true;
                     }
-                    case 16 -> {
+                    case PositionField.GROUND_TRACK -> {
                         p.groundTrack = f.u() & 0xffffffffL;
                         p.hasTrack = true;
                     }
-                    case 19 -> p.sats = f.u();
+                    case PositionField.SATS_IN_VIEW -> p.sats = f.u();
                     default -> {
                     }
                 }
@@ -463,7 +614,7 @@ public final class Meshtastic {
         }
 
         private static double p(int v) {
-            return v / 1e7;
+            return v / DEGREE_SCALE;
         }
 
         /** Degrees, where radios report either hundredths or 1e-5 of a degree, or NaN when there is no track. */
@@ -471,12 +622,22 @@ public final class Meshtastic {
             if (!hasTrack) {
                 return Double.NaN;
             }
-            return groundTrack > 36000 ? (groundTrack / 1e5) % 360 : (groundTrack / 100.0) % 360;
+            double degrees =
+                    groundTrack > MAX_HUNDREDTHS
+                            ? groundTrack / FINE_TRACK_SCALE
+                            : groundTrack / HUNDREDTHS_SCALE;
+            return degrees % 360;
         }
 
         public byte[] marshal() {
-            return new Out().fixed32Always(1, latI & 0xffffffffL).fixed32Always(2, lonI & 0xffffffffL).int32(3, altitude)
-                    .fixed32(4, time).varint(15, groundSpeed).varint(16, groundTrack).done();
+            return new Out()
+                    .fixed32Always(PositionField.LATITUDE, latI & 0xffffffffL)
+                    .fixed32Always(PositionField.LONGITUDE, lonI & 0xffffffffL)
+                    .int32(PositionField.ALTITUDE, altitude)
+                    .fixed32(PositionField.TIME, time)
+                    .varint(PositionField.GROUND_SPEED, groundSpeed)
+                    .varint(PositionField.GROUND_TRACK, groundTrack)
+                    .done();
         }
     }
 
@@ -492,11 +653,11 @@ public final class Meshtastic {
             User u = new User();
             fields(b, f -> {
                 switch (f.num()) {
-                    case 1 -> u.id = str(f);
-                    case 2 -> u.longName = str(f);
-                    case 3 -> u.shortName = str(f);
-                    case 5 -> u.hwModel = f.u();
-                    case 7 -> u.role = f.u();
+                    case UserField.ID -> u.id = str(f);
+                    case UserField.LONG_NAME -> u.longName = str(f);
+                    case UserField.SHORT_NAME -> u.shortName = str(f);
+                    case UserField.HW_MODEL -> u.hwModel = f.u();
+                    case UserField.ROLE -> u.role = f.u();
                     default -> {
                     }
                 }
@@ -505,7 +666,13 @@ public final class Meshtastic {
         }
 
         public byte[] marshal() {
-            return new Out().string(1, id).string(2, longName).string(3, shortName).varint(5, hwModel).varint(7, role).done();
+            return new Out()
+                    .string(UserField.ID, id)
+                    .string(UserField.LONG_NAME, longName)
+                    .string(UserField.SHORT_NAME, shortName)
+                    .varint(UserField.HW_MODEL, hwModel)
+                    .varint(UserField.ROLE, role)
+                    .done();
         }
     }
 
@@ -513,9 +680,9 @@ public final class Meshtastic {
     public static int battery(byte[] telemetry) {
         int[] out = {-1};
         fields(telemetry, f -> {
-            if (f.num() == 2 && f.wire() == 2) {
+            if (f.num() == TelemetryField.DEVICE_METRICS && f.wire() == WireType.LENGTH_DELIMITED) {
                 fields(f.bytes(), g -> {
-                    if (g.num() == 1) {
+                    if (g.num() == DeviceMetricsField.BATTERY_LEVEL) {
                         out[0] = (int) g.u();
                     }
                 });
@@ -548,53 +715,53 @@ public final class Meshtastic {
             TakPacket t = new TakPacket();
             fields(b, f -> {
                 switch (f.num()) {
-                    case 1 -> t.compressed = f.u() != 0;
-                    case 2 -> fields(f.bytes(), g -> {
-                        if (g.num() == 1) {
+                    case TakPacketField.COMPRESSED -> t.compressed = f.u() != 0;
+                    case TakPacketField.CONTACT -> fields(f.bytes(), g -> {
+                        if (g.num() == TakContactField.CALLSIGN) {
                             t.callsign = str(g);
-                        } else if (g.num() == 2) {
+                        } else if (g.num() == TakContactField.DEVICE_CALLSIGN) {
                             t.deviceCallsign = str(g);
                         }
                     });
-                    case 3 -> fields(f.bytes(), g -> {
-                        if (g.num() == 1) {
+                    case TakPacketField.GROUP -> fields(f.bytes(), g -> {
+                        if (g.num() == TakGroupField.ROLE) {
                             t.role = (int) g.u();
-                        } else if (g.num() == 2) {
+                        } else if (g.num() == TakGroupField.TEAM) {
                             t.team = (int) g.u();
                         }
                     });
-                    case 4 -> fields(f.bytes(), g -> {
-                        if (g.num() == 1) {
+                    case TakPacketField.STATUS -> fields(f.bytes(), g -> {
+                        if (g.num() == TakStatusField.BATTERY) {
                             t.battery = (int) g.u();
                         }
                     });
-                    case 5 -> {
+                    case TakPacketField.PLI -> {
                         t.hasPli = true;
                         fields(f.bytes(), g -> {
                             switch (g.num()) {
-                                case 1 -> t.latI = (int) g.u();
-                                case 2 -> t.lonI = (int) g.u();
-                                case 3 -> t.altitude = (int) g.u();
-                                case 4 -> t.speed = g.u();
-                                case 5 -> t.course = g.u();
+                                case TakPliField.LATITUDE -> t.latI = (int) g.u();
+                                case TakPliField.LONGITUDE -> t.lonI = (int) g.u();
+                                case TakPliField.ALTITUDE -> t.altitude = (int) g.u();
+                                case TakPliField.SPEED -> t.speed = g.u();
+                                case TakPliField.COURSE -> t.course = g.u();
                                 default -> {
                                 }
                             }
                         });
                     }
-                    case 6 -> {
+                    case TakPacketField.CHAT -> {
                         t.hasChat = true;
                         fields(f.bytes(), g -> {
                             switch (g.num()) {
-                                case 1 -> t.message = str(g);
-                                case 2 -> t.to = str(g);
-                                case 3 -> t.toCallsign = str(g);
+                                case TakChatField.MESSAGE -> t.message = str(g);
+                                case TakChatField.TO -> t.to = str(g);
+                                case TakChatField.TO_CALLSIGN -> t.toCallsign = str(g);
                                 default -> {
                                 }
                             }
                         });
                     }
-                    case 7 -> t.detail = f.bytes();
+                    case TakPacketField.DETAIL -> t.detail = f.bytes();
                     default -> {
                     }
                 }
@@ -603,19 +770,42 @@ public final class Meshtastic {
         }
 
         public byte[] marshal() {
-            Out o = new Out().bool(1, compressed);
-            o.bytes(2, new Out().string(1, callsign).string(2, deviceCallsign).done());
-            o.bytes(3, new Out().varint(1, role).varint(2, team).done());
+            Out o = new Out().bool(TakPacketField.COMPRESSED, compressed);
+            o.bytes(
+                    TakPacketField.CONTACT,
+                    new Out()
+                            .string(TakContactField.CALLSIGN, callsign)
+                            .string(TakContactField.DEVICE_CALLSIGN, deviceCallsign)
+                            .done());
+            o.bytes(
+                    TakPacketField.GROUP,
+                    new Out()
+                            .varint(TakGroupField.ROLE, role)
+                            .varint(TakGroupField.TEAM, team)
+                            .done());
             if (battery > 0) {
-                o.bytes(4, new Out().varint(1, battery).done());
+                o.bytes(TakPacketField.STATUS, new Out().varint(TakStatusField.BATTERY, battery).done());
             }
             if (hasPli) {
-                o.bytes(5, new Out().fixed32Always(1, latI & 0xffffffffL).fixed32Always(2, lonI & 0xffffffffL).int32(3, altitude)
-                        .varint(4, speed).varint(5, course).done());
+                o.bytes(
+                        TakPacketField.PLI,
+                        new Out()
+                                .fixed32Always(TakPliField.LATITUDE, latI & 0xffffffffL)
+                                .fixed32Always(TakPliField.LONGITUDE, lonI & 0xffffffffL)
+                                .int32(TakPliField.ALTITUDE, altitude)
+                                .varint(TakPliField.SPEED, speed)
+                                .varint(TakPliField.COURSE, course)
+                                .done());
             } else if (hasChat) {
-                o.bytes(6, new Out().string(1, message).string(2, to).string(3, toCallsign).done());
+                o.bytes(
+                        TakPacketField.CHAT,
+                        new Out()
+                                .string(TakChatField.MESSAGE, message)
+                                .string(TakChatField.TO, to)
+                                .string(TakChatField.TO_CALLSIGN, toCallsign)
+                                .done());
             } else if (detail != null && detail.length > 0) {
-                o.bytes(7, detail);
+                o.bytes(TakPacketField.DETAIL, detail);
             }
             return o.done();
         }

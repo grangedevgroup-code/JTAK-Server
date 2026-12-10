@@ -14,7 +14,8 @@ public interface PluginDataApi {
         logger.debug("{} does not handle submitted data", getClass().getName());
     }
 
-    default PluginResponse onSubmitDataWithResult(Map<String, String> allRequestParams, String data, String contentType) {
+    default PluginResponse onSubmitDataWithResult(
+            Map<String, String> allRequestParams, String data, String contentType) {
         onSubmitData(allRequestParams, data, contentType);
         return new PluginResponse();
     }

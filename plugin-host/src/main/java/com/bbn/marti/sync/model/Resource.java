@@ -195,8 +195,15 @@ public class Resource implements Serializable, Comparable<Resource> {
         this.hash = hash;
     }
 
-    public Resource(String filename, String hash, String keywordsString, Long size, String mimeType, Date submissionTime,
-            String submitter, Long expiration) {
+    public Resource(
+            String filename,
+            String hash,
+            String keywordsString,
+            Long size,
+            String mimeType,
+            Date submissionTime,
+            String submitter,
+            Long expiration) {
         this.filename = filename;
         this.name = filename;
         this.hash = hash;

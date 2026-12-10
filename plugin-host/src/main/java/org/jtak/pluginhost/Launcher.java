@@ -8,7 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
 
-/** Starts the host in one class loader holding both the SDK classes and the plugin jars, as the official server does. */
+/** Starts the host in one class loader that holds the SDK classes and the plugin jars. */
 public final class Launcher {
     private Launcher() {
     }

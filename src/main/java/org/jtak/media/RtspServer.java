@@ -38,15 +38,38 @@ import java.util.logging.Logger;
 /** An RTSP (RFC 2326) server that takes published streams with ANNOUNCE and RECORD and plays them to readers. */
 public final class RtspServer implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(RtspServer.class.getName());
-    private static final int MAX_HEADER = 64 << 10;
-    private static final int MAX_BODY = 256 << 10;
+    private static final int MAX_HEADER_BYTES = 64 << 10;
+    private static final int MAX_BODY_BYTES = 256 << 10;
     private static final String METHODS = "OPTIONS, DESCRIBE, ANNOUNCE, SETUP, PLAY, RECORD, PAUSE, GET_PARAMETER, SET_PARAMETER, TEARDOWN";
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final Map<Integer, String> REASONS = Map.ofEntries(Map.entry(200, "OK"), Map.entry(400, "Bad Request"),
-            Map.entry(401, "Unauthorized"), Map.entry(403, "Forbidden"), Map.entry(404, "Not Found"),
-            Map.entry(405, "Method Not Allowed"), Map.entry(453, "Not Enough Bandwidth"), Map.entry(454, "Session Not Found"),
-            Map.entry(455, "Method Not Valid in This State"), Map.entry(461, "Unsupported Transport"),
-            Map.entry(500, "Internal Server Error"), Map.entry(503, "Service Unavailable"));
+    // RTSP status codes, which follow HTTP's and add a few for sessions and transports.
+    private static final int OK = 200;
+    private static final int BAD_REQUEST = 400;
+    private static final int UNAUTHORIZED = 401;
+    private static final int FORBIDDEN = 403;
+    private static final int NOT_FOUND = 404;
+    private static final int METHOD_NOT_ALLOWED = 405;
+    private static final int NOT_ENOUGH_BANDWIDTH = 453;
+    private static final int SESSION_NOT_FOUND = 454;
+    private static final int NOT_VALID_IN_STATE = 455;
+    private static final int UNSUPPORTED_TRANSPORT = 461;
+    private static final int SERVER_ERROR = 500;
+    private static final int UNAVAILABLE = 503;
+    private static final Map<Integer, String> REASONS = Map.ofEntries(
+            Map.entry(OK, "OK"),
+            Map.entry(BAD_REQUEST, "Bad Request"),
+            Map.entry(UNAUTHORIZED, "Unauthorized"),
+            Map.entry(FORBIDDEN, "Forbidden"),
+            Map.entry(NOT_FOUND, "Not Found"),
+            Map.entry(METHOD_NOT_ALLOWED, "Method Not Allowed"),
+            Map.entry(NOT_ENOUGH_BANDWIDTH, "Not Enough Bandwidth"),
+            Map.entry(SESSION_NOT_FOUND, "Session Not Found"),
+            Map.entry(NOT_VALID_IN_STATE, "Method Not Valid in This State"),
+            Map.entry(UNSUPPORTED_TRANSPORT, "Unsupported Transport"),
+            Map.entry(SERVER_ERROR, "Internal Server Error"),
+            Map.entry(UNAVAILABLE, "Service Unavailable"));
+    private static final int UDP_PACKET_BYTES = 65536;
+    private static final int LINE_START_BYTES = 128;
 
     /** Thrown by an authorizer when the client must sign in. */
     public static final class Unauthorized extends Exception {
@@ -64,7 +87,8 @@ public final class RtspServer implements AutoCloseable {
 
     /** Decides who may publish or read a path and returns the user's name. */
     public interface Auth {
-        String check(String user, String pass, boolean publish, String path, String remote) throws Unauthorized, Forbidden;
+        String check(String user, String pass, boolean publish, String path, String remote)
+                throws Unauthorized, Forbidden;
     }
 
     public final Registry registry;
@@ -142,7 +166,7 @@ public final class RtspServer implements AutoCloseable {
     }
 
     private void readUdp(DatagramSocket s, boolean rtcp) {
-        byte[] buf = new byte[65536];
+        byte[] buf = new byte[UDP_PACKET_BYTES];
         while (!s.isClosed()) {
             DatagramPacket p = new DatagramPacket(buf, buf.length);
             try {
@@ -164,7 +188,7 @@ public final class RtspServer implements AutoCloseable {
     public int listen(String host, int port) throws IOException {
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
-        ss.bind(new InetSocketAddress(host == null || host.isEmpty() ? null : InetAddress.getByName(host), port));
+        org.jtak.net.Ports.bind(ss, org.jtak.net.Ports.address(host, port), 0, "RTSP video");
         listeners.add(ss);
         Thread.ofPlatform().daemon().name("rtsp-accept-" + ss.getLocalPort()).start(() -> accept(ss));
         return ss.getLocalPort();
@@ -224,13 +248,13 @@ public final class RtspServer implements AutoCloseable {
     }
 
     static String readLine(InputStream in, int[] total) throws IOException {
-        ByteArrayOutputStream b = new ByteArrayOutputStream(128);
+        ByteArrayOutputStream b = new ByteArrayOutputStream(LINE_START_BYTES);
         while (true) {
             int c = in.read();
             if (c < 0) {
                 throw new EOFException();
             }
-            if (++total[0] > MAX_HEADER) {
+            if (++total[0] > MAX_HEADER_BYTES) {
                 throw new IOException("rtsp header too large");
             }
             if (c == '\n') {
@@ -267,7 +291,7 @@ public final class RtspServer implements AutoCloseable {
             } catch (NumberFormatException e) {
                 throw new IOException("bad rtsp content length");
             }
-            if (n < 0 || n > MAX_BODY) {
+            if (n < 0 || n > MAX_BODY_BYTES) {
                 throw new IOException("bad rtsp content length");
             }
             body = in.readNBytes(n);
@@ -291,7 +315,12 @@ public final class RtspServer implements AutoCloseable {
                     b = a + 1;
                 }
             }
-            return a < 0 || a > 65535 || b < 0 || b > 65535 ? new int[] {-1, -1} : new int[] {a, b};
+            return a < 0
+                            || a > org.jtak.net.Ports.MAX_PORT
+                            || b < 0
+                            || b > org.jtak.net.Ports.MAX_PORT
+                    ? new int[] {-1, -1}
+                    : new int[] {a, b};
         } catch (NumberFormatException e) {
             return new int[] {-1, -1};
         }
@@ -330,7 +359,10 @@ public final class RtspServer implements AutoCloseable {
     static String urlPath(String raw) {
         try {
             URI u = URI.create(raw);
-            String p = u.getRawPath() == null || u.getRawPath().isEmpty() ? u.getRawSchemeSpecificPart() : u.getRawPath();
+            String p =
+                    u.getRawPath() == null || u.getRawPath().isEmpty()
+                            ? u.getRawSchemeSpecificPart()
+                            : u.getRawPath();
             return p == null ? "" : Registry.trimSlashes(p);
         } catch (IllegalArgumentException e) {
             return null;
@@ -476,9 +508,9 @@ public final class RtspServer implements AutoCloseable {
                 }
                 return true;
             } catch (Unauthorized e) {
-                respond(req, 401, Map.of("WWW-Authenticate", "Basic realm=\"JTAK Server\""), null);
+                respond(req, UNAUTHORIZED, Map.of("WWW-Authenticate", "Basic realm=\"JTAK Server\""), null);
             } catch (Forbidden e) {
-                respond(req, 403, null, null);
+                respond(req, FORBIDDEN, null, null);
             }
             return false;
         }
@@ -496,10 +528,10 @@ public final class RtspServer implements AutoCloseable {
 
         void handle(Request req) throws IOException {
             switch (req.method()) {
-                case "OPTIONS" -> respond(req, 200, Map.of("Public", METHODS), null);
+                case "OPTIONS" -> respond(req, OK, Map.of("Public", METHODS), null);
                 case "GET_PARAMETER", "SET_PARAMETER" -> {
                     Session s = sessionFor(req);
-                    respond(req, 200, s == null ? Map.of() : sessionHeader(s), null);
+                    respond(req, OK, s == null ? Map.of() : sessionHeader(s), null);
                 }
                 case "DESCRIBE" -> describe(req);
                 case "ANNOUNCE" -> announce(req);
@@ -509,7 +541,7 @@ public final class RtspServer implements AutoCloseable {
                 case "PAUSE" -> {
                     Session s = sessionFor(req);
                     if (s == null) {
-                        respond(req, 454, null, null);
+                        respond(req, SESSION_NOT_FOUND, null, null);
                         return;
                     }
                     if (s.sub != null && s.stream != null) {
@@ -517,7 +549,7 @@ public final class RtspServer implements AutoCloseable {
                         s.sub = null;
                         s.playing = false;
                     }
-                    respond(req, 200, sessionHeader(s), null);
+                    respond(req, OK, sessionHeader(s), null);
                 }
                 case "TEARDOWN" -> {
                     Session s = sessionFor(req);
@@ -525,16 +557,16 @@ public final class RtspServer implements AutoCloseable {
                         closeSession(s);
                         sessions.remove(s.id);
                     }
-                    respond(req, 200, null, null);
+                    respond(req, OK, null, null);
                 }
-                default -> respond(req, 405, Map.of("Allow", METHODS), null);
+                default -> respond(req, METHOD_NOT_ALLOWED, Map.of("Allow", METHODS), null);
             }
         }
 
         void describe(Request req) throws IOException {
             String p = urlPath(req.url());
             if (p == null) {
-                respond(req, 400, null, null);
+                respond(req, BAD_REQUEST, null, null);
                 return;
             }
             p = splitControl(p)[0];
@@ -543,18 +575,18 @@ public final class RtspServer implements AutoCloseable {
             }
             Registry.Stream st = registry.get(p);
             if (st == null) {
-                respond(req, 404, null, null);
+                respond(req, NOT_FOUND, null, null);
                 return;
             }
             String base = req.url().endsWith("/") ? req.url() : req.url() + "/";
-            respond(req, 200, Map.of("Content-Type", "application/sdp", "Content-Base", base), st.desc.marshal(st.name));
+            respond(req, OK, Map.of("Content-Type", "application/sdp", "Content-Base", base), st.desc.marshal(st.name));
         }
 
         void announce(Request req) throws IOException {
             String raw = urlPath(req.url());
             String p = raw == null ? null : Registry.cleanPath(raw);
             if (p == null) {
-                respond(req, 400, null, null);
+                respond(req, BAD_REQUEST, null, null);
                 return;
             }
             if (!authorize(req, true, p)) {
@@ -564,16 +596,16 @@ public final class RtspServer implements AutoCloseable {
             try {
                 d = Sdp.parse(req.body());
             } catch (IllegalArgumentException e) {
-                respond(req, 400, null, null);
+                respond(req, BAD_REQUEST, null, null);
                 return;
             }
             if (registry.get(p) != null) {
-                respond(req, 453, null, null);
+                respond(req, NOT_ENOUGH_BANDWIDTH, null, null);
                 return;
             }
             announce = d;
             annPath = p;
-            respond(req, 200, null, null);
+            respond(req, OK, null, null);
         }
 
         int trackFor(Session s, String control) {
@@ -607,17 +639,17 @@ public final class RtspServer implements AutoCloseable {
             String full = urlPath(req.url());
             Object[] tr = parseTransport(req.get("transport"));
             if (full == null) {
-                respond(req, 400, null, null);
+                respond(req, BAD_REQUEST, null, null);
                 return;
             }
             if (tr == null || !(boolean) tr[0] && udpRtp == null) {
-                respond(req, 461, null, null);
+                respond(req, UNSUPPORTED_TRANSPORT, null, null);
                 return;
             }
             Session s = sessionFor(req);
             if (s == null) {
                 if (!req.get("session").isEmpty()) {
-                    respond(req, 454, null, null);
+                    respond(req, SESSION_NOT_FOUND, null, null);
                     return;
                 }
                 s = new Session(newId(), this);
@@ -632,7 +664,7 @@ public final class RtspServer implements AutoCloseable {
                     }
                     Registry.Stream st = registry.get(p);
                     if (st == null) {
-                        respond(req, 404, null, null);
+                        respond(req, NOT_FOUND, null, null);
                         return;
                     }
                     s.path = st.name;
@@ -643,13 +675,13 @@ public final class RtspServer implements AutoCloseable {
                 sessions.put(s.id, s);
             }
             if (s.playing || s.publish && s.stream != null) {
-                respond(req, 455, null, null);
+                respond(req, NOT_VALID_IN_STATE, null, null);
                 return;
             }
             String control = full.startsWith(s.path) ? full.substring(s.path.length()).replaceAll("^/+", "") : "";
             int idx = trackFor(s, control);
             if (idx < 0) {
-                respond(req, 404, null, null);
+                respond(req, NOT_FOUND, null, null);
                 return;
             }
             SessTrack t = new SessTrack();
@@ -665,7 +697,7 @@ public final class RtspServer implements AutoCloseable {
             } else {
                 int[] ports = (int[]) tr[2];
                 if (ports[0] <= 0) {
-                    respond(req, 461, null, null);
+                    respond(req, UNSUPPORTED_TRANSPORT, null, null);
                     return;
                 }
                 InetAddress ip = socket.getInetAddress();
@@ -676,17 +708,17 @@ public final class RtspServer implements AutoCloseable {
             s.tracks.put(idx, t);
             Map<String, String> h = sessionHeader(s);
             h.put("Transport", reply);
-            respond(req, 200, h, null);
+            respond(req, OK, h, null);
         }
 
         void record(Request req) throws IOException {
             Session s = sessionFor(req);
             if (s == null || !s.publish) {
-                respond(req, 454, null, null);
+                respond(req, SESSION_NOT_FOUND, null, null);
                 return;
             }
             if (s.tracks.isEmpty()) {
-                respond(req, 455, null, null);
+                respond(req, NOT_VALID_IN_STATE, null, null);
                 return;
             }
             Registry.Stream st;
@@ -694,7 +726,7 @@ public final class RtspServer implements AutoCloseable {
                 st = registry.publish(s.path, s.desc, s.user.isEmpty() ? "anonymous" : s.user,
                         "rtsp " + socket.getRemoteSocketAddress());
             } catch (IllegalArgumentException | IllegalStateException e) {
-                respond(req, 453, null, null);
+                respond(req, NOT_ENOUGH_BANDWIDTH, null, null);
                 return;
             }
             s.stream = st;
@@ -710,33 +742,33 @@ public final class RtspServer implements AutoCloseable {
                 }
             }
             LOG.info("video stream started path=" + st.name + " user=" + st.publisher + " remote=" + socket.getRemoteSocketAddress());
-            respond(req, 200, sessionHeader(s), null);
+            respond(req, OK, sessionHeader(s), null);
         }
 
         void play(Request req) throws IOException {
             Session s = sessionFor(req);
             if (s == null || s.publish) {
-                respond(req, 454, null, null);
+                respond(req, SESSION_NOT_FOUND, null, null);
                 return;
             }
             if (s.tracks.isEmpty()) {
-                respond(req, 455, null, null);
+                respond(req, NOT_VALID_IN_STATE, null, null);
                 return;
             }
             if (s.playing) {
-                respond(req, 200, sessionHeader(s), null);
+                respond(req, OK, sessionHeader(s), null);
                 return;
             }
             Registry.Subscriber sub = s.stream.subscribe(1024);
             if (sub == null) {
-                respond(req, 404, null, null);
+                respond(req, NOT_FOUND, null, null);
                 return;
             }
             s.sub = sub;
             s.playing = true;
             Map<String, String> h = sessionHeader(s);
             h.put("Range", "npt=0.000-");
-            respond(req, 200, h, null);
+            respond(req, OK, h, null);
             Session play = s;
             Thread.ofVirtual().name("rtsp-play").start(() -> forward(play, sub));
         }

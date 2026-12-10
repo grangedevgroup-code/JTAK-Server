@@ -23,8 +23,18 @@ public class PredicateDataFeed implements Serializable {
     public PredicateDataFeed() {
     }
 
-    public PredicateDataFeed(String uuid, String name, String predicateLang, URL dataSourceEndpoint, String predicate, String authType,
-            List<String> tags, boolean archive, boolean sync, List<String> filterGroups, boolean federated) {
+    public PredicateDataFeed(
+            String uuid,
+            String name,
+            String predicateLang,
+            URL dataSourceEndpoint,
+            String predicate,
+            String authType,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            List<String> filterGroups,
+            boolean federated) {
         this.uuid = uuid;
         this.name = name;
         this.predicateLang = predicateLang;

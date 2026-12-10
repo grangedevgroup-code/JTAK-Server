@@ -19,7 +19,7 @@ class BcryptTest {
     }
 
     @Test
-    void verifies() {
+    void verifiesOnlyTheRightPassword() {
         String h = Bcrypt.hash("secret pass", 4);
         assertTrue(Bcrypt.verify("secret pass", h));
         assertFalse(Bcrypt.verify("secret pas", h));

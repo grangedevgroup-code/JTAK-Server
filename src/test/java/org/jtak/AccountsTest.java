@@ -247,8 +247,13 @@ class AccountsTest {
     }
 
     static HttpResponse<String> call(String method, String path, String auth, String body) throws Exception {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
-                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+        HttpRequest.Builder b =
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
+                        .method(
+                                method,
+                                body == null
+                                        ? HttpRequest.BodyPublishers.noBody()
+                                        : HttpRequest.BodyPublishers.ofString(body));
         if (auth != null) {
             b.header("Authorization", auth);
         }
@@ -306,7 +311,11 @@ class AccountsTest {
         }
 
         private void serve(Socket s) {
-            try (s; BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))) {
+            try (s;
+                    BufferedReader in =
+                            new BufferedReader(
+                                    new InputStreamReader(
+                                            s.getInputStream(), StandardCharsets.UTF_8))) {
                 OutputStream out = s.getOutputStream();
                 say(out, "220 fake ESMTP");
                 String to = "";

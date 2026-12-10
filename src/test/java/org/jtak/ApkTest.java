@@ -28,7 +28,11 @@ class ApkTest {
             assertEquals("JTAK Test Plugin", i.label(), "the label is a string resource");
             assertEquals("com.atakmap.app@5.5.0.CIV", i.pluginApi());
             assertNotNull(i.icon(), "the launcher icon was not found");
-            int w = (i.icon()[16] & 0xff) << 24 | (i.icon()[17] & 0xff) << 16 | (i.icon()[18] & 0xff) << 8 | i.icon()[19] & 0xff;
+            int w =
+                    (i.icon()[16] & 0xff) << 24
+                            | (i.icon()[17] & 0xff) << 16
+                            | (i.icon()[18] & 0xff) << 8
+                            | i.icon()[19] & 0xff;
             assertEquals(144, w, "the highest density icon should win");
         } finally {
             Files.deleteIfExists(f);

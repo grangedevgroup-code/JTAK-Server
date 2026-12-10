@@ -89,7 +89,13 @@ public class ExternalMissionData implements Serializable, Comparable<ExternalMis
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof ExternalMissionData x && Objects.equals(id, x.id) && Objects.equals(name, x.name) && Objects.equals(tool, x.tool) && Objects.equals(urlData, x.urlData) && Objects.equals(urlDisplay, x.urlDisplay) && Objects.equals(notes, x.notes);
+        return o instanceof ExternalMissionData x
+                && Objects.equals(id, x.id)
+                && Objects.equals(name, x.name)
+                && Objects.equals(tool, x.tool)
+                && Objects.equals(urlData, x.urlData)
+                && Objects.equals(urlDisplay, x.urlDisplay)
+                && Objects.equals(notes, x.notes);
     }
 
     @Override
@@ -99,7 +105,25 @@ public class ExternalMissionData implements Serializable, Comparable<ExternalMis
 
     @Override
     public String toString() {
-        return "ExternalMissionData [" + "id=" + id + ", " + "name=" + name + ", " + "tool=" + tool + ", " + "urlData=" + urlData + ", " + "urlDisplay=" + urlDisplay + ", " + "notes=" + notes + "]";
+        return "ExternalMissionData ["
+                + "id="
+                + id
+                + ", "
+                + "name="
+                + name
+                + ", "
+                + "tool="
+                + tool
+                + ", "
+                + "urlData="
+                + urlData
+                + ", "
+                + "urlDisplay="
+                + urlDisplay
+                + ", "
+                + "notes="
+                + notes
+                + "]";
     }
 
 }

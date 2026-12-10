@@ -26,6 +26,10 @@ import javax.security.auth.x500.X500Principal;
 
 /** A small ACME (RFC 8555) client that gets certificates from Let's Encrypt with the http-01 challenge. */
 public final class Acme {
+    private static final int MAX_POLL_DELAY_MS = 10_000;
+
+    private static final int CONNECT_TIMEOUT_SECONDS = 15;
+    private static final int REQUEST_TIMEOUT_SECONDS = 30;
     public static final String LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory";
 
     private final String directoryUrl;
@@ -52,7 +56,7 @@ public final class Acme {
         this.directoryUrl = directoryUrl;
         this.account = account;
         this.email = email == null ? "" : email.strip();
-        HttpClient.Builder b = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15));
+        HttpClient.Builder b = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS));
         if (tls != null) {
             b.sslContext(tls);
         }
@@ -100,7 +104,12 @@ public final class Acme {
         if (directory != null) {
             return;
         }
-        HttpResponse<String> r = send(HttpRequest.newBuilder(URI.create(directoryUrl)).timeout(Duration.ofSeconds(30)).GET().build());
+        HttpResponse<String> r =
+                send(
+                        HttpRequest.newBuilder(URI.create(directoryUrl))
+                                .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                                .GET()
+                                .build());
         if (r.statusCode() != 200) {
             throw new IOException("acme directory answered " + r.statusCode());
         }
@@ -108,8 +117,12 @@ public final class Acme {
     }
 
     private void fetchNonce() throws IOException {
-        HttpResponse<String> r = send(HttpRequest.newBuilder(URI.create(Json.str(directory, "newNonce", "")))
-                .timeout(Duration.ofSeconds(30)).method("HEAD", HttpRequest.BodyPublishers.noBody()).build());
+        HttpResponse<String> r =
+                send(
+                        HttpRequest.newBuilder(URI.create(Json.str(directory, "newNonce", "")))
+                                .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                                .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                                .build());
         nonce = r.headers().firstValue("Replay-Nonce").orElse("");
         if (nonce.isEmpty()) {
             throw new IOException("acme: the server gave no nonce");
@@ -140,8 +153,13 @@ public final class Acme {
                 throw new IOException("acme: could not sign the request", e);
             }
             String jws = Json.write(Json.map("protected", head, "payload", body, "signature", sig));
-            HttpResponse<String> r = send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30))
-                    .header("Content-Type", "application/jose+json").POST(HttpRequest.BodyPublishers.ofString(jws)).build());
+            HttpResponse<String> r =
+                    send(
+                            HttpRequest.newBuilder(URI.create(url))
+                                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                                    .header("Content-Type", "application/jose+json")
+                                    .POST(HttpRequest.BodyPublishers.ofString(jws))
+                                    .build());
             nonce = r.headers().firstValue("Replay-Nonce").orElse("");
             if (r.statusCode() >= 400) {
                 Map<String, Object> p;
@@ -204,7 +222,7 @@ public final class Acme {
                 Thread.currentThread().interrupt();
                 throw new IOException("interrupted");
             }
-            delay = Math.min(delay * 2, 10_000);
+            delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
         }
     }
 
@@ -224,8 +242,9 @@ public final class Acme {
         return Der.seq(info, Der.seq(Der.oid("1.2.840.10045.4.3.2")), Der.bits(s.sign()));
     }
 
-    /** Orders a certificate for the names through http-01 challenges published by the solver and returns the PEM chain. */
-    public String obtain(List<String> domains, KeyPair certKey, BiFunction<String, String, Runnable> solver)
+    /** Orders a certificate for the names through http-01 challenges and returns the PEM chain. */
+    public String obtain(
+            List<String> domains, KeyPair certKey, BiFunction<String, String, Runnable> solver)
             throws IOException, GeneralSecurityException {
         register();
         List<Map<String, Object>> ids = new ArrayList<>();

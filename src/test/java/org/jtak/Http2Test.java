@@ -170,30 +170,37 @@ class Http2Test {
     /** Prints every thread, virtual ones included, if a test is still running after the given seconds. */
     private static Thread watchdog(String name, int seconds) {
         Thread caller = Thread.currentThread();
-        return Thread.ofPlatform().daemon().start(() -> {
-            try {
-                Thread.sleep(seconds * 1000L);
-            } catch (InterruptedException e) {
-                return;
-            }
-            if (!caller.isAlive()) {
-                return;
-            }
-            try {
-                java.nio.file.Path f = java.nio.file.Files.createTempFile("http2-dump", ".txt");
-                java.nio.file.Files.delete(f);
-                java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class)
-                        .dumpThreads(f.toString(), com.sun.management.HotSpotDiagnosticMXBean.ThreadDumpFormat.TEXT_PLAIN);
-                StringBuilder b = new StringBuilder("THREAD DUMP " + name + "\n");
-                for (String block : java.nio.file.Files.readString(f).split("\\R\\R")) {
-                    if (block.contains("org.jtak")) {
-                        b.append(block).append("\n\n");
+        return Thread.ofPlatform()
+                .daemon()
+                .start(() -> {
+                    try {
+                        Thread.sleep(seconds * 1000L);
+                    } catch (InterruptedException e) {
+                        return;
                     }
-                }
-                System.err.println(b);
-            } catch (Exception e) {
-                System.err.println("thread dump failed " + e);
-            }
-        });
+                    if (!caller.isAlive()) {
+                        return;
+                    }
+                    try {
+                        java.nio.file.Path f =
+                                java.nio.file.Files.createTempFile("http2-dump", ".txt");
+                        java.nio.file.Files.delete(f);
+                        java.lang.management.ManagementFactory.getPlatformMXBean(
+                                        com.sun.management.HotSpotDiagnosticMXBean.class)
+                                .dumpThreads(
+                                        f.toString(),
+                                        com.sun.management.HotSpotDiagnosticMXBean.ThreadDumpFormat
+                                                .TEXT_PLAIN);
+                        StringBuilder b = new StringBuilder("THREAD DUMP " + name + "\n");
+                        for (String block : java.nio.file.Files.readString(f).split("\\R\\R")) {
+                            if (block.contains("org.jtak")) {
+                                b.append(block).append("\n\n");
+                            }
+                        }
+                        System.err.println(b);
+                    } catch (Exception e) {
+                        System.err.println("thread dump failed " + e);
+                    }
+                });
     }
 }

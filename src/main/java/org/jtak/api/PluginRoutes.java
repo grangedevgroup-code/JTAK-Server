@@ -55,6 +55,12 @@ import static org.jtak.api.Api.USER;
 
 /** Server plugin management, plugin web pages, message interceptors and the ATAK plugin update repository. */
 final class PluginRoutes {
+    private static final int REQUEST_TIMEOUT_SECONDS = 30;
+    private static final int UPLOAD_TIMEOUT_SECONDS = 120;
+    // Interceptors answer within 250 ms unless the request asks for another wait, from 1 ms to 5 s.
+    private static final long DEFAULT_INTERCEPT_MS = 250;
+    private static final long MAX_INTERCEPT_MS = 5000;
+    private static final int COPY_BUFFER_BYTES = 65536;
     private static final Logger LOG = Logger.getLogger(PluginRoutes.class.getName());
     private static final String LOCAL_ONLY = "server plugins can only be added, changed or removed on the server itself, "
             + "with the jtak plugin command or by editing plugins.json in the data folder";
@@ -189,9 +195,12 @@ final class PluginRoutes {
     }
 
     /** Calls a plugin host's own loopback API. */
-    private HttpResponse<String> hostCall(ServerPlugins.Def d, String method, String path, boolean admin) throws IOException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://" + plugins().httpAddr(d.name()) + path))
-                .timeout(Duration.ofSeconds(30)).method(method, HttpRequest.BodyPublishers.noBody());
+    private HttpResponse<String> hostCall(
+            ServerPlugins.Def d, String method, String path, boolean admin) throws IOException {
+        HttpRequest.Builder b =
+                HttpRequest.newBuilder(URI.create("http://" + plugins().httpAddr(d.name()) + path))
+                        .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                        .method(method, HttpRequest.BodyPublishers.noBody());
         if (admin) {
             b.header("X-JTAK-Admin", "true");
         }
@@ -225,7 +234,7 @@ final class PluginRoutes {
         return out;
     }
 
-    /** Sends a data request to the JTAK plugin of that name, or else to the host running an official plugin of that name. */
+    /** Sends a data request to the JTAK plugin of that name, or else to the host running that official plugin. */
     private Response submit(Request q, String name, String rest) throws Exception {
         if (plugins().def(name) != null) {
             return proxy(q, name, rest);
@@ -233,7 +242,14 @@ final class PluginRoutes {
         for (ServerPlugins.Def d : pluginHosts()) {
             for (Map<String, Object> p : hostedPlugins()) {
                 if (name.equals(Json.str(p, "className", "")) || name.equals(Json.str(p, "name", ""))) {
-                    return proxy(q, d.name(), "official/" + URLEncoder.encode(Json.str(p, "className", name), StandardCharsets.UTF_8) + "/" + rest);
+                    return proxy(
+                            q,
+                            d.name(),
+                            "official/"
+                                    + URLEncoder.encode(
+                                            Json.str(p, "className", name), StandardCharsets.UTF_8)
+                                    + "/"
+                                    + rest);
                 }
             }
         }
@@ -290,7 +306,9 @@ final class PluginRoutes {
             return Response.json(503, Json.map("error", "the plugin is not running"));
         }
         String uri = "http://" + addr + "/" + rest + (q.rawQuery == null || q.rawQuery.isEmpty() ? "" : "?" + q.rawQuery);
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(uri)).timeout(Duration.ofSeconds(120));
+        HttpRequest.Builder b =
+                HttpRequest.newBuilder(URI.create(uri))
+                        .timeout(Duration.ofSeconds(UPLOAD_TIMEOUT_SECONDS));
         for (Map.Entry<String, String> h : q.headers().entrySet()) {
             String k = h.getKey();
             if (HOP.contains(k) || k.equals("cookie") || k.equals("authorization") || k.equals("x-csrf-token")
@@ -314,7 +332,11 @@ final class PluginRoutes {
             }
         }
         boolean hasBody = !q.method.equals("GET") && !q.method.equals("HEAD") && !q.method.equals("DELETE");
-        b.method(q.method, hasBody ? HttpRequest.BodyPublishers.ofInputStream(q::bodyStream) : HttpRequest.BodyPublishers.noBody());
+        b.method(
+                q.method,
+                hasBody
+                        ? HttpRequest.BodyPublishers.ofInputStream(q::bodyStream)
+                        : HttpRequest.BodyPublishers.noBody());
         HttpResponse<InputStream> resp;
         try {
             resp = http.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
@@ -348,7 +370,12 @@ final class PluginRoutes {
         if (!id.admin() && !plugin) {
             return Response.json(403, Json.map("error", "only server plugins and administrators can intercept messages"));
         }
-        long timeout = Math.clamp(org.jtak.api.MartiRoutes.parseLong(q.query("timeoutMs", ""), 250), 1, 5000);
+        long timeout =
+                Math.clamp(
+                        org.jtak.api.MartiRoutes.parseLong(
+                                q.query("timeoutMs", ""), DEFAULT_INTERCEPT_MS),
+                        1,
+                        MAX_INTERCEPT_MS);
         List<String> types = new ArrayList<>();
         for (String t : q.query("types", "").split(",")) {
             if (!t.isBlank()) {
@@ -404,7 +431,9 @@ final class PluginRoutes {
                 return true;
             }
             for (String t : types) {
-                if (t.endsWith("*") ? type.startsWith(t.substring(0, t.length() - 1)) : type.equals(t) || type.startsWith(t + "-")) {
+                if (t.endsWith("*")
+                        ? type.startsWith(t.substring(0, t.length() - 1))
+                        : type.equals(t) || type.startsWith(t + "-")) {
                     return true;
                 }
             }
@@ -439,7 +468,10 @@ final class PluginRoutes {
                 CompletableFuture<Map<String, Object>> f = new CompletableFuture<>();
                 i.pending.put(id, f);
                 try {
-                    List<String> groups = from == null || from.identity() == null ? List.of() : new ArrayList<>(from.identity().outGroups());
+                    List<String> groups =
+                            from == null || from.identity() == null
+                                    ? List.of()
+                                    : new ArrayList<>(from.identity().outGroups());
                     i.ws.sendText(Json.write(Json.map("id", id, "xml", cur.toXmlString(), "type", cur.type,
                             "uid", cur.uid, "source", from == null || from.uid == null ? "" : from.uid, "groups", groups)));
                     Map<String, Object> v = f.get(i.timeout, TimeUnit.MILLISECONDS);
@@ -484,7 +516,7 @@ final class PluginRoutes {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             long limit = (long) api.config().maxUploadMB << 20;
             try (InputStream in = new DigestInputStream(up.in(), md); OutputStream os = Files.newOutputStream(tmp)) {
-                byte[] buf = new byte[65536];
+                byte[] buf = new byte[COPY_BUFFER_BYTES];
                 long total = 0;
                 int n;
                 while ((n = in.read(buf)) > 0) {
@@ -502,7 +534,11 @@ final class PluginRoutes {
             if (pkg.isEmpty() || !pkg.matches("[A-Za-z0-9_.]{1,200}")) {
                 throw new HttpException(400, "could not read the package name from the APK; pass ?package=");
             }
-            String file = first(SyncRoutes.safeName(first(q.query("file", ""), up.filename())), pkg + ".apk").replaceAll("[,\\s]+", "_");
+            String file =
+                    first(
+                                    SyncRoutes.safeName(first(q.query("file", ""), up.filename())),
+                                    pkg + ".apk")
+                            .replaceAll("[,\\s]+", "_");
             if (!file.toLowerCase(Locale.ROOT).endsWith(".apk")) {
                 file += ".apk";
             }
@@ -522,15 +558,49 @@ final class PluginRoutes {
                     old = m;
                 }
             }
-            Map<String, Object> rec = Json.map("id", id, "platform", first(q.query("platform", ""), "Android"),
-                    "type", first(q.query("type", ""), meta.packageName().isEmpty() || !meta.pluginApi().isEmpty() ? "plugin" : "app"), "package", pkg,
-                    "name", first(q.query("name", ""), meta.label(), file.substring(0, file.length() - 4)),
-                    "version", first(q.query("version", ""), meta.versionName(), "1.0"),
-                    "revision", first(q.query("revision", ""), meta.versionCode(), "1"), "file", file, "hash", hash,
-                    "size", size, "description", q.query("description", ""),
-                    "osRequired", first(q.query("osRequired", ""), meta.minSdk()), "takPrereq", first(q.query("takPrereq", ""), meta.pluginApi()),
-                    "atakVersion", atak, "enrollment", "true".equals(q.query("enrollment", "")),
-                    "connection", "true".equals(q.query("connection", "")), "updated", Instant.now().toString());
+            Map<String, Object> rec =
+                    Json.map(
+                            "id",
+                            id,
+                            "platform",
+                            first(q.query("platform", ""), "Android"),
+                            "type",
+                            first(
+                                    q.query("type", ""),
+                                    meta.packageName().isEmpty() || !meta.pluginApi().isEmpty()
+                                            ? "plugin"
+                                            : "app"),
+                            "package",
+                            pkg,
+                            "name",
+                            first(
+                                    q.query("name", ""),
+                                    meta.label(),
+                                    file.substring(0, file.length() - 4)),
+                            "version",
+                            first(q.query("version", ""), meta.versionName(), "1.0"),
+                            "revision",
+                            first(q.query("revision", ""), meta.versionCode(), "1"),
+                            "file",
+                            file,
+                            "hash",
+                            hash,
+                            "size",
+                            size,
+                            "description",
+                            q.query("description", ""),
+                            "osRequired",
+                            first(q.query("osRequired", ""), meta.minSdk()),
+                            "takPrereq",
+                            first(q.query("takPrereq", ""), meta.pluginApi()),
+                            "atakVersion",
+                            atak,
+                            "enrollment",
+                            "true".equals(q.query("enrollment", "")),
+                            "connection",
+                            "true".equals(q.query("connection", "")),
+                            "updated",
+                            Instant.now().toString());
             repo().put(id, rec);
             if (old != null && !Json.str(old, "hash", "").equals(hash)) {
                 dropBlob(Json.str(old, "hash", ""));

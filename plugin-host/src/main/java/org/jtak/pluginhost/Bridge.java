@@ -25,6 +25,9 @@ import java.util.function.Consumer;
 
 /** Connects the plugins to JTAK: routed messages in, intercepted messages through, sent messages out. */
 public final class Bridge implements Host.Messenger {
+    private static final int MAX_RETRY_DELAY_MS = 30_000;
+
+    private static final int CONNECT_TIMEOUT_SECONDS = 15;
     private static final Logger LOG = LoggerFactory.getLogger(Bridge.class);
     public static final String ANON = "__ANON__";
 
@@ -57,7 +60,11 @@ public final class Bridge implements Host.Messenger {
     }
 
     /** Keeps a WebSocket open while it is wanted, reconnecting with a growing delay. */
-    private void keep(String path, Consumer<String> onText, Consumer<WebSocket> set, java.util.function.BooleanSupplier wanted) {
+    private void keep(
+            String path,
+            Consumer<String> onText,
+            Consumer<WebSocket> set,
+            java.util.function.BooleanSupplier wanted) {
         long delay = 1000;
         while (!closed) {
             if (!wanted.getAsBoolean()) {
@@ -66,8 +73,12 @@ public final class Bridge implements Host.Messenger {
             }
             CompletableFuture<Void> done = new CompletableFuture<>();
             try {
-                WebSocket ws = jtak.http.newWebSocketBuilder().header("Authorization", "Bearer " + jtak.token)
-                        .buildAsync(jtak.ws(path), new Listener(onText, done)).get(15, TimeUnit.SECONDS);
+                WebSocket ws =
+                        jtak.http
+                                .newWebSocketBuilder()
+                                .header("Authorization", "Bearer " + jtak.token)
+                                .buildAsync(jtak.ws(path), new Listener(onText, done))
+                                .get(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 set.accept(ws);
                 delay = 1000;
                 while (!closed && !done.isDone()) {
@@ -89,7 +100,7 @@ public final class Bridge implements Host.Messenger {
             set.accept(null);
             if (!closed) {
                 sleep(delay);
-                delay = Math.min(delay * 2, 30_000);
+                delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
             }
         }
     }

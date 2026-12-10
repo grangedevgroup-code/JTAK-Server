@@ -42,6 +42,12 @@ import java.util.regex.Pattern;
 
 /** Sign-in through an outside OpenID Connect provider, and checks of the JSON web tokens it issues. */
 public final class Oidc {
+    private static final int MAX_TOKEN_CHARS = 16_384;
+    private static final int MAX_PENDING_LOGINS = 10_000;
+
+    private static final int REQUEST_TIMEOUT_SECONDS = 15;
+    // Signing keys fetched within this long are not fetched again for an unknown key id.
+    private static final int KEY_REFRESH_SECONDS = 30;
     private static final Logger LOG = Logger.getLogger(Oidc.class.getName());
     private static final Duration CACHE = Duration.ofMinutes(10);
     private static final Duration LOGIN_TIME = Duration.ofMinutes(10);
@@ -107,8 +113,14 @@ public final class Oidc {
             throw new IOException("identity provider addresses must use https");
         }
         try {
-            HttpResponse<String> r = http.send(HttpRequest.newBuilder(u).timeout(Duration.ofSeconds(15))
-                    .header("Accept", "application/json").GET().build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> r =
+                    http.send(
+                            HttpRequest.newBuilder(u)
+                                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                                    .header("Accept", "application/json")
+                                    .GET()
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString());
             if (r.statusCode() != 200) {
                 throw new IOException("the identity provider answered " + r.statusCode() + " for " + url);
             }
@@ -146,7 +158,10 @@ public final class Oidc {
         String url = endpoint("jwksUrl", "jwks_uri");
         Keys k = keys;
         boolean fresh = k != null && k.source.equals(url) && k.fetched.plus(CACHE).isAfter(Instant.now());
-        boolean recent = k != null && k.source.equals(url) && k.fetched.plusSeconds(30).isAfter(Instant.now());
+        boolean recent =
+                k != null
+                        && k.source.equals(url)
+                        && k.fetched.plusSeconds(KEY_REFRESH_SECONDS).isAfter(Instant.now());
         if (fresh && !(force && !recent)) {
             return k;
         }
@@ -239,8 +254,7 @@ public final class Oidc {
                     return false;
                 }
             }
-            if (alg.startsWith("RS") || alg.startsWith("PS") ? !key.getAlgorithm().startsWith("RSA")
-                    : alg.startsWith("ES") ? !key.getAlgorithm().equals("EC") : !key.getAlgorithm().startsWith("Ed")) {
+            if (!keyFitsAlgorithm(alg, key)) {
                 return false;
             }
             s.initVerify(key);
@@ -252,7 +266,7 @@ public final class Oidc {
     }
 
     static boolean looksLikeJwt(String t) {
-        return t != null && t.length() < 16_384 && t.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
+        return t != null && t.length() < MAX_TOKEN_CHARS && t.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
     }
 
     /** Checks a provider token's signature, times, issuer and audience, returning its claims. */
@@ -264,7 +278,10 @@ public final class Oidc {
             throw new GeneralSecurityException("malformed token");
         }
         String[] parts = token.split("\\.");
-        Map<String, Object> header = Json.parseObject(new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8));
+        Map<String, Object> header =
+                Json.parseObject(
+                        new String(
+                                Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8));
         String alg = Json.str(header, "alg", "");
         String kid = Json.str(header, "kid", "");
         if (alg.isEmpty() || alg.equals("none") || alg.startsWith("HS")) {
@@ -276,7 +293,10 @@ public final class Oidc {
         if (!ok) {
             throw new GeneralSecurityException("the token signature does not match the identity provider's keys");
         }
-        Map<String, Object> claims = Json.parseObject(new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
+        Map<String, Object> claims =
+                Json.parseObject(
+                        new String(
+                                Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
         long now = Instant.now().getEpochSecond();
         Object exp = claims.get("exp");
         if (!(exp instanceof Number n) || now > n.longValue() + 60) {
@@ -286,11 +306,15 @@ public final class Oidc {
             throw new GeneralSecurityException("the token is not valid yet");
         }
         String issuer = opt("issuer").isEmpty() ? Json.str(discover(), "issuer", "") : opt("issuer");
-        if (!issuer.isEmpty() && !org.jtak.util.Trim.end(Json.str(claims, "iss", ""), "/").equals(org.jtak.util.Trim.end(issuer, "/"))) {
+        if (!issuer.isEmpty()
+                && !org.jtak.util.Trim.end(Json.str(claims, "iss", ""), "/")
+                        .equals(org.jtak.util.Trim.end(issuer, "/"))) {
             throw new GeneralSecurityException("the token issuer does not match");
         }
         String audience = opt("audience");
-        if (!audience.isEmpty() && !strings(claims.get("aud")).contains(audience) && !audience.equals(Json.str(claims, "azp", ""))) {
+        if (!audience.isEmpty()
+                && !strings(claims.get("aud")).contains(audience)
+                && !audience.equals(Json.str(claims, "azp", ""))) {
             throw new GeneralSecurityException("the token audience does not match");
         }
         return claims;
@@ -427,7 +451,7 @@ public final class Oidc {
             throw new IOException("the identity provider has no sign-in address");
         }
         pending.values().removeIf(p -> p.expires.isBefore(Instant.now()));
-        if (pending.size() > 10_000) {
+        if (pending.size() > MAX_PENDING_LOGINS) {
             throw new IOException("too many sign-ins are waiting; try again shortly");
         }
         String state = random(16);
@@ -458,7 +482,8 @@ public final class Oidc {
     }
 
     /** Trades the provider's one-time code for tokens and returns the identity in them. */
-    public Identity exchange(String code, String verifier, String redirectUri) throws IOException, GeneralSecurityException {
+    public Identity exchange(String code, String verifier, String redirectUri)
+            throws IOException, GeneralSecurityException {
         String tokenUrl = endpoint("tokenEndpoint", "token_endpoint");
         if (tokenUrl.isEmpty()) {
             throw new IOException("the identity provider has no token address");
@@ -471,9 +496,15 @@ public final class Oidc {
         }
         HttpResponse<String> r;
         try {
-            r = http.send(HttpRequest.newBuilder(URI.create(tokenUrl)).timeout(Duration.ofSeconds(15))
-                    .header("Content-Type", "application/x-www-form-urlencoded").header("Accept", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(form.toString())).build(), HttpResponse.BodyHandlers.ofString());
+            r =
+                    http.send(
+                            HttpRequest.newBuilder(URI.create(tokenUrl))
+                                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                                    .header("Content-Type", "application/x-www-form-urlencoded")
+                                    .header("Accept", "application/json")
+                                    .POST(HttpRequest.BodyPublishers.ofString(form.toString()))
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted");
@@ -496,7 +527,7 @@ public final class Oidc {
         throw last;
     }
 
-    /** The provider's discovery document for clients that ask this server, or a description of its own token service. */
+    /** The provider's discovery document, or a description of this server's own token service. */
     public String openIdConfiguration(String base) {
         if (usable()) {
             try {
@@ -512,5 +543,17 @@ public final class Oidc {
         return Json.write(Json.map("issuer", base, "token_endpoint", base + "/oauth/token",
                 "grant_types_supported", List.of("password", "refresh_token"),
                 "token_endpoint_auth_methods_supported", List.of("none", "client_secret_post")));
+    }
+
+    // Whether the key's type fits the signature algorithm, RSA for RS and PS, EC for ES and EdDSA otherwise.
+    private static boolean keyFitsAlgorithm(String alg, java.security.Key key) {
+        String type = key.getAlgorithm();
+        if (alg.startsWith("RS") || alg.startsWith("PS")) {
+            return type.startsWith("RSA");
+        }
+        if (alg.startsWith("ES")) {
+            return type.equals("EC");
+        }
+        return type.startsWith("Ed");
     }
 }

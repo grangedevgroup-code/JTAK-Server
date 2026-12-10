@@ -95,7 +95,14 @@ class OcbCryptTest {
 
     @Test
     void protobufRoundTrip() {
-        byte[] b = new Pb.Buf().uint(1, 7).str(2, "name").bool(3, true).uint(4, -2147483637L).bytes(5, new byte[] {1, 2}).toBytes();
+        byte[] b =
+                new Pb.Buf()
+                        .uint(1, 7)
+                        .str(2, "name")
+                        .bool(3, true)
+                        .uint(4, -2147483637L)
+                        .bytes(5, new byte[] {1, 2})
+                        .toBytes();
         Pb.Msg m = Pb.parse(b);
         assertEquals(7, m.uint(1));
         assertEquals("name", m.str(2));

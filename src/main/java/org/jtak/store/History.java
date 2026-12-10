@@ -107,7 +107,7 @@ public final class History {
         return rec == null ? null : entry(rec);
     }
 
-    /** Drops the latest event for a uid so it no longer lists as a device or object, returning false when none was kept. */
+    /** Drops the latest event for a uid so it no longer lists, returning false when there was none. */
     public boolean forget(String uid) {
         return latest.delete(uid);
     }

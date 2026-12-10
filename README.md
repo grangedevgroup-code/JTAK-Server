@@ -21,6 +21,7 @@ It has no third-party runtime dependencies. Release archives include a trimmed J
 - Certificate authority built in: enrollment on 8446, certificate packages, revocation, Let's Encrypt for the web certificate
 - Connection data packages, QR codes for ATAK, TAKX and iTAK, and one-time download links
 - Device profiles, data packages and Enterprise Sync, iconsets, map layers, KML, the Marti REST API (every operation in the official TAK Server API definition)
+- An OpenAPI 3.1 description of every route at `/api/openapi.json` and `/v3/api-docs`, generated from the route table, for any signed-in account
 
 **Collaboration**
 - Missions (Data Sync) with files, logs, keywords, roles, invitations, passwords, subscriptions and mission tokens
@@ -85,7 +86,7 @@ docker run -d --name jtak --restart unless-stopped \
 docker exec jtak cat /var/lib/jtak/admin-password.txt
 ```
 
-Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it goes into the server certificate. `compose.yaml` in this repository publishes every port, federation, video, voice and calls included. Run commands from the list below with `docker exec jtak jtak ...`. Calls relayed through the built-in TURN server need `calls.relayAddress` set to the host's public address in the Configuration page, or the container on the host network (`--network host`).
+Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it goes into the server certificate. `compose.yaml` in this repository publishes every port, federation, video, voice and calls included. Run commands from the list below with `docker exec jtak jtak ...`. Calls relayed through the built-in TURN server need `calls.relayAddress` set to the host's public address on the Settings page, or the container on the host network (`--network host`).
 
 ## Ports
 
@@ -175,5 +176,8 @@ Needs JDK 25.
 
 ```sh
 ./gradlew test jar
+./gradlew fuzzTest
 sh scripts/package.sh 0.1.0
 ```
+
+`ARCHITECTURE.md` maps the source tree and shows where to make common changes. The dashboard scripts are formatted with prettier using `.prettierrc.json`.

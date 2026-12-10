@@ -19,6 +19,7 @@ import java.util.Map;
 
 /** Signs and checks the JWTs that let a federate connect with a token instead of a client certificate. */
 public final class FedTokens {
+    private static final int TOKEN_ID_BYTES = 12;
     static final String AUDIENCE = "jtak-federation";
     private static final String HEADER = b64("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -60,7 +61,7 @@ public final class FedTokens {
 
     /** Signs a token for this federate name, fingerprint and CA, expiring at the given epoch second or never when 0. */
     public String sign(String name, String fingerprint, String caFingerprint, long expires) {
-        byte[] jti = new byte[12];
+        byte[] jti = new byte[TOKEN_ID_BYTES];
         RANDOM.nextBytes(jti);
         Map<String, Object> c = new LinkedHashMap<>();
         c.put("name", name);

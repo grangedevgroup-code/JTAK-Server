@@ -42,14 +42,21 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-/** Joins several JTAK nodes into one server: shared stores with last-writer-wins replication and CoT relayed between nodes. */
+/** Joins several JTAK nodes into one server that shares its stores and relays CoT between nodes. */
 public final class Cluster {
+    private static final int MAX_RETRY_DELAY_MS = 30_000;
+
+    private static final int CONNECT_TIMEOUT_SECONDS = 20;
+    // Copying a whole store to a joining node may take a while.
+    private static final java.time.Duration SYNC_TIMEOUT = java.time.Duration.ofMinutes(30);
+    private static final int QUEUE_WAIT_SECONDS = 20;
+    private static final int HANDOFF_WAIT_SECONDS = 30;
     private static final Logger LOG = Logger.getLogger(Cluster.class.getName());
     public static final String CODE_PREFIX = "jtak-cluster:";
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final int MAX_MESSAGE = 64 << 20;
+    private static final int MAX_MESSAGE_BYTES = 64 << 20;
     private static final int QUEUE = 8192;
-    private static final long MAX_BLOB = 2L << 30;
+    private static final long MAX_BLOB_BYTES = 2L << 30;
 
     /** A replicated store: its folder under the data folder, its file name, and whether its records point at blobs. */
     record Store(String dir, String name, boolean blobs) {
@@ -138,7 +145,11 @@ public final class Cluster {
     public Cluster(Server server) throws IOException {
         this.server = server;
         this.versions = server.store("cluster-versions.jsonl");
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(20)).sslContext(server.sslContext()).build();
+        this.http =
+                HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
+                        .sslContext(server.sslContext())
+                        .build();
     }
 
     private Map<String, Object> cfg() {
@@ -153,7 +164,7 @@ public final class Cluster {
     public String nodeUrl() {
         Config c = server.config();
         String host = server.publicHost();
-        return "https://" + (host.contains(":") ? "[" + host + "]" : host) + ":" + c.httpsPort;
+        return "https://" + org.jtak.util.Hosts.forUrl(host) + ":" + c.httpsPort;
     }
 
     private Path dir(Store s) {
@@ -242,8 +253,22 @@ public final class Cluster {
         if (links.isEmpty() || !enabled() || m.from != null && m.from.kind.equals("cluster")) {
             return;
         }
-        Map<String, Object> out = Json.map("t", "cot", "x", new String(m.xml(), StandardCharsets.UTF_8), "g", new ArrayList<>(m.groups),
-                "e", m.everyone, "r", routeOnly, "nc", m.noCache, "nh", m.noHistory);
+        Map<String, Object> out =
+                Json.map(
+                        "t",
+                        "cot",
+                        "x",
+                        new String(m.xml(), StandardCharsets.UTF_8),
+                        "g",
+                        new ArrayList<>(m.groups),
+                        "e",
+                        m.everyone,
+                        "r",
+                        routeOnly,
+                        "nc",
+                        m.noCache,
+                        "nh",
+                        m.noHistory);
         broadcast(Json.write(out), null);
     }
 
@@ -308,7 +333,7 @@ public final class Cluster {
         HttpResponse<InputStream> r;
         try {
             r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/cluster/blob/" + s.dir() + "/" + hash))
-                    .timeout(Duration.ofMinutes(30)).header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).GET().build(),
+                    .timeout(SYNC_TIMEOUT).header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).GET().build(),
                     HttpResponse.BodyHandlers.ofInputStream());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -328,7 +353,7 @@ public final class Cluster {
                 byte[] buf = new byte[64 * 1024];
                 for (int n; (n = in.read(buf)) > 0; ) {
                     total += n;
-                    if (total > MAX_BLOB) {
+                    if (total > MAX_BLOB_BYTES) {
                         throw new IOException("the file is larger than the limit");
                     }
                     md.update(buf, 0, n);
@@ -363,7 +388,9 @@ public final class Cluster {
         if (!enabled() || header == null || !header.regionMatches(true, 0, "Cluster ", 0, 8)) {
             return false;
         }
-        return MessageDigest.isEqual(header.substring(8).strip().getBytes(StandardCharsets.UTF_8), secret.getBytes(StandardCharsets.UTF_8));
+        return MessageDigest.isEqual(
+                header.substring(8).strip().getBytes(StandardCharsets.UTF_8),
+                secret.getBytes(StandardCharsets.UTF_8));
     }
 
     private String hello() {
@@ -385,7 +412,12 @@ public final class Cluster {
     }
 
     /** Runs a link from its hello to its end, on either side; returns when the link closes. */
-    private void run(Wire wire, Map<String, Object> peerHello, boolean dialer, String dialUrl, BlockingQueue<Map<String, Object>> incoming)
+    private void run(
+            Wire wire,
+            Map<String, Object> peerHello,
+            boolean dialer,
+            String dialUrl,
+            BlockingQueue<Map<String, Object>> incoming)
             throws InterruptedException {
         String node = Json.str(peerHello, "node", "");
         if (!"hello".equals(Json.str(peerHello, "t", "")) || node.isEmpty() || node.equals(server.config().nodeId)) {
@@ -403,7 +435,7 @@ public final class Cluster {
         Thread writer = Thread.ofPlatform().daemon().name("cluster-out-" + l.name).start(() -> {
             try {
                 while (!l.done.get()) {
-                    String s = l.out.poll(20, TimeUnit.SECONDS);
+                    String s = l.out.poll(QUEUE_WAIT_SECONDS, TimeUnit.SECONDS);
                     wire.sendText(s == null ? "{\"t\":\"ping\"}" : s);
                 }
             } catch (IOException | InterruptedException e) {
@@ -448,7 +480,8 @@ public final class Cluster {
             Map<String, Object> v = versions.get(k);
             if (v != null && Json.bool(v, "d", false)) {
                 int i = k.indexOf('\u0000');
-                tombs.computeIfAbsent(k.substring(0, i), x -> new LinkedHashMap<>()).put(k.substring(i + 1), Json.num(v, "t", 0));
+                tombs.computeIfAbsent(k.substring(0, i), x -> new LinkedHashMap<>())
+                        .put(k.substring(i + 1), Json.num(v, "t", 0));
             }
         }
         for (Store s : STORES) {
@@ -544,7 +577,7 @@ public final class Cluster {
         try {
             peer = Json.parseObject(first.asText());
         } catch (RuntimeException e) {
-            ws.close(1002);
+            ws.close(org.jtak.http.WebSocket.CLOSE_PROTOCOL_ERROR);
             return;
         }
         Wire wire = new Wire() {
@@ -558,23 +591,31 @@ public final class Cluster {
                 ws.close(1000);
             }
         };
-        Thread reader = Thread.ofPlatform().daemon().name("cluster-in").start(() -> {
-            try {
-                for (WebSocket.Message msg; (msg = ws.read()) != null; ) {
-                    try {
-                        Map<String, Object> m = Json.parseObject(msg.asText());
-                        if (!"ping".equals(Json.str(m, "t", "")) && !incoming.offer(m, 30, TimeUnit.SECONDS)) {
-                            break;
-                        }
-                    } catch (RuntimeException e) {
-                        LOG.finest("bad cluster message");
-                    }
-                }
-            } catch (IOException | InterruptedException e) {
-                LOG.finest("cluster link read ended");
-            }
-            endOf(incoming);
-        });
+        Thread reader =
+                Thread.ofPlatform()
+                        .daemon()
+                        .name("cluster-in")
+                        .start(() -> {
+                            try {
+                                for (WebSocket.Message msg; (msg = ws.read()) != null; ) {
+                                    try {
+                                        Map<String, Object> m = Json.parseObject(msg.asText());
+                                        if (!"ping".equals(Json.str(m, "t", ""))
+                                                && !incoming.offer(
+                                                        m,
+                                                        HANDOFF_WAIT_SECONDS,
+                                                        TimeUnit.SECONDS)) {
+                                            break;
+                                        }
+                                    } catch (RuntimeException e) {
+                                        LOG.finest("bad cluster message");
+                                    }
+                                }
+                            } catch (IOException | InterruptedException e) {
+                                LOG.finest("cluster link read ended");
+                            }
+                            endOf(incoming);
+                        });
         try {
             run(wire, peer, false, "", incoming);
         } catch (InterruptedException e) {
@@ -589,55 +630,60 @@ public final class Cluster {
     private void dialOnce(String target) throws IOException, InterruptedException {
         BlockingQueue<Map<String, Object>> incoming = new LinkedBlockingQueue<>(QUEUE);
         CompletableFuture<Map<String, Object>> hello = new CompletableFuture<>();
-        java.net.http.WebSocket.Listener listener = new java.net.http.WebSocket.Listener() {
-            private final StringBuilder buf = new StringBuilder();
+        java.net.http.WebSocket.Listener listener =
+                new java.net.http.WebSocket.Listener() {
+                    private final StringBuilder buf = new StringBuilder();
 
-            @Override
-            public CompletionStage<?> onText(java.net.http.WebSocket w, CharSequence data, boolean last) {
-                buf.append(data);
-                if (buf.length() > MAX_MESSAGE) {
-                    w.abort();
-                    return null;
-                }
-                if (last) {
-                    String s = buf.toString();
-                    buf.setLength(0);
-                    try {
-                        Map<String, Object> m = Json.parseObject(s);
-                        if (!hello.isDone()) {
-                            hello.complete(m);
-                        } else if (!"ping".equals(Json.str(m, "t", "")) && !incoming.offer(m, 30, TimeUnit.SECONDS)) {
+                    @Override
+                    public CompletionStage<?> onText(
+                            java.net.http.WebSocket w, CharSequence data, boolean last) {
+                        buf.append(data);
+                        if (buf.length() > MAX_MESSAGE_BYTES) {
                             w.abort();
+                            return null;
                         }
-                    } catch (RuntimeException e) {
-                        LOG.finest("bad cluster message");
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                        if (last) {
+                            String s = buf.toString();
+                            buf.setLength(0);
+                            try {
+                                Map<String, Object> m = Json.parseObject(s);
+                                if (!hello.isDone()) {
+                                    hello.complete(m);
+                                } else if (!"ping".equals(Json.str(m, "t", ""))
+                                        && !incoming.offer(
+                                                m, HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                                    w.abort();
+                                }
+                            } catch (RuntimeException e) {
+                                LOG.finest("bad cluster message");
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        w.request(1);
+                        return null;
                     }
-                }
-                w.request(1);
-                return null;
-            }
 
-            @Override
-            public CompletionStage<?> onClose(java.net.http.WebSocket w, int code, String reason) {
-                endOf(incoming);
-                hello.complete(Map.of());
-                return null;
-            }
+                    @Override
+                    public CompletionStage<?> onClose(
+                            java.net.http.WebSocket w, int code, String reason) {
+                        endOf(incoming);
+                        hello.complete(Map.of());
+                        return null;
+                    }
 
-            @Override
-            public void onError(java.net.http.WebSocket w, Throwable error) {
-                endOf(incoming);
-                hello.complete(Map.of());
-            }
-        };
+                    @Override
+                    public void onError(java.net.http.WebSocket w, Throwable error) {
+                        endOf(incoming);
+                        hello.complete(Map.of());
+                    }
+                };
         String ws = target.replaceFirst("^https://", "wss://").replaceFirst("^http://", "ws://") + "/api/cluster/ws";
         java.net.http.WebSocket sock;
         try {
-            sock = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(20))
+            sock = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
                     .header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).buildAsync(URI.create(ws), listener)
-                    .get(30, TimeUnit.SECONDS);
+                    .get(HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
             Throwable c = e.getCause() == null ? e : e.getCause();
             throw new IOException(c.getMessage() == null ? c.getClass().getSimpleName() : c.getMessage());
@@ -645,7 +691,7 @@ public final class Cluster {
         sock.sendText(hello(), true).join();
         Map<String, Object> peer;
         try {
-            peer = hello.get(30, TimeUnit.SECONDS);
+            peer = hello.get(HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
             sock.abort();
             throw new IOException("the node did not say hello");
@@ -703,7 +749,7 @@ public final class Cluster {
                         dialState.put(target, e.getMessage() == null ? "failed" : e.getMessage());
                     }
                     Thread.sleep(delay);
-                    delay = Math.min(delay * 2, 30_000);
+                    delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -763,7 +809,7 @@ public final class Cluster {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(b);
     }
 
-    /** A code another server uses to join this cluster; it carries the CA key and cluster secret, so it is shared privately. */
+    /** A join code for another server, which carries the CA key and cluster secret and must be sent privately. */
     public String invite() throws IOException {
         if (server.config().httpsPort <= 0) {
             throw new IllegalArgumentException("the HTTPS port is off, so no other node can connect");
@@ -795,7 +841,12 @@ public final class Cluster {
         }
         Map<String, Object> cc;
         try {
-            cc = Json.parseObject(new String(Base64.getUrlDecoder().decode(compact.substring(CODE_PREFIX.length())), StandardCharsets.UTF_8));
+            cc =
+                    Json.parseObject(
+                            new String(
+                                    Base64.getUrlDecoder()
+                                            .decode(compact.substring(CODE_PREFIX.length())),
+                                    StandardCharsets.UTF_8));
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("the cluster code is damaged; copy it again in full");
         }
@@ -811,7 +862,11 @@ public final class Cluster {
         try {
             var caCert = Pem.readCertificates(Json.str(cc, "ca", "")).getFirst();
             var caKey = Pem.readPrivateKey(Json.str(cc, "caKey", ""));
-            java.security.Signature sig = java.security.Signature.getInstance(caKey.getAlgorithm().equals("EC") ? "SHA256withECDSA" : "SHA256withRSA");
+            java.security.Signature sig =
+                    java.security.Signature.getInstance(
+                            caKey.getAlgorithm().equals("EC")
+                                    ? "SHA256withECDSA"
+                                    : "SHA256withRSA");
             sig.initSign(caKey);
             sig.update(new byte[] {1, 2, 3});
             byte[] s = sig.sign();

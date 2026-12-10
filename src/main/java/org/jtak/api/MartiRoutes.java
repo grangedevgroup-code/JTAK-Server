@@ -12,6 +12,7 @@ import org.jtak.http.Router;
 import org.jtak.store.History;
 import org.jtak.util.Json;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -28,6 +29,8 @@ import static org.jtak.api.Api.USER;
 
 /** The core Marti API that TAK clients call: version, contacts, groups and CoT lookups. */
 final class MartiRoutes {
+    private static final int MAX_EVENTS_PER_UID = 10_000;
+
     private final Api api;
 
     MartiRoutes(Api api) {
@@ -88,7 +91,12 @@ final class MartiRoutes {
 
     private Response roles(Request q) {
         Identity id = Api.who(q);
-        String role = id.anonymous() ? "ROLE_ANONYMOUS" : id.admin() ? "ROLE_ADMIN" : "ROLE_USER";
+        String role = "ROLE_USER";
+        if (id.anonymous()) {
+            role = "ROLE_ANONYMOUS";
+        } else if (id.admin()) {
+            role = "ROLE_ADMIN";
+        }
         return Response.json(List.of(role));
     }
 
@@ -228,11 +236,11 @@ final class MartiRoutes {
         if (secago > 0) {
             start = end.minusSeconds(secago);
         } else {
-            start = parseTime(q.query("start"), end.minusSeconds(86400));
+            start = parseTime(q.query("start"), end.minus(Duration.ofDays(1)));
         }
         List<History.Entry> list = api.server.history.search(start, end,
                 rec -> uid.equals(Json.str(rec, "uid", "")) && Api.visible(id, Json.strings(rec, "groups"), null),
-                10_000);
+                MAX_EVENTS_PER_UID);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (History.Entry e : list) {
             e.event().toXml().write(b);
@@ -244,8 +252,8 @@ final class MartiRoutes {
         Identity id = Api.who(q);
         double left = parseDouble(q.query("left"), -180);
         double right = parseDouble(q.query("right"), 180);
-        double bottom = parseDouble(q.query("bottom"), -90);
-        double top = parseDouble(q.query("top"), 90);
+        double bottom = parseDouble(q.query("bottom"), -org.jtak.util.Geo.MAX_LATITUDE_DEGREES);
+        double top = parseDouble(q.query("top"), org.jtak.util.Geo.MAX_LATITUDE_DEGREES);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (Message m : api.server.broker.latest()) {
             CotEvent e = m.event;

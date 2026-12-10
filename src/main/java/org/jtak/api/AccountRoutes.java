@@ -31,6 +31,7 @@ import static org.jtak.api.Api.USER;
 
 /** The official certificate admin, file user account, property, token and subscription APIs. */
 final class AccountRoutes {
+    private static final int MAX_KEY_CHARS = 256;
     private static final Logger LOG = Logger.getLogger(AccountRoutes.class.getName());
     private static final String CERT_TYPE = "com.bbn.marti.remote.groups.Certificate";
 
@@ -425,7 +426,7 @@ final class AccountRoutes {
     private Response putProp(Request q) throws IOException {
         Map<String, Object> m = Json.parseObject(q.bodyText());
         String key = Json.str(m, "key", "");
-        if (key.isEmpty() || key.length() > 256) {
+        if (key.isEmpty() || key.length() > MAX_KEY_CHARS) {
             return Response.text(400, "a property needs a key of 1 to 256 characters");
         }
         Object value = m.get("value");

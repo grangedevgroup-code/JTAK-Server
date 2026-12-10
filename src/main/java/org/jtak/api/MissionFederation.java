@@ -29,7 +29,7 @@ final class MissionFederation implements Rol.App {
     private static final Logger LOG = Logger.getLogger(MissionFederation.class.getName());
     private static final DateTimeFormatter ROL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
             .withZone(ZoneOffset.UTC);
-    private static final long MAX_PAYLOAD = (8L << 20) - (64 << 10);
+    private static final long MAX_PAYLOAD_BYTES = (8L << 20) - (64 << 10);
     private static final List<String> ROLE_ORDER = List.of(Missions.OWNER, Missions.SUBSCRIBER, Missions.READONLY);
 
     private final Api api;
@@ -141,11 +141,12 @@ final class MissionFederation implements Rol.App {
             return null;
         }
         try {
-            if (java.nio.file.Files.size(files().blob(hash)) > MAX_PAYLOAD) {
+            if (java.nio.file.Files.size(files().blob(hash)) > MAX_PAYLOAD_BYTES) {
                 return null;
             }
             return java.nio.file.Files.readAllBytes(files().blob(hash));
         } catch (IOException e) {
+            // A file that cannot be read is not sent to the federate.
             return null;
         }
     }
@@ -458,7 +459,7 @@ final class MissionFederation implements Rol.App {
     private boolean createMission(Map<String, Object> md, List<String> groups, String origin) {
         String name = Json.str(md, "name", "").strip();
         String t = Json.str(md, "tool", "");
-        if (name.isEmpty() || name.length() > 255 || !t.isEmpty() && !t.equals("public")) {
+        if (name.isEmpty() || name.length() > MissionRoutes.MAX_NAME_CHARS || !t.isEmpty() && !t.equals("public")) {
             return false;
         }
         Map<String, Object> m;
@@ -469,7 +470,10 @@ final class MissionFederation implements Rol.App {
             String guid = Json.str(md, "guid", "");
             long exp = Json.num(md, "expiration", 0);
             long roleId = Json.num(md, "defaultRoleId", 0);
-            String role = roleId > 0 && roleId <= ROLE_ORDER.size() ? ROLE_ORDER.get((int) roleId - 1) : Missions.SUBSCRIBER;
+            String role =
+                    roleId > 0 && roleId <= ROLE_ORDER.size()
+                            ? ROLE_ORDER.get((int) roleId - 1)
+                            : Missions.SUBSCRIBER;
             m = Json.map("name", name, "guid", guid.isEmpty() || ms().byGuid(guid) != null ? CotEvent.newUid() : guid,
                     "created", Instant.now().toString(), "creatorUid", Json.str(md, "creatorUid", ""), "creatorUser", "",
                     "groups", new ArrayList<>(groups), "expiration", exp == 0 ? -1L : exp, "keywords", new ArrayList<>(),
@@ -740,7 +744,7 @@ final class MissionFederation implements Rol.App {
         }
         String nm = Json.str(l, "name", "").strip();
         String url = Json.str(l, "url", "");
-        if (nm.isEmpty() || nm.length() > 255 || Json.str(l, "type", "").isEmpty()
+        if (nm.isEmpty() || nm.length() > MissionRoutes.MAX_NAME_CHARS || Json.str(l, "type", "").isEmpty()
                 || !url.isEmpty() && !url.matches("(?i)^(https?|file)://.*")) {
             return false;
         }
@@ -878,6 +882,7 @@ final class MissionFederation implements Rol.App {
             try {
                 files().put(data);
             } catch (IOException e) {
+                LOG.warning("could not save a federated file from " + in.from() + ": " + e.getMessage());
                 return false;
             }
             String uid = Json.str(rr, "uid", "");
@@ -959,6 +964,7 @@ final class MissionFederation implements Rol.App {
             try {
                 files().put(data);
             } catch (IOException e) {
+                LOG.warning("could not save federated data package " + name + " from " + in.from() + ": " + e.getMessage());
                 return;
             }
             files().record(Json.map("uid", hash, "hash", hash, "name", name, "mimeType", "application/x-zip-compressed",
@@ -1000,10 +1006,7 @@ final class MissionFederation implements Rol.App {
         var c = api.config();
         boolean tls = c.httpsPort > 0;
         String host = api.server.publicHost();
-        if (host.contains(":")) {
-            host = "[" + host + "]";
-        }
-        return (tls ? "https://" : "http://") + host + ":" + (tls ? c.httpsPort : c.httpPort)
+        return (tls ? "https://" : "http://") + org.jtak.util.Hosts.forUrl(host) + ":" + (tls ? c.httpsPort : c.httpPort)
                 + "/Marti/sync/content?hash=" + hash;
     }
 

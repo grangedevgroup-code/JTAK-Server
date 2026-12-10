@@ -22,6 +22,7 @@ import java.util.logging.Logger;
 
 /** Receives CoT datagrams in XML or TAK protocol mesh form, on unicast UDP or a multicast group. */
 public final class UdpServer implements AutoCloseable {
+    private static final int UDP_PACKET_BYTES = 65536;
     private static final Logger LOG = Logger.getLogger(UdpServer.class.getName());
 
     private final DatagramSocket socket;
@@ -57,7 +58,7 @@ public final class UdpServer implements AutoCloseable {
             throws IOException {
         DatagramSocket s = new DatagramSocket(null);
         s.setReuseAddress(true);
-        s.bind(new InetSocketAddress(bind, port));
+        Ports.bind(s, new InetSocketAddress(bind, port), "TAK UDP");
         return new UdpServer(s, broker, config, "udp", null);
     }
 
@@ -67,7 +68,7 @@ public final class UdpServer implements AutoCloseable {
         if (group == null || group.isEmpty()) {
             DatagramSocket s = new DatagramSocket(null);
             s.setReuseAddress(true);
-            s.bind(new InetSocketAddress(bind, port));
+            Ports.bind(s, new InetSocketAddress(bind, port), "input " + run.name());
             return new UdpServer(s, broker, config, run.feed() ? "feed" : "input", run);
         }
         MulticastSocket s = joined(group, port, iface);
@@ -82,7 +83,7 @@ public final class UdpServer implements AutoCloseable {
     private static MulticastSocket joined(String group, int port, String iface) throws IOException {
         MulticastSocket s = new MulticastSocket(null);
         s.setReuseAddress(true);
-        s.bind(new InetSocketAddress(port));
+        Ports.bind(s, new InetSocketAddress(port), "multicast " + group);
         InetAddress g = InetAddress.getByName(group);
         if (iface != null && !iface.isEmpty()) {
             NetworkInterface ni = NetworkInterface.getByName(iface);
@@ -119,7 +120,7 @@ public final class UdpServer implements AutoCloseable {
     }
 
     private void loop() {
-        byte[] buf = new byte[65536];
+        byte[] buf = new byte[UDP_PACKET_BYTES];
         DatagramPacket p = new DatagramPacket(buf, buf.length);
         while (running) {
             try {

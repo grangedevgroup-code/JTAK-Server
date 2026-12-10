@@ -16,6 +16,7 @@ import java.util.logging.Logger;
 
 /** One connected TAK client with a bounded send queue drained by its own writer thread. */
 public final class Client {
+    private static final int QUEUE_WAIT_SECONDS = 30;
     private static final Logger LOG = Logger.getLogger(Client.class.getName());
     private static final AtomicLong IDS = new AtomicLong();
     private static final Object SWITCH_TO_PROTO = new Object();
@@ -87,6 +88,13 @@ public final class Client {
         return identity;
     }
 
+    /** The callsign, uid, user, address and connection kind that identify this client in log lines. */
+    public String describe() {
+        Identity who = identity;
+        String user = who == null ? "" : who.name();
+        return "callsign=" + callsign + " uid=" + uid + " user=" + user + " remote=" + remote + " kind=" + kind;
+    }
+
     public void identity(Identity id) {
         identity = id;
     }
@@ -138,7 +146,7 @@ public final class Client {
     private void writeLoop() {
         try {
             while (!closed.get()) {
-                Object item = queue.poll(30, TimeUnit.SECONDS);
+                Object item = queue.poll(QUEUE_WAIT_SECONDS, TimeUnit.SECONDS);
                 if (item == null) {
                     continue;
                 }
@@ -157,7 +165,7 @@ public final class Client {
                 sink.flush();
             }
         } catch (IOException e) {
-            LOG.log(Level.FINE, "write to client " + id + " failed", e);
+            LOG.log(Level.FINE, "write to client failed, closing it: " + describe(), e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {

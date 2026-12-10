@@ -45,7 +45,7 @@ public final class Tls {
             this.key = newKey;
         }
 
-        /** Sets a publicly trusted certificate shown to clients that ask for one of its names, or clears it with nulls. */
+        /** Sets the publicly trusted certificate shown to clients that ask for its names, or clears it with nulls. */
         public void setPublic(PrivateKey newKey, X509Certificate[] newChain) {
             this.publicChain = newChain == null ? null : newChain.clone();
             this.publicKey = newKey;
@@ -106,6 +106,19 @@ public final class Tls {
             return false;
         }
 
+        /** Whether a wildcard name like *.example.com covers the host, which must add exactly one label. */
+        static boolean wildcardCovers(String pattern, String host) {
+            if (!pattern.startsWith("*.")) {
+                return false;
+            }
+            String suffix = pattern.substring(1);
+            if (!host.endsWith(suffix)) {
+                return false;
+            }
+            String label = host.substring(0, host.length() - suffix.length());
+            return !label.isEmpty() && label.indexOf('.') < 0;
+        }
+
         static boolean matches(X509Certificate c, String host) throws java.security.cert.CertificateParsingException {
             var sans = c.getSubjectAlternativeNames();
             if (sans == null) {
@@ -115,7 +128,7 @@ public final class Tls {
             for (List<?> san : sans) {
                 if (san.size() > 1 && Integer.valueOf(2).equals(san.get(0)) && san.get(1) instanceof String dns) {
                     String d = dns.toLowerCase(java.util.Locale.ROOT);
-                    if (d.equals(h) || d.startsWith("*.") && h.endsWith(d.substring(1)) && h.indexOf('.') == h.length() - d.length() + 1) {
+                    if (d.equals(h) || wildcardCovers(d, h)) {
                         return true;
                     }
                 }
@@ -126,12 +139,24 @@ public final class Tls {
         @Override
         public X509Certificate[] getCertificateChain(String alias) {
             X509Certificate[] pc = publicChain;
-            return ALIAS.equals(alias) ? chain.clone() : PUBLIC.equals(alias) && pc != null ? pc.clone() : null;
+            if (ALIAS.equals(alias)) {
+                return chain.clone();
+            }
+            if (PUBLIC.equals(alias) && pc != null) {
+                return pc.clone();
+            }
+            return null;
         }
 
         @Override
         public PrivateKey getPrivateKey(String alias) {
-            return ALIAS.equals(alias) ? key : PUBLIC.equals(alias) ? publicKey : null;
+            if (ALIAS.equals(alias)) {
+                return key;
+            }
+            if (PUBLIC.equals(alias)) {
+                return publicKey;
+            }
+            return null;
         }
     }
 
@@ -140,7 +165,8 @@ public final class Tls {
         return context(new Keys(key, chain), trusted);
     }
 
-    public static SSLContext context(Keys keys, List<X509Certificate> trusted) throws GeneralSecurityException, IOException {
+    public static SSLContext context(Keys keys, List<X509Certificate> trusted)
+            throws GeneralSecurityException, IOException {
         KeyStore ts = KeyStore.getInstance("PKCS12");
         ts.load(null, null);
         int n = 0;

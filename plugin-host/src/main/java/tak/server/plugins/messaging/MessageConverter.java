@@ -18,7 +18,8 @@ public class MessageConverter {
     }
 
     /** A Message for a CoT event string, addressed to the given groups. */
-    public Message cotStringToDataMessage(String cotString, Set<String> groups, String source) throws DocumentException {
+    public Message cotStringToDataMessage(String cotString, Set<String> groups, String source)
+            throws DocumentException {
         parseXml(cotString);
         try {
             return Convert.toMessage(cotString, groups == null ? Set.of() : groups, source, null);
@@ -41,7 +42,8 @@ public class MessageConverter {
     }
 
     /** A detail document whose marti element lists the given callsigns and uids. */
-    public Document replaceXmlDetailDestCallsignsAndUids(String xmlDetail, List<String> callsigns, List<String> uids) throws DocumentException {
+    public Document replaceXmlDetailDestCallsignsAndUids(
+            String xmlDetail, List<String> callsigns, List<String> uids) throws DocumentException {
         Document doc = parseXml("<detail>" + (xmlDetail == null ? "" : xmlDetail) + "</detail>");
         Element detail = doc.getRootElement();
         for (Element old : detail.elements("marti")) {

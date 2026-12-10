@@ -22,6 +22,17 @@ import java.util.concurrent.TimeUnit;
 
 /** Reads CPU, memory, GPU, network, disk, temperature and process figures for the host. */
 public final class SystemMonitor {
+    // Reported for a value this system cannot measure.
+    private static final double NOT_AVAILABLE = -1;
+    private static final double BYTES_PER_MIB = 1024 * 1024;
+    private static final double MIN_RATE_INTERVAL_SECONDS = 0.001;
+    // Linux reports temperatures in thousandths of a degree, and anything above 150 degrees is a bad reading.
+    private static final double MILLIDEGREES_PER_DEGREE = 1000;
+    private static final long MAX_SANE_MILLIDEGREES = 150_000;
+    private static final String READ_BYTES = "read_bytes:";
+    private static final String WRITE_BYTES = "write_bytes:";
+    private static final String MAX_OPEN_FILES = "Max open files";
+
     private static final long GPU_CACHE_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     private final Path dataDir;
@@ -49,13 +60,14 @@ public final class SystemMonitor {
     }
 
     private static double pct(double v) {
-        return v < 0 || Double.isNaN(v) ? -1 : Math.round(v * 1000) / 10.0;
+        return v < 0 || Double.isNaN(v) ? NOT_AVAILABLE : org.jtak.util.Numbers.round(v * 100, 1);
     }
 
     private static String read(Path p) {
         try {
             return Files.isReadable(p) ? Files.readString(p, StandardCharsets.UTF_8).strip() : "";
         } catch (IOException | RuntimeException e) {
+            // A value the system does not expose is reported as empty.
             return "";
         }
     }
@@ -76,6 +88,7 @@ public final class SystemMonitor {
         try {
             return java.net.InetAddress.getLocalHost().getHostName();
         } catch (IOException e) {
+            // A host without a resolvable name reports an empty name.
             return "";
         }
     }
@@ -101,7 +114,7 @@ public final class SystemMonitor {
             }
         }
         if (load.isEmpty() && os.getSystemLoadAverage() >= 0) {
-            load.add(Math.round(os.getSystemLoadAverage() * 100) / 100.0);
+            load.add(org.jtak.util.Numbers.round(os.getSystemLoadAverage(), 2));
         }
         return Json.map("model", model, "cores", os.getAvailableProcessors(), "systemPercent", pct(os.getCpuLoad()),
                 "processPercent", pct(os.getProcessCpuLoad()), "load", load);
@@ -184,7 +197,7 @@ public final class SystemMonitor {
                 }
                 out.add(Json.map("name", f[0].strip(), "vendor", "NVIDIA", "busyPercent", num(f[1]),
                         "memoryUsedBytes", mib(f[2]), "memoryTotalBytes", mib(f[3]),
-                        "temperatureC", num(f[4]), "powerWatts", f.length > 5 ? num(f[5]) : -1.0));
+                        "temperatureC", num(f[4]), "powerWatts", f.length > 5 ? num(f[5]) : NOT_AVAILABLE));
             }
         } catch (IOException e) {
             nvidiaMissing = true;
@@ -204,7 +217,7 @@ public final class SystemMonitor {
 
     private static long mib(String s) {
         double v = num(s);
-        return v < 0 ? -1 : (long) (v * 1048576);
+        return v < 0 ? -1 : (long) (v * BYTES_PER_MIB);
     }
 
     private static List<Map<String, Object>> drmGpus(boolean skipNvidia) {
@@ -235,7 +248,7 @@ public final class SystemMonitor {
                         for (Path h : hw) {
                             long t = readLong(h.resolve("temp1_input"));
                             if (t > 0) {
-                                temp = t / 1000.0;
+                                temp = t / MILLIDEGREES_PER_DEGREE;
                             }
                         }
                     }
@@ -244,9 +257,10 @@ public final class SystemMonitor {
                         "busyPercent", (double) readLong(dev.resolve("gpu_busy_percent")),
                         "memoryUsedBytes", readLong(dev.resolve("mem_info_vram_used")),
                         "memoryTotalBytes", readLong(dev.resolve("mem_info_vram_total")),
-                        "temperatureC", temp, "powerWatts", -1.0));
+                        "temperatureC", temp, "powerWatts", NOT_AVAILABLE));
             }
         } catch (IOException e) {
+            // Graphics details are optional, so the list keeps what was read.
             return out;
         }
         return out;
@@ -307,10 +321,10 @@ public final class SystemMonitor {
         long written = -1;
         for (String line : read(Path.of("/proc/self/io")).split("\n")) {
             try {
-                if (line.startsWith("read_bytes:")) {
-                    read = Long.parseLong(line.substring(11).strip());
-                } else if (line.startsWith("write_bytes:")) {
-                    written = Long.parseLong(line.substring(12).strip());
+                if (line.startsWith(READ_BYTES)) {
+                    read = Long.parseLong(line.substring(READ_BYTES.length()).strip());
+                } else if (line.startsWith(WRITE_BYTES)) {
+                    written = Long.parseLong(line.substring(WRITE_BYTES.length()).strip());
                 }
             } catch (NumberFormatException e) {
                 read = -1;
@@ -320,7 +334,7 @@ public final class SystemMonitor {
         long readRate = -1;
         long writeRate = -1;
         if (read >= 0 && written >= 0 && lastIo != null) {
-            double secs = Math.max(0.001, (now - lastIoNanos) / 1e9);
+            double secs = Math.max(MIN_RATE_INTERVAL_SECONDS, (now - lastIoNanos) / 1e9);
             readRate = Math.round(Math.max(0, read - lastIo[0]) / secs);
             writeRate = Math.round(Math.max(0, written - lastIo[1]) / secs);
         }
@@ -348,17 +362,18 @@ public final class SystemMonitor {
                 try (DirectoryStream<Path> ts = Files.newDirectoryStream(h, "temp*_input")) {
                     for (Path t : ts) {
                         long milli = readLong(t);
-                        if (milli <= 0 || milli > 150000) {
+                        if (milli <= 0 || milli > MAX_SANE_MILLIDEGREES) {
                             continue;
                         }
                         String base = t.getFileName().toString().replace("_input", "");
                         String label = read(h.resolve(base + "_label"));
                         out.add(Json.map("sensor", chip, "label", label.isEmpty() ? base : label,
-                                "celsius", Math.round(milli / 100.0) / 10.0));
+                                "celsius", org.jtak.util.Numbers.round(milli / MILLIDEGREES_PER_DEGREE, 1)));
                     }
                 }
             }
         } catch (IOException e) {
+            // Temperature readings are optional, so the list keeps what was read.
             return out;
         }
         out.sort((a, b) -> (Json.str(a, "sensor", "") + " " + Json.str(a, "label", ""))
@@ -384,9 +399,9 @@ public final class SystemMonitor {
                 fds = -1;
             }
             for (String line : read(Path.of("/proc/self/limits")).split("\n")) {
-                if (line.startsWith("Max open files")) {
+                if (line.startsWith(MAX_OPEN_FILES)) {
                     try {
-                        maxFds = Long.parseLong(line.substring(14).strip().split("\\s+")[0]);
+                        maxFds = Long.parseLong(line.substring(MAX_OPEN_FILES.length()).strip().split("\\s+")[0]);
                     } catch (NumberFormatException e) {
                         maxFds = -1;
                     }

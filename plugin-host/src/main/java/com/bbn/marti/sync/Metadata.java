@@ -215,7 +215,8 @@ public class Metadata implements Serializable {
     /** Whether every field of the other metadata has the same values here. */
     public boolean isSupersetOf(Metadata other) {
         for (Map.Entry<Field, String[]> e : other.fields.entrySet()) {
-            if (!Arrays.asList(Objects.requireNonNullElse(fields.get(e.getKey()), new String[0])).containsAll(Arrays.asList(e.getValue()))) {
+            if (!Arrays.asList(Objects.requireNonNullElse(fields.get(e.getKey()), new String[0]))
+                    .containsAll(Arrays.asList(e.getValue()))) {
                 return false;
             }
         }

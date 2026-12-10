@@ -26,6 +26,15 @@ import static org.jtak.mqtt.Packets.u16;
 
 /** An MQTT 3.1.1 client for mqtt:// and mqtts:// brokers with QoS 0 publishing. */
 public final class MqttClient implements AutoCloseable {
+    private static final int ACK_TIMEOUT_MS = 15_000;
+
+    // Standard MQTT ports without and with TLS.
+    private static final int DEFAULT_PORT = 1883;
+    private static final int DEFAULT_TLS_PORT = 8883;
+    // Reads time out after two keep-alive periods.
+    private static final int READ_TIMEOUT_MS_PER_KEEP_ALIVE_SECOND = 2000;
+    private static final int MAX_PACKET_ID = 65535;
+    private static final int ACK_WAIT_SECONDS = 20;
     private static final Map<Integer, String> REFUSED = Map.of(1, "unsupported protocol version", 2, "client id rejected",
             3, "server unavailable", 4, "bad user name or password", 5, "not authorized");
 
@@ -72,11 +81,14 @@ public final class MqttClient implements AutoCloseable {
             case "mqtts", "ssl", "tls" -> true;
             default -> throw new IOException("mqtt: unsupported scheme " + scheme + " (use mqtt:// or mqtts://)");
         };
-        int port = u.getPort() > 0 ? u.getPort() : tls ? 8883 : 1883;
+        int port = u.getPort();
+        if (port <= 0) {
+            port = tls ? DEFAULT_TLS_PORT : DEFAULT_PORT;
+        }
         Socket s;
         if (tls) {
             SSLSocket ss = (SSLSocket) SSLSocketFactory.getDefault().createSocket();
-            ss.connect(new InetSocketAddress(u.getHost(), port), 15_000);
+            ss.connect(new InetSocketAddress(u.getHost(), port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
             SSLParameters p = ss.getSSLParameters();
             p.setEndpointIdentificationAlgorithm("HTTPS");
             ss.setSSLParameters(p);
@@ -84,7 +96,7 @@ public final class MqttClient implements AutoCloseable {
             s = ss;
         } else {
             s = new Socket();
-            s.connect(new InetSocketAddress(u.getHost(), port), 15_000);
+            s.connect(new InetSocketAddress(u.getHost(), port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         }
         MqttClient c = new MqttClient(s, 60);
         try {
@@ -99,8 +111,15 @@ public final class MqttClient implements AutoCloseable {
                     payload.writeBytes(str(pass));
                 }
             }
-            s.setSoTimeout(15_000);
-            c.write(encode(Packets.CONNECT, 0, str("MQTT"), new byte[] {4, (byte) flags}, u16(c.keepAlive), payload.toByteArray()));
+            s.setSoTimeout(ACK_TIMEOUT_MS);
+            c.write(
+                    encode(
+                            Packets.CONNECT,
+                            0,
+                            str("MQTT"),
+                            new byte[] {4, (byte) flags},
+                            u16(c.keepAlive),
+                            payload.toByteArray()));
             Packets.Packet p = Packets.read(c.in, 1024);
             if (p.kind() != Packets.CONNACK || p.body().length < 2) {
                 throw new IOException("mqtt: malformed packet");
@@ -109,7 +128,7 @@ public final class MqttClient implements AutoCloseable {
             if (code != 0) {
                 throw new IOException("mqtt: connection refused: " + REFUSED.getOrDefault(code, "code " + code));
             }
-            s.setSoTimeout(c.keepAlive * 2000);
+            s.setSoTimeout(c.keepAlive * READ_TIMEOUT_MS_PER_KEEP_ALIVE_SECOND);
         } catch (IOException e) {
             s.close();
             throw e;
@@ -145,7 +164,7 @@ public final class MqttClient implements AutoCloseable {
     }
 
     public void subscribe(String... filters) throws IOException {
-        int id = nextId.updateAndGet(v -> v >= 65535 ? 1 : v + 1);
+        int id = nextId.updateAndGet(v -> v >= MAX_PACKET_ID ? 1 : v + 1);
         CompletableFuture<byte[]> ack = new CompletableFuture<>();
         acks.put(id, ack);
         try {
@@ -156,7 +175,7 @@ public final class MqttClient implements AutoCloseable {
                 b.write(0);
             }
             write(encode(Packets.SUBSCRIBE, 2, b.toByteArray()));
-            byte[] codes = ack.get(20, TimeUnit.SECONDS);
+            byte[] codes = ack.get(ACK_WAIT_SECONDS, TimeUnit.SECONDS);
             for (int i = 0; i < codes.length; i++) {
                 if ((codes[i] & 0xff) == 0x80) {
                     throw new IOException("mqtt: subscription to " + filters[Math.min(i, filters.length - 1)] + " refused");

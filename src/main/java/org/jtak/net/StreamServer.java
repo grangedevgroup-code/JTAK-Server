@@ -30,6 +30,8 @@ import javax.net.ssl.SSLSocket;
 
 /** Accepts streaming CoT clients over plain TCP or mutual TLS. */
 public final class StreamServer implements AutoCloseable {
+    private static final int TLS_HANDSHAKE_TIMEOUT_MS = 30_000;
+
     private static final Logger LOG = Logger.getLogger(StreamServer.class.getName());
 
     private final String kind;
@@ -56,7 +58,7 @@ public final class StreamServer implements AutoCloseable {
                                    String version) throws IOException {
         ServerSocket s = new ServerSocket();
         s.setReuseAddress(true);
-        s.bind(new InetSocketAddress(bind, port), 512);
+        Ports.bind(s, new InetSocketAddress(bind, port), Ports.BACKLOG, "TAK TCP");
         return new StreamServer("tcp", s, broker, dir, config, version, null);
     }
 
@@ -66,7 +68,7 @@ public final class StreamServer implements AutoCloseable {
         s.setReuseAddress(true);
         s.setNeedClientAuth(true);
         s.setEnabledProtocols(Tls.PROTOCOLS);
-        s.bind(new InetSocketAddress(bind, port), 512);
+        Ports.bind(s, new InetSocketAddress(bind, port), Ports.BACKLOG, "TAK TLS");
         return new StreamServer("tls", s, broker, dir, config, version, null);
     }
 
@@ -84,7 +86,7 @@ public final class StreamServer implements AutoCloseable {
             s = new ServerSocket();
         }
         s.setReuseAddress(true);
-        s.bind(new InetSocketAddress(bind, port), 512);
+        Ports.bind(s, new InetSocketAddress(bind, port), Ports.BACKLOG, "input " + run.name());
         return new StreamServer(run.feed() ? "feed" : "input", s, broker, dir, config, version, run);
     }
 
@@ -103,7 +105,7 @@ public final class StreamServer implements AutoCloseable {
                 Thread.ofVirtual().name(kind + "-conn").start(() -> serve(s));
             } catch (IOException e) {
                 if (running) {
-                    LOG.log(Level.WARNING, kind + " accept failed", e);
+                    LOG.log(Level.WARNING, kind + " port " + server.getLocalPort() + " could not accept a connection", e);
                 }
             }
         }
@@ -118,7 +120,7 @@ public final class StreamServer implements AutoCloseable {
             Identity id;
             String serial = "";
             if (s instanceof SSLSocket ssl) {
-                ssl.setSoTimeout(30_000);
+                ssl.setSoTimeout(TLS_HANDSHAKE_TIMEOUT_MS);
                 ssl.startHandshake();
                 ssl.setSoTimeout(0);
                 X509Certificate peer = peerCert(ssl);
@@ -184,9 +186,9 @@ public final class StreamServer implements AutoCloseable {
             }
             readLoop(s, client, cfg.maxMessageBytes);
         } catch (SocketException e) {
-            LOG.log(Level.FINE, "connection from " + remote + " ended", e);
+            LOG.log(Level.FINE, "connection ended: " + describe(client, remote), e);
         } catch (IOException e) {
-            LOG.log(Level.FINE, "connection from " + remote + " failed", e);
+            LOG.log(Level.FINE, "connection failed: " + describe(client, remote), e);
         } finally {
             if (client != null) {
                 client.close();
@@ -207,6 +209,14 @@ public final class StreamServer implements AutoCloseable {
         } catch (SSLPeerUnverifiedException e) {
             return null;
         }
+    }
+
+    // Describes the connection by its client once one exists, otherwise by its address.
+    private static String describe(Client client, String remote) {
+        if (client == null) {
+            return "remote=" + remote;
+        }
+        return client.describe();
     }
 
     private void readLoop(Socket s, Client client, int max) throws IOException {

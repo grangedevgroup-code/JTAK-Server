@@ -71,7 +71,9 @@ public class MissionRole implements Serializable, Comparable<MissionRole> {
         }
         return switch (role) {
             case MISSION_OWNER -> true;
-            case MISSION_SUBSCRIBER -> p == MissionPermission.Permission.MISSION_READ || p == MissionPermission.Permission.MISSION_WRITE;
+            case MISSION_SUBSCRIBER ->
+                    p == MissionPermission.Permission.MISSION_READ
+                            || p == MissionPermission.Permission.MISSION_WRITE;
             case MISSION_READONLY_SUBSCRIBER -> p == MissionPermission.Permission.MISSION_READ;
         };
     }

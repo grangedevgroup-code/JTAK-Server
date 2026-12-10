@@ -24,9 +24,15 @@ public final class Qos {
                            boolean dosEnabled, int dosIntervalSeconds, List<Rule> dosRules) {
     }
 
+    // Default read rate limits, each a client count and the limit that applies once that many clients are connected.
     private static final List<Rule> DEFAULT_RATE = List.of(new Rule(1000, 120), new Rule(5000, 180),
             new Rule(10000, 240), new Rule(25000, 480), new Rule(50000, 960));
-    private static final List<Rule> DEFAULT_DOS = List.of(new Rule(0, 6000), new Rule(1000, 3000), new Rule(5000, 1500));
+    // Default flood limits in the same form, tightening as more clients connect.
+    private static final List<Rule> DEFAULT_DOS =
+            List.of(new Rule(0, 6000), new Rule(1000, 3000), new Rule(5000, 1500));
+
+    // Past this many remembered uids, entries older than the window are dropped.
+    private static final int MAX_TRACKED_UIDS = 20000;
 
     private final Path file;
     private volatile Settings settings;
@@ -128,7 +134,8 @@ public final class Qos {
     public static Rule active(List<Rule> rules, int clients) {
         Rule best = null;
         for (Rule r : rules) {
-            if (clients >= r.clientThresholdCount && (best == null || r.clientThresholdCount >= best.clientThresholdCount)) {
+            if (clients >= r.clientThresholdCount
+                    && (best == null || r.clientThresholdCount >= best.clientThresholdCount)) {
                 best = r;
             }
         }
@@ -192,7 +199,7 @@ public final class Qos {
                 return false;
             }
             st.delivered.put(e.uid, now);
-            if (st.delivered.size() > 20000) {
+            if (st.delivered.size() > MAX_TRACKED_UIDS) {
                 st.delivered.values().removeIf(t -> now - t > window);
             }
         }

@@ -87,7 +87,8 @@ class FedEchoTest {
                     }
                 });
                 FederationTest.await(() -> s.federation.connectedCount() == 1, 10_000);
-                try (FederationTest.Tak a = new FederationTest.Tak(tcp); FederationTest.Tak b = new FederationTest.Tak(tcp)) {
+                try (FederationTest.Tak a = new FederationTest.Tak(tcp);
+                        FederationTest.Tak b = new FederationTest.Tak(tcp)) {
                     b.sa("ECHO-B", "Bee");
                     Thread.sleep(500);
                     b.events.clear();
@@ -102,7 +103,11 @@ class FedEchoTest {
                     }
                     assertEquals(1, seen, "a federate's echo was delivered again");
                 }
-                long dropped = s.broker.clients().stream().filter(c -> c.kind.equals("federate")).mapToLong(c -> c.dropped.get()).sum();
+                long dropped =
+                        s.broker.clients().stream()
+                                .filter(c -> c.kind.equals("federate"))
+                                .mapToLong(c -> c.dropped.get())
+                                .sum();
                 assertTrue(dropped > 0, "the echo never came back, so the test proved nothing");
             }
         } finally {

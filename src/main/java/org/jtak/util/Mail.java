@@ -27,6 +27,24 @@ import javax.net.ssl.SSLSocketFactory;
 
 /** Sends plain text email through the SMTP server in the configuration. */
 public final class Mail {
+    private static final int READ_TIMEOUT_MS = 60_000;
+
+    // SMTP reply codes the server waits for.
+    private static final int SMTP_READY = 220;
+    private static final int SMTP_BYE = 221;
+    private static final int SMTP_AUTH_OK = 235;
+    private static final int SMTP_OK = 250;
+    private static final int SMTP_WILL_FORWARD = 251;
+    private static final int SMTP_AUTH_NEXT = 334;
+    private static final int SMTP_SEND_DATA = 354;
+
+    // Mail ports for TLS from the start and for upgrading with STARTTLS.
+    private static final int SMTPS_PORT = 465;
+    private static final int SUBMISSION_PORT = 587;
+
+    private static final int MESSAGE_ID_BYTES = 12;
+    private static final int BASE64_LINE_CHARS = 76;
+
     private static final Logger LOG = Logger.getLogger(Mail.class.getName());
     private static final Pattern ADDRESS = Pattern.compile("[^\\s<>()\\[\\],;:\"@]{1,64}@[A-Za-z0-9.\\-]{1,253}");
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -75,19 +93,22 @@ public final class Mail {
             throw new MailException("bad sender address: " + c.emailFrom);
         }
         boolean implicitTls = c.emailSecurity.equals("tls");
-        int port = c.emailPort > 0 ? c.emailPort : implicitTls ? 465 : 587;
+        int port = c.emailPort;
+        if (port <= 0) {
+            port = implicitTls ? SMTPS_PORT : SUBMISSION_PORT;
+        }
         Socket raw = new Socket();
-        raw.connect(new InetSocketAddress(c.emailHost, port), 15_000);
-        raw.setSoTimeout(60_000);
+        raw.connect(new InetSocketAddress(c.emailHost, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
+        raw.setSoTimeout(READ_TIMEOUT_MS);
         Session s = new Session(implicitTls ? wrap(raw, c.emailHost, port) : raw);
         try {
-            s.expect(220);
+            s.expect(SMTP_READY);
             List<String> ext = s.ehlo();
             if (!implicitTls && !c.emailSecurity.equals("none")) {
                 if (!has(ext, "STARTTLS")) {
                     throw new MailException("the mail server does not offer STARTTLS; set security to tls or none");
                 }
-                s.command("STARTTLS", 220);
+                s.command("STARTTLS", SMTP_READY);
                 s = new Session(wrap(s.socket, c.emailHost, port));
                 ext = s.ehlo();
             }
@@ -98,28 +119,28 @@ public final class Mail {
                 }
                 String auth = authLine(ext);
                 if (auth.contains("PLAIN")) {
-                    s.command("AUTH PLAIN " + b64("\0" + c.emailUsername + "\0" + c.emailPassword), 235);
+                    s.command("AUTH PLAIN " + b64("\0" + c.emailUsername + "\0" + c.emailPassword), SMTP_AUTH_OK);
                 } else if (auth.contains("LOGIN")) {
-                    s.command("AUTH LOGIN", 334);
-                    s.command(b64(c.emailUsername), 334);
-                    s.command(b64(c.emailPassword), 235);
+                    s.command("AUTH LOGIN", SMTP_AUTH_NEXT);
+                    s.command(b64(c.emailUsername), SMTP_AUTH_NEXT);
+                    s.command(b64(c.emailPassword), SMTP_AUTH_OK);
                 } else {
                     throw new MailException("the mail server offers no password sign-in this client supports");
                 }
             }
-            s.command("MAIL FROM:<" + from + ">", 250);
-            s.command("RCPT TO:<" + to + ">", 250);
-            s.command("DATA", 354);
+            s.command("MAIL FROM:<" + from + ">", SMTP_OK);
+            s.command("RCPT TO:<" + to + ">", SMTP_OK);
+            s.command("DATA", SMTP_SEND_DATA);
             s.write(message(c, from, to, subject, body));
-            s.command(".", 250);
-            s.command("QUIT", 221);
+            s.command(".", SMTP_OK);
+            s.command("QUIT", SMTP_BYE);
         } finally {
             s.socket.close();
         }
     }
 
     private static String message(Config c, String from, String to, String subject, String body) {
-        byte[] id = new byte[12];
+        byte[] id = new byte[MESSAGE_ID_BYTES];
         RANDOM.nextBytes(id);
         String host = c.emailHost.replaceAll("[^A-Za-z0-9.\\-]", "");
         StringBuilder m = new StringBuilder();
@@ -132,8 +153,8 @@ public final class Mail {
         m.append("Content-Transfer-Encoding: base64\r\n\r\n");
         String text = body.replace("\r\n", "\n").replace("\n", "\r\n");
         String enc = Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8));
-        for (int i = 0; i < enc.length(); i += 76) {
-            m.append(enc, i, Math.min(enc.length(), i + 76)).append("\r\n");
+        for (int i = 0; i < enc.length(); i += BASE64_LINE_CHARS) {
+            m.append(enc, i, Math.min(enc.length(), i + BASE64_LINE_CHARS)).append("\r\n");
         }
         return m.toString();
     }
@@ -211,7 +232,7 @@ public final class Mail {
                 lines.add(line.length() > 4 ? line.substring(4) : "");
                 if (line.length() == 3 || line.charAt(3) == ' ') {
                     int code = Integer.parseInt(line.substring(0, 3));
-                    if (code != want && !(want == 250 && code == 251)) {
+                    if (code != want && !(want == SMTP_OK && code == SMTP_WILL_FORWARD)) {
                         throw new MailException("the mail server answered " + line);
                     }
                     return lines;
@@ -235,7 +256,7 @@ public final class Mail {
             } catch (IOException e) {
                 LOG.log(Level.FINE, "local host name unknown", e);
             }
-            List<String> lines = command("EHLO " + (me.isEmpty() ? "localhost" : me), 250);
+            List<String> lines = command("EHLO " + (me.isEmpty() ? "localhost" : me), SMTP_OK);
             return lines.subList(Math.min(1, lines.size()), lines.size());
         }
 

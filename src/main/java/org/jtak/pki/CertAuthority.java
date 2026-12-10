@@ -36,6 +36,11 @@ import javax.security.auth.x500.X500Principal;
 
 /** The server's own certificate authority, stored as PEM files in the data folder. */
 public final class CertAuthority {
+    private static final int CA_VALIDITY_DAYS = 3650;
+    // Serial numbers are random, positive and under 20 bytes.
+    private static final int SERIAL_BITS = 127;
+    private static final int MIN_RSA_BITS = 2048;
+    private static final int MIN_EC_BITS = 256;
     private static final SecureRandom RNG = new SecureRandom();
     private static final String SHA256_RSA = "1.2.840.113549.1.1.11";
     private static final String SHA256_ECDSA = "1.2.840.10045.4.3.2";
@@ -89,7 +94,7 @@ public final class CertAuthority {
                 extension("2.5.29.15", true, Der.namedBits(KU_KEY_CERT_SIGN | KU_CRL_SIGN | KU_DIGITAL_SIGNATURE)),
                 extension("2.5.29.14", false, Der.octets(ski)));
         X509Certificate c = sign(subject, subject, kp.getPublic(), kp.getPrivate(), now.minus(Duration.ofDays(1)),
-                now.plus(Duration.ofDays(3650)), ext);
+                now.plus(Duration.ofDays(CA_VALIDITY_DAYS)), ext);
         writePrivate(keyFile, Pem.privateKey(kp.getPrivate()));
         writePublic(certFile, Pem.certificate(c));
         return new CertAuthority(dir, c, kp.getPrivate(), keyBits);
@@ -230,7 +235,7 @@ public final class CertAuthority {
             throws GeneralSecurityException {
         boolean ec = signer.getAlgorithm().equals("EC");
         byte[] alg = ec ? Der.seq(Der.oid(SHA256_ECDSA)) : Der.seq(Der.oid(SHA256_RSA), Der.nul());
-        BigInteger serial = new BigInteger(127, RNG).add(BigInteger.ONE);
+        BigInteger serial = new BigInteger(SERIAL_BITS, RNG).add(BigInteger.ONE);
         byte[] tbs = Der.seq(
                 Der.explicit(0, Der.integer(2)),
                 Der.integer(serial),
@@ -291,10 +296,10 @@ public final class CertAuthority {
                 default -> throw new GeneralSecurityException("unsupported key type " + algOid);
             };
             PublicKey pub = KeyFactory.getInstance(kalg).generatePublic(new X509EncodedKeySpec(spki));
-            if (pub instanceof RSAPublicKey rk && rk.getModulus().bitLength() < 2048) {
+            if (pub instanceof RSAPublicKey rk && rk.getModulus().bitLength() < MIN_RSA_BITS) {
                 throw new GeneralSecurityException("RSA keys must be at least 2048 bits");
             }
-            if (pub instanceof ECPublicKey ek && ek.getParams().getCurve().getField().getFieldSize() < 256) {
+            if (pub instanceof ECPublicKey ek && ek.getParams().getCurve().getField().getFieldSize() < MIN_EC_BITS) {
                 throw new GeneralSecurityException("EC keys must be at least 256 bits");
             }
             String sigOid = top.get(1).children().getFirst().oidString();
@@ -396,7 +401,8 @@ public final class CertAuthority {
     }
 
     /** Encodes a certificate as PEM text. */
-    public static String pem(java.security.cert.X509Certificate cert) throws java.security.cert.CertificateEncodingException {
+    public static String pem(java.security.cert.X509Certificate cert)
+            throws java.security.cert.CertificateEncodingException {
         return "-----BEGIN CERTIFICATE-----\n" + java.util.Base64.getMimeEncoder(64, new byte[] {'\n'})
                 .encodeToString(cert.getEncoded()) + "\n-----END CERTIFICATE-----\n";
     }

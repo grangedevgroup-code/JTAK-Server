@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Runs a command with no input and a hard time limit, even when it leaves a daemon holding its output open. */
 public final class Proc {
-    private static final int MAX_OUTPUT = 256 * 1024;
+    private static final int MAX_OUTPUT_BYTES = 256 * 1024;
 
     private Proc() {
     }
@@ -54,7 +54,7 @@ public final class Proc {
 
     private static String read(Path p) throws IOException {
         try (InputStream in = Files.newInputStream(p)) {
-            return new String(in.readNBytes(MAX_OUTPUT), StandardCharsets.UTF_8);
+            return new String(in.readNBytes(MAX_OUTPUT_BYTES), StandardCharsets.UTF_8);
         }
     }
 }

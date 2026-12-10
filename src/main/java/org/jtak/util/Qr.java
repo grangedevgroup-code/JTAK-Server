@@ -17,9 +17,25 @@ public final class Qr {
     private final boolean[][] dark;
     private final boolean[][] reserved;
 
+    // A version 1 code is 21 modules wide and each version adds 4.
+    private static final int VERSION_1_SIZE_MODULES = 21;
+    private static final int SIZE_STEP_MODULES = 4;
+    private static final int MAX_VERSION = 40;
+    // The most bytes a version 40 code holds at the low error correction level.
+    private static final int MAX_BYTES = 2953;
+    private static final int DEFLATE_BUFFER_BYTES = 8192;
+    // Byte mode starts with a 4-bit mode marker and a length of 8 bits, or 16 bits from version 10.
+    private static final int MODE_BITS = 4;
+    private static final int SHORT_LENGTH_BITS = 8;
+    private static final int LONG_LENGTH_BITS = 16;
+    private static final int LONG_LENGTH_FROM_VERSION = 10;
+    private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    // The PNG header holds width and height as four-byte numbers and five one-byte settings.
+    private static final int PNG_HEADER_BYTES = 13;
+
     private Qr(int version) {
         this.version = version;
-        this.size = version * 4 + 17;
+        this.size = VERSION_1_SIZE_MODULES + (version - 1) * SIZE_STEP_MODULES;
         this.dark = new boolean[size][size];
         this.reserved = new boolean[size][size];
     }
@@ -27,12 +43,13 @@ public final class Qr {
     /** Encodes UTF-8 text into the smallest QR code that holds it. */
     public static Qr encode(String text) {
         byte[] data = text.getBytes(StandardCharsets.UTF_8);
-        if (data.length > 2953) {
+        if (data.length > MAX_BYTES) {
             throw new IllegalArgumentException("too much text for a QR code");
         }
-        for (int v = 1; v <= 40; v++) {
-            int capacityBits = dataCodewords(v) * 8;
-            int needBits = 4 + (v < 10 ? 8 : 16) + data.length * 8;
+        for (int v = 1; v <= MAX_VERSION; v++) {
+            int capacityBits = dataCodewords(v) * Byte.SIZE;
+            int lengthBits = v < LONG_LENGTH_FROM_VERSION ? SHORT_LENGTH_BITS : LONG_LENGTH_BITS;
+            int needBits = MODE_BITS + lengthBits + data.length * Byte.SIZE;
             if (needBits <= capacityBits) {
                 Qr q = new Qr(v);
                 q.build(data);
@@ -93,14 +110,14 @@ public final class Qr {
         d.setInput(raw.toByteArray());
         d.finish();
         java.io.ByteArrayOutputStream z = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
+        byte[] buf = new byte[DEFLATE_BUFFER_BYTES];
         while (!d.finished()) {
             z.write(buf, 0, d.deflate(buf));
         }
         d.end();
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        out.writeBytes(new byte[] {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10});
-        java.nio.ByteBuffer ihdr = java.nio.ByteBuffer.allocate(13).putInt(px).putInt(px);
+        out.writeBytes(PNG_SIGNATURE);
+        java.nio.ByteBuffer ihdr = java.nio.ByteBuffer.allocate(PNG_HEADER_BYTES).putInt(px).putInt(px);
         ihdr.put((byte) 1).put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0);
         chunk(out, "IHDR", ihdr.array());
         chunk(out, "IDAT", z.toByteArray());
@@ -126,13 +143,15 @@ public final class Qr {
             for (int x = -4; x < size + 4; x++) {
                 boolean top = get(x, y);
                 boolean bottom = get(x, y + 1);
-                sb.append(top ? (bottom ? ' ' : '▄') : (bottom ? '▀' : '█'));
+                sb.append(halfBlock(top, bottom));
             }
             sb.append('\n');
         }
         return sb.toString();
     }
 
+    // Counts the modules left for data in a version, using the QR standard's formula.
+    @SuppressWarnings("checkstyle:magicnumber")
     private static int rawModules(int v) {
         int n = (16 * v + 128) * v + 64;
         if (v >= 2) {
@@ -284,7 +303,10 @@ public final class Qr {
         int[] align = alignmentPositions();
         for (int i = 0; i < align.length; i++) {
             for (int j = 0; j < align.length; j++) {
-                boolean corner = (i == 0 && j == 0) || (i == 0 && j == align.length - 1) || (i == align.length - 1 && j == 0);
+                boolean corner =
+                        (i == 0 && j == 0)
+                                || (i == 0 && j == align.length - 1)
+                                || (i == align.length - 1 && j == 0);
                 if (!corner) {
                     drawAlignment(align[i], align[j]);
                 }
@@ -315,6 +337,8 @@ public final class Qr {
         }
     }
 
+    // Places the alignment patterns where the QR standard puts them for this version.
+    @SuppressWarnings("checkstyle:magicnumber")
     private int[] alignmentPositions() {
         if (version == 1) {
             return new int[0];
@@ -329,6 +353,8 @@ public final class Qr {
         return out;
     }
 
+    // Writes the format bits into the module positions the QR standard reserves for them.
+    @SuppressWarnings("checkstyle:magicnumber")
     private void drawFormat(int mask) {
         int data = FORMAT_LEVEL_M << 3 | mask;
         int rem = data;
@@ -354,6 +380,8 @@ public final class Qr {
         set(8, size - 8, true);
     }
 
+    // Writes the version bits into the module positions the QR standard reserves for them.
+    @SuppressWarnings("checkstyle:magicnumber")
     private void drawVersion() {
         if (version < 7) {
             return;
@@ -419,6 +447,8 @@ public final class Qr {
         }
     }
 
+    // Scores a mask with the QR standard's four penalty rules, where lower is better.
+    @SuppressWarnings("checkstyle:magicnumber")
     private long penalty() {
         long p = 0;
         for (int pass = 0; pass < 2; pass++) {
@@ -482,5 +512,19 @@ public final class Qr {
         byte[] bytes() {
             return buf;
         }
+    }
+
+    // The terminal character that draws two stacked modules, where a set module shows as blank.
+    private static char halfBlock(boolean top, boolean bottom) {
+        if (top && bottom) {
+            return ' ';
+        }
+        if (top) {
+            return '▄';
+        }
+        if (bottom) {
+            return '▀';
+        }
+        return '█';
     }
 }

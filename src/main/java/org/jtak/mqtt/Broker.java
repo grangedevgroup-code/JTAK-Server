@@ -24,6 +24,12 @@ import static org.jtak.mqtt.Packets.u16;
 
 /** A small MQTT broker with QoS 0 delivery, enough for Meshtastic gateways and similar devices. */
 public final class Broker implements AutoCloseable {
+    private static final int CONNECT_WAIT_MS = 20_000;
+
+    private static final int OUTBOX_PACKETS = 512;
+    // MQTT lets a client go silent for one and a half keep-alive periods, or 30 minutes when it sets none.
+    private static final double KEEP_ALIVE_GRACE = 1.5;
+    private static final int NO_KEEP_ALIVE_TIMEOUT_MS = 30 * 60_000;
     private static final Logger LOG = Logger.getLogger(Broker.class.getName());
 
     /** Decides whether a client may connect. */
@@ -42,7 +48,7 @@ public final class Broker implements AutoCloseable {
         final Socket socket;
         final String id;
         final List<String> subs = new CopyOnWriteArrayList<>();
-        final BlockingQueue<byte[]> out = new ArrayBlockingQueue<>(512);
+        final BlockingQueue<byte[]> out = new ArrayBlockingQueue<>(OUTBOX_PACKETS);
         volatile boolean done;
 
         Session(Socket socket, String id) {
@@ -97,7 +103,7 @@ public final class Broker implements AutoCloseable {
     public int listen(String host, int port) throws IOException {
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
-        ss.bind(new InetSocketAddress(host == null || host.isEmpty() ? null : InetAddress.getByName(host), port));
+        org.jtak.net.Ports.bind(ss, org.jtak.net.Ports.address(host, port), 0, "MQTT");
         server = ss;
         Thread.ofPlatform().daemon().name("mqtt-accept").start(() -> {
             while (!ss.isClosed()) {
@@ -135,7 +141,7 @@ public final class Broker implements AutoCloseable {
     private void handle(Socket c) {
         Session s = null;
         try {
-            c.setSoTimeout(20_000);
+            c.setSoTimeout(CONNECT_WAIT_MS);
             InputStream in = new BufferedInputStream(c.getInputStream());
             Packets.Packet p = Packets.read(in, maxPacket);
             if (p.kind() != Packets.CONNECT) {
@@ -177,7 +183,10 @@ public final class Broker implements AutoCloseable {
             Thread.ofPlatform().daemon().name("mqtt-out").start(ses::writer);
             s.send(encode(Packets.CONNACK, 0, new byte[] {0, 0}));
             LOG.info("mqtt client connected client=" + clientId + " remote=" + c.getRemoteSocketAddress());
-            c.setSoTimeout(keepAlive == 0 ? 30 * 60_000 : keepAlive * 1500);
+            c.setSoTimeout(
+                    keepAlive == 0
+                            ? NO_KEEP_ALIVE_TIMEOUT_MS
+                            : (int) (keepAlive * KEEP_ALIVE_GRACE * 1000));
             while (!s.done && !closed) {
                 p = Packets.read(in, maxPacket);
                 switch (p.kind()) {

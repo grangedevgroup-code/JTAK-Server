@@ -216,7 +216,7 @@ class ServerTest {
     }
 
     @Test
-    void protobufNegotiation() throws Exception {
+    void negotiatesTakProtocolVersion() throws Exception {
         try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
             assertNotNull(a.next("t-x-takp-v", 5000));
             CotEvent q = CotEvent.create("proto-q", "t-x-takp-q", 60);
@@ -381,7 +381,17 @@ class ServerTest {
     }
 
     @Test
-    void apiBasics() throws Exception {
+    void apiDescriptionIsServedToSignedInUsersOnly() throws Exception {
+        assertEquals(401, call("GET", "/api/openapi.json", null, null).statusCode());
+        HttpResponse<String> doc = call("GET", "/api/openapi.json", basic("root", "rootpass1"), null);
+        assertEquals(200, doc.statusCode());
+        assertTrue(doc.body().contains("\"/Marti/api/version\"") && doc.body().contains("\"openapi\":\"3.1.0\""),
+                doc.body().substring(0, Math.min(200, doc.body().length())));
+        assertEquals(doc.body(), call("GET", "/v3/api-docs", basic("root", "rootpass1"), null).body());
+    }
+
+    @Test
+    void versionIsPublicAndUserListNeedsAdmin() throws Exception {
         HttpClient plain = HttpClient.newHttpClient();
         HttpResponse<String> v = plain.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http
                 + "/Marti/api/version")).build(), HttpResponse.BodyHandlers.ofString());
@@ -447,8 +457,13 @@ class ServerTest {
     }
 
     static HttpResponse<String> call(String method, String path, String auth, String body) throws Exception {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
-                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+        HttpRequest.Builder b =
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
+                        .method(
+                                method,
+                                body == null
+                                        ? HttpRequest.BodyPublishers.noBody()
+                                        : HttpRequest.BodyPublishers.ofString(body));
         if (auth != null) {
             b.header("Authorization", auth);
         }
@@ -513,7 +528,10 @@ class ServerTest {
         HttpResponse<byte[]> zip = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).build(),
                 HttpResponse.BodyHandlers.ofByteArray());
         assertEquals(200, zip.statusCode());
-        assertTrue(zipNames(zip.body()).stream().anyMatch(n -> n.startsWith("certs/alice-") && n.endsWith(".p12")), zipNames(zip.body()).toString());
+        assertTrue(
+                zipNames(zip.body()).stream()
+                        .anyMatch(n -> n.startsWith("certs/alice-") && n.endsWith(".p12")),
+                zipNames(zip.body()).toString());
         assertEquals(404, HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(url)).build(),
                 HttpResponse.BodyHandlers.discarding()).statusCode(), "links work once");
         assertEquals(403, call("POST", "/api/package/link", alice(), "{\"user\":\"bob\"}").statusCode());
@@ -646,8 +664,20 @@ class ServerTest {
             z.putNextEntry(new java.util.zip.ZipEntry("../escape.png"));
             z.write(new byte[] {1});
         }
-        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/Marti/api/iconset"))
-                .header("Authorization", root).POST(HttpRequest.BodyPublishers.ofByteArray(buf.toByteArray())).build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> up =
+                HttpClient.newHttpClient()
+                        .send(
+                                HttpRequest.newBuilder(
+                                                URI.create(
+                                                        "http://127.0.0.1:"
+                                                                + http
+                                                                + "/Marti/api/iconset"))
+                                        .header("Authorization", root)
+                                        .POST(
+                                                HttpRequest.BodyPublishers.ofByteArray(
+                                                        buf.toByteArray()))
+                                        .build(),
+                                HttpResponse.BodyHandlers.ofString());
         assertEquals(200, up.statusCode(), up.body());
         assertEquals(200, call("GET", "/Marti/api/icon/set1/grp/a.png", alice(), null).statusCode());
         assertEquals(200, call("GET", "/Marti/api/iconimage?iconsetpath=set1/grp/a.png", alice(), null).statusCode());
@@ -842,11 +872,21 @@ class ServerTest {
             z.write("line one\n".getBytes(StandardCharsets.UTF_8));
             z.closeEntry();
         }
-        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:" + http + "/Marti/ErrorLog?uid=ANDROID-1&callsign=ALPHA&platform=ATAK"))
-                .header("Authorization", alice())
-                .POST(HttpRequest.BodyPublishers.ofString(Base64.getEncoder().encodeToString(zip.toByteArray()))).build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> up =
+                HttpClient.newHttpClient()
+                        .send(
+                                HttpRequest.newBuilder(
+                                                URI.create(
+                                                        "http://127.0.0.1:"
+                                                                + http
+                                                                + "/Marti/ErrorLog?uid=ANDROID-1&callsign=ALPHA&platform=ATAK"))
+                                        .header("Authorization", alice())
+                                        .POST(
+                                                HttpRequest.BodyPublishers.ofString(
+                                                        Base64.getEncoder()
+                                                                .encodeToString(zip.toByteArray())))
+                                        .build(),
+                                HttpResponse.BodyHandlers.ofString());
         assertEquals(200, up.statusCode(), up.body());
         String logs = call("GET", "/api/client-logs", root, null).body();
         assertTrue(logs.contains("atak.log") && logs.contains("ALPHA"), logs);
@@ -874,7 +914,8 @@ class ServerTest {
         }
 
         @Override
-        public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket ws, CharSequence data, boolean last) {
+        public java.util.concurrent.CompletionStage<?> onText(
+                java.net.http.WebSocket ws, CharSequence data, boolean last) {
             text.append(data);
             if (last) {
                 got.offer(text.toString());
@@ -885,7 +926,8 @@ class ServerTest {
         }
 
         @Override
-        public java.util.concurrent.CompletionStage<?> onBinary(java.net.http.WebSocket ws, java.nio.ByteBuffer data, boolean last) {
+        public java.util.concurrent.CompletionStage<?> onBinary(
+                java.net.http.WebSocket ws, java.nio.ByteBuffer data, boolean last) {
             byte[] b = new byte[data.remaining()];
             data.get(b);
             bin.write(b, 0, b.length);
@@ -907,7 +949,8 @@ class ServerTest {
         try (TakClient b = TakClient.tls("bob")) {
             assertNotNull(b.next("t-x-takp-v", 5000));
             long end = System.currentTimeMillis() + 5000;
-            while (server.broker.clients().stream().noneMatch(c -> c.kind.equals("websocket")) && System.currentTimeMillis() < end) {
+            while (server.broker.clients().stream().noneMatch(c -> c.kind.equals("websocket"))
+                    && System.currentTimeMillis() < end) {
                 Thread.sleep(50);
             }
             CotEvent e = CotEvent.parse(sa("WS-ALICE", "WSALICE"));
@@ -1444,7 +1487,15 @@ class ServerTest {
             assertEquals(200, call("PUT", "/api/server-plugins/echo/settings", root, "{\"color\":\"red\",\"apiKey\":\"s3cret\"}").statusCode());
             list = call("GET", "/api/server-plugins", root, null).body();
             assertFalse(list.contains("s3cret"), "secret settings must be masked");
-            String red = waitFor(() -> { HttpResponse<String> x = call("GET", "/plugins/echo/", alice(), null); return x.statusCode() + " " + x.body(); }, "\"color\":\"red\"", 60_000);
+            String red =
+                    waitFor(
+                            () -> {
+                                HttpResponse<String> x =
+                                        call("GET", "/plugins/echo/", alice(), null);
+                                return x.statusCode() + " " + x.body();
+                            },
+                            "\"color\":\"red\"",
+                            60_000);
             assertTrue(red.contains("\"apiKey\":\"s3cret\""), red);
 
             String marti = call("GET", "/Marti/api/plugins/info/all", alice(), null).body();
@@ -1552,7 +1603,12 @@ class ServerTest {
         String alice = basic("alice", "alicepass1");
         String carol = basic("carol", "carolpass");
         String root = basic("root", "rootpass1");
-        String png = Base64.getEncoder().encodeToString(new byte[] {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13});
+        String png =
+                Base64.getEncoder()
+                        .encodeToString(
+                                new byte[] {
+                                    (byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13
+                                });
         long now = System.currentTimeMillis();
         String t0 = java.time.Instant.ofEpochMilli(now).toString();
         String t1 = java.time.Instant.ofEpochMilli(now + 600_000).toString();
@@ -1598,8 +1654,13 @@ class ServerTest {
         HttpResponse<String> renew = call("POST", "/api/certs/server/renew", root, null);
         assertEquals(200, renew.statusCode(), renew.body());
         assertTrue(!before.equals(server.serverCert().getSerialNumber()), "the server certificate was not replaced");
-        javax.net.ssl.SSLContext trust = Tls.context(server.ca.issueClient("probe", Duration.ofDays(1)).key(),
-                new X509Certificate[] {server.ca.issueClient("probe", Duration.ofDays(1)).cert()}, List.of(server.ca.cert()));
+        javax.net.ssl.SSLContext trust =
+                Tls.context(
+                        server.ca.issueClient("probe", Duration.ofDays(1)).key(),
+                        new X509Certificate[] {
+                            server.ca.issueClient("probe", Duration.ofDays(1)).cert()
+                        },
+                        List.of(server.ca.cert()));
         try (javax.net.ssl.SSLSocket ss = (javax.net.ssl.SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", https)) {
             ss.startHandshake();
             X509Certificate served = (X509Certificate) ss.getSession().getPeerCertificates()[0];
@@ -1681,15 +1742,24 @@ class ServerTest {
         assertEquals(403, bytes("/api/package?type=cert&user=bob", alice).statusCode());
 
         java.util.concurrent.LinkedBlockingQueue<String> logs = new java.util.concurrent.LinkedBlockingQueue<>();
-        java.net.http.WebSocket ws = HttpClient.newHttpClient().newWebSocketBuilder().header("Authorization", root)
-                .buildAsync(URI.create("ws://127.0.0.1:" + http + "/api/logs/stream"), new java.net.http.WebSocket.Listener() {
-                    @Override
-                    public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket w, CharSequence data, boolean last) {
-                        logs.add(data.toString());
-                        w.request(1);
-                        return null;
-                    }
-                }).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        java.net.http.WebSocket ws =
+                HttpClient.newHttpClient()
+                        .newWebSocketBuilder()
+                        .header("Authorization", root)
+                        .buildAsync(
+                                URI.create("ws://127.0.0.1:" + http + "/api/logs/stream"),
+                                new java.net.http.WebSocket.Listener() {
+                                    @Override
+                                    public java.util.concurrent.CompletionStage<?> onText(
+                                            java.net.http.WebSocket w,
+                                            CharSequence data,
+                                            boolean last) {
+                                        logs.add(data.toString());
+                                        w.request(1);
+                                        return null;
+                                    }
+                                })
+                        .get(5, java.util.concurrent.TimeUnit.SECONDS);
         Thread.sleep(700);
         bytes("/api/package?type=tcp", alice);
         String line = logs.poll(5, java.util.concurrent.TimeUnit.SECONDS);

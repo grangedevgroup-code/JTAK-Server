@@ -143,7 +143,8 @@ public final class Wire {
 
     /** Appending writer. */
     public static final class Writer {
-        private final ByteArrayOutputStream o = new ByteArrayOutputStream(256);
+        private static final int START_BYTES = 256;
+        private final ByteArrayOutputStream o = new ByteArrayOutputStream(START_BYTES);
 
         public Writer varintRaw(long v) {
             while ((v & ~0x7fL) != 0) {

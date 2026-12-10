@@ -25,6 +25,8 @@ import static org.jtak.api.Api.USER;
 
 /** The JSON API behind the web dashboard, plus sign-in and sign-out. */
 final class AdminRoutes {
+    private static final int MAX_LOG_LINES = 500;
+    private static final int DEFAULT_LINK_MINUTES = 30;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(AdminRoutes.class.getName());
     private final Api api;
 
@@ -81,7 +83,7 @@ final class AdminRoutes {
         r.add("GET", "/api/settings", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/settings", ADMIN, this::putConfig);
         r.add("GET", "/api/logs", ADMIN, q -> Response.json(org.jtak.util.LogBuffer.get().since(
-                MartiRoutes.parseLong(q.query("after"), 0), 500)));
+                MartiRoutes.parseLong(q.query("after"), 0), MAX_LOG_LINES)));
         r.add("GET", "/api/devices", SIGNED_IN, this::devices);
         r.add("GET", "/api/emergencies", SIGNED_IN, this::emergencies);
         r.add("DELETE", "/api/emergencies/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
@@ -121,7 +123,7 @@ final class AdminRoutes {
         }
         String sid = api.newSession(id);
         return Response.json(Json.map("name", id.name(), "admin", id.admin()))
-                .cookie(api.sessionCookie(q, sid, 12 * 3600));
+                .cookie(api.sessionCookie(q, sid, Api.SESSION_SECONDS));
     }
 
     private Response logout(Request q) {
@@ -221,8 +223,8 @@ final class AdminRoutes {
         String user = Json.str(m, "user", id.name());
         String host = Json.str(m, "host", api.hostOf(q)).strip();
         String kind = Json.str(m, "kind", "atak");
-        if (!host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
-            return Response.text(400, "bad host name");
+        if (!org.jtak.util.Hosts.isNameOrAddress(host)) {
+            return Response.text(400, org.jtak.util.Hosts.INVALID);
         }
         Config c = api.config();
         String text;
@@ -235,13 +237,14 @@ final class AdminRoutes {
                 if (api.server.directory.user(user) == null) {
                     return Response.text(404, "no such user");
                 }
-                org.jtak.auth.Tokens.Created t = api.server.tokens.createEnrollment(user, java.time.Duration.ofHours(24));
+                org.jtak.auth.Tokens.Created t =
+                        api.server.tokens.createEnrollment(user, java.time.Duration.ofHours(24));
                 text = Packages.enrollLink(c, host, user, t.token());
                 expires = Json.str(t.info(), "expires", "");
             }
             case "itak" -> text = Packages.itakString(c, host, false);
             case "itak-tcp" -> text = Packages.itakString(c, host, true);
-            case "dashboard" -> text = "https://" + (host.contains(":") && !host.startsWith("[") && host.indexOf(':') != host.lastIndexOf(':') ? "[" + host + "]" : host) + ":" + c.httpsPort + "/";
+            case "dashboard" -> text = "https://" + org.jtak.util.Hosts.forUrl(host) + ":" + c.httpsPort + "/";
             default -> {
                 return Response.text(400, "kind must be atak, itak, itak-tcp or dashboard");
             }
@@ -351,8 +354,8 @@ final class AdminRoutes {
             return Response.text(403, "you may only download your own package");
         }
         String host = q.query("host", api.hostOf(q));
-        if (!host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
-            return Response.text(400, "bad host name");
+        if (!org.jtak.util.Hosts.isNameOrAddress(host)) {
+            return Response.text(400, org.jtak.util.Hosts.INVALID);
         }
         return buildPackage(kind, user, host);
     }
@@ -403,7 +406,7 @@ final class AdminRoutes {
         String kind = Json.str(m, "type", "cert");
         String user = Json.str(m, "user", "").isBlank() ? id.name() : Json.str(m, "user", "").strip();
         String host = Json.str(m, "host", "").isBlank() ? api.hostOf(q) : Json.str(m, "host", "").strip();
-        long minutes = Json.num(m, "minutes", 30);
+        long minutes = Json.num(m, "minutes", DEFAULT_LINK_MINUTES);
         boolean plain = Json.bool(m, "plain", false);
         if (!List.of("tcp", "enroll", "cert").contains(kind)) {
             return Response.json(400, Json.map("error", "type must be tcp, enroll or cert"));
@@ -414,8 +417,8 @@ final class AdminRoutes {
         if (kind.equals("cert") && api.server.directory.user(user) == null) {
             return Response.json(404, Json.map("error", "no such user"));
         }
-        if (!host.matches("[A-Za-z0-9.\\-]{1,253}")) {
-            return Response.json(400, Json.map("error", "bad host name"));
+        if (!org.jtak.util.Hosts.isDnsName(host)) {
+            return Response.json(400, Json.map("error", org.jtak.util.Hosts.INVALID_DNS));
         }
         if (minutes <= 0 || minutes > 7 * 24 * 60) {
             minutes = 30;
@@ -443,8 +446,8 @@ final class AdminRoutes {
         if (kind.equals("cert") && api.server.directory.user(user) == null) {
             return Response.json(404, Json.map("error", "no such user"));
         }
-        if (!host.matches("[A-Za-z0-9.\\-]{1,253}")) {
-            return Response.json(400, Json.map("error", "bad host name"));
+        if (!org.jtak.util.Hosts.isDnsName(host)) {
+            return Response.json(400, Json.map("error", org.jtak.util.Hosts.INVALID_DNS));
         }
         LOG.info("connection package " + kind + " for " + user + " downloaded by " + id.name() + " from " + q.remote);
         return buildPackage(kind, user, host);
@@ -529,19 +532,23 @@ final class AdminRoutes {
 
     private static long[] folderSize(java.nio.file.Path root) throws java.io.IOException {
         long[] t = new long[2];
-        java.nio.file.Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<>() {
-            @Override
-            public java.nio.file.FileVisitResult visitFile(java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
-                t[0] += a.size();
-                t[1]++;
-                return java.nio.file.FileVisitResult.CONTINUE;
-            }
+        java.nio.file.Files.walkFileTree(
+                root,
+                new java.nio.file.SimpleFileVisitor<>() {
+                    @Override
+                    public java.nio.file.FileVisitResult visitFile(
+                            java.nio.file.Path f, java.nio.file.attribute.BasicFileAttributes a) {
+                        t[0] += a.size();
+                        t[1]++;
+                        return java.nio.file.FileVisitResult.CONTINUE;
+                    }
 
-            @Override
-            public java.nio.file.FileVisitResult visitFileFailed(java.nio.file.Path f, java.io.IOException e) {
-                return java.nio.file.FileVisitResult.CONTINUE;
-            }
-        });
+                    @Override
+                    public java.nio.file.FileVisitResult visitFileFailed(
+                            java.nio.file.Path f, java.io.IOException e) {
+                        return java.nio.file.FileVisitResult.CONTINUE;
+                    }
+                });
         return t;
     }
 

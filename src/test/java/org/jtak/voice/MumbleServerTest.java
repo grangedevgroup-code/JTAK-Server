@@ -310,8 +310,24 @@ class MumbleServerTest {
             String user = "Basic " + Base64.getEncoder().encodeToString("ann:Voice-pass-1".getBytes(StandardCharsets.UTF_8));
             String admin = "Basic " + Base64.getEncoder().encodeToString("boss:Voice-pass-1".getBytes(StandardCharsets.UTF_8));
             URI uri = URI.create("http://127.0.0.1:" + http + "/api/voice/users/" + cat.session);
-            assertEquals(403, h.send(HttpRequest.newBuilder(uri).DELETE().header("Authorization", user).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
-            assertEquals(204, h.send(HttpRequest.newBuilder(uri).DELETE().header("Authorization", admin).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+            assertEquals(
+                    403,
+                    h.send(
+                                    HttpRequest.newBuilder(uri)
+                                            .DELETE()
+                                            .header("Authorization", user)
+                                            .build(),
+                                    HttpResponse.BodyHandlers.ofString())
+                            .statusCode());
+            assertEquals(
+                    204,
+                    h.send(
+                                    HttpRequest.newBuilder(uri)
+                                            .DELETE()
+                                            .header("Authorization", admin)
+                                            .build(),
+                                    HttpResponse.BodyHandlers.ofString())
+                            .statusCode());
             assertNotNull(cat.await(Mumble.USER_REMOVE, 3000), "the kicked user was not told");
             assertEquals(404, h.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/api/voice/users/9999")).DELETE()
                     .header("Authorization", admin).build(), HttpResponse.BodyHandlers.ofString()).statusCode());

@@ -237,15 +237,28 @@ class MediaTest {
                         "rtsp://redguy:redpass123@127.0.0.1:" + rtspPort + "/live/uav1").redirectErrorStream(true).start();
                 assertTrue(red.waitFor(20, TimeUnit.SECONDS) && red.exitValue() != 0, "a reader outside the stream's groups got in");
                 String boss = ServerTest.basic("boss", "bosspass12");
-                java.util.function.BiFunction<String, String, Integer> call = (method, path) -> {
-                    try {
-                        return hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + c.httpPort + path))
-                                .header("Authorization", boss).method(method, java.net.http.HttpRequest.BodyPublishers.noBody()).build(),
-                                java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode();
-                    } catch (Exception e) {
-                        throw new AssertionError(e);
-                    }
-                };
+                java.util.function.BiFunction<String, String, Integer> call =
+                        (method, path) -> {
+                            try {
+                                return hc.send(
+                                                java.net.http.HttpRequest.newBuilder(
+                                                                java.net.URI.create(
+                                                                        "http://127.0.0.1:"
+                                                                                + c.httpPort
+                                                                                + path))
+                                                        .header("Authorization", boss)
+                                                        .method(
+                                                                method,
+                                                                java.net.http.HttpRequest
+                                                                        .BodyPublishers.noBody())
+                                                        .build(),
+                                                java.net.http.HttpResponse.BodyHandlers
+                                                        .discarding())
+                                        .statusCode();
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        };
                 assertEquals(200, call.apply("POST", "/api/video-record/live/uav1"));
                 assertEquals(409, call.apply("POST", "/api/video-record/live/uav1"));
                 assertTrue(get.apply("/api/video/streams", pilot).contains("\"recording\":true"));
@@ -273,9 +286,18 @@ class MediaTest {
                 double secs = Double.parseDouble(info.replaceFirst("(?s).*duration=([0-9.]+).*", "$1"));
                 int frames = Integer.parseInt(info.replaceFirst("(?s).*nb_read_frames=([0-9]+).*", "$1"));
                 assertTrue(secs > 3 && frames > 40, "the recording is too short: " + info);
-                java.net.http.HttpResponse<byte[]> part = hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(
-                        "http://127.0.0.1:" + c.httpPort + "/api/video/recordings/live/uav1/" + file)).header("Authorization", pilot)
-                        .header("Range", "bytes=4-11").build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+                java.net.http.HttpResponse<byte[]> part =
+                        hc.send(
+                                java.net.http.HttpRequest.newBuilder(
+                                                java.net.URI.create(
+                                                        "http://127.0.0.1:"
+                                                                + c.httpPort
+                                                                + "/api/video/recordings/live/uav1/"
+                                                                + file))
+                                        .header("Authorization", pilot)
+                                        .header("Range", "bytes=4-11")
+                                        .build(),
+                                java.net.http.HttpResponse.BodyHandlers.ofByteArray());
                 assertEquals(206, part.statusCode());
                 assertEquals("ftypisom", new String(part.body(), StandardCharsets.ISO_8859_1));
                 assertTrue(part.headers().firstValue("content-range").orElse("").startsWith("bytes 4-11/"));
@@ -303,7 +325,8 @@ class MediaTest {
             }
             return user;
         };
-        try (RtspServer rtsp = new RtspServer(reg); org.jtak.media.RtmpServer rtmp = new org.jtak.media.RtmpServer(reg)) {
+        try (RtspServer rtsp = new RtspServer(reg);
+                org.jtak.media.RtmpServer rtmp = new org.jtak.media.RtmpServer(reg)) {
             rtsp.auth = auth;
             rtmp.auth = auth;
             int port = rtsp.listen("127.0.0.1", 0);

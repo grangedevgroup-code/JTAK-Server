@@ -10,6 +10,7 @@ import org.jtak.http.Router;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
@@ -27,7 +28,7 @@ public final class Api {
     public static final String ADMIN = "admin";
     static final String SESSION_COOKIE = "JTAKSESSION";
     private static final SecureRandom RNG = new SecureRandom();
-    private static final long SESSION_SECONDS = 12 * 3600;
+    static final long SESSION_SECONDS = Duration.ofHours(12).toSeconds();
 
     final Server server;
     final Router router = new Router();
@@ -68,6 +69,7 @@ public final class Api {
         OpsRoutes ops = new OpsRoutes(this);
         ops.register(router);
         server.cloudWatch.samples = ops::samples;
+        new OpenApi(router, server.version).register(router);
         new WebRoutes().register(router);
     }
 
@@ -195,7 +197,10 @@ public final class Api {
                     }
                 }
                 if (c > 0) {
-                    Identity id = passwordOnly(server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1)));
+                    Identity id =
+                            passwordOnly(
+                                    server.directory.authenticate(
+                                            dec.substring(0, c), dec.substring(c + 1)));
                     if (id != null) {
                         r.attrs.put("via", "basic");
                         return id;

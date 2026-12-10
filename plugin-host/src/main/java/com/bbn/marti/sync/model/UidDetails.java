@@ -28,12 +28,48 @@ public class UidDetails implements Serializable {
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof UidDetails x && Objects.equals(type, x.type) && Objects.equals(callsign, x.callsign) && Objects.equals(title, x.title) && Objects.equals(iconsetPath, x.iconsetPath) && Objects.equals(color, x.color) && Objects.equals(attachments, x.attachments) && Objects.equals(name, x.name) && Objects.equals(category, x.category) && Objects.equals(location, x.location);
+        return o instanceof UidDetails x
+                && Objects.equals(type, x.type)
+                && Objects.equals(callsign, x.callsign)
+                && Objects.equals(title, x.title)
+                && Objects.equals(iconsetPath, x.iconsetPath)
+                && Objects.equals(color, x.color)
+                && Objects.equals(attachments, x.attachments)
+                && Objects.equals(name, x.name)
+                && Objects.equals(category, x.category)
+                && Objects.equals(location, x.location);
     }
 
     @Override
     public String toString() {
-        return "UidDetails [" + "type=" + type + ", " + "callsign=" + callsign + ", " + "title=" + title + ", " + "iconsetPath=" + iconsetPath + ", " + "color=" + color + ", " + "attachments=" + attachments + ", " + "name=" + name + ", " + "category=" + category + ", " + "location=" + location + "]";
+        return "UidDetails ["
+                + "type="
+                + type
+                + ", "
+                + "callsign="
+                + callsign
+                + ", "
+                + "title="
+                + title
+                + ", "
+                + "iconsetPath="
+                + iconsetPath
+                + ", "
+                + "color="
+                + color
+                + ", "
+                + "attachments="
+                + attachments
+                + ", "
+                + "name="
+                + name
+                + ", "
+                + "category="
+                + category
+                + ", "
+                + "location="
+                + location
+                + "]";
     }
 
 }

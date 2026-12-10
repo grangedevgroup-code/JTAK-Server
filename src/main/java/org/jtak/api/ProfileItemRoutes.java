@@ -18,7 +18,7 @@ import java.util.Set;
 
 import static org.jtak.api.Api.ADMIN;
 
-/** Single preferences and files that ride along on enrollment and connection profiles, filtered by group, device and tool. */
+/** Single preferences and files sent with enrollment and connection profiles, by group, device and tool. */
 final class ProfileItemRoutes {
     private static final String SECTION = "com.atakmap.app_preferences";
     private final Api api;
@@ -83,8 +83,14 @@ final class ProfileItemRoutes {
         boolean changed = false;
         for (Map<String, Object> it : db().values()) {
             String itTool = Json.str(it, "tool", "");
-            if (tool == null ? !itTool.isEmpty() || !Json.bool(it, enrollment ? "enrollment" : "connection", false)
-                    : !itTool.equalsIgnoreCase(tool)) {
+            boolean skip;
+            if (tool == null) {
+                String flag = enrollment ? "enrollment" : "connection";
+                skip = !itTool.isEmpty() || !Json.bool(it, flag, false);
+            } else {
+                skip = !itTool.equalsIgnoreCase(tool);
+            }
+            if (skip) {
                 continue;
             }
             String group = Json.str(it, "group", "");

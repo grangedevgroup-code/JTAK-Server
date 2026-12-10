@@ -14,6 +14,7 @@ import java.util.Map;
 
 /** Samples server load every ten seconds and keeps the last hour. */
 public final class Metrics {
+    private static final double MIN_RATE_INTERVAL_SECONDS = 0.001;
     private static final int KEEP = 360;
     private final Broker broker;
     private final Path dataDir;
@@ -30,7 +31,7 @@ public final class Metrics {
     public synchronized void sample() {
         long now = System.nanoTime();
         long routed = broker.routedCount();
-        double secs = Math.max(0.001, (now - lastNanos) / 1e9);
+        double secs = Math.max(MIN_RATE_INTERVAL_SECONDS, (now - lastNanos) / 1e9);
         double rate = (routed - lastRouted) / secs;
         lastRouted = routed;
         lastNanos = now;
@@ -44,7 +45,7 @@ public final class Metrics {
             dropped += c.dropped.get();
         }
         samples.addLast(Json.map("time", Instant.now().toString(), "clients", clients,
-                "connections", broker.clients().size(), "messagesPerSecond", Math.round(rate * 10) / 10.0,
+                "connections", broker.clients().size(), "messagesPerSecond", org.jtak.util.Numbers.round(rate, 1),
                 "heapMB", (rt.totalMemory() - rt.freeMemory()) >> 20, "load", loadAverage(), "dropped", dropped));
         while (samples.size() > KEEP) {
             samples.removeFirst();
@@ -72,6 +73,7 @@ public final class Metrics {
                 return Double.parseDouble(Files.readString(p).split("\\s+")[0]);
             }
         } catch (IOException | RuntimeException e) {
+            // A value the system does not expose is reported as unavailable.
             return -1;
         }
         return -1;

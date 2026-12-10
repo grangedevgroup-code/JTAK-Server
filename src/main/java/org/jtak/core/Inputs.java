@@ -113,7 +113,10 @@ public final class Inputs {
 
         private void prune(Instant now) {
             Instant cutoff = now.minus(SYNC_RETENTION);
-            latest.entrySet().removeIf(en -> seen.get(en.getKey()).isBefore(cutoff) || en.getValue().event.isStale(now));
+            latest.entrySet()
+                    .removeIf(en ->
+                            seen.get(en.getKey()).isBefore(cutoff)
+                                    || en.getValue().event.isStale(now));
             seen.keySet().retainAll(latest.keySet());
         }
 
@@ -273,12 +276,13 @@ public final class Inputs {
             return "protocol must be one of " + String.join(", ", PROTOCOLS);
         }
         long port = Json.num(def, "port", 0);
-        if (port < 1 || port > 65535) {
+        if (port < 1 || port > org.jtak.net.Ports.MAX_PORT) {
             return "port must be between 1 and 65535";
         }
         Config c = config.get();
         boolean udp = proto.equals("udp") || proto.equals("mcast");
-        List<Integer> core = udp ? List.of(c.udpPort, c.multicastEnabled ? c.multicastPort : -1)
+        int multicastPort = c.multicastEnabled ? c.multicastPort : -1;
+        List<Integer> core = udp ? List.of(c.udpPort, multicastPort)
                 : List.of(c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort);
         if (core.contains((int) port)) {
             return "port " + port + " is already used by a built-in listener";

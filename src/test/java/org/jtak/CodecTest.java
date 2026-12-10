@@ -45,7 +45,7 @@ class CodecTest {
     }
 
     @Test
-    void cotParse() {
+    void parsesSituationAwarenessEvent() {
         CotEvent e = CotEvent.parse(SA);
         assertEquals("ANDROID-1", e.uid);
         assertEquals("ALPHA", e.callsign());
@@ -79,7 +79,7 @@ class CodecTest {
     }
 
     @Test
-    void controlMessage() {
+    void controlMessageRoundTrips() {
         TakProto.Message m = TakProto.decode(TakProto.encodeControl(1, 1));
         assertEquals(1, m.minVersion());
         assertEquals(1, m.maxVersion());
@@ -87,7 +87,7 @@ class CodecTest {
     }
 
     @Test
-    void streamFraming() throws Exception {
+    void splitsStreamIntoEvents() throws Exception {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         o.writeBytes("\n  ".getBytes(StandardCharsets.UTF_8));
         o.writeBytes(SA.getBytes(StandardCharsets.UTF_8));

@@ -115,6 +115,7 @@ public final class Ldap {
                 }
             }
         } catch (NamingException e) {
+            // A group name that is not a valid distinguished name is not a TAK group.
             return null;
         }
         return null;

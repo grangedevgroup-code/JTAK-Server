@@ -7,6 +7,12 @@ import java.util.List;
 
 /** HPACK header compression from RFC 7541, decoding everything and encoding plain literals. */
 public final class Hpack {
+    // The Huffman code covers 256 byte values and an end-of-string symbol, which fits in a trie of under 600 nodes.
+    private static final int HUFFMAN_SYMBOLS = 257;
+    private static final int END_OF_STRING = 256;
+    private static final int TRIE_NODES = 600;
+    // Integers past 2 to the 28th are rejected, which is 21 bits of continuation after the prefix.
+    private static final int MAX_INTEGER_SHIFT = 21;
     private Hpack() {
     }
 
@@ -143,9 +149,9 @@ public final class Hpack {
 
     /** A binary trie over the Huffman codes, two ints per node, leaves stored as minus symbol minus one. */
     private static int[] buildTree() {
-        int[] tree = new int[2 * 600];
+        int[] tree = new int[2 * TRIE_NODES];
         int next = 1;
-        for (int sym = 0; sym < 257; sym++) {
+        for (int sym = 0; sym < HUFFMAN_SYMBOLS; sym++) {
             int code = CODES[sym];
             int len = LENGTHS[sym];
             int node = 0;
@@ -178,7 +184,7 @@ public final class Hpack {
                 allOnes &= bit == 1;
                 if (v < 0) {
                     int sym = -v - 1;
-                    if (sym == 256) {
+                    if (sym == END_OF_STRING) {
                         throw new HpackException("Huffman string contains EOS");
                     }
                     out.write(sym);
@@ -305,7 +311,7 @@ public final class Hpack {
                     throw new HpackException("truncated integer");
                 }
                 int c = b[pos++] & 0xff;
-                if (shift > 21) {
+                if (shift > MAX_INTEGER_SHIFT) {
                     throw new HpackException("integer too large");
                 }
                 v += (c & 0x7f) << shift;

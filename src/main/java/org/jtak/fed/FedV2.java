@@ -28,9 +28,16 @@ import java.util.logging.Logger;
 
 /** Serves federation protocol version 2 over gRPC and runs outgoing v2 links. */
 final class FedV2 {
+    // An event waits briefly for the federate's stream, and never longer than shortly after the call opened.
+    private static final long EVENT_WAIT_MS = 10_000;
+    private static final long CALL_SETUP_MS = 30_000;
+    private static final int READ_TIMEOUT_MS = 20_000;
+
+    private static final int CALL_TIMEOUT_SECONDS = 20;
+    private static final int FAILURE_WAIT_SECONDS = 30;
     private static final Logger LOG = Logger.getLogger(FedV2.class.getName());
     static final String SERVICE = "/com.atakmap.FederatedChannel/";
-    private static final int MAX_MESSAGE = 8 << 20;
+    private static final int MAX_MESSAGE_BYTES = 8 << 20;
     private static final long LINGER_MS = 5_000;
     private static final int ROL_PENDING = 1000;
 
@@ -68,7 +75,7 @@ final class FedV2 {
             try {
                 ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
-                ss.bind(new InetSocketAddress(server.config().bind, want), 64);
+                org.jtak.net.Ports.bind(ss, new InetSocketAddress(server.config().bind, want), 64, "federation v2");
                 socket = ss;
                 port = want;
                 Thread.ofVirtual().name("federation-v2-accept").start(() -> accept(ss, token));
@@ -175,7 +182,7 @@ final class FedV2 {
         public void event(byte[] encoded) throws IOException {
             Grpc.ServerCall c;
             synchronized (this) {
-                long until = Math.min(System.currentTimeMillis() + 10_000, created + 30_000);
+                long until = Math.min(System.currentTimeMillis() + EVENT_WAIT_MS, created + CALL_SETUP_MS);
                 while (events == null && !closed.isDone() && System.currentTimeMillis() < until) {
                     try {
                         wait(1000);
@@ -270,8 +277,16 @@ final class FedV2 {
     private void connection(Socket s, boolean token) {
         String remote = s.getRemoteSocketAddress().toString();
         try {
-            s.setSoTimeout(20_000);
-            SSLSocket tls = (SSLSocket) fed.context().getSocketFactory().createSocket(s, s.getInetAddress().getHostAddress(), s.getPort(), true);
+            s.setSoTimeout(READ_TIMEOUT_MS);
+            SSLSocket tls =
+                    (SSLSocket)
+                            fed.context()
+                                    .getSocketFactory()
+                                    .createSocket(
+                                            s,
+                                            s.getInetAddress().getHostAddress(),
+                                            s.getPort(),
+                                            true);
             tls.setUseClientMode(false);
             if (token) {
                 tls.setWantClientAuth(true);
@@ -282,7 +297,7 @@ final class FedV2 {
             tls.startHandshake();
             tls.setSoTimeout(0);
             Certificate[] chain = peerChain(tls);
-            Http2.serve(tls, st -> call(new Grpc.ServerCall(st, MAX_MESSAGE), chain, remote, token));
+            Http2.serve(tls, st -> call(new Grpc.ServerCall(st, MAX_MESSAGE_BYTES), chain, remote, token));
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.INFO, "federation v2 connection from " + remote + " failed: " + e.getMessage());
             Federation.closeQuietly(s);
@@ -412,8 +427,11 @@ final class FedV2 {
                 return;
             }
             String grp = Json.str(claims, "grp", "");
-            boolean ok = grp.isEmpty() ? fed.hub().tokenAllowed(claims) || FedTokens.allowed(fed.config.snapshot(), claims)
-                    : fed.hub().tokenAllowed(claims);
+            boolean ok =
+                    grp.isEmpty()
+                            ? fed.hub().tokenAllowed(claims)
+                                    || FedTokens.allowed(fed.config.snapshot(), claims)
+                            : fed.hub().tokenAllowed(claims);
             if (!ok) {
                 c.finish(Grpc.PERMISSION_DENIED, grp.isEmpty() ? "the token is valid but its federate is not allowed to use tokens"
                         : "this federation hub token has been revoked or has expired");
@@ -475,8 +493,16 @@ final class FedV2 {
             return;
         }
         long days = Json.num(ca, "tokenAuthDays", 0);
-        long exp = days > 0 ? java.time.Instant.now().getEpochSecond() + days * 86_400 : 0;
-        String name = CertAuthority.commonName(cert) + " (" + CertAuthority.attribute(cert.getIssuerX500Principal(), "CN") + ")";
+        long exp =
+                days > 0
+                        ? java.time.Instant.now().getEpochSecond()
+                                + days * java.time.Duration.ofDays(1).toSeconds()
+                        : 0;
+        String name =
+                CertAuthority.commonName(cert)
+                        + " ("
+                        + CertAuthority.attribute(cert.getIssuerX500Principal(), "CN")
+                        + ")";
         String token = tokens.sign(name, FedConfig.norm(CertAuthority.fingerprint(cert)), caFp, exp);
         LOG.info("federation token issued to " + name);
         c.send(FigProto.encodeToken(token));
@@ -582,13 +608,13 @@ final class FedV2 {
     /** Connects an outgoing link over federation v2 and returns when the connection ends. */
     void connect(Federation.Link l, Map<String, Object> o) throws IOException {
         String host = Json.str(o, "address", "");
-        int port = (int) Json.num(o, "port", 9001);
+        int port = (int) Json.num(o, "port", FedConfig.DEFAULT_V2_PORT);
         String token = Json.str(o, "token", "");
         javax.net.ssl.SSLContext ctx = token.isEmpty() || token.equals("auto") ? fed.context() : fed.trustContext();
         SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket();
         l.socket = s;
-        s.connect(new InetSocketAddress(host, port), 15_000);
-        s.setSoTimeout(20_000);
+        s.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
+        s.setSoTimeout(READ_TIMEOUT_MS);
         alpn(s);
         s.startHandshake();
         if (!"h2".equals(s.getApplicationProtocol())) {
@@ -597,7 +623,7 @@ final class FedV2 {
         s.setSoTimeout(0);
         Certificate[] chain = s.getSession().getPeerCertificates();
         X509Certificate peer = (X509Certificate) chain[0];
-        String authority = host.contains(":") ? "[" + host + "]:" + port : host + ":" + port;
+        String authority = org.jtak.util.Hosts.forUrl(host) + ":" + port;
         Http2 conn = Http2.client(s);
         try {
             run(l, o, conn, authority, chain, peer);
@@ -618,7 +644,7 @@ final class FedV2 {
                 throw new IOException(e);
             }
             byte[] r = Grpc.unary(conn, authority, SERVICE + "GetAuthTokenByX509", List.of(),
-                    FigProto.encodeBlob(new FigProto.Blob(1, der, "")), MAX_MESSAGE, 20);
+                    FigProto.encodeBlob(new FigProto.Blob(1, der, "")), MAX_MESSAGE_BYTES, CALL_TIMEOUT_SECONDS);
             token = FigProto.decodeToken(r);
             if (token.isEmpty()) {
                 throw new IOException("the federate returned an empty token");
@@ -627,14 +653,35 @@ final class FedV2 {
         if (!token.isEmpty()) {
             auth.add(new Hpack.Field("authorization", "Bearer " + token));
         }
-        byte[] health = Grpc.unary(conn, authority, SERVICE + "HealthCheck", auth, FigProto.encodeHealth(FigProto.SERVING), MAX_MESSAGE, 20);
+        byte[] health =
+                Grpc.unary(
+                        conn,
+                        authority,
+                        SERVICE + "HealthCheck",
+                        auth,
+                        FigProto.encodeHealth(FigProto.SERVING),
+                        MAX_MESSAGE_BYTES,
+                        CALL_TIMEOUT_SECONDS);
         if (FigProto.decodeHealth(health) != FigProto.SERVING) {
             throw new IOException("the federate reports it is not serving");
         }
         Federation.Policy p = fed.policy(fed.config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
                 fed.caFingerprint(chain), Json.strings(o, "groups"));
-        p = new Federation.Policy(p.id(), l.name, p.caFingerprint(), p.in(), p.out(), p.groupMap(), p.auto(), p.fallback(),
-                p.maxHops(), p.hopLimits(), p.noAlerts(), p.noArchive(), p.disabled());
+        p =
+                new Federation.Policy(
+                        p.id(),
+                        l.name,
+                        p.caFingerprint(),
+                        p.in(),
+                        p.out(),
+                        p.groupMap(),
+                        p.auto(),
+                        p.fallback(),
+                        p.maxHops(),
+                        p.hopLimits(),
+                        p.noAlerts(),
+                        p.noArchive(),
+                        p.disabled());
         if (p.disabled()) {
             throw new IOException("this federate is disabled");
         }
@@ -702,13 +749,19 @@ final class FedV2 {
 
     private static Grpc.ClientCall open(Http2 conn, String authority, String method, List<Hpack.Field> auth,
             List<Grpc.ClientCall> calls) throws IOException {
-        Grpc.ClientCall c = Grpc.ClientCall.open(conn, authority, SERVICE + method, auth, MAX_MESSAGE);
+        Grpc.ClientCall c = Grpc.ClientCall.open(conn, authority, SERVICE + method, auth, MAX_MESSAGE_BYTES);
         calls.add(c);
         return c;
     }
 
-    private static Grpc.ClientCall subscribe(Http2 conn, String authority, String method, List<Hpack.Field> auth, byte[] sub,
-            List<Grpc.ClientCall> calls) throws IOException {
+    private static Grpc.ClientCall subscribe(
+            Http2 conn,
+            String authority,
+            String method,
+            List<Hpack.Field> auth,
+            byte[] sub,
+            List<Grpc.ClientCall> calls)
+            throws IOException {
         Grpc.ClientCall c = open(conn, authority, method, auth, calls);
         c.send(sub);
         c.closeSend();
@@ -732,10 +785,14 @@ final class FedV2 {
         });
     }
 
-    private static void healthLoop(Http2 conn, String authority, List<Hpack.Field> auth, CompletableFuture<String> failed) {
+    private static void healthLoop(
+            Http2 conn,
+            String authority,
+            List<Hpack.Field> auth,
+            CompletableFuture<String> failed) {
         while (!failed.isDone()) {
             try {
-                failed.get(30, TimeUnit.SECONDS);
+                failed.get(FAILURE_WAIT_SECONDS, TimeUnit.SECONDS);
                 return;
             } catch (java.util.concurrent.TimeoutException e) {
                 LOG.finest("health check due");
@@ -743,7 +800,15 @@ final class FedV2 {
                 return;
             }
             try {
-                byte[] r = Grpc.unary(conn, authority, SERVICE + "HealthCheck", auth, FigProto.encodeHealth(FigProto.SERVING), MAX_MESSAGE, 20);
+                byte[] r =
+                        Grpc.unary(
+                                conn,
+                                authority,
+                                SERVICE + "HealthCheck",
+                                auth,
+                                FigProto.encodeHealth(FigProto.SERVING),
+                                MAX_MESSAGE_BYTES,
+                                CALL_TIMEOUT_SECONDS);
                 if (FigProto.decodeHealth(r) != FigProto.SERVING) {
                     failed.complete("the federate reports it is not serving");
                 }

@@ -7,6 +7,7 @@ import java.util.Map;
 
 /** Small XML element tree that refuses DTDs and external entities. */
 public final class Xml {
+    private static final int MAX_ENTITY_CHARS = 12;
     private static final int MAX_DEPTH = 64;
 
     public final String name;
@@ -346,7 +347,7 @@ public final class Xml {
                 continue;
             }
             int semi = t.indexOf(';', k);
-            if (semi < 0 || semi - k > 12) {
+            if (semi < 0 || semi - k > MAX_ENTITY_CHARS) {
                 throw new XmlException("bad entity reference");
             }
             String ent = t.substring(k + 1, semi);

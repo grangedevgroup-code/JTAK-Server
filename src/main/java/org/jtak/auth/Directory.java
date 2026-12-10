@@ -21,13 +21,21 @@ import java.util.function.Supplier;
 
 /** Users, groups and issued certificates. */
 public final class Directory {
+    private static final int MAX_TRACKED_LOCKOUTS = 100_000;
+
+    private static final int MAX_NAME_CHARS = 128;
+    private static final int MAX_DIRECTORY_NAME_CHARS = 256;
+    // Each failed sign-in past the free ones locks the account a minute longer, up to 15 minutes.
+    private static final long LOCKOUT_STEP_MS = 60_000L;
+    private static final int MAX_LOCKOUT_STEPS = 15;
     private static final String DUMMY_HASH = Bcrypt.hash("not a real password", 10);
     private static final int FREE_ATTEMPTS = 5;
 
     private final Collection users;
     private final Collection groups;
     private final Collection certs;
-    private final List<java.util.function.Consumer<String>> userListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final List<java.util.function.Consumer<String>> userListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Collection inactive;
     private final Supplier<Config> config;
     private final Ldap ldap;
@@ -81,7 +89,10 @@ public final class Directory {
     }
 
     public static boolean validGroup(String name) {
-        return name != null && !name.isBlank() && name.length() <= 128 && name.chars().noneMatch(c -> c < 0x20);
+        return name != null
+                && !name.isBlank()
+                && name.length() <= MAX_NAME_CHARS
+                && name.chars().noneMatch(c -> c < 0x20);
     }
 
     public User user(String name) {
@@ -176,7 +187,7 @@ public final class Directory {
         if (password.length() < 8) {
             throw new IllegalArgumentException("passwords need at least 8 characters");
         }
-        if (password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+        if (password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Bcrypt.MAX_PASSWORD_BYTES) {
             throw new IllegalArgumentException("passwords can be at most 72 bytes");
         }
     }
@@ -283,7 +294,11 @@ public final class Directory {
 
     /** Checks a user name and password against local users and then LDAP, returning null on failure. */
     public Identity authenticate(String name, String password) {
-        if (name == null || password == null || name.isEmpty() || password.isEmpty() || name.length() > 256) {
+        if (name == null
+                || password == null
+                || name.isEmpty()
+                || password.isEmpty()
+                || name.length() > MAX_DIRECTORY_NAME_CHARS) {
             return null;
         }
         String k = key(name);
@@ -308,13 +323,21 @@ public final class Directory {
             lockouts.remove(k);
             return id;
         }
-        lockouts.compute(k, (key, old) -> {
-            int n = old == null ? 1 : old.failures + 1;
-            long until = n >= FREE_ATTEMPTS ? System.currentTimeMillis() + 60_000L * Math.min(15, n - FREE_ATTEMPTS + 1)
-                    : 0;
-            return new Lockout(n, until);
-        });
-        if (lockouts.size() > 100_000) {
+        lockouts.compute(
+                k,
+                (key, old) -> {
+                    int n = old == null ? 1 : old.failures + 1;
+                    long until =
+                            n >= FREE_ATTEMPTS
+                                    ? System.currentTimeMillis()
+                                            + LOCKOUT_STEP_MS
+                                                    * Math.min(
+                                                            MAX_LOCKOUT_STEPS,
+                                                            n - FREE_ATTEMPTS + 1)
+                                    : 0;
+                    return new Lockout(n, until);
+                });
+        if (lockouts.size() > MAX_TRACKED_LOCKOUTS) {
             lockouts.clear();
         }
         return null;

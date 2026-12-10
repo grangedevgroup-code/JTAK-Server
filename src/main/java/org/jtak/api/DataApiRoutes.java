@@ -27,8 +27,14 @@ import java.util.Set;
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.SIGNED_IN;
 
-/** The REST API for map objects, history, repeated objects, users, certificates and files used by scripts and dashboards. */
+/** The REST API that scripts and dashboards use for map objects, history, users, certificates and files. */
 final class DataApiRoutes {
+    private static final int MAX_QUERY_ROWS = 100_000;
+    private static final int MAX_TRACK_POINTS = 200_000;
+    private static final int MAX_KML_POINTS = 100_000;
+
+    // A WebP file is a 12-byte RIFF header naming the WEBP format.
+    private static final int RIFF_HEADER_BYTES = 12;
     private final Api api;
 
     DataApiRoutes(Api api) {
@@ -155,7 +161,7 @@ final class DataApiRoutes {
         Identity id = Api.who(q);
         Instant[] w = window(q, Duration.ofDays(1));
         long limit = MartiRoutes.parseLong(q.query("limit"), 1000);
-        if (limit <= 0 || limit > 100_000) {
+        if (limit <= 0 || limit > MAX_QUERY_ROWS) {
             limit = 1000;
         }
         String uid = q.query("uid", "");
@@ -203,6 +209,7 @@ final class DataApiRoutes {
             try {
                 e = CotEvent.parse(xml);
             } catch (RuntimeException ex) {
+                // An event that does not parse is skipped and the rest of the batch is kept.
                 continue;
             }
             Message m = new Message(e, null, groups);
@@ -258,7 +265,7 @@ final class DataApiRoutes {
         String uid = q.param("uid");
         History.Entry last = api.server.history.latest(uid);
         String type = last == null ? "a-u-G" : last.event().type;
-        CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", 20);
+        CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         e.detail.add("link").attr("uid", uid).attr("relation", "none").attr("type", type);
         e.detail.add("__forcedelete");
         Message m = new Message(e, null, new LinkedHashSet<>(api.writeGroups(id)));
@@ -292,7 +299,13 @@ final class DataApiRoutes {
         if (d.length > 6 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F') {
             return "image/gif";
         }
-        if (d.length > 12 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' && d[8] == 'W' && d[9] == 'E') {
+        if (d.length > RIFF_HEADER_BYTES
+                && d[0] == 'R'
+                && d[1] == 'I'
+                && d[2] == 'F'
+                && d[3] == 'F'
+                && d[8] == 'W'
+                && d[9] == 'E') {
             return "image/webp";
         }
         return null;
@@ -323,12 +336,18 @@ final class DataApiRoutes {
             }
         }
         Set<String> want = new LinkedHashSet<>(uids);
-        List<History.Entry> hits = api.server.history.search(from, to,
-                rec -> want.contains(Json.str(rec, "uid", "")) && Api.visible(id, Json.strings(rec, "groups"), null), 200_000);
+        List<History.Entry> hits =
+                api.server.history.search(
+                        from,
+                        to,
+                        rec ->
+                                want.contains(Json.str(rec, "uid", ""))
+                                        && Api.visible(id, Json.strings(rec, "groups"), null),
+                        MAX_TRACK_POINTS);
         Map<String, Map<String, Object>> out = new LinkedHashMap<>();
         for (History.Entry h : hits) {
             CotEvent e = h.event();
-            if (Math.abs(e.lat) > 90 || Math.abs(e.lon) > 180) {
+            if (!org.jtak.util.Geo.isOnGlobe(e.lat, e.lon)) {
                 continue;
             }
             Map<String, Object> t = out.computeIfAbsent(e.uid, k -> Json.map("callsign", "", "points", new ArrayList<>()));
@@ -352,7 +371,7 @@ final class DataApiRoutes {
         List<String> uids = splitList(q.query("uid", ""));
         List<History.Entry> hits = api.server.history.search(w[0], w[1],
                 rec -> (uids.isEmpty() || uids.contains(Json.str(rec, "uid", "")))
-                        && Api.visible(id, Json.strings(rec, "groups"), null), 100_000);
+                        && Api.visible(id, Json.strings(rec, "groups"), null), MAX_KML_POINTS);
         return Response.bytes(200, "application/vnd.google-earth.kml+xml",
                 OpsRoutes.tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("tracks.kml");
     }
@@ -404,10 +423,8 @@ final class DataApiRoutes {
             return Response.json(400, Json.map("error", "you cannot remove your own administrator access"));
         }
         List<String> groups = Json.strings(b, "groups");
-        List<String> in = b.containsKey("in") ? Json.strings(b, "in") : b.containsKey("inGroups") ? Json.strings(b, "inGroups")
-                : !groups.isEmpty() ? groups : u.inGroups();
-        List<String> out = b.containsKey("out") ? Json.strings(b, "out") : b.containsKey("outGroups") ? Json.strings(b, "outGroups")
-                : !groups.isEmpty() ? groups : u.outGroups();
+        List<String> in = groupList(b, "in", "inGroups", groups, u.inGroups());
+        List<String> out = groupList(b, "out", "outGroups", groups, u.outGroups());
         try {
             api.server.directory.putUser(name, Json.str(b, "password", ""), admin, in, out);
         } catch (IllegalArgumentException e) {
@@ -540,15 +557,13 @@ final class DataApiRoutes {
         String text = q.bodyText();
         Map<String, Object> b = text.isBlank() ? Map.of() : Json.parseObject(text);
         String host = Json.str(b, "host", "");
-        if (host.isEmpty() || !host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
+        if (!org.jtak.util.Hosts.isNameOrAddress(host)) {
             host = api.server.publicHost();
         }
-        if (host.contains(":") && !host.startsWith("[")) {
-            host = "[" + host + "]";
-        }
+        host = org.jtak.util.Hosts.forUrl(host);
         String name = Json.str(rec, "name", "");
         String url = "https://" + host + ":" + api.config().httpsPort + "/Marti/sync/content?hash=" + Json.str(rec, "uid", "");
-        CotEvent e = CotEvent.create(CotEvent.newUid(), "b-f-t-r", 600);
+        CotEvent e = CotEvent.create(CotEvent.newUid(), "b-f-t-r", CotEvent.FILE_SHARE_STALE_SECONDS);
         e.how = "h-e";
         int dot = name.lastIndexOf('.');
         e.detail.add("fileshare").attr("filename", name).attr("senderUrl", url)
@@ -585,5 +600,20 @@ final class DataApiRoutes {
         String mime = Json.str(rec, "mimeType", "");
         return Response.file(api.server.files.blob(hash), mime.isEmpty() ? "application/octet-stream" : mime)
                 .attachment(Json.str(rec, "name", hash));
+    }
+
+    // The groups under the short or long key, else the shared groups list, else the user's current groups.
+    private static List<String> groupList(Map<String, Object> b, String key, String longKey, List<String> groups,
+                                          List<String> current) {
+        if (b.containsKey(key)) {
+            return Json.strings(b, key);
+        }
+        if (b.containsKey(longKey)) {
+            return Json.strings(b, longKey);
+        }
+        if (!groups.isEmpty()) {
+            return groups;
+        }
+        return current;
     }
 }

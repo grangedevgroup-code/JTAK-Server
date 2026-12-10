@@ -13,6 +13,12 @@ import java.util.UUID;
 
 /** Server settings stored as JSON in the data folder. */
 public final class Config {
+    // The standard TAK TLS port, left out of addresses when the server uses it.
+    public static final int DEFAULT_TLS_PORT = 8089;
+    public static final int DEFAULT_TCP_PORT = 8087;
+    // Certificates use at least 2048-bit RSA keys, and messages may never be capped below 4 KiB.
+    private static final int MIN_KEY_BITS = 2048;
+    private static final int MIN_MESSAGE_BYTES = 4096;
     public String name = "JTAK Server";
     public int repeaterSeconds = 10;
     public String basemap = "google-satellite";
@@ -21,9 +27,9 @@ public final class Config {
     public String nodeId = UUID.randomUUID().toString().replace("-", "");
     public String bind = "0.0.0.0";
 
-    public int tcpPort = 8087;
+    public int tcpPort = DEFAULT_TCP_PORT;
     public int udpPort = 8087;
-    public int tlsPort = 8089;
+    public int tlsPort = DEFAULT_TLS_PORT;
     public int httpPort = 8080;
     public int httpsPort = 8443;
     public int enrollPort = 8446;
@@ -165,7 +171,7 @@ public final class Config {
         certOrg = Json.str(certs, "organization", certOrg);
         certUnit = Json.str(certs, "unit", certUnit);
         certPassword = Json.str(certs, "password", certPassword);
-        keyBits = (int) Math.max(2048, Json.num(certs, "keyBits", keyBits));
+        keyBits = (int) Math.max(MIN_KEY_BITS, Json.num(certs, "keyBits", keyBits));
         clientDays = (int) Math.max(1, Json.num(certs, "clientDays", clientDays));
         serverDays = (int) Math.max(1, Json.num(certs, "serverDays", serverDays));
         legacyPkcs12 = Json.bool(certs, "legacyPkcs12", legacyPkcs12);
@@ -216,7 +222,7 @@ public final class Config {
         ldapGroupPrefix = Json.str(ldap, "groupPrefix", ldapGroupPrefix);
         Map<String, Object> lim = Json.obj(m, "limits");
         maxClients = (int) Json.num(lim, "maxClients", maxClients);
-        maxMessageBytes = (int) Math.max(4096, Json.num(lim, "maxMessageBytes", maxMessageBytes));
+        maxMessageBytes = (int) Math.max(MIN_MESSAGE_BYTES, Json.num(lim, "maxMessageBytes", maxMessageBytes));
         maxUploadMB = (int) Math.max(1, Json.num(lim, "maxUploadMB", maxUploadMB));
         queueLength = (int) Math.max(16, Json.num(lim, "queueLength", queueLength));
         idleTimeoutSec = (int) Math.max(0, Json.num(lim, "idleTimeoutSec", idleTimeoutSec));
@@ -290,7 +296,7 @@ public final class Config {
 
     private static int port(Map<String, Object> m, String k, int def) {
         long v = Json.num(m, k, def);
-        return v < 0 || v > 65535 ? def : (int) v;
+        return v < 0 || v > org.jtak.net.Ports.MAX_PORT ? def : (int) v;
     }
 
     public Map<String, Object> toJson() {

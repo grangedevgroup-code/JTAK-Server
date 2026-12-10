@@ -43,8 +43,20 @@ import java.util.zip.ZipOutputStream;
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.USER;
 
-/** Older TAK Server servlets and the smaller Marti endpoints: KML, CoT queries, client logs, Signal keys, group switches and outgoing subscriptions. */
+/** Older TAK Server servlets and the smaller Marti endpoints such as KML, CoT queries and client logs. */
 final class LegacyRoutes {
+    private static final int MAX_KML_POINTS = 100_000;
+    private static final int MAX_QUERY_ROWS = 100_000;
+    private static final int DEFAULT_QUERY_ROWS = 10_000;
+    private static final double EARTH_RADIUS_METERS = 6_371_000;
+    // A send job stops after an hour, and replay waits at most ten minutes between two events.
+    private static final long MAX_SEND_MS = Duration.ofHours(1).toMillis();
+    private static final long MAX_REPLAY_GAP_MS = Duration.ofMinutes(10).toMillis();
+    private static final int SEND_READ_TIMEOUT_MS = 30_000;
+    private static final int SEND_CONNECT_TIMEOUT_MS = 10_000;
+
+    private static final int MAX_SAVED_SEARCHES = 200;
+    private static final int COPY_BUFFER_BYTES = 8192;
     private static final Logger LOG = Logger.getLogger(LegacyRoutes.class.getName());
     private static final String KML = "application/vnd.google-earth.kml+xml";
     private static final int MAX_CLIENT_LOGS = 5000;
@@ -217,7 +229,7 @@ final class LegacyRoutes {
         Identity id = Api.who(q);
         List<History.Entry> hits = api.server.history.search(start, end,
                 rec -> (uids.isEmpty() || uids.contains(Json.str(rec, "uid", "")))
-                        && Api.visible(id, Json.strings(rec, "groups"), null), 100_000);
+                        && Api.visible(id, Json.strings(rec, "groups"), null), MAX_KML_POINTS);
         return Response.bytes(200, KML, OpsRoutes.tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("export.kml");
     }
 
@@ -242,8 +254,11 @@ final class LegacyRoutes {
         double p2 = Math.toRadians(lat2);
         double dp = Math.toRadians(lat2 - lat1);
         double dl = Math.toRadians(lon2 - lon1);
-        double a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
-        return 2 * 6_371_000 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        double a =
+                Math.sin(dp / 2) * Math.sin(dp / 2)
+                        + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+        double earthRadiusMeters = EARTH_RADIUS_METERS;
+        return 2 * earthRadiusMeters * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
     /** Sends matching history to a TCP or UDP endpoint, optionally replayed at its original pace. */
@@ -257,7 +272,7 @@ final class LegacyRoutes {
         } catch (NumberFormatException e) {
             port = 0;
         }
-        if (host.isBlank() || port <= 0 || port > 65535) {
+        if (host.isBlank() || port <= 0 || port > org.jtak.net.Ports.MAX_PORT) {
             return Response.text(400, "Invalid port number");
         }
         Instant now = Instant.now();
@@ -265,18 +280,24 @@ final class LegacyRoutes {
         String maxS = p.getOrDefault("maximumStartTime", "");
         Instant start = time(minS, now.minus(Duration.ofDays(Math.max(1, api.config().historyDays))));
         Instant end = time(maxS, now);
-        if (!minS.isBlank() && CotEvent.time(minS.strip()) == null || !maxS.isBlank() && CotEvent.time(maxS.strip()) == null) {
+        if (!minS.isBlank() && CotEvent.time(minS.strip()) == null
+                || !maxS.isBlank() && CotEvent.time(maxS.strip()) == null) {
             return Response.text(400, "Invalid date format. An example of the  correct date format is: 2001-03-29T16:41:03.5Z");
         }
         int limit = (int) num(p, "maximumResults");
-        if (limit <= 0 || limit > 100_000) {
-            limit = 10_000;
+        if (limit <= 0 || limit > MAX_QUERY_ROWS) {
+            limit = DEFAULT_QUERY_ROWS;
         }
         String uid = p.getOrDefault("uid", "");
         Identity id = Api.who(q);
-        List<History.Entry> hits = api.server.history.search(start, end,
-                rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", ""))) && Api.visible(id, Json.strings(rec, "groups"), null),
-                limit);
+        List<History.Entry> hits =
+                api.server.history.search(
+                        start,
+                        end,
+                        rec ->
+                                (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
+                                        && Api.visible(id, Json.strings(rec, "groups"), null),
+                        limit);
         if ("true".equals(p.get("latestByUid"))) {
             Map<String, History.Entry> last = new LinkedHashMap<>();
             for (History.Entry e : hits) {
@@ -307,7 +328,7 @@ final class LegacyRoutes {
                 "count", keep.size(), "bytesSent", 0L, "timestamp", now.toString(), "active", true,
                 "target", proto + "://" + host + ":" + port));
         searches.put(searchId, s);
-        if (searches.size() > 200) {
+        if (searches.size() > MAX_SAVED_SEARCHES) {
             searches.values().stream().filter(x -> !Json.bool(x, "active", false))
                     .min(Comparator.comparing(x -> Json.str(x, "timestamp", "")))
                     .ifPresent(x -> searches.remove(Json.str(x, "id", "")));
@@ -320,14 +341,21 @@ final class LegacyRoutes {
         return Response.ok(searchId);
     }
 
-    private void deliver(Map<String, Object> s, String proto, String host, int port, List<CotEvent> events, boolean replay, double speed) {
-        long deadline = System.currentTimeMillis() + 3_600_000;
+    private void deliver(
+            Map<String, Object> s,
+            String proto,
+            String host,
+            int port,
+            List<CotEvent> events,
+            boolean replay,
+            double speed) {
+        long deadline = System.currentTimeMillis() + MAX_SEND_MS;
         try (AutoCloseable conn = proto.equals("udp") ? new DatagramSocket() : new Socket()) {
             OutputStream out = null;
             InetSocketAddress to = new InetSocketAddress(host, port);
             if (conn instanceof Socket sock) {
-                sock.connect(to, 10_000);
-                sock.setSoTimeout(30_000);
+                sock.connect(to, SEND_CONNECT_TIMEOUT_MS);
+                sock.setSoTimeout(SEND_READ_TIMEOUT_MS);
                 out = sock.getOutputStream();
             }
             s.put("status", replay ? "REPLAYING" : "SENDING");
@@ -336,7 +364,7 @@ final class LegacyRoutes {
                 if (replay && prev != null) {
                     long gap = (long) (Duration.between(prev, e.time).toMillis() / speed);
                     if (gap > 0) {
-                        Thread.sleep(Math.min(gap, 600_000));
+                        Thread.sleep(Math.min(gap, MAX_REPLAY_GAP_MS));
                     }
                 }
                 if (System.currentTimeMillis() > deadline) {
@@ -474,7 +502,7 @@ final class LegacyRoutes {
                         continue;
                     }
                     ByteArrayOutputStream b = new ByteArrayOutputStream();
-                    byte[] buf = new byte[8192];
+                    byte[] buf = new byte[COPY_BUFFER_BYTES];
                     int n;
                     while ((n = z.read(buf)) > 0) {
                         if (b.size() + n > 64 << 20) {
@@ -730,7 +758,10 @@ final class LegacyRoutes {
     private Response subscriptionOne(Request q) {
         Client c = client(q.param("uid"));
         Identity id = Api.who(q);
-        if (c == null || !(id.admin() || c.identity().canReach(id) || c.identity().name().equalsIgnoreCase(id.name()))) {
+        if (c == null
+                || !(id.admin()
+                        || c.identity().canReach(id)
+                        || c.identity().name().equalsIgnoreCase(id.name()))) {
             return Response.json(404, Json.map("version", "3", "type", "SubscriptionInfo", "data", null));
         }
         long ago = System.currentTimeMillis() - c.lastSeen.toEpochMilli();

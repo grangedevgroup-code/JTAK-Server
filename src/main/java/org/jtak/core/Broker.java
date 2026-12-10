@@ -160,7 +160,8 @@ public final class Broker {
             c.flowKey = flowKey;
         }
         if (clients.size() >= config.get().maxClients) {
-            LOG.warning("client limit reached, refusing " + c.remote);
+            LOG.warning("refused client because the server has its maximum of " + config.get().maxClients
+                    + " clients; raise maxClients in settings to allow more: " + c.describe());
             c.close();
             return false;
         }
@@ -178,7 +179,7 @@ public final class Broker {
         for (Consumer<Client> l : connectListeners) {
             l.accept(c);
         }
-        LOG.info("client connected kind=" + c.kind + " remote=" + c.remote + " user=" + c.identity().name());
+        LOG.info("client connected: " + c.describe());
         return true;
     }
 
@@ -215,11 +216,11 @@ public final class Broker {
         if (!c.callsign.isEmpty()) {
             byCallsign.remove(c.callsign, c);
         }
-        LOG.info("client disconnected kind=" + c.kind + " remote=" + c.remote + " callsign=" + c.callsign);
+        LOG.info("client disconnected: " + c.describe());
     }
 
     private void disconnectNotice(Message last) {
-        CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", 20);
+        CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         Xml link = e.detail.add("link").attr("uid", last.event.uid).attr("relation", "p-p");
         if (!last.event.type.isEmpty()) {
             link.attr("type", last.event.type);
@@ -235,7 +236,7 @@ public final class Broker {
         c.received.incrementAndGet();
         switch (e.type) {
             case "t-x-c-t" -> {
-                CotEvent pong = CotEvent.create("takPong", "t-x-c-t-r", 20);
+                CotEvent pong = CotEvent.create("takPong", "t-x-c-t-r", CotEvent.CONTROL_STALE_SECONDS);
                 pong.hae = 0;
                 c.send(Message.server(pong));
                 return;
@@ -343,7 +344,7 @@ public final class Broker {
         if (last != null) {
             disconnectNotice(last);
         } else if (cs != null) {
-            CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", 20);
+            CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
             e.detail.add("link").attr("uid", uid).attr("relation", "p-p");
             Message m = new Message(e, c, groups);
             m.noCache = true;
@@ -555,7 +556,7 @@ public final class Broker {
             Instant cut = now.minusSeconds(idle);
             for (Client c : clients.values()) {
                 if (c.lastSeen.isBefore(cut)) {
-                    LOG.info("closing idle client " + c.remote);
+                    LOG.info("closing client idle for over " + idle + " seconds: " + c.describe());
                     c.close();
                 }
             }

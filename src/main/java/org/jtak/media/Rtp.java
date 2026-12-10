@@ -4,6 +4,10 @@ import java.util.Arrays;
 
 /** Reads and writes RTP packet headers (RFC 3550). */
 public final class Rtp {
+    // An RTP header is 12 bytes plus 4 for each contributing source, and the version field is always 2.
+    private static final int HEADER_BYTES = 12;
+    private static final int CSRC_BYTES = 4;
+    private static final int VERSION = 2;
     private Rtp() {
     }
 
@@ -16,7 +20,7 @@ public final class Rtp {
     }
 
     public static Parsed parse(byte[] pkt) {
-        if (pkt.length < 12 || (pkt[0] & 0xff) >> 6 != 2) {
+        if (pkt.length < HEADER_BYTES || (pkt[0] & 0xff) >> 6 != VERSION) {
             return null;
         }
         int cc = pkt[0] & 0x0f;
@@ -25,7 +29,7 @@ public final class Rtp {
         int seq = (pkt[2] & 0xff) << 8 | pkt[3] & 0xff;
         long ts = u32(pkt, 4);
         long ssrc = u32(pkt, 8);
-        int off = 12 + cc * 4;
+        int off = HEADER_BYTES + cc * CSRC_BYTES;
         if (pkt.length < off) {
             return null;
         }
@@ -54,7 +58,7 @@ public final class Rtp {
     }
 
     public static byte[] marshal(Header h, byte[] payload) {
-        byte[] out = new byte[12 + payload.length];
+        byte[] out = new byte[HEADER_BYTES + payload.length];
         out[0] = (byte) 0x80;
         out[1] = (byte) (h.payloadType() & 0x7f | (h.marker() ? 0x80 : 0));
         out[2] = (byte) (h.seq() >> 8);
@@ -63,7 +67,7 @@ public final class Rtp {
             out[4 + i] = (byte) (h.timestamp() >> (24 - 8 * i));
             out[8 + i] = (byte) (h.ssrc() >> (24 - 8 * i));
         }
-        System.arraycopy(payload, 0, out, 12, payload.length);
+        System.arraycopy(payload, 0, out, HEADER_BYTES, payload.length);
         return out;
     }
 }

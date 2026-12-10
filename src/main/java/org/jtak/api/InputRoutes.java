@@ -203,6 +203,7 @@ final class InputRoutes {
         try {
             return Json.parseObject(q.bodyText());
         } catch (Json.ParseException e) {
+            // Callers answer a body that is not JSON with a bad request.
             return null;
         }
     }
@@ -292,8 +293,12 @@ final class InputRoutes {
     private Map<String, Object> feedJson(Map<String, Object> d) {
         boolean predicate = "Predicate".equalsIgnoreCase(Json.str(d, "type", ""));
         String proto = Json.str(d, "protocol", "");
-        String auth = predicate ? Json.str(d, "authType", "ANONYMOUS")
-                : proto.equals("tls") || proto.equals("ssl") ? "X_509" : "ANONYMOUS";
+        String auth = "ANONYMOUS";
+        if (predicate) {
+            auth = Json.str(d, "authType", "ANONYMOUS");
+        } else if (proto.equals("tls") || proto.equals("ssl")) {
+            auth = "X_509";
+        }
         List<String> groups = Json.strings(d, "filterGroups");
         Inputs.Stats st = in().stats(d);
         Map<String, Object> out = Json.map("uuid", Json.str(d, "uuid", ""), "name", Json.str(d, "name", ""),

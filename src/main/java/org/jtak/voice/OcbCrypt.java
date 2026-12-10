@@ -13,11 +13,15 @@ final class OcbCrypt {
     private static final int BLOCK = 16;
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    final byte[] key = new byte[16];
-    final byte[] encryptIv = new byte[16];
-    final byte[] decryptIv = new byte[16];
-    private final byte[] history = new byte[256];
-    private final boolean[] seen = new boolean[256];
+    // The first IV byte counts packets and wraps around, and late packets up to this many back are still accepted.
+    private static final int IV_BYTE_VALUES = 256;
+    private static final int LATE_WINDOW_PACKETS = 30;
+
+    final byte[] key = new byte[BLOCK];
+    final byte[] encryptIv = new byte[BLOCK];
+    final byte[] decryptIv = new byte[BLOCK];
+    private final byte[] history = new byte[IV_BYTE_VALUES];
+    private final boolean[] seen = new boolean[IV_BYTE_VALUES];
     private final Cipher enc;
     private final Cipher dec;
     final AtomicInteger good = new AtomicInteger();
@@ -33,7 +37,7 @@ final class OcbCrypt {
 
     /** A state with the given key and zero nonces. */
     OcbCrypt(byte[] k) {
-        System.arraycopy(k, 0, key, 0, 16);
+        System.arraycopy(k, 0, key, 0, BLOCK);
         try {
             enc = Cipher.getInstance("AES/ECB/NoPadding");
             enc.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"));
@@ -45,7 +49,7 @@ final class OcbCrypt {
     }
 
     private static byte[] randomKey() {
-        byte[] k = new byte[16];
+        byte[] k = new byte[BLOCK];
         RANDOM.nextBytes(k);
         return k;
     }
@@ -66,12 +70,13 @@ final class OcbCrypt {
         }
     }
 
+    // Doubles a block in the OCB field, where a carry out of the top bit folds back in as 0x87.
     private static void s2(byte[] b) {
         int carry = (b[0] & 0xff) >>> 7;
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < BLOCK - 1; i++) {
             b[i] = (byte) ((b[i] & 0xff) << 1 | (b[i + 1] & 0xff) >>> 7);
         }
-        b[15] = (byte) (((b[15] & 0xff) << 1) ^ (carry * 0x87));
+        b[BLOCK - 1] = (byte) (((b[BLOCK - 1] & 0xff) << 1) ^ (carry * 0x87));
     }
 
     private static void s3(byte[] b) {
@@ -90,10 +95,10 @@ final class OcbCrypt {
 
     /** Encrypts plain into out with the given nonce and returns the full tag. */
     byte[] ocbEncrypt(byte[] plain, byte[] out, int outOff, byte[] nonce) {
-        byte[] delta = new byte[16];
-        byte[] checksum = new byte[16];
-        byte[] tmp = new byte[16];
-        byte[] pad = new byte[16];
+        byte[] delta = new byte[BLOCK];
+        byte[] checksum = new byte[BLOCK];
+        byte[] tmp = new byte[BLOCK];
+        byte[] pad = new byte[BLOCK];
         aesEncrypt(nonce, delta);
         int n = plain.length;
         int off = 0;
@@ -122,9 +127,9 @@ final class OcbCrypt {
         }
         s2(delta);
         Arrays.fill(tmp, (byte) 0);
-        int bits = n * 8;
-        tmp[14] = (byte) (bits >>> 8);
-        tmp[15] = (byte) bits;
+        int bits = n * Byte.SIZE;
+        tmp[BLOCK - 2] = (byte) (bits >>> Byte.SIZE);
+        tmp[BLOCK - 1] = (byte) bits;
         xor(tmp, 0, tmp, 0, delta, 0);
         aesEncrypt(tmp, pad);
         System.arraycopy(plain, off, tmp, 0, n);
@@ -133,7 +138,7 @@ final class OcbCrypt {
         xor(tmp, 0, tmp, 0, pad, 0);
         System.arraycopy(tmp, 0, out, outOff + off, n);
         s3(delta);
-        byte[] tag = new byte[16];
+        byte[] tag = new byte[BLOCK];
         xor(tmp, 0, delta, 0, checksum, 0);
         aesEncrypt(tmp, tag);
         return tag;
@@ -141,10 +146,10 @@ final class OcbCrypt {
 
     /** Decrypts enc into plain, returning the tag, or null when the last block looks forged. */
     byte[] ocbDecrypt(byte[] src, int srcOff, int len, byte[] plain, byte[] nonce) {
-        byte[] delta = new byte[16];
-        byte[] checksum = new byte[16];
-        byte[] tmp = new byte[16];
-        byte[] pad = new byte[16];
+        byte[] delta = new byte[BLOCK];
+        byte[] checksum = new byte[BLOCK];
+        byte[] tmp = new byte[BLOCK];
+        byte[] pad = new byte[BLOCK];
         aesEncrypt(nonce, delta);
         int n = len;
         int off = 0;
@@ -159,9 +164,9 @@ final class OcbCrypt {
         }
         s2(delta);
         Arrays.fill(tmp, (byte) 0);
-        int bits = n * 8;
-        tmp[14] = (byte) (bits >>> 8);
-        tmp[15] = (byte) bits;
+        int bits = n * Byte.SIZE;
+        tmp[BLOCK - 2] = (byte) (bits >>> Byte.SIZE);
+        tmp[BLOCK - 1] = (byte) bits;
         xor(tmp, 0, tmp, 0, delta, 0);
         aesEncrypt(tmp, pad);
         Arrays.fill(tmp, (byte) 0);
@@ -171,7 +176,7 @@ final class OcbCrypt {
         System.arraycopy(tmp, 0, plain, off, n);
         boolean ok = !MessageDigest.isEqual(Arrays.copyOf(tmp, BLOCK - 1), Arrays.copyOf(delta, BLOCK - 1));
         s3(delta);
-        byte[] tag = new byte[16];
+        byte[] tag = new byte[BLOCK];
         xor(tmp, 0, delta, 0, checksum, 0);
         aesEncrypt(tmp, tag);
         return ok ? tag : null;
@@ -179,7 +184,7 @@ final class OcbCrypt {
 
     /** Encrypts one voice packet with the next nonce. */
     synchronized byte[] encrypt(byte[] plain) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < BLOCK; i++) {
             encryptIv[i]++;
             if (encryptIv[i] != 0) {
                 break;
@@ -208,7 +213,7 @@ final class OcbCrypt {
                 decryptIv[0] = (byte) ivbyte;
             } else {
                 decryptIv[0] = (byte) ivbyte;
-                for (int i = 1; i < 16; i++) {
+                for (int i = 1; i < BLOCK; i++) {
                     decryptIv[i]++;
                     if (decryptIv[i] != 0) {
                         break;
@@ -217,21 +222,21 @@ final class OcbCrypt {
             }
         } else {
             int diff = ivbyte - cur;
-            if (diff > 128) {
-                diff -= 256;
-            } else if (diff < -128) {
-                diff += 256;
+            if (diff > IV_BYTE_VALUES / 2) {
+                diff -= IV_BYTE_VALUES;
+            } else if (diff < -IV_BYTE_VALUES / 2) {
+                diff += IV_BYTE_VALUES;
             }
-            if (ivbyte < cur && diff > -30 && diff < 0) {
+            if (ivbyte < cur && diff > -LATE_WINDOW_PACKETS && diff < 0) {
                 lateN = 1;
                 lostN = -1;
                 decryptIv[0] = (byte) ivbyte;
                 restore = true;
-            } else if (ivbyte > cur && diff > -30 && diff < 0) {
+            } else if (ivbyte > cur && diff > -LATE_WINDOW_PACKETS && diff < 0) {
                 lateN = 1;
                 lostN = -1;
                 decryptIv[0] = (byte) ivbyte;
-                for (int i = 1; i < 16; i++) {
+                for (int i = 1; i < BLOCK; i++) {
                     decryptIv[i]--;
                     if (decryptIv[i] != (byte) 0xff) {
                         break;
@@ -242,9 +247,9 @@ final class OcbCrypt {
                 lostN = ivbyte - cur - 1;
                 decryptIv[0] = (byte) ivbyte;
             } else if (ivbyte < cur && diff > 0) {
-                lostN = 256 - cur + ivbyte - 1;
+                lostN = IV_BYTE_VALUES - cur + ivbyte - 1;
                 decryptIv[0] = (byte) ivbyte;
-                for (int i = 1; i < 16; i++) {
+                for (int i = 1; i < BLOCK; i++) {
                     decryptIv[i]++;
                     if (decryptIv[i] != 0) {
                         break;
@@ -255,21 +260,21 @@ final class OcbCrypt {
             }
             int slot = decryptIv[0] & 0xff;
             if (seen[slot] && history[slot] == decryptIv[1]) {
-                System.arraycopy(save, 0, decryptIv, 0, 16);
+                System.arraycopy(save, 0, decryptIv, 0, BLOCK);
                 return null;
             }
         }
         byte[] plain = new byte[src.length - 4];
         byte[] tag = ocbDecrypt(src, 4, src.length - 4, plain, decryptIv);
         if (tag == null || !MessageDigest.isEqual(Arrays.copyOf(tag, 3), Arrays.copyOfRange(src, 1, 4))) {
-            System.arraycopy(save, 0, decryptIv, 0, 16);
+            System.arraycopy(save, 0, decryptIv, 0, BLOCK);
             return null;
         }
         int slot = decryptIv[0] & 0xff;
         history[slot] = decryptIv[1];
         seen[slot] = true;
         if (restore) {
-            System.arraycopy(save, 0, decryptIv, 0, 16);
+            System.arraycopy(save, 0, decryptIv, 0, BLOCK);
         }
         good.incrementAndGet();
         if (lateN > 0) {

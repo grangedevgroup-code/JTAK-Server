@@ -12,8 +12,14 @@ import java.util.zip.ZipFile;
 /** Reads the package name, version and minimum SDK from an Android APK's binary manifest. */
 public final class Apk {
     /** What the manifest says about the app; fields are empty when the APK does not say. */
-    public record Info(String packageName, String versionName, String versionCode, String minSdk, String label, String pluginApi, byte[] icon) {
-    }
+    public record Info(
+            String packageName,
+            String versionName,
+            String versionCode,
+            String minSdk,
+            String label,
+            String pluginApi,
+            byte[] icon) {}
 
     /** The manifest fields plus the resource ids of the label and icon. */
     record Manifest(Info info, long labelRef, long iconRef) {
@@ -66,6 +72,8 @@ public final class Apk {
         return manifest(b).info();
     }
 
+    // Reads Android's binary XML, whose chunk and attribute offsets are fixed by that format.
+    @SuppressWarnings("checkstyle:magicnumber")
     static Manifest manifest(byte[] b) {
         String pkg = "";
         String version = "";
@@ -157,8 +165,12 @@ public final class Apk {
     }
 
     private static long u32(byte[] b, int off) {
-        return off < 0 || off + 4 > b.length ? 0
-                : (b[off] & 0xffL) | (b[off + 1] & 0xffL) << 8 | (b[off + 2] & 0xffL) << 16 | (b[off + 3] & 0xffL) << 24;
+        return off < 0 || off + 4 > b.length
+                ? 0
+                : (b[off] & 0xffL)
+                        | (b[off + 1] & 0xffL) << 8
+                        | (b[off + 2] & 0xffL) << 16
+                        | (b[off + 3] & 0xffL) << 24;
     }
 
     private static String string(byte[] b, int off, boolean utf8) {
@@ -215,6 +227,8 @@ public final class Apk {
             return r;
         }
 
+        // Reads a resource table package chunk at the offsets Android's format fixes.
+        @SuppressWarnings("checkstyle:magicnumber")
         private void pkg(byte[] b, int start, int size) {
             long pkgId = u32(b, start + 8);
             int off = start + u16(b, start + 2);
@@ -278,6 +292,8 @@ public final class Apk {
             }
         }
 
+        // Reads a string pool chunk at the offsets Android's format fixes.
+        @SuppressWarnings("checkstyle:magicnumber")
         private static void pool(byte[] b, int off, List<String> out) {
             int hsize = u16(b, off + 2);
             long count = u32(b, off + 8);

@@ -28,11 +28,12 @@ import static org.jtak.api.Api.USER;
 
 /** ExCheck checklist templates and running checklists, stored as missions whose files are XML. */
 final class ExCheckRoutes {
+    private static final int MAX_UID_CHARS = 200;
     private static final Logger LOG = Logger.getLogger("jtak.excheck");
     static final String TEMPLATES = "exchecktemplates";
     static final String TOOL = "ExCheck";
     private static final String XML_HEAD = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
-    private static final int MAX_BODY = 16 << 20;
+    private static final int MAX_BODY_BYTES = 16 << 20;
 
     private final Api api;
     private final MissionRoutes missions;
@@ -106,6 +107,7 @@ final class ExCheckRoutes {
         try {
             return Xml.parse(data);
         } catch (Xml.XmlException e) {
+            // Callers treat a document that does not parse as missing.
             return null;
         }
     }
@@ -167,7 +169,9 @@ final class ExCheckRoutes {
                 "mimeType", "application/xml", "size", st.size(), "keywords", kw, "tool", TOOL,
                 "submitter", submitter, "groups", groups == null ? new ArrayList<>() : new ArrayList<>(groups),
                 "expiration", -1L));
-        if (old != null && !st.hash().equals(Json.str(old, "hash", "")) && !missions.missionUsesHash(Json.str(old, "hash", ""))) {
+        if (old != null
+                && !st.hash().equals(Json.str(old, "hash", ""))
+                && !missions.missionUsesHash(Json.str(old, "hash", ""))) {
             files().dropIfUnused(Json.str(old, "hash", ""));
         }
         return rec;
@@ -203,11 +207,11 @@ final class ExCheckRoutes {
         String ct = q.contentType().toLowerCase(Locale.ROOT);
         if (ct.startsWith("multipart/")) {
             SyncRoutes.Upload up = SyncRoutes.openUpload(q);
-            body = readAll(up.in(), MAX_BODY);
+            body = readAll(up.in(), MAX_BODY_BYTES);
             String s = new String(body, StandardCharsets.UTF_8).strip();
             isXml = s.startsWith("<");
         } else {
-            body = q.body(MAX_BODY);
+            body = q.body(MAX_BODY_BYTES);
             isXml = ct.contains("xml") || new String(body, StandardCharsets.UTF_8).strip().startsWith("<");
         }
         Xml cl;
@@ -257,7 +261,7 @@ final class ExCheckRoutes {
     }
 
     private static boolean safeUid(String uid) {
-        return uid.length() <= 200 && !uid.contains("/") && !uid.contains("\\") && !uid.contains("\u0000");
+        return uid.length() <= MAX_UID_CHARS && !uid.contains("/") && !uid.contains("\\") && !uid.contains("\u0000");
     }
 
     /** Reads the ExCheck CSV layout: a header row, a format row, then one row per task. */
@@ -539,7 +543,7 @@ final class ExCheckRoutes {
     }
 
     private Response checklistPost(Request q) throws IOException {
-        Xml cl = parseXml(q.body(MAX_BODY));
+        Xml cl = parseXml(q.body(MAX_BODY_BYTES));
         if (cl == null || !cl.name.equals("checklist")) {
             return Response.text(400, "body must be a <checklist>");
         }
@@ -553,7 +557,8 @@ final class ExCheckRoutes {
         Map<String, Object> existing = ms().get(uid);
         if (existing != null) {
             if (!TOOL.equals(Json.str(existing, "tool", "")) || !MissionRoutes.visible(Api.who(q), existing)) {
-                return Response.text(403, "forbidden");
+                return Response.text(403, "this checklist is in a mission you cannot see; ask the mission owner to add one"
+                        + " of your groups");
             }
             missions.require(q, existing, "MISSION_WRITE");
             String who = submitterName(Api.who(q));

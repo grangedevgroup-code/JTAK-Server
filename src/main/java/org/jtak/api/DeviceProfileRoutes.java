@@ -30,6 +30,7 @@ import static org.jtak.api.Api.SIGNED_IN;
 
 /** Device profiles: named sets of files sent to devices on enrollment, on connect, or for one tool. */
 final class DeviceProfileRoutes {
+    private static final int MAX_NAME_CHARS = 128;
     static final String ENROLLMENT = "ENROLLMENT";
     static final String CONNECTION = "CONNECTION";
     static final String TOOL = "TOOL";
@@ -162,7 +163,7 @@ final class DeviceProfileRoutes {
 
     private Response create(Request q) throws IOException {
         String name = q.param("name").strip();
-        if (name.isEmpty() || name.length() > 128) {
+        if (name.isEmpty() || name.length() > MAX_NAME_CHARS) {
             return Response.json(400, Json.map("error", "invalid profile name"));
         }
         synchronized (this) {
@@ -201,7 +202,7 @@ final class DeviceProfileRoutes {
                 if (other != null && Json.num(other, "id", 0) != Json.num(p, "id", 0)) {
                     return Response.json(409, Json.map("error", "a profile with that name already exists"));
                 }
-                if (name.length() > 128) {
+                if (name.length() > MAX_NAME_CHARS) {
                     return Response.json(400, Json.map("error", "invalid profile name"));
                 }
                 p.put("name", name);
@@ -326,7 +327,10 @@ final class DeviceProfileRoutes {
         Path root = dirRoot();
         List<String> out = new ArrayList<>();
         try (Stream<Path> s = java.nio.file.Files.walk(root)) {
-            s.filter(p -> !p.equals(root) && java.nio.file.Files.isDirectory(p) && !java.nio.file.Files.isSymbolicLink(p))
+            s.filter(p ->
+                            !p.equals(root)
+                                    && java.nio.file.Files.isDirectory(p)
+                                    && !java.nio.file.Files.isSymbolicLink(p))
                     .forEach(p -> out.add(root.relativize(p).toString().replace('\\', '/')));
         }
         out.sort(null);
@@ -411,7 +415,8 @@ final class DeviceProfileRoutes {
     }
 
     /** Files from every active profile that applies to these groups, for enrollment, connect or a tool. */
-    List<Packages.Entry> entriesFor(boolean enrollment, String tool, Set<String> groups, Instant cut) throws IOException {
+    List<Packages.Entry> entriesFor(
+            boolean enrollment, String tool, Set<String> groups, Instant cut) throws IOException {
         List<Packages.Entry> out = new ArrayList<>();
         for (Map<String, Object> p : profiles().values()) {
             if (!applies(p, groups)) {
@@ -472,8 +477,17 @@ final class DeviceProfileRoutes {
                 }
             }
         }
-        List<Packages.Entry> entries = new ArrayList<>(entriesFor(false, tool, clientGroups(q, q.query("clientUid", "")), cutoff(q)));
-        entries.addAll(api.profileItems.entries(false, tool, clientGroups(q, q.query("clientUid", "")), q.query("clientUid", ""), cutoff(q)));
+        List<Packages.Entry> entries =
+                new ArrayList<>(
+                        entriesFor(
+                                false, tool, clientGroups(q, q.query("clientUid", "")), cutoff(q)));
+        entries.addAll(
+                api.profileItems.entries(
+                        false,
+                        tool,
+                        clientGroups(q, q.query("clientUid", "")),
+                        q.query("clientUid", ""),
+                        cutoff(q)));
         if (!want.isEmpty()) {
             entries.removeIf(e -> !want.contains(e.name()));
         }
@@ -534,7 +548,7 @@ final class DeviceProfileRoutes {
                 "mimeType", "application/zip", "size", st.size(), "keywords", List.of("missionpackage"),
                 "tool", "public", "creatorUid", "JTAK-Server", "submitter", submitter,
                 "groups", new ArrayList<>(groups), "package", true));
-        CotEvent e = CotEvent.create(CotEvent.newUid(), "b-f-t-r", 600);
+        CotEvent e = CotEvent.create(CotEvent.newUid(), "b-f-t-r", CotEvent.FILE_SHARE_STALE_SECONDS);
         e.how = "h-e";
         e.hae = 0;
         e.detail.add("fileshare").attr("filename", fileName)

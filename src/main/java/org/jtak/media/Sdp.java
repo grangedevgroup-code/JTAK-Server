@@ -9,6 +9,13 @@ import java.util.Map;
 
 /** Session descriptions (RFC 8866) as RTSP publishers send them and players read them. */
 public final class Sdp {
+    private static final int MAX_PAYLOAD_TYPE = 127;
+    // Static RTP payload types and their codecs, where the audio ones run on an 8 kHz clock and the rest on 90 kHz.
+    private static final Map<Integer, String> STATIC_CODECS =
+            Map.of(0, "PCMU", 8, "PCMA", 14, "MPA", 26, "JPEG", 32, "MPV", 33, "MP2T");
+    private static final java.util.Set<Integer> EIGHT_KHZ_TYPES = java.util.Set.of(0, 8, 9);
+    private static final int AUDIO_CLOCK_HZ = 8000;
+    private static final int VIDEO_CLOCK_HZ = 90000;
     private Sdp() {
     }
 
@@ -56,7 +63,12 @@ public final class Sdp {
         /** The description a player receives, with track controls numbered from zero. */
         public byte[] marshal(String streamName) {
             StringBuilder b = new StringBuilder("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n");
-            String n = streamName != null && !streamName.isEmpty() ? streamName : !name.isEmpty() ? name : "Stream";
+            String n = "Stream";
+            if (streamName != null && !streamName.isEmpty()) {
+                n = streamName;
+            } else if (!name.isEmpty()) {
+                n = name;
+            }
             b.append("s=").append(n.replace('\r', ' ').replace('\n', ' ')).append("\r\n");
             b.append("c=IN IP4 0.0.0.0\r\nt=0 0\r\na=control:*\r\n");
             for (int i = 0; i < tracks.size(); i++) {
@@ -96,7 +108,7 @@ public final class Sdp {
                 } catch (NumberFormatException e) {
                     throw new IllegalArgumentException("bad payload type in " + line);
                 }
-                if (pt < 0 || pt > 127) {
+                if (pt < 0 || pt > MAX_PAYLOAD_TYPE) {
                     throw new IllegalArgumentException("bad payload type in " + line);
                 }
                 cur = new Track();
@@ -137,18 +149,10 @@ public final class Sdp {
         }
         for (Track t : d.tracks) {
             if (t.clockRate == 0) {
-                t.clockRate = t.payloadType == 0 || t.payloadType == 8 || t.payloadType == 9 ? 8000 : 90000;
+                t.clockRate = EIGHT_KHZ_TYPES.contains(t.payloadType) ? AUDIO_CLOCK_HZ : VIDEO_CLOCK_HZ;
             }
             if (t.codec.isEmpty()) {
-                t.codec = switch (t.payloadType) {
-                    case 0 -> "PCMU";
-                    case 8 -> "PCMA";
-                    case 14 -> "MPA";
-                    case 26 -> "JPEG";
-                    case 32 -> "MPV";
-                    case 33 -> "MP2T";
-                    default -> "";
-                };
+                t.codec = STATIC_CODECS.getOrDefault(t.payloadType, "");
             }
         }
         return d;

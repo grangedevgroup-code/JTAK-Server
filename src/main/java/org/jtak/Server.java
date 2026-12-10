@@ -34,6 +34,12 @@ import javax.net.ssl.SSLContext;
 
 /** Wires storage, certificates, the broker and every listener together. */
 public final class Server implements AutoCloseable {
+    private static final Duration CERTIFICATE_CHECK_EVERY = Duration.ofHours(12);
+    // Updates are checked once an hour at an odd minute, so servers do not all ask at once.
+    private static final int UPDATE_CHECK_MINUTE = 17;
+    private static final int CERT_RENEW_BEFORE_DAYS = 30;
+    private static final double SECONDS_PER_DAY = java.time.Duration.ofDays(1).toSeconds();
+
     private static final Logger LOG = Logger.getLogger(Server.class.getName());
 
     public final Path dataDir;
@@ -157,7 +163,11 @@ public final class Server implements AutoCloseable {
             }
         });
         jobs.scheduleAtFixedRate(() -> backgroundJobs.run("metrics"), 10, 10, java.util.concurrent.TimeUnit.SECONDS);
-        jobs.scheduleAtFixedRate(() -> backgroundJobs.run("letsencrypt"), 1, 12 * 60, java.util.concurrent.TimeUnit.MINUTES);
+        jobs.scheduleAtFixedRate(
+                () -> backgroundJobs.run("letsencrypt"),
+                1,
+                CERTIFICATE_CHECK_EVERY.toMinutes(),
+                java.util.concurrent.TimeUnit.MINUTES);
         jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
                 java.util.concurrent.TimeUnit.SECONDS);
         broker.addListener(history::record);
@@ -202,10 +212,12 @@ public final class Server implements AutoCloseable {
             }
         }
         Instant now = Instant.now();
-        int old = files.expireOlderThan(c.fileDays > 0 ? now.minus(java.time.Duration.ofDays(c.fileDays)) : null,
-                c.packageDays > 0 ? now.minus(java.time.Duration.ofDays(c.packageDays))
-                        : c.fileDays > 0 ? now.minus(java.time.Duration.ofDays(c.fileDays)) : null,
-                c.exemptKeywords, archivedHashes::contains);
+        Instant fileCutoff = c.fileDays > 0 ? now.minus(java.time.Duration.ofDays(c.fileDays)) : null;
+        Instant packageCutoff = fileCutoff;
+        if (c.packageDays > 0) {
+            packageCutoff = now.minus(java.time.Duration.ofDays(c.packageDays));
+        }
+        int old = files.expireOlderThan(fileCutoff, packageCutoff, c.exemptKeywords, archivedHashes::contains);
         if (expired + old > 0) {
             LOG.info("retention removed " + (expired + old) + " file(s)");
         }
@@ -223,7 +235,7 @@ public final class Server implements AutoCloseable {
         Config c = config;
         java.util.List<String> archived = new java.util.ArrayList<>();
         if (c.archiveAfterDays > 0) {
-            Instant cut = Instant.now().minusSeconds((long) (c.archiveAfterDays * 86400));
+            Instant cut = Instant.now().minusSeconds((long) (c.archiveAfterDays * SECONDS_PER_DAY));
             boolean contentOnly = c.archiveByContent && !c.archiveBySubscription;
             boolean subsOnly = c.archiveBySubscription && !c.archiveByContent;
             for (java.util.Map<String, Object> m : missions.all()) {
@@ -238,8 +250,13 @@ public final class Server implements AutoCloseable {
                 }
             }
         }
-        int dropped = c.archiveRemoveDays > 0
-                ? missions.dropArchivedBefore(Instant.now().minusSeconds((long) (c.archiveRemoveDays * 86400))) : 0;
+        int dropped =
+                c.archiveRemoveDays > 0
+                        ? missions.dropArchivedBefore(
+                                Instant.now()
+                                        .minusSeconds(
+                                                (long) (c.archiveRemoveDays * SECONDS_PER_DAY)))
+                        : 0;
         if (!archived.isEmpty() || dropped > 0) {
             LOG.info("mission archive moved " + archived + " and removed " + dropped + " old archive entries");
         }
@@ -291,7 +308,7 @@ public final class Server implements AutoCloseable {
         backgroundJobs.run("vpnnames");
         backgroundJobs.run("repeated");
         backgroundJobs.run("cloudwatch");
-        if (now.getMinute() == 17) {
+        if (now.getMinute() == UPDATE_CHECK_MINUTE) {
             backgroundJobs.run("updates");
         }
         boolean retention = org.jtak.util.Cron.off(c.retentionSchedule) ? now.getMinute() == 0
@@ -409,7 +426,10 @@ public final class Server implements AutoCloseable {
         boolean reissue = true;
         if (!force && java.nio.file.Files.exists(certFile) && java.nio.file.Files.exists(keyFile)) {
             X509Certificate c = Pem.readCertificates(java.nio.file.Files.readString(certFile)).getFirst();
-            boolean fresh = c.getNotAfter().toInstant().isAfter(Instant.now().plus(Duration.ofDays(30)));
+            boolean fresh =
+                    c.getNotAfter()
+                            .toInstant()
+                            .isAfter(Instant.now().plus(Duration.ofDays(CERT_RENEW_BEFORE_DAYS)));
             boolean sameCa = c.getIssuerX500Principal().equals(ca.cert().getSubjectX500Principal());
             boolean covers = certCovers(c);
             if (fresh && sameCa && covers) {
@@ -559,14 +579,21 @@ public final class Server implements AutoCloseable {
                 LOG.info("closing connections of " + name + " because the account was removed or disabled");
                 c.close();
             } else {
-                Thread.ofVirtual().start(() -> {
-                    Identity fresh = directory.effective(directory.ldap().lookup(name));
-                    if (fresh == null) {
-                        c.close();
-                    } else {
-                        c.identity(new Identity(fresh.name(), fresh.admin(), fresh.inGroups(), fresh.outGroups(), id.via()));
-                    }
-                });
+                Thread.ofVirtual()
+                        .start(() -> {
+                            Identity fresh = directory.effective(directory.ldap().lookup(name));
+                            if (fresh == null) {
+                                c.close();
+                            } else {
+                                c.identity(
+                                        new Identity(
+                                                fresh.name(),
+                                                fresh.admin(),
+                                                fresh.inGroups(),
+                                                fresh.outGroups(),
+                                                id.via()));
+                            }
+                        });
             }
         }
     }
@@ -612,7 +639,7 @@ public final class Server implements AutoCloseable {
             try {
                 c.close();
             } catch (IOException e) {
-                LOG.log(Level.WARNING, "store close failed", e);
+                LOG.log(Level.WARNING, "could not save a data store while shutting down", e);
             }
         }
         synchronized (this) {
@@ -620,7 +647,7 @@ public final class Server implements AutoCloseable {
                 try {
                     c.close();
                 } catch (IOException e) {
-                    LOG.log(Level.WARNING, "store close failed", e);
+                    LOG.log(Level.WARNING, "could not save the " + c.name() + " store while shutting down", e);
                 }
             }
             stores.clear();

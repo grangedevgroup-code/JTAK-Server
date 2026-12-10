@@ -22,7 +22,8 @@ public final class Collection {
 
     private final Path path;
     private final Map<String, Map<String, Object>> data = new LinkedHashMap<>();
-    private static final java.util.concurrent.atomic.AtomicInteger OPEN = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger OPEN =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     /** Called after a local write to a collection, for replication between cluster nodes. */
     public interface ChangeHook {

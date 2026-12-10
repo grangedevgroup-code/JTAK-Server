@@ -171,7 +171,7 @@ public final class Packages {
 
     /** The tak:// link ATAK opens to enroll with a user name and password or token. */
     public static String enrollLink(Config cfg, String host, String user, String token) {
-        String h = cfg.tlsPort != 8089 ? host + ":" + cfg.tlsPort : host;
+        String h = cfg.tlsPort != Config.DEFAULT_TLS_PORT ? host + ":" + cfg.tlsPort : host;
         return "tak://com.atakmap.app/enroll?host=" + enc(h) + "&username=" + enc(user) + "&token=" + enc(token);
     }
 

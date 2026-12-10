@@ -34,6 +34,11 @@ import javax.net.ssl.SSLContext;
 
 /** Gets and renews a Let's Encrypt certificate that the enrollment port shows to clients asking for a public name. */
 public final class LetsEncrypt {
+    // Certificates are renewed once they have less than this many days left.
+    private static final int RENEW_BEFORE_DAYS = 30;
+    // Let's Encrypt checks the challenge over plain HTTP on this port unless settings say otherwise.
+    public static final int DEFAULT_CHALLENGE_PORT = 80;
+
     private static final Logger LOG = Logger.getLogger(LetsEncrypt.class.getName());
 
     private final Path certDir;
@@ -95,7 +100,7 @@ public final class LetsEncrypt {
 
     private boolean needed() {
         X509Certificate c = current;
-        if (c == null || c.getNotAfter().toInstant().isBefore(Instant.now().plus(Duration.ofDays(30)))) {
+        if (c == null || c.getNotAfter().toInstant().isBefore(Instant.now().plus(Duration.ofDays(RENEW_BEFORE_DAYS)))) {
             return true;
         }
         for (String d : domains()) {
@@ -181,7 +186,7 @@ public final class LetsEncrypt {
         HttpServer helper = null;
         try {
             Config c = config.get();
-            int port = (int) Json.num(cfg(), "challengePort", 80);
+            int port = (int) Json.num(cfg(), "challengePort", DEFAULT_CHALLENGE_PORT);
             if (port != c.httpPort) {
                 try {
                     helper = HttpServer.plain(c.bind, port, q -> {
@@ -196,7 +201,12 @@ public final class LetsEncrypt {
                 }
             }
             String dir = Json.str(cfg(), "directory", "").strip();
-            Acme acme = new Acme(dir.isEmpty() ? Acme.LETS_ENCRYPT : dir, accountKey(), Json.str(cfg(), "email", ""), trust());
+            Acme acme =
+                    new Acme(
+                            dir.isEmpty() ? Acme.LETS_ENCRYPT : dir,
+                            accountKey(),
+                            Json.str(cfg(), "email", ""),
+                            trust());
             KeyPair certKey = ecKey();
             LOG.info("requesting a certificate from Let's Encrypt for " + names);
             String pem = acme.obtain(names, certKey, (token, auth) -> {

@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /** H.264 over RTP (RFC 6184) and the parts of the sequence parameter set a player needs. */
@@ -13,8 +14,15 @@ public final class H264 {
     static final int PPS = 8;
     static final int AUD = 9;
     static final int STAP_A = 24;
+    // NAL unit types 1 to 23 each carry one whole unit.
+    static final int LAST_SINGLE_NAL_TYPE = 23;
+    private static final int MAX_EXP_GOLOMB_ZEROS = 31;
+    private static final int MAX_PICTURE_SIZE_PX = 16384;
+    // Profiles whose parameter set adds chroma format, bit depth and scaling list fields.
+    private static final Set<Integer> HIGH_PROFILES =
+            Set.of(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135);
     static final int FU_A = 28;
-    static final int MAX_AU = 8 << 20;
+    static final int MAX_AU_BYTES = 8 << 20;
 
     private H264() {
     }
@@ -68,7 +76,7 @@ public final class H264 {
         }
 
         private void add(byte[] n) {
-            if (n.length == 0 || size + n.length > MAX_AU) {
+            if (n.length == 0 || size + n.length > MAX_AU_BYTES) {
                 return;
             }
             nalus.add(n);
@@ -89,7 +97,7 @@ public final class H264 {
             ts = h.timestamp();
             have = true;
             int t = payload[0] & 0x1f;
-            if (t >= 1 && t <= 23) {
+            if (t >= 1 && t <= LAST_SINGLE_NAL_TYPE) {
                 add(payload.clone());
             } else if (t == STAP_A) {
                 int p = 1;
@@ -110,7 +118,7 @@ public final class H264 {
                     fu.write(ind & 0xe0 | hdr & 0x1f);
                     fu.write(payload, 2, payload.length - 2);
                 } else if (fu != null) {
-                    if (fu.size() + payload.length > MAX_AU) {
+                    if (fu.size() + payload.length > MAX_AU_BYTES) {
                         fu = null;
                         return;
                     }
@@ -162,7 +170,7 @@ public final class H264 {
         long ue() {
             int zeros = 0;
             while (bit() == 0) {
-                if (++zeros > 31) {
+                if (++zeros > MAX_EXP_GOLOMB_ZEROS) {
                     throw new IllegalArgumentException("bad exp-golomb value");
                 }
             }
@@ -190,6 +198,9 @@ public final class H264 {
         return out.toByteArray();
     }
 
+    // Reads the parameter set field by field in the order the H.264 standard defines, so its
+    // numbers are the standard's.
+    @SuppressWarnings("checkstyle:magicnumber")
     public static SpsInfo parseSps(byte[] sps) {
         if (sps.length < 4) {
             throw new IllegalArgumentException("sps too short");
@@ -200,7 +211,7 @@ public final class H264 {
         Bits r = new Bits(unescape(sps, 4));
         r.ue();
         long chroma = 1;
-        if (List.of(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135).contains(profile)) {
+        if (HIGH_PROFILES.contains(profile)) {
             chroma = r.ue();
             if (chroma == 3) {
                 r.bit();
@@ -273,7 +284,7 @@ public final class H264 {
             width -= (l + rr) * cx;
             height -= (t + b) * cy;
         }
-        if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        if (width <= 0 || height <= 0 || width > MAX_PICTURE_SIZE_PX || height > MAX_PICTURE_SIZE_PX) {
             throw new IllegalArgumentException("bad picture size");
         }
         return new SpsInfo(profile, compat, level, (int) width, (int) height);

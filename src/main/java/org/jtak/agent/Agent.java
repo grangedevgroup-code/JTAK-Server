@@ -24,6 +24,12 @@ import java.util.regex.Pattern;
 
 /** The root helper that runs a fixed list of server control actions requested through files. */
 public final class Agent implements Runnable {
+    private static final long HEARTBEAT_INTERVAL_MS = 10_000;
+
+    private static final int POLL_MS = 2000;
+    // Commands that install or change the system may take a minute and a half, while checks should be quick.
+    private static final int CHANGE_TIMEOUT_SECONDS = 90;
+    private static final int CHECK_TIMEOUT_SECONDS = 30;
     private static final Logger LOG = Logger.getLogger("jtak.agent");
     public static final List<String> ACTIONS = List.of("restart", "reboot", "update", "tailscale-up", "tailscale-down",
             "zerotier-join", "zerotier-leave", "vpn-status", "firewall");
@@ -60,14 +66,14 @@ public final class Agent implements Runnable {
         long lastBeat = 0;
         while (!stop) {
             try {
-                if (System.currentTimeMillis() - lastBeat > 10_000) {
+                if (System.currentTimeMillis() - lastBeat > HEARTBEAT_INTERVAL_MS) {
                     heartbeat();
                     lastBeat = System.currentTimeMillis();
                 }
                 for (Path p : pending()) {
                     handle(p);
                 }
-                Thread.sleep(2000);
+                Thread.sleep(POLL_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -202,6 +208,7 @@ public final class Agent implements Runnable {
         try {
             return exec(10, "net", "session").ok();
         } catch (IOException e) {
+            // When the check cannot run, the agent is treated as not elevated.
             return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -237,7 +244,9 @@ public final class Agent implements Runnable {
 
     /** Opens the ports the saved settings listen on, as the service does before it starts. */
     private Outcome firewall() throws IOException, InterruptedException {
-        Installer.Layout at = new Installer.Layout(layout.home(), layout.launcher(), dataDir, layout.log(), layout.os());
+        Installer.Layout at =
+                new Installer.Layout(
+                        layout.home(), layout.launcher(), dataDir, layout.log(), layout.os());
         int[][] ports = Installer.ports(org.jtak.Config.load(dataDir.resolve("config.json")), dataDir);
         org.jtak.install.Firewall.apply(new Installer(at, false), layout.os(), ports[0], ports[1]);
         return new Outcome(true, "firewall opened for TCP " + java.util.Arrays.toString(ports[0]) + " and UDP "
@@ -307,7 +316,7 @@ public final class Agent implements Runnable {
             new ProcessBuilder(cmd).redirectErrorStream(true).start();
             return new Outcome(true, "restarting", "");
         }
-        Run r = exec(90, cmd);
+        Run r = exec(CHANGE_TIMEOUT_SECONDS, cmd);
         return new Outcome(r.ok(), r.ok() ? "restarted" : "restart failed", r.output());
     }
 
@@ -318,7 +327,7 @@ public final class Agent implements Runnable {
             default -> which("systemctl") != null ? new String[] {"systemctl", "reboot"}
                     : new String[] {"shutdown", "-r", "+1"};
         };
-        Run r = exec(30, cmd);
+        Run r = exec(CHECK_TIMEOUT_SECONDS, cmd);
         return new Outcome(r.ok(), r.ok() ? "the host is rebooting" : "reboot failed", r.output());
     }
 

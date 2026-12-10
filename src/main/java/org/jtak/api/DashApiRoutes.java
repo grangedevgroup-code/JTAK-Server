@@ -24,6 +24,21 @@ import static org.jtak.api.Api.SIGNED_IN;
 
 /** Dashboard endpoints for markers, QR codes, enrollment codes, devices and live status views. */
 final class DashApiRoutes {
+    private static final long MAX_SHARE_MINUTES = 365L * 24 * 60;
+
+    private static final int FRAGMENT_WAIT_SECONDS = 15;
+    // A snapshot waits this long for a frame, checking on this beat.
+    private static final int SNAPSHOT_WAIT_MS = 6000;
+    private static final int SNAPSHOT_CHECK_MS = 200;
+    private static final int MAX_DATA_CHARS = 2000;
+    private static final int MAX_EXPORT_HOURS = 24 * 30;
+    private static final int MAX_LOG_SOCKET_MESSAGE_BYTES = 4096;
+    // The live log sends up to this many lines at a time, checking for more on this beat.
+    private static final int LOG_BATCH_LINES = 500;
+    private static final int LOG_POLL_MS = 500;
+    private static final String CLUSTER_KEY_MISMATCH = "this server is not in the cluster or the cluster key does not match;"
+            + " join with a fresh join code from a node that is already in the cluster";
+
     private final Api api;
 
     DashApiRoutes(Api api) {
@@ -82,31 +97,63 @@ final class DashApiRoutes {
             api.server.cluster.leave();
             return Response.json(Json.map("ok", true));
         });
-        r.add("GET", "/api/cluster/ws", PUBLIC, q -> api.server.cluster.authorized(q.header("authorization"))
-                ? org.jtak.http.WebSocket.accept(q, null, 64 << 20, api.server.cluster::accept) : Response.text(403, "forbidden"));
+        r.add(
+                "GET",
+                "/api/cluster/ws",
+                PUBLIC,
+                q ->
+                        api.server.cluster.authorized(q.header("authorization"))
+                                ? org.jtak.http.WebSocket.accept(
+                                        q, null, 64 << 20, api.server.cluster::accept)
+                                : Response.text(403, CLUSTER_KEY_MISMATCH));
         r.add("GET", "/api/cluster/blob/{hash}", PUBLIC, q -> {
             if (!api.server.cluster.authorized(q.header("authorization"))) {
-                return Response.text(403, "forbidden");
+                return Response.text(403, CLUSTER_KEY_MISMATCH);
             }
             java.nio.file.Path p = api.server.cluster.blob("files", q.param("hash"));
             return p == null ? Response.text(404, "no such file") : Response.file(p, "application/octet-stream");
         });
         r.add("GET", "/api/cluster/blob/{dir}/{hash}", PUBLIC, q -> {
             if (!api.server.cluster.authorized(q.header("authorization"))) {
-                return Response.text(403, "forbidden");
+                return Response.text(403, CLUSTER_KEY_MISMATCH);
             }
             java.nio.file.Path p = api.server.cluster.blob(q.param("dir"), q.param("hash"));
             return p == null ? Response.text(404, "no such file") : Response.file(p, "application/octet-stream");
         });
-        r.add("GET", "/api/video/streams", SIGNED_IN, q -> {
-            Map<String, Object> v = api.config().video;
-            String host = api.hostOf(q);
-            return Response.json(Json.map("enabled", api.server.liveVideo.running(), "rtspPort", api.server.liveVideo.rtspPort(),
-                    "rtpPort", Json.num(v, "rtpPort", 8000), "rtmpPort", api.server.liveVideo.rtmpPort(),
-                    "rtmpURL", api.server.liveVideo.rtmpPort() > 0 ? "rtmp://" + host + ":" + api.server.liveVideo.rtmpPort() + "/live" : "",
-                    "streams", api.server.liveVideo.streams(Api.who(q), host),
-                    "publishURL", "rtsp://" + host + ":" + api.server.liveVideo.rtspPort() + "/live/NAME"));
-        });
+        r.add(
+                "GET",
+                "/api/video/streams",
+                SIGNED_IN,
+                q -> {
+                    Map<String, Object> v = api.config().video;
+                    String host = api.hostOf(q);
+                    return Response.json(
+                            Json.map(
+                                    "enabled",
+                                    api.server.liveVideo.running(),
+                                    "rtspPort",
+                                    api.server.liveVideo.rtspPort(),
+                                    "rtpPort",
+                                    Json.num(v, "rtpPort", org.jtak.core.LiveVideo.DEFAULT_RTP_PORT),
+                                    "rtmpPort",
+                                    api.server.liveVideo.rtmpPort(),
+                                    "rtmpURL",
+                                    api.server.liveVideo.rtmpPort() > 0
+                                            ? "rtmp://"
+                                                    + host
+                                                    + ":"
+                                                    + api.server.liveVideo.rtmpPort()
+                                                    + "/live"
+                                            : "",
+                                    "streams",
+                                    api.server.liveVideo.streams(Api.who(q), host),
+                                    "publishURL",
+                                    "rtsp://"
+                                            + host
+                                            + ":"
+                                            + api.server.liveVideo.rtspPort()
+                                            + "/live/NAME"));
+                });
         r.add("GET", "/api/video/live/{path*}", SIGNED_IN, this::live);
         r.add("GET", "/api/video/recordings", SIGNED_IN, q -> {
             List<Map<String, Object>> out = new ArrayList<>();
@@ -135,7 +182,10 @@ final class DashApiRoutes {
             if (f == null) {
                 return Response.json(404, Json.map("error", "recording not found"));
             }
-            api.server.liveVideo.deleteRecording((java.nio.file.Path) f[1]);
+            if (!api.server.liveVideo.deleteRecording((java.nio.file.Path) f[1])) {
+                String why = "could not delete the recording file; check its permissions";
+                return Response.json(500, Json.map("error", why));
+            }
             return Response.empty(204);
         });
         r.add("POST", "/api/video-record/{path*}", ADMIN, q -> {
@@ -224,7 +274,7 @@ final class DashApiRoutes {
                 org.jtak.media.Live.Viewer v = view.watch();
                 try {
                     while (!v.isDone()) {
-                        byte[] frag = v.queue.poll(15, java.util.concurrent.TimeUnit.SECONDS);
+                        byte[] frag = v.queue.poll(FRAGMENT_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
                         if (frag == null || frag.length == 0) {
                             continue;
                         }
@@ -243,9 +293,9 @@ final class DashApiRoutes {
         }
         if (file.equals("index.m3u8")) {
             String pl = l.playlist();
-            long deadline = System.currentTimeMillis() + 6000;
+            long deadline = System.currentTimeMillis() + SNAPSHOT_WAIT_MS;
             while (pl == null && System.currentTimeMillis() < deadline) {
-                Thread.sleep(200);
+                Thread.sleep(SNAPSHOT_CHECK_MS);
                 pl = l.playlist();
             }
             if (pl == null) {
@@ -279,11 +329,11 @@ final class DashApiRoutes {
         Map<String, Object> b = Json.parseObject(q.bodyText());
         double lat = Json.dbl(b, "lat", Double.NaN);
         double lon = Json.dbl(b, "lon", Double.NaN);
-        if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) {
+        if (!org.jtak.util.Geo.isOnGlobe(lat, lon)) {
             return Response.json(400, Json.map("error", "latitude or longitude out of range"));
         }
         long minutes = Json.num(b, "minutes", 0);
-        if (minutes <= 0 || minutes > 525_600) {
+        if (minutes <= 0 || minutes > MAX_SHARE_MINUTES) {
             minutes = 24 * 60;
         }
         String uid = Json.str(b, "uid", "").strip();
@@ -319,7 +369,7 @@ final class DashApiRoutes {
 
     private Response qr(Request q) {
         String data = q.query("data", "");
-        if (data.isEmpty() || data.length() > 2000) {
+        if (data.isEmpty() || data.length() > MAX_DATA_CHARS) {
             return Response.json(400, Json.map("error", "data parameter is required (up to 2000 characters)"));
         }
         Qr code;
@@ -347,11 +397,11 @@ final class DashApiRoutes {
             return Response.json(404, Json.map("error", "no such user"));
         }
         String host = Json.str(b, "host", "").isBlank() ? api.hostOf(q) : Json.str(b, "host", "").strip();
-        if (!host.matches("[A-Za-z0-9.\\-:]{1,253}")) {
-            return Response.json(400, Json.map("error", "bad host name"));
+        if (!org.jtak.util.Hosts.isNameOrAddress(host)) {
+            return Response.json(400, Json.map("error", org.jtak.util.Hosts.INVALID));
         }
         long hours = Json.num(b, "hours", 24);
-        if (hours <= 0 || hours > 24 * 30) {
+        if (hours <= 0 || hours > MAX_EXPORT_HOURS) {
             hours = 24;
         }
         org.jtak.auth.Tokens.Created t = api.server.tokens.createEnrollment(user, Duration.ofHours(hours));
@@ -362,7 +412,7 @@ final class DashApiRoutes {
     }
 
     private Response logStream(Request q) {
-        return WebSocket.accept(q, null, 4096, ws -> {
+        return WebSocket.accept(q, null, MAX_LOG_SOCKET_MESSAGE_BYTES, ws -> {
             Thread reader = Thread.ofVirtual().start(() -> {
                 try {
                     while (ws.read() != null) {
@@ -377,11 +427,11 @@ final class DashApiRoutes {
             long seq = tail.isEmpty() ? 0 : Json.num(tail.getLast(), "seq", 0);
             try {
                 while (!ws.isClosed()) {
-                    for (Map<String, Object> line : LogBuffer.get().since(seq, 500)) {
+                    for (Map<String, Object> line : LogBuffer.get().since(seq, LOG_BATCH_LINES)) {
                         seq = Json.num(line, "seq", seq);
                         ws.sendText(Json.write(line));
                     }
-                    Thread.sleep(500);
+                    Thread.sleep(LOG_POLL_MS);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

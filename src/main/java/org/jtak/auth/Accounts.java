@@ -23,6 +23,16 @@ import javax.crypto.spec.SecretKeySpec;
 
 /** Email addresses, two-factor settings, one-time links and sign-in challenges for local users. */
 public final class Accounts {
+    // One-time codes are six digits.
+    private static final int SIX_DIGIT_RANGE = 1_000_000;
+    private static final int MAX_TRACKED_FAILURES = 100_000;
+
+    // Sign-in codes change every 30 seconds, and new secrets are 20 random bytes.
+    private static final int TOTP_STEP_SECONDS = 30;
+    private static final int TOTP_SECRET_BYTES = 20;
+    // Base32 writes each 5 bits of data as one character.
+    private static final int BASE32_BITS = 5;
+    private static final int BASE32_MASK = (1 << BASE32_BITS) - 1;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     private static final int LIMIT = 20;
@@ -73,7 +83,9 @@ public final class Accounts {
     public void update(String user, UnaryOperator<Map<String, Object>> change) {
         Map<String, Object> m = extras.get(Directory.key(user));
         Map<String, Object> next = change.apply(m == null ? new LinkedHashMap<>() : new LinkedHashMap<>(m));
-        if (next.values().stream().allMatch(v -> v == null || "".equals(v) || (v instanceof List<?> l && l.isEmpty()))) {
+        if (next.values().stream()
+                .allMatch(v ->
+                        v == null || "".equals(v) || (v instanceof List<?> l && l.isEmpty()))) {
             extras.delete(Directory.key(user));
         } else {
             extras.put(Directory.key(user), next);
@@ -179,7 +191,7 @@ public final class Accounts {
         long now = System.currentTimeMillis();
         failures.compute(ip, (k, f) -> f == null || f[1] < now ? new long[] {1, now + LIMIT_WINDOW_MS}
                 : new long[] {f[0] + 1, f[1]});
-        if (failures.size() > 100_000) {
+        if (failures.size() > MAX_TRACKED_FAILURES) {
             failures.values().removeIf(f -> f[1] < now);
         }
     }
@@ -190,7 +202,7 @@ public final class Accounts {
         if (c.length() != 6 || secret == null || secret.isEmpty()) {
             return false;
         }
-        long now = Instant.now().getEpochSecond() / 30;
+        long now = Instant.now().getEpochSecond() / TOTP_STEP_SECONDS;
         for (long d = -1; d <= 1; d++) {
             if (MessageDigest.isEqual(totp(secret, now + d).getBytes(StandardCharsets.US_ASCII),
                     c.getBytes(StandardCharsets.US_ASCII))) {
@@ -217,20 +229,20 @@ public final class Accounts {
             byte[] sum = mac.doFinal(ByteBuffer.allocate(8).putLong(step).array());
             int off = sum[sum.length - 1] & 0x0f;
             int v = ByteBuffer.wrap(sum, off, 4).getInt() & 0x7fffffff;
-            return String.format(Locale.ROOT, "%06d", v % 1_000_000);
+            return String.format(Locale.ROOT, "%06d", v % SIX_DIGIT_RANGE);
         } catch (GeneralSecurityException | IllegalArgumentException e) {
             return "invalid";
         }
     }
 
     public static String newTotpSecret() {
-        byte[] b = new byte[20];
+        byte[] b = new byte[TOTP_SECRET_BYTES];
         RANDOM.nextBytes(b);
         return base32Encode(b);
     }
 
     public static String sixDigits() {
-        return String.format(Locale.ROOT, "%06d", RANDOM.nextInt(1_000_000));
+        return String.format(Locale.ROOT, "%06d", RANDOM.nextInt(SIX_DIGIT_RANGE));
     }
 
     /** Ten recovery codes such as abcde-fghij, returned with their hashes. */
@@ -292,13 +304,13 @@ public final class Accounts {
         for (byte b : data) {
             buf = (buf << 8) | (b & 0xff);
             bits += 8;
-            while (bits >= 5) {
-                sb.append(BASE32.charAt((buf >> (bits - 5)) & 31));
-                bits -= 5;
+            while (bits >= BASE32_BITS) {
+                sb.append(BASE32.charAt((buf >> (bits - BASE32_BITS)) & BASE32_MASK));
+                bits -= BASE32_BITS;
             }
         }
         if (bits > 0) {
-            sb.append(BASE32.charAt((buf << (5 - bits)) & 31));
+            sb.append(BASE32.charAt((buf << (BASE32_BITS - bits)) & BASE32_MASK));
         }
         return sb.toString();
     }

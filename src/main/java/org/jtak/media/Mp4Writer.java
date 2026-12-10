@@ -19,6 +19,9 @@ import static org.jtak.media.Fmp4.u64;
 
 /** Writes live fragments into an ordinary MP4 file with its index at the front, so any player can open and seek it. */
 public final class Mp4Writer implements AutoCloseable {
+    // The iso5 brand version and the reserved bytes of a handler box, as the MP4 format writes them.
+    private static final int FTYP_MINOR_VERSION = 512;
+    private static final int HDLR_RESERVED_BYTES = 12;
     private final Path path;
     private final Path data;
     private final OutputStream out;
@@ -131,12 +134,41 @@ public final class Mp4Writer implements AutoCloseable {
     private byte[] moov(long dataOffset) {
         int ts = Live.TIMESCALE;
         long durMs = total * 1000 / ts;
-        byte[] mvhd = fullBox("mvhd", 0, 0, u32(0), u32(0), u32(1000), u32(durMs), u32(0x00010000), u16(0x0100), new byte[10],
-                Fmp4.UNITY, new byte[24], u32(2));
-        byte[] tkhd = fullBox("tkhd", 0, 3, u32(0), u32(0), u32(1), u32(0), u32(durMs), new byte[8], u16(0), u16(0), u16(0), u16(0),
-                Fmp4.UNITY, u32((long) info.width() << 16), u32((long) info.height() << 16));
+        byte[] mvhd =
+                fullBox(
+                        "mvhd",
+                        0,
+                        0,
+                        u32(0),
+                        u32(0),
+                        u32(1000),
+                        u32(durMs),
+                        u32(0x00010000),
+                        u16(0x0100),
+                        new byte[10],
+                        Fmp4.UNITY,
+                        new byte[24],
+                        u32(2));
+        byte[] tkhd =
+                fullBox(
+                        "tkhd",
+                        0,
+                        3,
+                        u32(0),
+                        u32(0),
+                        u32(1),
+                        u32(0),
+                        u32(durMs),
+                        new byte[8],
+                        u16(0),
+                        u16(0),
+                        u16(0),
+                        u16(0),
+                        Fmp4.UNITY,
+                        u32((long) info.width() << 16),
+                        u32((long) info.height() << 16));
         byte[] mdhd = fullBox("mdhd", 0, 0, u32(0), u32(0), u32(ts), u32(total), u16(0x55c4), u16(0));
-        byte[] hdlr = fullBox("hdlr", 0, 0, u32(0), "vide".getBytes(StandardCharsets.US_ASCII), new byte[12],
+        byte[] hdlr = fullBox("hdlr", 0, 0, u32(0), "vide".getBytes(StandardCharsets.US_ASCII), new byte[HDLR_RESERVED_BYTES],
                 "VideoHandler\0".getBytes(StandardCharsets.US_ASCII));
         byte[] vmhd = fullBox("vmhd", 0, 1, new byte[8]);
         byte[] dinf = box("dinf", fullBox("dref", 0, 0, u32(1), fullBox("url ", 0, 1)));
@@ -185,7 +217,12 @@ public final class Mp4Writer implements AutoCloseable {
             if (samples.isEmpty()) {
                 throw new IOException("nothing was recorded");
             }
-            byte[] ftyp = box("ftyp", "isom".getBytes(StandardCharsets.US_ASCII), u32(512), "isomiso2avc1mp41".getBytes(StandardCharsets.US_ASCII));
+            byte[] ftyp =
+                    box(
+                            "ftyp",
+                            "isom".getBytes(StandardCharsets.US_ASCII),
+                            u32(FTYP_MINOR_VERSION),
+                            "isomiso2avc1mp41".getBytes(StandardCharsets.US_ASCII));
             byte[] mdatHdr = cat(u32(1), "mdat".getBytes(StandardCharsets.US_ASCII), u64(bytes + 16));
             byte[] moov = moov(0);
             moov = moov(ftyp.length + moov.length + mdatHdr.length);

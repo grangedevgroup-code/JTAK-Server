@@ -29,12 +29,67 @@ import java.util.logging.Logger;
 
 /** Takes H.264 and AAC streams published over RTMP, as OBS, DJI apps and many encoders send them. */
 public final class RtmpServer implements AutoCloseable {
+    private static final int HANDSHAKE_TIMEOUT_MS = 15_000;
+    private static final int READ_TIMEOUT_MS = 60_000;
+
     private static final Logger LOG = Logger.getLogger(RtmpServer.class.getName());
-    private static final int CHUNK_OUT = 4096;
-    private static final int WINDOW = 2_500_000;
-    private static final int MAX_MESSAGE = 16 << 20;
-    private static final int[] AAC_RATES = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    private static final int CHUNK_OUT_BYTES = 4096;
+    private static final int WINDOW_BYTES = 2_500_000;
+    private static final int MAX_MESSAGE_BYTES = 16 << 20;
+    private static final int[] AAC_RATES = {
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
+    };
     private static final SecureRandom RANDOM = new SecureRandom();
+
+    // RTMP message types this server reads and sends.
+    private static final class MessageType {
+        static final int SET_CHUNK_SIZE = 1;
+        static final int ACKNOWLEDGEMENT = 3;
+        static final int USER_CONTROL = 4;
+        static final int WINDOW_ACK_SIZE = 5;
+        static final int SET_PEER_BANDWIDTH = 6;
+        static final int AUDIO = 8;
+        static final int VIDEO = 9;
+        static final int AMF3_COMMAND = 17;
+        static final int AMF0_COMMAND = 20;
+    }
+
+    // Chunk streams for protocol control messages and for commands.
+    private static final int CONTROL_CHUNK_STREAM = 2;
+    private static final int COMMAND_CHUNK_STREAM = 3;
+
+    // The handshake is a version byte and blocks of 1536 bytes, each a 4-byte time, 4 zero bytes and random bytes.
+    private static final int RTMP_VERSION = 3;
+    private static final int HANDSHAKE_BLOCK_BYTES = 1536;
+    private static final int HANDSHAKE_RANDOM_BYTES = HANDSHAKE_BLOCK_BYTES - 8;
+    private static final int FULL_CHUNK_HEADER_BYTES = 11;
+    private static final int PEER_BANDWIDTH_DYNAMIC = 2;
+    private static final int STREAM_BEGIN_EVENT = 0;
+
+    // Values in the connect and createStream replies that RTMP clients expect.
+    private static final double NO_TRANSACTION = 0.0;
+    private static final double SERVER_CAPABILITIES = 31.0;
+    private static final double AMF0_ENCODING = 0.0;
+    private static final double PUBLISH_STREAM_ID = 1.0;
+
+    // FLV media tags mark AAC audio, AVC video, key frames and whether a packet is a config or media data.
+    private static final int AAC_SOUND_FORMAT = 10;
+    private static final int AVC_KEY_FRAME = 1;
+    private static final int AVC_CONFIG = 0;
+    private static final int MEDIA_DATA = 1;
+    private static final int MAX_AAC_FRAME_BYTES = 8191;
+    // RTP sends each AAC frame after a 16-bit header length field holding one 16-bit size header.
+    private static final int AAC_HEADER_BITS = 16;
+
+    // RTP video runs on a 90 kHz clock and uses dynamic payload types 96 for H.264 and 97 for AAC.
+    private static final int VIDEO_CLOCK_PER_MS = 90;
+    private static final int H264_PAYLOAD_TYPE = 96;
+    private static final int AAC_PAYLOAD_TYPE = 97;
+    private static final int RTP_MAX_PACKET_BYTES = 1400;
+
+    // A publisher may send this many messages, or wait this long for audio, before the stream starts.
+    private static final int MAX_PENDING_MESSAGES = 200;
+    private static final int AUDIO_WAIT_MS = 2000;
 
     public final Registry registry;
     public volatile RtspServer.Auth auth;
@@ -48,7 +103,7 @@ public final class RtmpServer implements AutoCloseable {
     public int listen(String host, int port) throws IOException {
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
-        ss.bind(new InetSocketAddress(host == null || host.isEmpty() ? null : InetAddress.getByName(host), port));
+        org.jtak.net.Ports.bind(ss, org.jtak.net.Ports.address(host, port), 0, "RTMP video");
         listeners.add(ss);
         Thread.ofPlatform().daemon().name("rtmp-accept-" + ss.getLocalPort()).start(() -> {
             while (!ss.isClosed()) {
@@ -181,10 +236,10 @@ public final class RtmpServer implements AutoCloseable {
         }
 
         void run() throws IOException {
-            socket.setSoTimeout(15_000);
+            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
             handshake();
             try {
-                socket.setSoTimeout(60_000);
+                socket.setSoTimeout(READ_TIMEOUT_MS);
                 while (true) {
                     Message m = readMessage();
                     if (!handle(m)) {
@@ -209,20 +264,20 @@ public final class RtmpServer implements AutoCloseable {
         }
 
         void handshake() throws IOException {
-            byte[] c1 = read(1537);
-            if (c1[0] != 3) {
+            byte[] c1 = read(1 + HANDSHAKE_BLOCK_BYTES);
+            if (c1[0] != RTMP_VERSION) {
                 throw new IOException("unsupported rtmp version " + c1[0]);
             }
-            byte[] s = new byte[1 + 1536 + 1536];
-            s[0] = 3;
+            byte[] s = new byte[1 + HANDSHAKE_BLOCK_BYTES * 2];
+            s[0] = RTMP_VERSION;
             ByteBuffer.wrap(s, 1, 4).putInt((int) Instant.now().getEpochSecond());
-            byte[] rnd = new byte[1528];
+            byte[] rnd = new byte[HANDSHAKE_RANDOM_BYTES];
             RANDOM.nextBytes(rnd);
             System.arraycopy(rnd, 0, s, 9, rnd.length);
-            System.arraycopy(c1, 1, s, 1537, 1536);
+            System.arraycopy(c1, 1, s, 1 + HANDSHAKE_BLOCK_BYTES, HANDSHAKE_BLOCK_BYTES);
             out.write(s);
             out.flush();
-            read(1536);
+            read(HANDSHAKE_BLOCK_BYTES);
         }
 
         Message readMessage() throws IOException {
@@ -249,7 +304,7 @@ public final class RtmpServer implements AutoCloseable {
                 }
                 long tsField = 0;
                 if (format == 0) {
-                    byte[] b = read(11);
+                    byte[] b = read(FULL_CHUNK_HEADER_BYTES);
                     tsField = be24(b, 0);
                     st.length = be24(b, 3);
                     st.type = b[6] & 0xff;
@@ -281,7 +336,7 @@ public final class RtmpServer implements AutoCloseable {
                         default -> st.ts += st.delta;
                     }
                 }
-                if (st.length > MAX_MESSAGE || st.length < 0) {
+                if (st.length > MAX_MESSAGE_BYTES || st.length < 0) {
                     throw new IOException("rtmp message too large");
                 }
                 if (st.buf == null) {
@@ -289,9 +344,14 @@ public final class RtmpServer implements AutoCloseable {
                 }
                 int n = Math.min(st.length - st.buf.size(), inChunk);
                 st.buf.writeBytes(read(n));
-                if (received - acked >= WINDOW) {
+                if (received - acked >= WINDOW_BYTES) {
                     acked = received;
-                    send(2, 3, 0, 0, ByteBuffer.allocate(4).putInt((int) received).array());
+                    send(
+                            CONTROL_CHUNK_STREAM,
+                            MessageType.ACKNOWLEDGEMENT,
+                            0,
+                            0,
+                            ByteBuffer.allocate(4).putInt((int) received).array());
                 }
                 if (st.buf.size() >= st.length) {
                     byte[] msg = st.buf.toByteArray();
@@ -321,7 +381,7 @@ public final class RtmpServer implements AutoCloseable {
                 if (!first) {
                     b.write(0xc0 | csid);
                 }
-                int n = Math.min(payload.length - off, CHUNK_OUT);
+                int n = Math.min(payload.length - off, CHUNK_OUT_BYTES);
                 b.write(payload, off, n);
                 off += n;
                 first = false;
@@ -331,30 +391,33 @@ public final class RtmpServer implements AutoCloseable {
         }
 
         void command(int sid, Object... vals) throws IOException {
-            send(3, 20, 0, sid, Amf.encode(vals));
+            send(COMMAND_CHUNK_STREAM, MessageType.AMF0_COMMAND, 0, sid, Amf.encode(vals));
         }
 
         void status(int sid, String level, String code, String desc) throws IOException {
-            command(sid, "onStatus", 0.0, null, Map.of("level", level, "code", code, "description", desc));
+            command(sid, "onStatus", NO_TRANSACTION, null, Map.of("level", level, "code", code, "description", desc));
         }
 
         /** Handles one message and returns false when the publisher is done. */
         boolean handle(Message m) throws IOException {
             switch (m.type()) {
-                case 1 -> {
+                case MessageType.SET_CHUNK_SIZE -> {
                     if (m.data().length >= 4) {
                         int size = ByteBuffer.wrap(m.data()).getInt() & 0x7fffffff;
-                        if (size < 1 || size > MAX_MESSAGE) {
+                        if (size < 1 || size > MAX_MESSAGE_BYTES) {
                             throw new IOException("bad rtmp chunk size");
                         }
                         inChunk = size;
                     }
                 }
-                case 20, 17 -> {
-                    byte[] d = m.type() == 17 && m.data().length > 0 ? java.util.Arrays.copyOfRange(m.data(), 1, m.data().length) : m.data();
+                case MessageType.AMF0_COMMAND, MessageType.AMF3_COMMAND -> {
+                    byte[] d =
+                            m.type() == MessageType.AMF3_COMMAND && m.data().length > 0
+                                    ? java.util.Arrays.copyOfRange(m.data(), 1, m.data().length)
+                                    : m.data();
                     return command(m.streamId(), Amf.decode(d));
                 }
-                case 8, 9 -> media(m);
+                case MessageType.AUDIO, MessageType.VIDEO -> media(m);
                 default -> {
                 }
             }
@@ -366,7 +429,9 @@ public final class RtmpServer implements AutoCloseable {
             for (String kv : q.split("&")) {
                 String[] p = kv.split("=", 2);
                 if (!p[0].isEmpty()) {
-                    out.put(URLDecoder.decode(p[0], StandardCharsets.UTF_8), p.length > 1 ? URLDecoder.decode(p[1], StandardCharsets.UTF_8) : "");
+                    out.put(
+                            URLDecoder.decode(p[0], StandardCharsets.UTF_8),
+                            p.length > 1 ? URLDecoder.decode(p[1], StandardCharsets.UTF_8) : "");
                 }
             }
             return out;
@@ -396,15 +461,26 @@ public final class RtmpServer implements AutoCloseable {
                         app = app.substring(0, q);
                     }
                     app = Registry.trimSlashes(app);
-                    send(2, 5, 0, 0, ByteBuffer.allocate(4).putInt(WINDOW).array());
-                    send(2, 6, 0, 0, ByteBuffer.allocate(5).putInt(WINDOW).put((byte) 2).array());
-                    send(2, 1, 0, 0, ByteBuffer.allocate(4).putInt(CHUNK_OUT).array());
-                    command(0, "_result", tx, Map.of("fmsVer", "FMS/3,0,1,123", "capabilities", 31.0),
+                    send(
+                            CONTROL_CHUNK_STREAM,
+                            MessageType.WINDOW_ACK_SIZE,
+                            0,
+                            0,
+                            ByteBuffer.allocate(4).putInt(WINDOW_BYTES).array());
+                    send(CONTROL_CHUNK_STREAM, MessageType.SET_PEER_BANDWIDTH, 0, 0,
+                            ByteBuffer.allocate(5).putInt(WINDOW_BYTES).put((byte) PEER_BANDWIDTH_DYNAMIC).array());
+                    send(
+                            CONTROL_CHUNK_STREAM,
+                            MessageType.SET_CHUNK_SIZE,
+                            0,
+                            0,
+                            ByteBuffer.allocate(4).putInt(CHUNK_OUT_BYTES).array());
+                    command(0, "_result", tx, Map.of("fmsVer", "FMS/3,0,1,123", "capabilities", SERVER_CAPABILITIES),
                             Map.of("level", "status", "code", "NetConnection.Connect.Success", "description", "Connection succeeded.",
-                                    "objectEncoding", 0.0));
+                                    "objectEncoding", AMF0_ENCODING));
                 }
                 case "releaseStream", "FCPublish", "_checkbw" -> command(0, "_result", tx, null, Amf.UNDEFINED);
-                case "createStream" -> command(0, "_result", tx, null, 1.0);
+                case "createStream" -> command(0, "_result", tx, null, PUBLISH_STREAM_ID);
                 case "publish" -> {
                     String key = vals.size() > 3 && vals.get(3) instanceof String k ? k : "";
                     Map<String, String> q = query;
@@ -421,8 +497,13 @@ public final class RtmpServer implements AutoCloseable {
                     RtspServer.Auth a = auth;
                     if (a != null) {
                         try {
-                            String name2 = a.check(q.getOrDefault("user", ""), q.getOrDefault("pass", q.getOrDefault("password", "")), true, p,
-                                    socket.getRemoteSocketAddress().toString());
+                            String name2 =
+                                    a.check(
+                                            q.getOrDefault("user", ""),
+                                            q.getOrDefault("pass", q.getOrDefault("password", "")),
+                                            true,
+                                            p,
+                                            socket.getRemoteSocketAddress().toString());
                             user = name2 == null ? "" : name2;
                         } catch (RtspServer.Unauthorized | RtspServer.Forbidden e) {
                             status(sid, "error", "NetStream.Publish.Unauthorized", "sign in with ?user=NAME&pass=PASSWORD on the stream URL");
@@ -435,7 +516,8 @@ public final class RtmpServer implements AutoCloseable {
                     }
                     path = p;
                     started = Instant.now();
-                    send(2, 4, 0, 0, new byte[] {0, 0, 0, 0, 0, (byte) sid});
+                    send(CONTROL_CHUNK_STREAM, MessageType.USER_CONTROL, 0, 0,
+                            ByteBuffer.allocate(6).putShort((short) STREAM_BEGIN_EVENT).putInt(sid).array());
                     status(sid, "status", "NetStream.Publish.Start", "Publishing " + p);
                 }
                 case "FCUnpublish", "deleteStream", "closeStream" -> {
@@ -456,8 +538,8 @@ public final class RtmpServer implements AutoCloseable {
             if (path.isEmpty() || msg.length == 0) {
                 return;
             }
-            if (m.type() == 9) {
-                boolean config = msg.length >= 5 && msg[1] == 0;
+            if (m.type() == MessageType.VIDEO) {
+                boolean config = msg.length >= 5 && msg[1] == AVC_CONFIG;
                 if (video == null) {
                     if ((msg[0] & 0x0f) != 7) {
                         throw new IOException("only H.264 video is supported over RTMP");
@@ -490,13 +572,15 @@ public final class RtmpServer implements AutoCloseable {
             }
             if (stream == null) {
                 if (video == null) {
-                    if (pending.size() < 200) {
+                    if (pending.size() < MAX_PENDING_MESSAGES) {
                         pending.add(m);
                         return;
                     }
                     throw new IOException("the RTMP stream sent no H.264 configuration");
                 }
-                if (!hasAudio && Duration.between(started, Instant.now()).toMillis() < 2000 && pending.size() < 200) {
+                if (!hasAudio
+                        && Duration.between(started, Instant.now()).toMillis() < AUDIO_WAIT_MS
+                        && pending.size() < MAX_PENDING_MESSAGES) {
                     pending.add(m);
                     return;
                 }
@@ -528,9 +612,9 @@ public final class RtmpServer implements AutoCloseable {
 
         void forward(Message m) {
             byte[] msg = m.data();
-            if (m.type() == 9 && video != null && msg.length >= 5 && msg[1] == 1) {
+            if (m.type() == MessageType.VIDEO && video != null && msg.length >= 5 && msg[1] == MEDIA_DATA) {
                 int cts = be24(msg, 2) << 8 >> 8;
-                boolean key = (msg[0] & 0xff) >> 4 == 1;
+                boolean key = (msg[0] & 0xff) >> 4 == AVC_KEY_FRAME;
                 List<byte[]> nalus = new ArrayList<>();
                 int p = 5;
                 while (p + 4 <= msg.length) {
@@ -547,23 +631,38 @@ public final class RtmpServer implements AutoCloseable {
                     all.addAll(nalus);
                     nalus = all;
                 }
-                long ts = (m.ts() * 90 + (long) cts * 90) & 0xffffffffL;
-                for (byte[] pkt : H264.packetize(new H264.AccessUnit(ts, nalus, key), 96, videoSsrc, videoSeq, 1400)) {
+                long ts = (m.ts() * VIDEO_CLOCK_PER_MS + (long) cts * VIDEO_CLOCK_PER_MS) & 0xffffffffL;
+                for (byte[] pkt :
+                        H264.packetize(
+                                new H264.AccessUnit(ts, nalus, key),
+                                H264_PAYLOAD_TYPE,
+                                videoSsrc,
+                                videoSeq,
+                                RTP_MAX_PACKET_BYTES)) {
                     stream.write(new Packet(0, false, pkt));
                 }
                 return;
             }
-            if (m.type() == 8 && hasAudio && msg.length > 2 && (msg[0] & 0xff) >> 4 == 10 && msg[1] == 1) {
+            if (m.type() == MessageType.AUDIO && hasAudio && msg.length > 2 && (msg[0] & 0xff) >> 4 == AAC_SOUND_FORMAT
+                    && msg[1] == MEDIA_DATA) {
                 int len = msg.length - 2;
-                if (len > 8191) {
+                if (len > MAX_AAC_FRAME_BYTES) {
                     return;
                 }
                 byte[] payload = new byte[4 + len];
-                payload[1] = 16;
+                payload[1] = AAC_HEADER_BITS;
                 payload[2] = (byte) (len >> 5);
                 payload[3] = (byte) ((len << 3) & 0xf8);
                 System.arraycopy(msg, 2, payload, 4, len);
-                byte[] pkt = Rtp.marshal(new Rtp.Header(true, 97, audioSeq, (m.ts() * aacRate / 1000) & 0xffffffffL, audioSsrc), payload);
+                byte[] pkt =
+                        Rtp.marshal(
+                                new Rtp.Header(
+                                        true,
+                                        AAC_PAYLOAD_TYPE,
+                                        audioSeq,
+                                        (m.ts() * aacRate / 1000) & 0xffffffffL,
+                                        audioSsrc),
+                                payload);
                 audioSeq = (audioSeq + 1) & 0xffff;
                 stream.write(new Packet(1, false, pkt));
             }

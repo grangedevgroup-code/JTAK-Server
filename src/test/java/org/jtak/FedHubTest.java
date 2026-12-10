@@ -75,8 +75,9 @@ class FedHubTest {
 
     /** Sends a position from Alpha and returns what a Bravo client and a hub client saw. */
     private static CotEvent[] send(String uid) throws Exception {
-        try (FederationTest.Tak a = new FederationTest.Tak(alphaTcp); FederationTest.Tak b = new FederationTest.Tak(bravoTcp);
-             FederationTest.Tak h = new FederationTest.Tak(hubTcp)) {
+        try (FederationTest.Tak a = new FederationTest.Tak(alphaTcp);
+                FederationTest.Tak b = new FederationTest.Tak(bravoTcp);
+                FederationTest.Tak h = new FederationTest.Tak(hubTcp)) {
             b.sa("BRAVO-" + uid, "Bravo " + uid);
             h.sa("HUB-" + uid, "Hub " + uid);
             Thread.sleep(400);

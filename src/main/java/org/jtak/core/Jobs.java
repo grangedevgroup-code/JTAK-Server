@@ -103,7 +103,7 @@ public final class Jobs {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Job j : jobs.values()) {
             out.add(Json.map("id", j.id, "name", j.name, "every", j.every,
-                    "lastRun", j.last == null ? "" : j.last.toString(), "durationMs", Math.round(j.millis * 10) / 10.0,
+                    "lastRun", j.last == null ? "" : j.last.toString(), "durationMs", org.jtak.util.Numbers.round(j.millis, 1),
                     "error", j.error, "paused", j.paused, "running", j.running, "runs", j.runs));
         }
         return out;

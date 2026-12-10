@@ -256,7 +256,17 @@ public final class Rol {
         String origin = r.provenance().isEmpty() ? ses.node : r.provenance().getFirst().serverId();
         boolean applied;
         try {
-            applied = a.apply(new Incoming(ses.policy.name(), p.op, p.resource, p.params, r.payload(), groups, origin, ses.client));
+            applied =
+                    a.apply(
+                            new Incoming(
+                                    ses.policy.name(),
+                                    p.op,
+                                    p.resource,
+                                    p.params,
+                                    r.payload(),
+                                    groups,
+                                    origin,
+                                    ses.client));
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "applying a ROL program from " + ses.policy.name() + " failed", e);
             return;
@@ -285,7 +295,7 @@ public final class Rol {
         });
     }
 
-    /** Sends a file share to a v2 federate as a package announcement, and returns false when it should go as an event. */
+    /** Sends a file share to a v2 federate as a package announcement, or returns false to send it as an event. */
     boolean announce(Federation.Session ses, Message m) {
         App a = app;
         if (a == null) {

@@ -35,7 +35,8 @@ import java.util.TreeSet;
 
 /** The file, data feed, mission and TLS APIs, answered through JTAK's Marti REST API. */
 public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginMissionApi, PluginCoreConfigApi {
-    private static final ObjectMapper MAPPER = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private static final ObjectMapper MAPPER =
+            new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final Jtak jtak;
 
     public RestApis(Jtak jtak) {
@@ -140,12 +141,25 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     }
 
     @Override
-    public SortedMap<String, List<Metadata>> search(Double minAlt, Double maxAlt, Map<Metadata.Field, String> constraints, Double[] lats,
-            Double[] lons, Timestamp min, Timestamp max, Boolean latestOnly, String missionName, String tool) throws Exception {
+    public SortedMap<String, List<Metadata>> search(
+            Double minAlt,
+            Double maxAlt,
+            Map<Metadata.Field, String> constraints,
+            Double[] lats,
+            Double[] lons,
+            Timestamp min,
+            Timestamp max,
+            Boolean latestOnly,
+            String missionName,
+            String tool)
+            throws Exception {
         StringBuilder q = new StringBuilder("/Marti/sync/search?");
         if (constraints != null) {
             for (Map.Entry<Metadata.Field, String> e : constraints.entrySet()) {
-                q.append(Jtak.enc(e.getKey().name().toLowerCase())).append('=').append(Jtak.enc(e.getValue())).append('&');
+                q.append(Jtak.enc(e.getKey().name().toLowerCase()))
+                        .append('=')
+                        .append(Jtak.enc(e.getValue()))
+                        .append('&');
             }
         }
         if (tool != null) {
@@ -156,7 +170,10 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
         }
         SortedMap<String, List<Metadata>> out = new TreeMap<>();
         Object r = json("GET", q.toString());
-        List<Map<String, Object>> rows = r instanceof Map<?, ?> m && m.get("results") instanceof List<?> ? data(Json.map("data", m.get("results"))) : data(r);
+        List<Map<String, Object>> rows =
+                r instanceof Map<?, ?> m && m.get("results") instanceof List<?>
+                        ? data(Json.map("data", m.get("results")))
+                        : data(r);
         for (Map<String, Object> m : rows) {
             Metadata md = metadata(m);
             out.computeIfAbsent(String.valueOf(md.getUid()), k -> new ArrayList<>()).add(md);
@@ -172,8 +189,15 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     // Data feeds.
 
     @Override
-    public PluginDataFeed create(String uuid, String name, List<String> tags, boolean archive, boolean sync, List<String> groups,
-            boolean federated, boolean binaryPayloadWebsocketOnly) {
+    public PluginDataFeed create(
+            String uuid,
+            String name,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            List<String> groups,
+            boolean federated,
+            boolean binaryPayloadWebsocketOnly) {
         Map<String, Object> body = Json.map("uuid", uuid, "name", name, "type", "Plugin", "tags", tags == null ? List.of() : tags,
                 "archive", archive, "sync", sync, "filterGroups", groups == null ? List.of() : groups, "federated", federated,
                 "binaryPayloadWebsocketOnly", binaryPayloadWebsocketOnly);
@@ -186,12 +210,25 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     }
 
     @Override
-    public PluginDataFeed create(String uuid, String name, List<String> tags, boolean archive, boolean sync, List<String> groups, boolean federated) {
+    public PluginDataFeed create(
+            String uuid,
+            String name,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            List<String> groups,
+            boolean federated) {
         return create(uuid, name, tags, archive, sync, groups, federated, false);
     }
 
     @Override
-    public PluginDataFeed create(String uuid, String name, List<String> tags, boolean archive, boolean sync, List<String> groups) {
+    public PluginDataFeed create(
+            String uuid,
+            String name,
+            List<String> tags,
+            boolean archive,
+            boolean sync,
+            List<String> groups) {
         return create(uuid, name, tags, archive, sync, groups, false, false);
     }
 
@@ -338,7 +375,9 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     }
 
     @Override
-    public Mission readMission(String name, boolean changes, boolean logs, Long secago, Date start, Date end) throws Exception {
+    public Mission readMission(
+            String name, boolean changes, boolean logs, Long secago, Date start, Date end)
+            throws Exception {
         StringBuilder q = new StringBuilder(mpath(name)).append("?changes=").append(changes).append("&logs=").append(logs);
         if (secago != null) {
             q.append("&secago=").append(secago);
@@ -353,17 +392,61 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     }
 
     @Override
-    public Mission createMission(String name, String creatorUid, String[] groupNames, String description, String chatRoom, String baseLayer,
-            String bbox, List<String> boundingPolygon, String path, String classification, String tool, String password, String role,
-            Long expiration, byte[] missionPackage) throws Exception {
-        return createMission(name, creatorUid, groupNames, description, chatRoom, baseLayer, bbox, boundingPolygon, path, classification,
-                tool, password, role, expiration, null, missionPackage);
+    public Mission createMission(
+            String name,
+            String creatorUid,
+            String[] groupNames,
+            String description,
+            String chatRoom,
+            String baseLayer,
+            String bbox,
+            List<String> boundingPolygon,
+            String path,
+            String classification,
+            String tool,
+            String password,
+            String role,
+            Long expiration,
+            byte[] missionPackage)
+            throws Exception {
+        return createMission(
+                name,
+                creatorUid,
+                groupNames,
+                description,
+                chatRoom,
+                baseLayer,
+                bbox,
+                boundingPolygon,
+                path,
+                classification,
+                tool,
+                password,
+                role,
+                expiration,
+                null,
+                missionPackage);
     }
 
     @Override
-    public Mission createMission(String name, String creatorUid, String[] groupNames, String description, String chatRoom, String baseLayer,
-            String bbox, List<String> boundingPolygon, String path, String classification, String tool, String password, String role,
-            Long expiration, Boolean inviteOnly, byte[] missionPackage) throws Exception {
+    public Mission createMission(
+            String name,
+            String creatorUid,
+            String[] groupNames,
+            String description,
+            String chatRoom,
+            String baseLayer,
+            String bbox,
+            List<String> boundingPolygon,
+            String path,
+            String classification,
+            String tool,
+            String password,
+            String role,
+            Long expiration,
+            Boolean inviteOnly,
+            byte[] missionPackage)
+            throws Exception {
         StringBuilder q = new StringBuilder(mpath(name)).append('?');
         param(q, "creatorUid", creatorUid);
         if (groupNames != null) {
@@ -407,8 +490,21 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     @Override
     public Mission addMissionContent(String name, MissionContent content, String creatorUid) throws Exception {
         String body = Json.write(Json.map("hashes", content.getHashes(), "uids", content.getUids()));
-        List<Map<String, Object>> d = data(Json.parse(new String(jtak.ok("PUT", mpath(name) + "/contents?creatorUid="
-                + Jtak.enc(creatorUid == null ? "" : creatorUid), "application/json", body.getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8)));
+        List<Map<String, Object>> d =
+                data(
+                        Json.parse(
+                                new String(
+                                        jtak.ok(
+                                                "PUT",
+                                                mpath(name)
+                                                        + "/contents?creatorUid="
+                                                        + Jtak.enc(
+                                                                creatorUid == null
+                                                                        ? ""
+                                                                        : creatorUid),
+                                                "application/json",
+                                                body.getBytes(StandardCharsets.UTF_8)),
+                                        StandardCharsets.UTF_8)));
         return d.isEmpty() ? null : mission(d.getFirst());
     }
 
@@ -438,7 +534,14 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
 
     @Override
     public Mission removeKeyword(String name, String keyword, String creatorUid) {
-        return quiet(() -> one("DELETE", mpath(name) + "/keywords/" + Jtak.enc(keyword) + "?creatorUid=" + Jtak.enc(creatorUid == null ? "" : creatorUid)));
+        return quiet(() ->
+                one(
+                        "DELETE",
+                        mpath(name)
+                                + "/keywords/"
+                                + Jtak.enc(keyword)
+                                + "?creatorUid="
+                                + Jtak.enc(creatorUid == null ? "" : creatorUid)));
     }
 
     @Override
@@ -466,7 +569,13 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     }
 
     @Override
-    public void addFeed(String missionName, String creatorUid, String dataFeedUid, String filterBbox, List<String> filterCotTypes, String filterCallsign) {
+    public void addFeed(
+            String missionName,
+            String creatorUid,
+            String dataFeedUid,
+            String filterBbox,
+            List<String> filterCotTypes,
+            String filterCallsign) {
         quiet(() -> {
             StringBuilder q = new StringBuilder(mpath(missionName)).append("/feed?");
             param(q, "creatorUid", creatorUid);
@@ -486,7 +595,15 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
     @Override
     public void removeFeed(String missionName, String feedUid, String creatorUid) {
         quiet(() -> {
-            jtak.ok("DELETE", mpath(missionName) + "/feed/" + Jtak.enc(feedUid) + "?creatorUid=" + Jtak.enc(creatorUid == null ? "" : creatorUid), null, null);
+            jtak.ok(
+                    "DELETE",
+                    mpath(missionName)
+                            + "/feed/"
+                            + Jtak.enc(feedUid)
+                            + "?creatorUid="
+                            + Jtak.enc(creatorUid == null ? "" : creatorUid),
+                    null,
+                    null);
             return null;
         });
     }
@@ -499,7 +616,15 @@ public final class RestApis implements PluginFileApi, PluginDataFeedApi, PluginM
 
     @Override
     public void deleteMapLayer(String missionName, String creatorUid, String uid) throws Exception {
-        jtak.ok("DELETE", mpath(missionName) + "/maplayers/" + Jtak.enc(uid) + "?creatorUid=" + Jtak.enc(creatorUid == null ? "" : creatorUid), null, null);
+        jtak.ok(
+                "DELETE",
+                mpath(missionName)
+                        + "/maplayers/"
+                        + Jtak.enc(uid)
+                        + "?creatorUid="
+                        + Jtak.enc(creatorUid == null ? "" : creatorUid),
+                null,
+                null);
     }
 
     @Override

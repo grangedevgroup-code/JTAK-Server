@@ -22,6 +22,9 @@ import java.util.concurrent.Executors;
 
 /** The loopback HTTP server JTAK forwards plugin data requests and manager actions to. */
 public final class HttpApi {
+    private static final String OFFICIAL_PREFIX = "/official/";
+    private static final String SUBMIT = "/submit";
+    private static final String SUBMIT_RESULT = "/submit/result";
     private static final Logger LOG = LoggerFactory.getLogger(HttpApi.class);
     private final Manager manager;
     private HttpServer server;
@@ -32,7 +35,11 @@ public final class HttpApi {
 
     public void start(String addr) throws IOException {
         int i = addr.lastIndexOf(':');
-        server = HttpServer.create(new InetSocketAddress(addr.substring(0, i), Integer.parseInt(addr.substring(i + 1))), 64);
+        server =
+                HttpServer.create(
+                        new InetSocketAddress(
+                                addr.substring(0, i), Integer.parseInt(addr.substring(i + 1))),
+                        64);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", this::handle);
         server.start();
@@ -93,9 +100,14 @@ public final class HttpApi {
                     }
                 }
                 send(x, n == 0 ? 404 : 200, "application/json", Json.write(Json.map("changed", n)));
-            } else if (path.startsWith("/official/") && (path.endsWith("/submit") || path.endsWith("/submit/result"))) {
-                boolean result = path.endsWith("/submit/result");
-                String name = URLDecoder.decode(path.substring(10, path.length() - (result ? 14 : 7)), StandardCharsets.UTF_8);
+            } else if (path.startsWith(OFFICIAL_PREFIX) && (path.endsWith(SUBMIT) || path.endsWith(SUBMIT_RESULT))) {
+                boolean result = path.endsWith(SUBMIT_RESULT);
+                String name =
+                        URLDecoder.decode(
+                                path.substring(
+                                        OFFICIAL_PREFIX.length(),
+                                        path.length() - (result ? SUBMIT_RESULT : SUBMIT).length()),
+                                StandardCharsets.UTF_8);
                 submit(x, method, name, result, q);
             } else {
                 send(x, 404, "text/plain", "not found");
@@ -108,7 +120,9 @@ public final class HttpApi {
         }
     }
 
-    private void submit(HttpExchange x, String method, String name, boolean result, Map<String, String> q) throws IOException {
+    private void submit(
+            HttpExchange x, String method, String name, boolean result, Map<String, String> q)
+            throws IOException {
         Manager.Loaded l = manager.find(name);
         if (l == null) {
             send(x, 404, "application/json", api("no plugin named " + name));
@@ -175,10 +189,21 @@ public final class HttpApi {
                 kinds.add("receiver");
             }
             String kind = String.join(", ", kinds);
-            b.append("<tr><td>").append(esc(p.getName())).append("<td>").append(esc(p.getClassName())).append("<td>").append(esc(p.getVersion()))
-                    .append("<td>").append(esc(kind)).append("<td>")
-                    .append(p.isStarted() ? "Running" : p.isEnabled() ? "Stopped" : "Disabled")
-                    .append(p.getExceptionMessage() == null ? "" : " (" + esc(p.getExceptionMessage()) + ")").append("</tr>");
+            b.append("<tr><td>")
+                    .append(esc(p.getName()))
+                    .append("<td>")
+                    .append(esc(p.getClassName()))
+                    .append("<td>")
+                    .append(esc(p.getVersion()))
+                    .append("<td>")
+                    .append(esc(kind))
+                    .append("<td>")
+                    .append(pluginState(p.isStarted(), p.isEnabled()))
+                    .append(
+                            p.getExceptionMessage() == null
+                                    ? ""
+                                    : " (" + esc(p.getExceptionMessage()) + ")")
+                    .append("</tr>");
         }
         b.append("</table><p>Put plugin jars in the lib folder and settings in conf/plugins/CLASSNAME.yaml, then restart this plugin.</p>");
         send(x, 200, "text/html; charset=utf-8", b.toString());
@@ -197,5 +222,16 @@ public final class HttpApi {
                 o.write(b);
             }
         }
+    }
+
+    // The plugin's state as shown in the status table.
+    private static String pluginState(boolean started, boolean enabled) {
+        if (started) {
+            return "Running";
+        }
+        if (enabled) {
+            return "Stopped";
+        }
+        return "Disabled";
     }
 }

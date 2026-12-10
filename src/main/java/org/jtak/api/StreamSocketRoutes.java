@@ -63,14 +63,14 @@ final class StreamSocketRoutes {
             }, api.config().queueLength);
             c.switchToProtobuf();
             if (!api.server.broker.register(c)) {
-                ws.close(1013);
+                ws.close(org.jtak.http.WebSocket.CLOSE_TRY_AGAIN_LATER);
                 return;
             }
             try {
                 WebSocket.Message m;
                 while ((m = ws.read()) != null && !c.isClosed()) {
                     if (m.text()) {
-                        ws.close(1003);
+                        ws.close(org.jtak.http.WebSocket.CLOSE_UNSUPPORTED_DATA);
                         break;
                     }
                     for (CotEvent e : decode(m.data(), max)) {

@@ -11,6 +11,11 @@ import java.util.List;
 
 /** ASN.1 DER encoder and a small decoder for certificate requests. */
 public final class Der {
+    // An object id stores its first two parts as one number, first times 40 plus second.
+    private static final int OID_FIRST_ARC_FACTOR = 40;
+    // Certificates write years 1950 to 2049 as UTCTime and other years as GeneralizedTime.
+    private static final int UTC_TIME_FIRST_YEAR = 1950;
+    private static final int UTC_TIME_END_YEAR = 2050;
     public static final int INTEGER = 0x02;
     public static final int BIT_STRING = 0x03;
     public static final int OCTET_STRING = 0x04;
@@ -137,7 +142,7 @@ public final class Der {
     public static byte[] oid(String dotted) {
         String[] p = dotted.split("\\.");
         ByteArrayOutputStream o = new ByteArrayOutputStream();
-        o.write(Integer.parseInt(p[0]) * 40 + Integer.parseInt(p[1]));
+        o.write(Integer.parseInt(p[0]) * OID_FIRST_ARC_FACTOR + Integer.parseInt(p[1]));
         for (int k = 2; k < p.length; k++) {
             long v = Long.parseLong(p[k]);
             byte[] tmp = new byte[10];
@@ -155,7 +160,7 @@ public final class Der {
 
     public static byte[] time(Instant t) {
         int year = t.atZone(ZoneOffset.UTC).getYear();
-        if (year >= 1950 && year < 2050) {
+        if (year >= UTC_TIME_FIRST_YEAR && year < UTC_TIME_END_YEAR) {
             String s = DateTimeFormatter.ofPattern("yyMMddHHmmss'Z'").withZone(ZoneOffset.UTC).format(t);
             return tlv(UTC_TIME, s.getBytes(StandardCharsets.US_ASCII));
         }
@@ -187,7 +192,7 @@ public final class Der {
         public String oidString() {
             byte[] v = value();
             StringBuilder b = new StringBuilder();
-            b.append(v[0] / 40).append('.').append(v[0] % 40);
+            b.append(v[0] / OID_FIRST_ARC_FACTOR).append('.').append(v[0] % OID_FIRST_ARC_FACTOR);
             long acc = 0;
             for (int k = 1; k < v.length; k++) {
                 acc = (acc << 7) | (v[k] & 0x7f);

@@ -51,26 +51,44 @@ class CloudWatchTest {
     void metricsAreSignedBatchedAndCountersSendDeltas() throws Exception {
         LinkedBlockingQueue<Map<String, Object>> got = new LinkedBlockingQueue<>();
         HttpServer cw = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        cw.createContext("/", x -> {
-            byte[] body = x.getRequestBody().readAllBytes();
-            Map<String, String> form = new HashMap<>();
-            for (String kv : new String(body, StandardCharsets.UTF_8).split("&")) {
-                String[] p = kv.split("=", 2);
-                form.put(URLDecoder.decode(p[0], StandardCharsets.UTF_8), URLDecoder.decode(p[1], StandardCharsets.UTF_8));
-            }
-            String date = x.getRequestHeaders().getFirst("X-Amz-Date");
-            URI uri = URI.create("http://127.0.0.1:" + cw.getAddress().getPort() + "/");
-            Map<String, String> want = Aws.sign("POST", uri, Map.of("content-type", x.getRequestHeaders().getFirst("Content-Type")), body,
-                    new Aws.Credentials("AKID", "SKEY", "", null), "us-test-1", "monitoring",
-                    java.time.LocalDateTime.parse(date, java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'"))
-                            .toInstant(java.time.ZoneOffset.UTC));
-            boolean ok = want.get("Authorization").equals(x.getRequestHeaders().getFirst("Authorization"));
-            got.add(Json.map("ok", ok, "form", form));
-            byte[] out = "<PutMetricDataResponse/>".getBytes(StandardCharsets.UTF_8);
-            x.sendResponseHeaders(ok ? 200 : 403, out.length);
-            x.getResponseBody().write(out);
-            x.close();
-        });
+        cw.createContext(
+                "/",
+                x -> {
+                    byte[] body = x.getRequestBody().readAllBytes();
+                    Map<String, String> form = new HashMap<>();
+                    for (String kv : new String(body, StandardCharsets.UTF_8).split("&")) {
+                        String[] p = kv.split("=", 2);
+                        form.put(
+                                URLDecoder.decode(p[0], StandardCharsets.UTF_8),
+                                URLDecoder.decode(p[1], StandardCharsets.UTF_8));
+                    }
+                    String date = x.getRequestHeaders().getFirst("X-Amz-Date");
+                    URI uri = URI.create("http://127.0.0.1:" + cw.getAddress().getPort() + "/");
+                    Map<String, String> want =
+                            Aws.sign(
+                                    "POST",
+                                    uri,
+                                    Map.of(
+                                            "content-type",
+                                            x.getRequestHeaders().getFirst("Content-Type")),
+                                    body,
+                                    new Aws.Credentials("AKID", "SKEY", "", null),
+                                    "us-test-1",
+                                    "monitoring",
+                                    java.time.LocalDateTime.parse(
+                                                    date,
+                                                    java.time.format.DateTimeFormatter.ofPattern(
+                                                            "yyyyMMdd'T'HHmmss'Z'"))
+                                            .toInstant(java.time.ZoneOffset.UTC));
+                    boolean ok =
+                            want.get("Authorization")
+                                    .equals(x.getRequestHeaders().getFirst("Authorization"));
+                    got.add(Json.map("ok", ok, "form", form));
+                    byte[] out = "<PutMetricDataResponse/>".getBytes(StandardCharsets.UTF_8);
+                    x.sendResponseHeaders(ok ? 200 : 403, out.length);
+                    x.getResponseBody().write(out);
+                    x.close();
+                });
         cw.start();
         try {
             Config c = new Config();

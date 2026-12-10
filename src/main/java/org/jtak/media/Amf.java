@@ -11,6 +11,17 @@ import java.util.TreeMap;
 
 /** AMF0, the value encoding RTMP commands use. */
 public final class Amf {
+    // AMF0 type markers this decoder reads.
+    private static final int NUMBER = 0;
+    private static final int BOOLEAN = 1;
+    private static final int STRING = 2;
+    private static final int OBJECT = 3;
+    private static final int NULL = 5;
+    private static final int UNDEFINED_MARKER = 6;
+    private static final int ECMA_ARRAY = 8;
+    private static final int STRICT_ARRAY = 10;
+    private static final int DATE = 11;
+    private static final int LONG_STRING = 12;
     /** The AMF undefined value, which differs from null on the wire. */
     public static final Object UNDEFINED = new Object();
 
@@ -69,34 +80,34 @@ public final class Amf {
         }
         int type = b[pos[0]++] & 0xff;
         switch (type) {
-            case 0 -> {
+            case NUMBER -> {
                 double d = ByteBuffer.wrap(b, pos[0], 8).getDouble();
                 pos[0] += 8;
                 return d;
             }
-            case 1 -> {
+            case BOOLEAN -> {
                 return b[pos[0]++] != 0;
             }
-            case 2 -> {
+            case STRING -> {
                 return string(b, pos, false);
             }
-            case 12 -> {
+            case LONG_STRING -> {
                 return string(b, pos, true);
             }
-            case 3 -> {
+            case OBJECT -> {
                 return props(b, pos, depth);
             }
-            case 8 -> {
+            case ECMA_ARRAY -> {
                 pos[0] += 4;
                 return props(b, pos, depth);
             }
-            case 5 -> {
+            case NULL -> {
                 return null;
             }
-            case 6 -> {
+            case UNDEFINED_MARKER -> {
                 return UNDEFINED;
             }
-            case 10 -> {
+            case STRICT_ARRAY -> {
                 int count = ByteBuffer.wrap(b, pos[0], 4).getInt();
                 pos[0] += 4;
                 if (count < 0 || count > b.length) {
@@ -111,7 +122,7 @@ public final class Amf {
                 }
                 return arr;
             }
-            case 11 -> {
+            case DATE -> {
                 double d = ByteBuffer.wrap(b, pos[0], 8).getDouble();
                 pos[0] += 10;
                 return d;

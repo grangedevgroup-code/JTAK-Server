@@ -91,7 +91,13 @@ public class MissionFeed implements Serializable, Comparable<MissionFeed> {
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof MissionFeed x && Objects.equals(uid, x.uid) && Objects.equals(dataFeedUid, x.dataFeedUid) && Objects.equals(name, x.name) && Objects.equals(filterPolygon, x.filterPolygon) && Objects.equals(filterCotTypesSerialized, x.filterCotTypesSerialized) && Objects.equals(filterCotTypes, x.filterCotTypes);
+        return o instanceof MissionFeed x
+                && Objects.equals(uid, x.uid)
+                && Objects.equals(dataFeedUid, x.dataFeedUid)
+                && Objects.equals(name, x.name)
+                && Objects.equals(filterPolygon, x.filterPolygon)
+                && Objects.equals(filterCotTypesSerialized, x.filterCotTypesSerialized)
+                && Objects.equals(filterCotTypes, x.filterCotTypes);
     }
 
     @Override
@@ -101,7 +107,25 @@ public class MissionFeed implements Serializable, Comparable<MissionFeed> {
 
     @Override
     public String toString() {
-        return "MissionFeed [" + "uid=" + uid + ", " + "dataFeedUid=" + dataFeedUid + ", " + "name=" + name + ", " + "filterPolygon=" + filterPolygon + ", " + "filterCotTypesSerialized=" + filterCotTypesSerialized + ", " + "filterCotTypes=" + filterCotTypes + "]";
+        return "MissionFeed ["
+                + "uid="
+                + uid
+                + ", "
+                + "dataFeedUid="
+                + dataFeedUid
+                + ", "
+                + "name="
+                + name
+                + ", "
+                + "filterPolygon="
+                + filterPolygon
+                + ", "
+                + "filterCotTypesSerialized="
+                + filterCotTypesSerialized
+                + ", "
+                + "filterCotTypes="
+                + filterCotTypes
+                + "]";
     }
 
 }

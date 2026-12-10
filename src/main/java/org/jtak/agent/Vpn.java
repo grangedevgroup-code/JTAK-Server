@@ -16,6 +16,18 @@ import java.util.Map;
 
 /** Installs, joins and reports Tailscale and ZeroTier so devices can reach the server without open ports. */
 final class Vpn {
+    // How long VPN commands may run, from quick status checks to package installs.
+    private static final int STATUS_TIMEOUT_SECONDS = 20;
+    private static final int JOIN_TIMEOUT_SECONDS = 120;
+    private static final int SCRIPT_TIMEOUT_SECONDS = 600;
+    private static final int PACKAGE_TIMEOUT_SECONDS = 900;
+    // A fresh install gets this many checks, this far apart, for its command to appear.
+    private static final int INSTALL_CHECKS = 30;
+    private static final int INSTALL_CHECK_MS = 2000;
+    // Joining a ZeroTier network gets this many checks, this far apart, for an address to be assigned.
+    private static final int JOIN_CHECKS = 20;
+    private static final int JOIN_CHECK_MS = 3000;
+
     private Vpn() {
     }
 
@@ -63,7 +75,7 @@ final class Vpn {
             return Json.map("installed", false);
         }
         try {
-            Agent.Run r = Agent.exec(20, cli, "status", "--json");
+            Agent.Run r = Agent.exec(STATUS_TIMEOUT_SECONDS, cli, "status", "--json");
             Map<String, Object> st = Json.parseObject(r.output());
             Map<String, Object> self = Json.obj(st, "Self");
             String dns = Json.str(self, "DNSName", "");
@@ -87,8 +99,8 @@ final class Vpn {
             return Json.map("installed", false);
         }
         try {
-            Map<String, Object> info = Json.parseObject(Agent.exec(20, zt(cli, "-j", "info")).output());
-            Object nets = Json.parse(Agent.exec(20, zt(cli, "-j", "listnetworks")).output());
+            Map<String, Object> info = Json.parseObject(Agent.exec(STATUS_TIMEOUT_SECONDS, zt(cli, "-j", "info")).output());
+            Object nets = Json.parse(Agent.exec(STATUS_TIMEOUT_SECONDS, zt(cli, "-j", "listnetworks")).output());
             List<Map<String, Object>> out = new ArrayList<>();
             if (nets instanceof List<?> l) {
                 for (Object o : l) {
@@ -116,7 +128,7 @@ final class Vpn {
 
     private static Path download(String url, String name) throws IOException, InterruptedException {
         HttpClient c = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(20)).build();
+                .connectTimeout(Duration.ofSeconds(STATUS_TIMEOUT_SECONDS)).build();
         Path dir = Files.createTempDirectory("jtak-vpn-");
         Path f = dir.resolve(name);
         HttpResponse<Path> r = c.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(5)).build(),
@@ -142,7 +154,11 @@ final class Vpn {
             case "linux" -> {
                 Path script = download(linux[0], linux[1]);
                 try {
-                    return Agent.exec(600, Agent.which("bash") != null && linux[1].contains("zerotier") ? "bash" : "sh",
+                    return Agent.exec(
+                            SCRIPT_TIMEOUT_SECONDS,
+                            Agent.which("bash") != null && linux[1].contains("zerotier")
+                                    ? "bash"
+                                    : "sh",
                             script.toString());
                 } finally {
                     cleanup(script);
@@ -151,7 +167,7 @@ final class Vpn {
             case "freebsd", "dragonfly" -> {
                 Agent.Run last = null;
                 for (String[] c : freebsd) {
-                    last = Agent.exec(600, c);
+                    last = Agent.exec(SCRIPT_TIMEOUT_SECONDS, c);
                 }
                 return last;
             }
@@ -163,11 +179,11 @@ final class Vpn {
                         : "pkgin -y install " + pkg + " && cp /usr/pkg/share/examples/rc.d/" + daemon + " /etc/rc.d/"
                                 + " && (grep -q '^" + daemon + "=YES' /etc/rc.conf || echo " + daemon
                                 + "=YES >> /etc/rc.conf) && /etc/rc.d/" + daemon + " start";
-                return Agent.exec(600, "sh", "-c", script);
+                return Agent.exec(SCRIPT_TIMEOUT_SECONDS, "sh", "-c", script);
             }
             case "windows" -> {
                 if (Agent.which("winget") != null) {
-                    Agent.Run r = Agent.exec(900, "winget", "install", "--id", winget, "-e", "--silent",
+                    Agent.Run r = Agent.exec(PACKAGE_TIMEOUT_SECONDS, "winget", "install", "--id", winget, "-e", "--silent",
                             "--accept-package-agreements", "--accept-source-agreements");
                     if (r.ok()) {
                         return r;
@@ -175,7 +191,7 @@ final class Vpn {
                 }
                 Path msi = download(msiUrl, "setup.msi");
                 try {
-                    return Agent.exec(900, "msiexec", "/i", msi.toString(), "/qn", "/norestart");
+                    return Agent.exec(PACKAGE_TIMEOUT_SECONDS, "msiexec", "/i", msi.toString(), "/qn", "/norestart");
                 } finally {
                     cleanup(msi);
                 }
@@ -186,7 +202,7 @@ final class Vpn {
                 }
                 Path pkg = download(macPkgUrl, "setup.pkg");
                 try {
-                    return Agent.exec(900, "installer", "-pkg", pkg.toString(), "-target", "/");
+                    return Agent.exec(PACKAGE_TIMEOUT_SECONDS, "installer", "-pkg", pkg.toString(), "-target", "/");
                 } finally {
                     cleanup(pkg);
                 }
@@ -198,12 +214,12 @@ final class Vpn {
     }
 
     private static String waitFor(java.util.function.Supplier<String> find) throws InterruptedException {
-        for (int i = 0; i < 30; i++) {
+        for (int i = 0; i < INSTALL_CHECKS; i++) {
             String p = find.get();
             if (p != null) {
                 return p;
             }
-            Thread.sleep(2000);
+            Thread.sleep(INSTALL_CHECK_MS);
         }
         return null;
     }
@@ -231,7 +247,7 @@ final class Vpn {
         if (!hostname.isEmpty()) {
             cmd.add("--hostname=" + hostname);
         }
-        Agent.Run r = Agent.exec(120, cmd.toArray(String[]::new));
+        Agent.Run r = Agent.exec(JOIN_TIMEOUT_SECONDS, cmd.toArray(String[]::new));
         log.append(r.output().replace(key.isEmpty() ? "\u0000" : key, "tskey-..."));
         Map<String, Object> st = tailscaleStatus();
         boolean up = "Running".equals(Json.str(st, "state", ""));
@@ -279,7 +295,7 @@ final class Vpn {
             return new Agent.Outcome(true, "left ZeroTier network " + network, log.toString());
         }
         String node = Json.str(zerotierStatus(), "node", "");
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < JOIN_CHECKS; i++) {
             for (Map<String, Object> n : Json.objects(zerotierStatus(), "networks")) {
                 if (network.equalsIgnoreCase(Json.str(n, "id", "")) && "OK".equals(Json.str(n, "status", ""))
                         && !Json.strings(n, "addresses").isEmpty()) {
@@ -287,7 +303,7 @@ final class Vpn {
                             + String.join(", ", Json.strings(n, "addresses")), log.toString());
                 }
             }
-            Thread.sleep(3000);
+            Thread.sleep(JOIN_CHECK_MS);
         }
         return new Agent.Outcome(true, "joined ZeroTier network " + network + "; authorize node " + node
                 + " at https://my.zerotier.com/network/" + network + " if the network is private", log.toString());

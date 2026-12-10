@@ -30,7 +30,11 @@ import static org.jtak.api.Api.ADMIN;
 
 /** The official federation management API: federates, their groups and CAs, outgoing links and settings. */
 final class FederationRoutes {
-    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(FederationRoutes.class.getName());
+    // Durations above this are milliseconds sent by older clients instead of days.
+    private static final double MAX_DURATION_DAYS = 1e6;
+
+    private static final java.util.logging.Logger LOG =
+            java.util.logging.Logger.getLogger(FederationRoutes.class.getName());
 
     private static final String FEDERATE = "com.bbn.marti.config.Federation$Federate";
     private static final String OUTGOING = "com.bbn.marti.network.OutgoingConnectionSummary";
@@ -57,7 +61,16 @@ final class FederationRoutes {
             }
             return Response.json(Json.map("ok", true));
         });
-        r.add("GET", "/Marti/api/federates", ADMIN, q -> Response.apiResult(FEDERATE, allFederates().stream().map(FederationRoutes::federateJson).toList()));
+        r.add(
+                "GET",
+                "/Marti/api/federates",
+                ADMIN,
+                q ->
+                        Response.apiResult(
+                                FEDERATE,
+                                allFederates().stream()
+                                        .map(FederationRoutes::federateJson)
+                                        .toList()));
         r.add("GET", "/Marti/api/federatedetails/{id}", ADMIN, q -> {
             Map<String, Object> f = record(q.param("id"));
             return f == null ? Response.text(404, "no such federate") : Response.apiResult(FEDERATE, federateJson(f));
@@ -184,7 +197,9 @@ final class FederationRoutes {
         }
         for (Map<String, Object> s : fed().seenFederates()) {
             String sid = Json.str(s, "id", "");
-            if (sid.equals(id) || FedConfig.norm(sid).equals(FedConfig.norm(id)) || Json.str(s, "name", "").equalsIgnoreCase(id)) {
+            if (sid.equals(id)
+                    || FedConfig.norm(sid).equals(FedConfig.norm(id))
+                    || Json.str(s, "name", "").equalsIgnoreCase(id)) {
                 return Json.map("id", sid, "name", Json.str(s, "name", sid));
             }
         }
@@ -552,7 +567,7 @@ final class FederationRoutes {
     private Response caTokenAuth(Request q) throws IOException {
         Map<String, Object> b = body(q);
         double d = Json.dbl(b, "tokenAuthDuration", 0);
-        long days = d > 1e6 ? (long) (d / 86_400_000) : (long) d;
+        long days = d > MAX_DURATION_DAYS ? (long) (d / java.time.Duration.ofDays(1).toMillis()) : (long) d;
         updateCa(Json.str(b, "caId", ""), ca -> {
             ca.put("allowTokenAuth", Json.bool(b, "allowTokenAuth", false));
             ca.put("tokenAuthDays", Math.max(0, days));
@@ -645,7 +660,9 @@ final class FederationRoutes {
             for (Object pem : FedConfig.list(c, "trustedCAs")) {
                 try {
                     List<X509Certificate> certs = Pem.readCertificates(String.valueOf(pem));
-                    if (certs.size() == 1 && FedConfig.norm(CertAuthority.fingerprint(certs.getFirst())).equals(fp)) {
+                    if (certs.size() == 1
+                            && FedConfig.norm(CertAuthority.fingerprint(certs.getFirst()))
+                                    .equals(fp)) {
                         removed[0] = true;
                         continue;
                     }
@@ -656,7 +673,11 @@ final class FederationRoutes {
                 keep.add(pem);
             }
             c.put("trustedCAs", keep);
-            FedConfig.list(c, "federateCAs").removeIf(o -> o instanceof Map<?, ?> m && fp.equals(FedConfig.norm(String.valueOf(m.get("fingerprint")))));
+            FedConfig.list(c, "federateCAs")
+                    .removeIf(o ->
+                            o instanceof Map<?, ?> m
+                                    && fp.equals(
+                                            FedConfig.norm(String.valueOf(m.get("fingerprint")))));
         });
         return removed[0] ? Response.empty(200) : Response.text(404, "no trusted certificate with that fingerprint");
     }
@@ -665,11 +686,40 @@ final class FederationRoutes {
 
     private Map<String, Object> outgoingJson(Map<String, Object> o) {
         int ver = (int) Json.num(o, "protocolVersion", 1);
-        Map<String, Object> oc = Json.map("displayName", Json.str(o, "name", ""), "address", Json.str(o, "address", ""),
-                "port", Json.num(o, "port", ver == 1 ? 9000 : 9001), "enabled", Json.bool(o, "enabled", true), "protocolVersion", ver,
-                "reconnectInterval", Json.num(o, "reconnectInterval", 30), "maxRetries", Json.num(o, "maxRetries", 0),
-                "unlimitedRetries", Json.num(o, "maxRetries", 0) <= 0, "fallback", Json.str(o, "fallback", ""),
-                "useToken", !Json.str(o, "token", "").isEmpty(), "tokenType", "", "tls", true);
+        Map<String, Object> oc =
+                Json.map(
+                        "displayName",
+                        Json.str(o, "name", ""),
+                        "address",
+                        Json.str(o, "address", ""),
+                        "port",
+                        Json.num(
+                                o,
+                                "port",
+                                ver == 1
+                                        ? org.jtak.fed.FedConfig.DEFAULT_V1_PORT
+                                        : org.jtak.fed.FedConfig.DEFAULT_V2_PORT),
+                        "enabled",
+                        Json.bool(o, "enabled", true),
+                        "protocolVersion",
+                        ver,
+                        "reconnectInterval",
+                        Json.num(
+                                o,
+                                "reconnectInterval",
+                                org.jtak.fed.FedConfig.DEFAULT_RECONNECT_SECONDS),
+                        "maxRetries",
+                        Json.num(o, "maxRetries", 0),
+                        "unlimitedRetries",
+                        Json.num(o, "maxRetries", 0) <= 0,
+                        "fallback",
+                        Json.str(o, "fallback", ""),
+                        "useToken",
+                        !Json.str(o, "token", "").isEmpty(),
+                        "tokenType",
+                        "",
+                        "tls",
+                        true);
         Map<String, Object> st = Json.bool(o, "enabled", true) ? fed().linkStatus(Json.str(o, "name", ""))
                 : Json.map("connectionStatusValue", "DISABLED");
         return Json.map("outgoingConnection", oc, "connectionInfoSummary", st);
@@ -686,7 +736,7 @@ final class FederationRoutes {
             return Response.text(400, "address must be a host name or IP address");
         }
         long port = Json.num(b, "port", 0);
-        if (port < 0 || port > 65535) {
+        if (port < 0 || port > org.jtak.net.Ports.MAX_PORT) {
             return Response.text(400, "port must be 1 to 65535");
         }
         long ver = Json.num(b, "protocolVersion", 1);
@@ -703,36 +753,49 @@ final class FederationRoutes {
         if (existing == null && address.isEmpty()) {
             return Response.text(400, "address is required");
         }
-        Map<String, Object> saved = change(c -> {
-            Map<String, Object> o = FedConfig.outgoing(c, name);
-            if (o == null) {
-                o = Json.map("name", name, "enabled", true);
-                FedConfig.list(c, "outgoing").add(o);
-            }
-            if (!address.isEmpty()) {
-                o.put("address", address);
-            }
-            o.put("protocolVersion", ver);
-            o.put("port", port > 0 ? port : Json.num(o, "port", ver == 1 ? 9000 : 9001));
-            if (b.containsKey("enabled")) {
-                o.put("enabled", Json.bool(b, "enabled", true));
-            }
-            if (b.containsKey("reconnectInterval")) {
-                o.put("reconnectInterval", Math.max(1, Json.num(b, "reconnectInterval", 30)));
-            }
-            if (b.containsKey("maxRetries")) {
-                o.put("maxRetries", Math.max(0, Json.num(b, "maxRetries", 0)));
-            }
-            if (b.containsKey("groups")) {
-                o.put("groups", Json.strings(b, "groups"));
-            }
-            if (b.containsKey("useToken") && !Json.bool(b, "useToken", false)) {
-                o.remove("token");
-            } else if (Json.bool(b, "useToken", false) || !Json.str(b, "connectionToken", "").isBlank()) {
-                String t = Json.str(b, "connectionToken", "").strip();
-                o.put("token", t.isEmpty() ? "auto" : t);
-            }
-        });
+        Map<String, Object> saved =
+                change(c -> {
+                    Map<String, Object> o = FedConfig.outgoing(c, name);
+                    if (o == null) {
+                        o = Json.map("name", name, "enabled", true);
+                        FedConfig.list(c, "outgoing").add(o);
+                    }
+                    if (!address.isEmpty()) {
+                        o.put("address", address);
+                    }
+                    o.put("protocolVersion", ver);
+                    int defaultPort =
+                            ver == 1
+                                    ? org.jtak.fed.FedConfig.DEFAULT_V1_PORT
+                                    : org.jtak.fed.FedConfig.DEFAULT_V2_PORT;
+                    o.put("port", port > 0 ? port : Json.num(o, "port", defaultPort));
+                    if (b.containsKey("enabled")) {
+                        o.put("enabled", Json.bool(b, "enabled", true));
+                    }
+                    if (b.containsKey("reconnectInterval")) {
+                        o.put(
+                                "reconnectInterval",
+                                Math.max(
+                                        1,
+                                        Json.num(
+                                                b,
+                                                "reconnectInterval",
+                                                org.jtak.fed.FedConfig.DEFAULT_RECONNECT_SECONDS)));
+                    }
+                    if (b.containsKey("maxRetries")) {
+                        o.put("maxRetries", Math.max(0, Json.num(b, "maxRetries", 0)));
+                    }
+                    if (b.containsKey("groups")) {
+                        o.put("groups", Json.strings(b, "groups"));
+                    }
+                    if (b.containsKey("useToken") && !Json.bool(b, "useToken", false)) {
+                        o.remove("token");
+                    } else if (Json.bool(b, "useToken", false)
+                            || !Json.str(b, "connectionToken", "").isBlank()) {
+                        String t = Json.str(b, "connectionToken", "").strip();
+                        o.put("token", t.isEmpty() ? "auto" : t);
+                    }
+                });
         return Response.apiResult(OUTGOING, outgoingJson(FedConfig.outgoing(saved, name)));
     }
 
@@ -763,37 +826,80 @@ final class FederationRoutes {
 
     private Map<String, Object> configJson() {
         Map<String, Object> c = fed().config.snapshot();
-        long v1 = Json.num(c, "v1Port", 9000);
-        long v2 = Json.num(c, "v2Port", 9001);
-        return Json.map("enabled", Json.bool(c, "enabled", false), "serverPortEnabled", v1 > 0, "serverPortv1", v1,
-                "serverPortEnabledv2", v2 > 0, "serverPortv2", v2 > 0 ? v2 : 9001, "tlsVersion", "TLSv1.2", "webBaseURL", "",
-                "allowMissionFederation", Json.bool(c, "allowMissionFederation", true),
-                "allowDataFeedFederation", Json.bool(c, "allowDataFeedFederation", true),
-                "allowFederatedDelete", Json.bool(c, "allowFederatedDelete", false),
-                "enableMissionFederationDisruptionTolerance", false, "missionFederationDisruptionToleranceRecencySeconds", 0,
-                "missionInterval", List.of(), "coreVersion", 1,
-                "enableDataPackageAndMissionFileFilter", false, "fileExtension", List.of("pref"),
-                "maxHops", Json.num(c, "maxHops", 4), "caDownloadEnabled", Json.bool(c, "caDownload", false),
-                "federationTokenAuthentication", List.of(Json.map("enabled", Json.bool(Json.obj(c, "tokenAuth"), "enabled", false),
-                        "port", Json.num(Json.obj(c, "tokenAuth"), "port", 9002))), "listeningTokenPort", fed().tokenPort(),
-                "groups", Json.strings(c, "groups"), "listeningPort", fed().port(), "listeningPortv2", fed().v2Port());
+        long v1 = Json.num(c, "v1Port", org.jtak.fed.FedConfig.DEFAULT_V1_PORT);
+        long v2 = Json.num(c, "v2Port", org.jtak.fed.FedConfig.DEFAULT_V2_PORT);
+        return Json.map(
+                "enabled",
+                Json.bool(c, "enabled", false),
+                "serverPortEnabled",
+                v1 > 0,
+                "serverPortv1",
+                v1,
+                "serverPortEnabledv2",
+                v2 > 0,
+                "serverPortv2",
+                v2 > 0 ? v2 : org.jtak.fed.FedConfig.DEFAULT_V2_PORT,
+                "tlsVersion",
+                "TLSv1.2",
+                "webBaseURL",
+                "",
+                "allowMissionFederation",
+                Json.bool(c, "allowMissionFederation", true),
+                "allowDataFeedFederation",
+                Json.bool(c, "allowDataFeedFederation", true),
+                "allowFederatedDelete",
+                Json.bool(c, "allowFederatedDelete", false),
+                "enableMissionFederationDisruptionTolerance",
+                false,
+                "missionFederationDisruptionToleranceRecencySeconds",
+                0,
+                "missionInterval",
+                List.of(),
+                "coreVersion",
+                1,
+                "enableDataPackageAndMissionFileFilter",
+                false,
+                "fileExtension",
+                List.of("pref"),
+                "maxHops",
+                Json.num(c, "maxHops", 4),
+                "caDownloadEnabled",
+                Json.bool(c, "caDownload", false),
+                "federationTokenAuthentication",
+                List.of(
+                        Json.map(
+                                "enabled",
+                                Json.bool(Json.obj(c, "tokenAuth"), "enabled", false),
+                                "port",
+                                Json.num(
+                                        Json.obj(c, "tokenAuth"),
+                                        "port",
+                                        org.jtak.fed.FedConfig.DEFAULT_TOKEN_PORT))),
+                "listeningTokenPort",
+                fed().tokenPort(),
+                "groups",
+                Json.strings(c, "groups"),
+                "listeningPort",
+                fed().port(),
+                "listeningPortv2",
+                fed().v2Port());
     }
 
     private Response putConfig(Request q) throws IOException {
         Map<String, Object> b = body(q);
         long v1 = Json.num(b, "serverPortv1", -2);
-        if (v1 != -2 && (v1 < 1 || v1 > 65535)) {
+        if (v1 != -2 && (v1 < 1 || v1 > org.jtak.net.Ports.MAX_PORT)) {
             return Response.text(400, "serverPortv1 must be 1 to 65535");
         }
         long v2 = Json.num(b, "serverPortv2", -2);
-        if (v2 != -2 && (v2 < 1 || v2 > 65535)) {
+        if (v2 != -2 && (v2 < 1 || v2 > org.jtak.net.Ports.MAX_PORT)) {
             return Response.text(400, "serverPortv2 must be 1 to 65535");
         }
         Map<String, Object> tokenAuth = b.get("federationTokenAuthentication") instanceof List<?> l && !l.isEmpty()
                 && l.getFirst() instanceof Map<?, ?> ? Json.objects(b, "federationTokenAuthentication").getFirst()
                 : Json.obj(b, "federationTokenAuthentication");
         long tokenPort = Json.num(tokenAuth, "port", -2);
-        if (tokenPort != -2 && (tokenPort < 1 || tokenPort > 65535)) {
+        if (tokenPort != -2 && (tokenPort < 1 || tokenPort > org.jtak.net.Ports.MAX_PORT)) {
             return Response.text(400, "the token port must be 1 to 65535");
         }
         long hops = Json.num(b, "maxHops", -2);

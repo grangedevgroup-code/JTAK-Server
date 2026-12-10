@@ -8,6 +8,8 @@ import java.util.Arrays;
 
 /** Splits a TAK client stream into XML CoT events or TAK protocol stream frames. */
 public final class StreamReader {
+    // A 32-bit length takes at most five 7-bit groups, so a longer prefix is malformed.
+    private static final int MAX_VARINT_SHIFT = 35;
     private static final byte[] START = "<event".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] END = "</event>".getBytes(StandardCharsets.US_ASCII);
     public static final int MAGIC = 0xbf;
@@ -88,7 +90,7 @@ public final class StreamReader {
                 break;
             }
             shift += 7;
-            if (shift > 35) {
+            if (shift > MAX_VARINT_SHIFT) {
                 throw new IOException("bad TAK protocol frame length");
             }
         }

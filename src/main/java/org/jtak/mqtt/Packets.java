@@ -8,6 +8,9 @@ import java.nio.charset.StandardCharsets;
 
 /** MQTT 3.1 and 3.1.1 packet framing, fields and topic matching. */
 public final class Packets {
+    // Lengths are written in base 128, seven bits per byte, and topics are at most 65535 bytes.
+    private static final int LENGTH_BASE = 128;
+    private static final int MAX_TOPIC_BYTES = 65535;
     static final int CONNECT = 1;
     static final int CONNACK = 2;
     static final int PUBLISH = 3;
@@ -53,7 +56,7 @@ public final class Packets {
             if ((b & 0x80) == 0) {
                 break;
             }
-            mult *= 128;
+            mult *= LENGTH_BASE;
         }
         if (n > limit) {
             throw new IOException("mqtt: packet too large");
@@ -74,8 +77,8 @@ public final class Packets {
         out.write(kind << 4 | flags);
         int x = n;
         do {
-            int b = x % 128;
-            x /= 128;
+            int b = x % LENGTH_BASE;
+            x /= LENGTH_BASE;
             out.write(x > 0 ? b | 0x80 : b);
         } while (x > 0);
         for (byte[] p : parts) {
@@ -150,11 +153,15 @@ public final class Packets {
     }
 
     static boolean validTopic(String t) {
-        return !t.isEmpty() && t.length() <= 65535 && t.indexOf('+') < 0 && t.indexOf('#') < 0 && t.indexOf('\0') < 0;
+        return !t.isEmpty()
+                && t.length() <= MAX_TOPIC_BYTES
+                && t.indexOf('+') < 0
+                && t.indexOf('#') < 0
+                && t.indexOf('\0') < 0;
     }
 
     static boolean validFilter(String f) {
-        if (f.isEmpty() || f.length() > 65535 || f.indexOf('\0') >= 0) {
+        if (f.isEmpty() || f.length() > MAX_TOPIC_BYTES || f.indexOf('\0') >= 0) {
             return false;
         }
         String[] levels = f.split("/", -1);

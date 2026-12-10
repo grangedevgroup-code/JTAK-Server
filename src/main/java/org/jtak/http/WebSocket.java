@@ -14,7 +14,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** A server side WebSocket connection (RFC 6455) over an upgraded HTTP connection. */
 public final class WebSocket implements AutoCloseable {
+    private static final int PING_INTERVAL_MS = 30_000;
+    private static final int SILENCE_LIMIT_MS = 90_000;
+
     private static final String GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    // Close codes for a server going away, a broken frame and a message that is too big.
+    public static final int CLOSE_GOING_AWAY = 1001;
+    public static final int CLOSE_PROTOCOL_ERROR = 1002;
+    public static final int CLOSE_UNSUPPORTED_DATA = 1003;
+    public static final int CLOSE_TOO_BIG = 1009;
+    public static final int CLOSE_TRY_AGAIN_LATER = 1013;
+    // A frame's 7-bit length holds sizes up to 125, and 126 or 127 mean a 16-bit or 64-bit length follows.
+    private static final int MAX_SHORT_LENGTH = 125;
+    private static final int LENGTH_16_BIT = 126;
+    private static final int LENGTH_64_BIT = 127;
+    // Frame opcodes, where those from 8 up are control frames.
+    private static final int CONTINUATION = 0x0;
+    private static final int TEXT = 0x1;
+    private static final int BINARY = 0x2;
+    private static final int FIRST_CONTROL_OPCODE = 0x8;
+    private static final int CLOSE = 0x8;
+    private static final int PING = 0x9;
+    private static final int PONG = 0xA;
 
     /** Runs a WebSocket session after the handshake; the session ends when the method returns. */
     public interface Session {
@@ -103,9 +124,9 @@ public final class WebSocket implements AutoCloseable {
     private void keepAlive(InputStream sin) {
         try {
             while (!closed.get()) {
-                Thread.sleep(30_000);
-                if (System.currentTimeMillis() - lastHeard > 90_000) {
-                    close(1001);
+                Thread.sleep(PING_INTERVAL_MS);
+                if (System.currentTimeMillis() - lastHeard > SILENCE_LIMIT_MS) {
+                    close(CLOSE_GOING_AWAY);
                     sin.close();
                     return;
                 }
@@ -160,16 +181,16 @@ public final class WebSocket implements AutoCloseable {
                 throw protocolError("client frames must be masked");
             }
             long len = b1 & 0x7f;
-            if (len == 126) {
+            if (len == LENGTH_16_BIT) {
                 len = (readByte() << 8) | readByte();
-            } else if (len == 127) {
+            } else if (len == LENGTH_64_BIT) {
                 len = 0;
                 for (int i = 0; i < 8; i++) {
                     len = (len << 8) | readByte();
                 }
             }
-            if (len < 0 || len > maxMessage || op >= 8 && len > 125) {
-                close(1009);
+            if (len < 0 || len > maxMessage || op >= FIRST_CONTROL_OPCODE && len > MAX_SHORT_LENGTH) {
+                close(CLOSE_TOO_BIG);
                 throw new IOException("WebSocket frame too large");
             }
             byte[] mask = in.readNBytes(4);
@@ -181,30 +202,30 @@ public final class WebSocket implements AutoCloseable {
                 data[i] ^= mask[i & 3];
             }
             switch (op) {
-                case 0x8 -> {
+                case CLOSE -> {
                     close(data.length >= 2 ? ((data[0] & 0xff) << 8 | data[1] & 0xff) : 1000);
                     return null;
                 }
-                case 0x9 -> send(0xA, data);
-                case 0xA -> {
+                case PING -> send(PONG, data);
+                case PONG -> {
                 }
-                case 0x1, 0x2 -> {
+                case TEXT, BINARY -> {
                     if (msg != null) {
                         throw protocolError("new message before the last one ended");
                     }
-                    text = op == 0x1;
+                    text = op == TEXT;
                     if (fin) {
                         return new Message(text, data);
                     }
                     msg = new ByteArrayOutputStream();
                     msg.write(data);
                 }
-                case 0x0 -> {
+                case CONTINUATION -> {
                     if (msg == null) {
                         throw protocolError("continuation without a message");
                     }
                     if (msg.size() + data.length > maxMessage) {
-                        close(1009);
+                        close(CLOSE_TOO_BIG);
                         throw new IOException("WebSocket message too large");
                     }
                     msg.write(data);
@@ -226,36 +247,36 @@ public final class WebSocket implements AutoCloseable {
     }
 
     private IOException protocolError(String why) {
-        close(1002);
+        close(CLOSE_PROTOCOL_ERROR);
         return new IOException("WebSocket protocol error: " + why);
     }
 
     public void sendText(String s) throws IOException {
-        send(0x1, s.getBytes(StandardCharsets.UTF_8));
+        send(TEXT, s.getBytes(StandardCharsets.UTF_8));
     }
 
     public void sendBinary(byte[] b) throws IOException {
-        send(0x2, b);
+        send(BINARY, b);
     }
 
     public void ping() throws IOException {
-        send(0x9, new byte[0]);
+        send(PING, new byte[0]);
     }
 
     private synchronized void send(int op, byte[] data) throws IOException {
-        if (closed.get() && op != 0x8) {
+        if (closed.get() && op != CLOSE) {
             throw new IOException("the WebSocket is closed");
         }
         ByteArrayOutputStream h = new ByteArrayOutputStream(10);
         h.write(0x80 | op);
-        if (data.length < 126) {
+        if (data.length <= MAX_SHORT_LENGTH) {
             h.write(data.length);
         } else if (data.length <= 0xffff) {
-            h.write(126);
+            h.write(LENGTH_16_BIT);
             h.write(data.length >>> 8);
             h.write(data.length);
         } else {
-            h.write(127);
+            h.write(LENGTH_64_BIT);
             long n = data.length;
             for (int i = 7; i >= 0; i--) {
                 h.write((int) (n >>> (8 * i)));
@@ -274,8 +295,9 @@ public final class WebSocket implements AutoCloseable {
     public void close(int code) {
         if (closed.compareAndSet(false, true)) {
             try {
-                send(0x8, new byte[] {(byte) (code >>> 8), (byte) code});
+                send(CLOSE, new byte[] {(byte) (code >>> Byte.SIZE), (byte) code});
             } catch (IOException e) {
+                // The peer is already gone, so there is nobody to tell.
                 return;
             }
         }
