@@ -12,7 +12,6 @@ import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -106,17 +105,17 @@ public class PluginConfiguration {
     }
 
     public <T> T parseConfigToObject(Class<T> objectType) throws DatabindException, IOException, StreamReadException {
-        return parseConfigToObject(objectType, new ObjectMapper(new YAMLFactory()));
-    }
-
-    public <T> T parseConfigToObject(Class<T> objectType, ObjectMapper customMapper)
-            throws DatabindException, IOException, StreamReadException {
         ObjectMapper mapper = new ObjectMapper(new YAMLFactory());
         mapper.configure(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY, true);
+        return parseConfigToObject(objectType, mapper);
+    }
+
+    /** Reads the configuration file with the caller's mapper, so its settings and modules apply. */
+    public <T> T parseConfigToObject(Class<T> objectType, ObjectMapper customMapper)
+            throws DatabindException, IOException, StreamReadException {
         if (file == null) {
             throw new IOException("this configuration has no file");
         }
-        File f = file.toFile();
-        return mapper.readValue(f, objectType);
+        return customMapper.readValue(file.toFile(), objectType);
     }
 }

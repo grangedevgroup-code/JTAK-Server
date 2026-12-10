@@ -34,6 +34,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs plugins written against the TAK Server plugin SDK on a live JTAK server. */
@@ -287,7 +288,29 @@ class HostTest {
         assertNull(pc.getProperty("tak"));
     }
 
+    @Test
+    void configurationParsesWithTheCallersMapper() throws Exception {
+        Path conf = Files.createTempDirectory("jtak-conf");
+        Files.writeString(conf.resolve(FakeZ.class.getName() + ".yaml"), "name: alpha\nextra: 1\n");
+        Host.init(conf, () -> "", null, null, null, null, (p, m, f) -> { }, n -> { });
+        tak.server.plugins.PluginConfiguration pc = new tak.server.plugins.PluginConfiguration(FakeZ.class);
+        assertThrows(Exception.class, () -> pc.parseConfigToObject(Settings.class));
+        var lenient = new com.fasterxml.jackson.databind.ObjectMapper(
+                new com.fasterxml.jackson.dataformat.yaml.YAMLFactory())
+                .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        assertEquals("alpha", pc.parseConfigToObject(Settings.class, lenient).name);
+    }
+
+    /** A plugin settings object with one field. */
+    public static final class Settings {
+        public String name;
+    }
+
     /** Stands in for a plugin class. */
     static final class FakeY {
+    }
+
+    /** Stands in for a second plugin class. */
+    static final class FakeZ {
     }
 }

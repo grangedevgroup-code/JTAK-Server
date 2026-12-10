@@ -103,8 +103,7 @@ class TurnTest {
                             server,
                             authed(Turn.ALLOCATE, wrong, nonce)
                                     .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
-                            wrong,
-                            nonce);
+                            wrong);
             assertEquals(Turn.ERROR, refused.cls, "a password signed with another secret was accepted");
 
             String[] expired = Turn.credentials(SECRET, "alice", Duration.ofHours(-1));
@@ -115,8 +114,7 @@ class TurnTest {
                                     server,
                                     authed(Turn.ALLOCATE, expired, nonce)
                                             .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
-                                    expired,
-                                    nonce)
+                                    expired)
                             .cls,
                     "expired credentials were accepted");
 
@@ -127,8 +125,7 @@ class TurnTest {
                             server,
                             authed(Turn.ALLOCATE, cred, nonce)
                                     .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
-                            cred,
-                            nonce);
+                            cred);
             assertEquals(Turn.SUCCESS, alloc.cls, () -> "allocation refused with error " + errorCode(alloc));
             byte[] key = Turn.longTermKey(cred[0], "jtak", cred[1]);
             assertTrue(Turn.checkIntegrity(alloc, key), "the server's reply is not signed with the long-term key");
@@ -152,8 +149,7 @@ class TurnTest {
                             server,
                             authed(Turn.CREATE_PERMISSION, cred, nonce)
                                     .add(Turn.A_PEER, Turn.xorAddr(peerAddr, lastTx)),
-                            cred,
-                            nonce);
+                            cred);
             assertEquals(Turn.SUCCESS, perm.cls);
             stx = tx();
             client.send(
@@ -180,8 +176,7 @@ class TurnTest {
                             authed(Turn.CHANNEL_BIND, cred, nonce)
                                     .add(Turn.A_CHANNEL, new byte[] {0x40, 0x01, 0, 0})
                                     .add(Turn.A_PEER, Turn.xorAddr(peerAddr, lastTx)),
-                            cred,
-                            nonce);
+                            cred);
             assertEquals(Turn.SUCCESS, bind.cls);
             client.send(packet(new byte[] {0x40, 0x01, 0, 3, 'a', 'b', 'c'}, server));
             got = receive(peer, 3000);
@@ -196,8 +191,7 @@ class TurnTest {
                             server,
                             authed(Turn.ALLOCATE, cred, nonce)
                                     .add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}),
-                            cred,
-                            nonce);
+                            cred);
             assertEquals(Turn.ERROR, again.cls, "a second allocation from the same address was accepted");
 
             Turn.Msg gone =
@@ -205,8 +199,7 @@ class TurnTest {
                             client,
                             server,
                             authed(Turn.REFRESH, cred, nonce).add(Turn.A_LIFETIME, new byte[4]),
-                            cred,
-                            nonce);
+                            cred);
             assertEquals(Turn.SUCCESS, gone.cls);
             assertEquals(0, t.allocations());
         }
@@ -236,8 +229,7 @@ class TurnTest {
                 .add(Turn.A_NONCE, nonce);
     }
 
-    private static Turn.Msg call(
-            DatagramSocket s, InetSocketAddress to, Turn.Builder b, String[] cred, byte[] nonce)
+    private static Turn.Msg call(DatagramSocket s, InetSocketAddress to, Turn.Builder b, String[] cred)
             throws Exception {
         return call(s, to, b.integrity(Turn.longTermKey(cred[0], "jtak", cred[1])).fingerprint());
     }
