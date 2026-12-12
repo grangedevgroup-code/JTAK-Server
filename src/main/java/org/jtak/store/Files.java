@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /** Enterprise sync files: content stored once by SHA-256 with metadata records keyed by uid. */
 public final class Files implements java.io.Closeable {
@@ -104,7 +105,7 @@ public final class Files implements java.io.Closeable {
     }
 
     /** Saves metadata for content, assigning a primary key and submission time when missing. */
-    public Map<String, Object> record(Map<String, Object> m) {
+    public synchronized Map<String, Object> record(Map<String, Object> m) {
         String uid = Json.str(m, "uid", "");
         if (uid.isEmpty()) {
             uid = Json.str(m, "hash", "");
@@ -120,6 +121,33 @@ public final class Files implements java.io.Closeable {
         }
         meta.put(uid, m);
         return meta.get(uid);
+    }
+
+    // Saves metadata like record, under a new uid when the record already holding its uid may not be replaced.
+    public synchronized Map<String, Object> recordUnlessTaken(Map<String, Object> m,
+            Predicate<Map<String, Object>> mayReplace) {
+        Map<String, Object> old = meta.get(Json.str(m, "uid", ""));
+        if (old != null && !mayReplace.test(old)) {
+            m.put("uid", UUID.randomUUID().toString());
+        }
+        return record(m);
+    }
+
+    // The wanted record with this uid or, failing that, the first wanted record holding content with this hash.
+    public Map<String, Object> get(String key, Predicate<Map<String, Object>> wanted) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> m = meta.get(key);
+        if (m != null && wanted.test(m)) {
+            return m;
+        }
+        for (Map<String, Object> v : meta.values()) {
+            if (key.equalsIgnoreCase(Json.str(v, "hash", "")) && wanted.test(v)) {
+                return v;
+            }
+        }
+        return null;
     }
 
     /** Finds a record by uid or, failing that, by content hash. */

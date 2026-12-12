@@ -1117,7 +1117,8 @@ class ServerTest {
             HttpResponse<String> copy = call("PUT", base + "/copy?copyName=Op%20South&creatorUid=mis-a", alice, null);
             assertEquals(200, copy.statusCode(), copy.body());
             assertTrue(call("GET", "/Marti/api/missions/Op%20South", alice, null).body().contains("mis-marker"));
-            assertTrue(call("GET", "/Marti/api/pagedmissions?nameFilter=op", alice, null).body().contains("\"total\":2"));
+            String pagedBody = call("GET", "/Marti/api/pagedmissions?nameFilter=op", alice, null).body();
+            assertTrue(pagedBody.contains("\"total\":2"), pagedBody);
 
             HttpResponse<byte[]> zip = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
                     URI.create("http://127.0.0.1:" + http + base + "/archive")).header("Authorization", alice).build(),
@@ -1161,6 +1162,12 @@ class ServerTest {
         assertTrue(tplXml.contains("Team 2, motor pool"), tplXml);
         assertTrue(tplXml.contains("<notes>spare batteries</notes>"), tplXml);
         assertTrue(call("GET", "/Marti/api/missions/ExCheckTemplates", alice, null).body().contains(tplUid));
+        assertFalse(call("GET", "/Marti/api/missions/ExCheckTemplates", carol, null).body().contains(tplUid),
+                "the shared template mission lists only the templates the viewer may see");
+        for (String list : List.of("/Marti/api/missions", "/Marti/api/pagedmissions", "/api/missions")) {
+            assertFalse(call("GET", list, alice, null).body().toLowerCase(java.util.Locale.ROOT)
+                    .contains("\"exchecktemplates\""), list + " listed the shared template mission");
+        }
 
         HttpResponse<String> started = call("POST", "/Marti/api/excheck/" + tplUid + "/start?clientUid=ex-a&name=Convoy%201", alice, null);
         assertEquals(200, started.statusCode(), started.body());
@@ -1185,7 +1192,11 @@ class ServerTest {
 
         assertEquals(200, call("POST", "/Marti/api/excheck/" + clUid + "/stop?clientUid=ex-a", alice, null).statusCode());
         assertEquals(404, call("GET", "/Marti/api/excheck/checklist/" + clUid, alice, null).statusCode());
-        assertEquals(403, call("DELETE", "/Marti/api/excheck/template/" + tplUid, carol, null).statusCode());
+        assertEquals(404, call("GET", "/Marti/api/excheck/template/" + tplUid, carol, null).statusCode(),
+                "a template is only visible to its author's groups");
+        assertEquals(404, call("DELETE", "/Marti/api/excheck/template/" + tplUid, carol, null).statusCode());
+        assertEquals(403, call("DELETE", "/Marti/api/excheck/template/" + tplUid, basic("bob", "bobpass12"), null)
+                .statusCode(), "only the author or an administrator can delete a template");
         assertEquals(200, call("DELETE", "/Marti/api/excheck/template/" + tplUid, alice, null).statusCode());
         assertEquals(404, call("GET", "/Marti/api/excheck/template/" + tplUid, alice, null).statusCode());
         call("DELETE", "/Marti/api/missions/Convoy%20Ops", alice, null);

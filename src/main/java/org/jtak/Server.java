@@ -505,6 +505,11 @@ public final class Server implements AutoCloseable {
         return false;
     }
 
+    // The HTTP API, which exists once the server has started.
+    org.jtak.api.Api api() {
+        return api;
+    }
+
     /** Opens every configured listener. */
     public void start() throws IOException {
         Config c = config;

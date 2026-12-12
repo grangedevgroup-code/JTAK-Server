@@ -254,7 +254,9 @@ final class ExCheckRoutes {
             }
         }
         ensureTemplates();
-        Map<String, Object> res = storeXml(uid, doc(cl), List.of(name, desc, callsign), submitterName(id), List.of());
+        List<String> groups = existing != null && !Json.strings(existing, "groups").isEmpty()
+                ? Json.strings(existing, "groups") : missions.identityGroups(id);
+        Map<String, Object> res = storeXml(uid, doc(cl), List.of(name, desc, callsign), submitterName(id), groups);
         missions.putContent(TEMPLATES, res, clientUid);
         LOG.info("checklist template saved: " + name + " (" + uid + ") by " + submitterName(id));
         return Response.text(200, uid);

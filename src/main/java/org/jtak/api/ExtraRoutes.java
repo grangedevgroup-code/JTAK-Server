@@ -323,12 +323,15 @@ final class ExtraRoutes {
     }
 
     private Response setMetadata(Request q) throws IOException {
-        Map<String, Object> rec = api.server.files.get(q.param("hash"));
         Identity id = Api.who(q);
-        if (rec == null || !Api.visible(id, Json.strings(rec, "groups"), Json.str(rec, "submitter", ""))) {
+        Map<String, Object> rec = api.server.files.get(q.param("hash"), r -> Api.mayChangeFile(id, r));
+        if (rec == null) {
+            rec = api.visibleFile(id, q.param("hash"));
+        }
+        if (rec == null) {
             return Response.text(404, "File not found");
         }
-        if (!id.admin() && (id.anonymous() || !id.name().equals(Json.str(rec, "submitter", "")))) {
+        if (!Api.mayChangeFile(id, rec)) {
             return Response.text(403, "only the submitter or an administrator can change this file");
         }
         String value = q.bodyText().strip();
@@ -360,8 +363,8 @@ final class ExtraRoutes {
     }
 
     private Response resource(Request q) {
-        Map<String, Object> rec = api.server.files.get(q.param("hash"));
-        if (rec == null || !Api.visible(Api.who(q), Json.strings(rec, "groups"), Json.str(rec, "submitter", ""))) {
+        Map<String, Object> rec = api.visibleFile(Api.who(q), q.param("hash"));
+        if (rec == null) {
             return Response.text(404, "resource not found");
         }
         return Response.apiResult("Resource", SyncRoutes.legacy(rec));

@@ -131,7 +131,8 @@ final class SyncRoutes {
         if (Json.str(m, "uid", "").isEmpty()) {
             m.put("uid", st.hash());
         }
-        return files.record(m);
+        Identity id = Api.who(q);
+        return files.recordUnlessTaken(m, old -> Api.mayChangeFile(id, old));
     }
 
     private static List<String> list(String v) {
@@ -157,7 +158,6 @@ final class SyncRoutes {
 
     private Response missionUpload(Request q) throws IOException {
         Identity id = Api.who(q);
-        String hash = q.query("hash", "").trim().toLowerCase(Locale.ROOT);
         String name = q.query("filename", "");
         if (!name.isEmpty() && !name.contains(".")) {
             name += ".zip";
@@ -169,18 +169,29 @@ final class SyncRoutes {
                 "tool", q.query("tool", "public"),
                 "creatorUid", first(q.queryAny("creatorUid")),
                 "submitter", id.name(),
-                "groups", q.query.containsKey("groups") ? q.query.get("groups") : api.writeGroups(id),
+                "groups", api.writeGroups(id),
                 "package", true);
-        if (Files.validHash(hash)) {
-            def.put("uid", hash);
+        List<String> groups = new ArrayList<>();
+        for (String g : q.query.getOrDefault("groups", List.of())) {
+            if (!g.isBlank()) {
+                groups.add(g.strip());
+            }
+        }
+        for (String g : groups) {
+            if (!api.mayStoreIn(id, g)) {
+                return Response.text(403, "you are not a member of group " + g);
+            }
+        }
+        if (!groups.isEmpty()) {
+            def.put("groups", groups);
         }
         Map<String, Object> rec = store(files(), q, def);
         return Response.ok(api.baseUrl(q) + "/Marti/sync/content?hash=" + Json.str(rec, "uid", ""));
     }
 
     private Response missionQuery(Request q) {
-        Map<String, Object> rec = files().get(q.query("hash"));
-        if (rec == null || !files().exists(Json.str(rec, "hash", "")) || !visible(Api.who(q), rec)) {
+        Map<String, Object> rec = api.visibleFile(Api.who(q), q.query("hash"));
+        if (rec == null || !files().exists(Json.str(rec, "hash", ""))) {
             return Response.text(404, "File not found");
         }
         return Response.ok(api.baseUrl(q) + "/Marti/sync/content?hash=" + Json.str(rec, "uid", ""));
@@ -208,10 +219,6 @@ final class SyncRoutes {
 
     private boolean visible(Identity id, Map<String, Object> rec) {
         return Api.visible(id, Json.strings(rec, "groups"), Json.str(rec, "submitter", ""));
-    }
-
-    private boolean canEdit(Identity id, Map<String, Object> rec) {
-        return id.admin() || !id.anonymous() && id.name().equals(Json.str(rec, "submitter", ""));
     }
 
     static Map<String, Object> legacy(Map<String, Object> r) {
@@ -314,8 +321,8 @@ final class SyncRoutes {
     }
 
     private Response serve(Request q, String key) {
-        Map<String, Object> rec = files().get(key);
-        if (rec == null || !visible(Api.who(q), rec)) {
+        Map<String, Object> rec = api.visibleFile(Api.who(q), key);
+        if (rec == null) {
             return Response.text(404, "File not found");
         }
         String hash = Json.str(rec, "hash", "");
@@ -333,19 +340,23 @@ final class SyncRoutes {
     }
 
     private Response metadata(Request q) {
-        Map<String, Object> rec = files().get(q.param("hash"));
-        if (rec == null || !visible(Api.who(q), rec)) {
+        Map<String, Object> rec = api.visibleFile(Api.who(q), q.param("hash"));
+        if (rec == null) {
             return Response.text(404, "File not found");
         }
         return Response.json(legacy(rec));
     }
 
     private Map<String, Object> editable(Request q, String key) {
-        Map<String, Object> rec = files().get(key);
-        if (rec == null || !visible(Api.who(q), rec)) {
+        Identity id = Api.who(q);
+        Map<String, Object> rec = files().get(key, r -> Api.mayChangeFile(id, r));
+        if (rec == null) {
+            rec = api.visibleFile(id, key);
+        }
+        if (rec == null) {
             throw new HttpException(404, "File not found");
         }
-        if (!canEdit(Api.who(q), rec)) {
+        if (!Api.mayChangeFile(id, rec)) {
             throw new HttpException(403, "only the submitter or an administrator may change this file");
         }
         return rec;
@@ -364,8 +375,8 @@ final class SyncRoutes {
     }
 
     private Response getTool(Request q) {
-        Map<String, Object> rec = files().get(q.param("hash"));
-        if (rec == null || !visible(Api.who(q), rec)) {
+        Map<String, Object> rec = api.visibleFile(Api.who(q), q.param("hash"));
+        if (rec == null) {
             return Response.text(404, "File not found");
         }
         return Response.ok(Json.str(rec, "tool", "public"));

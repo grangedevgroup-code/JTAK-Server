@@ -7,6 +7,7 @@ import org.jtak.http.HttpException;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.util.Json;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -343,6 +344,21 @@ public final class Api {
             return List.of(config().anonymousGroup);
         }
         return List.copyOf(id.inGroups());
+    }
+
+    // True when the identity may store something for the members of this group to see.
+    boolean mayStoreIn(Identity id, String group) {
+        return id.admin() || id.allGroups().contains(group) || writeGroups(id).contains(group);
+    }
+
+    // The file record with this uid or content hash that the identity may see, or null when there is none.
+    Map<String, Object> visibleFile(Identity id, String key) {
+        return server.files.get(key, rec -> visible(id, Json.strings(rec, "groups"), Json.str(rec, "submitter", "")));
+    }
+
+    // True when the identity may replace or change this file record.
+    static boolean mayChangeFile(Identity id, Map<String, Object> rec) {
+        return id.admin() || !id.anonymous() && id.name().equals(Json.str(rec, "submitter", ""));
     }
 
     /** True when the identity may see something stored with these groups. */
