@@ -44,6 +44,17 @@ class MainTest {
     }
 
     @Test
+    void theServerWritesItsKeysAndTheAdminPasswordPrivately(@TempDir Path dir) throws Exception {
+        System.setProperty("jtak.localAgent", "false");
+        try (Server s = new Server(dir, "test")) {
+            Main.createAdmin(s.directory, dir);
+        }
+        org.jtak.util.PrivateFilesTest.assertPrivate(dir.resolve("certs").resolve("server-key.pem"));
+        org.jtak.util.PrivateFilesTest.assertPrivate(dir.resolve("certs").resolve("ca-key.pem"));
+        org.jtak.util.PrivateFilesTest.assertPrivate(dir.resolve("admin-password.txt"));
+    }
+
+    @Test
     void aDataFileHasOneOpenStoreAtATime(@TempDir Path dir) throws Exception {
         System.setProperty("jtak.localAgent", "false");
         try (Server s = new Server(dir, "test")) {

@@ -192,12 +192,7 @@ public final class Links {
         Files.createDirectories(dir);
         Path certFile = dir.resolve(linkName + ".pem");
         Path caFile = dir.resolve(linkName + "-ca.pem");
-        Files.writeString(certFile, certPem);
-        try {
-            Files.setPosixFilePermissions(certFile, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            LOG.fine("file system has no POSIX permissions");
-        }
+        org.jtak.util.PrivateFiles.write(certFile, certPem);
         Files.writeString(caFile, caPem);
         Map<String, Object> cfg = Json.map("name", linkName, "url", url, "enabled", true, "direction", "both",
                 "groups", groups == null ? List.of() : new ArrayList<>(groups), "certFile", certFile.toString(),

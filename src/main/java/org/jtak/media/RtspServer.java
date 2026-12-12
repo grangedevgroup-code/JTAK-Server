@@ -95,6 +95,8 @@ public final class RtspServer implements AutoCloseable {
     public volatile Auth auth;
     public volatile int idleSeconds = 120;
     public volatile int maxConns = 500;
+    // Caps connections and closes those that stall before they are ready.
+    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
 
     private final Set<Conn> conns = ConcurrentHashMap.newKeySet();
     private final Map<SocketAddress, Route> udpPubs = new ConcurrentHashMap<>();
@@ -195,25 +197,16 @@ public final class RtspServer implements AutoCloseable {
     }
 
     private void accept(ServerSocket ss) {
-        while (!ss.isClosed()) {
-            Socket s;
-            try {
-                s = ss.accept();
-            } catch (IOException e) {
-                if (ss.isClosed()) {
-                    return;
-                }
-                continue;
-            }
-            if (active.get() >= maxConns || closed) {
+        guard.accept(ss, "RTSP port " + ss.getLocalPort(), Thread.ofPlatform().daemon().name("rtsp-conn"), s -> {
+            if (active.incrementAndGet() > maxConns || closed) {
+                active.decrementAndGet();
                 closeQuietly(s);
-                continue;
+                return;
             }
             Conn c = new Conn(s);
             conns.add(c);
-            active.incrementAndGet();
-            Thread.ofPlatform().daemon().name("rtsp-conn").start(c::serve);
-        }
+            c.serve();
+        });
     }
 
     @Override
@@ -432,7 +425,9 @@ public final class RtspServer implements AutoCloseable {
                         continue;
                     }
                     in.reset();
-                    handle(readRequest(in));
+                    Request req = readRequest(in);
+                    guard.ready(socket);
+                    handle(req);
                 }
             } catch (SocketException | EOFException e) {
                 LOG.finest("rtsp connection ended");

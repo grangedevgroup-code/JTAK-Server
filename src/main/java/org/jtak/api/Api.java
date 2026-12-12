@@ -86,6 +86,15 @@ public final class Api {
     }
 
     public Response handle(Request r) {
+        org.jtak.core.Audit.context("", r.remote);
+        try {
+            return route(r);
+        } finally {
+            org.jtak.core.Audit.clearContext();
+        }
+    }
+
+    private Response route(Request r) {
         Router.Match m = router.match(r.method, r.path);
         if (m.route() == null) {
             if (!m.allowed().isEmpty()) {
@@ -253,6 +262,7 @@ public final class Api {
     }
 
     String newSession(Identity id) {
+        server.audit.record("signin.session", org.jtak.util.Json.map("user", id.name(), "via", id.via()));
         byte[] b = new byte[32];
         RNG.nextBytes(b);
         String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(b);
@@ -290,10 +300,12 @@ public final class Api {
         if (id == null) {
             return challenge(r);
         }
+        org.jtak.core.Audit.actor(id.name());
         if (!access.equals(USER) && id.anonymous()) {
             return challenge(r);
         }
         if (access.equals(ADMIN) && !id.admin()) {
+            server.audit.record("access.denied", org.jtak.util.Json.map("method", r.method, "path", r.path));
             return Response.text(403, "administrator access is required");
         }
         if (!r.method.equals("GET") && !r.method.equals("HEAD") && "session".equals(r.attrs.get("via"))

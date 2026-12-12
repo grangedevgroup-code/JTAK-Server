@@ -41,11 +41,13 @@ public final class StreamServer implements AutoCloseable {
     private final Supplier<Config> config;
     private final String version;
     private final org.jtak.core.Inputs.Run input;
+    private final ConnectionGuard guard;
     private volatile boolean running = true;
 
     private StreamServer(String kind, ServerSocket server, Broker broker, Directory directory,
-                         Supplier<Config> config, String version, org.jtak.core.Inputs.Run input) {
+                         Supplier<Config> config, String version, org.jtak.core.Inputs.Run input, ConnectionGuard guard) {
         this.input = input;
+        this.guard = guard;
         this.kind = kind;
         this.server = server;
         this.broker = broker;
@@ -55,27 +57,27 @@ public final class StreamServer implements AutoCloseable {
     }
 
     public static StreamServer tcp(String bind, int port, Broker broker, Directory dir, Supplier<Config> config,
-                                   String version) throws IOException {
+                                   String version, ConnectionGuard guard) throws IOException {
         ServerSocket s = new ServerSocket();
         s.setReuseAddress(true);
         Ports.bind(s, new InetSocketAddress(bind, port), Ports.BACKLOG, "TAK TCP");
-        return new StreamServer("tcp", s, broker, dir, config, version, null);
+        return new StreamServer("tcp", s, broker, dir, config, version, null, guard);
     }
 
     public static StreamServer tls(String bind, int port, SSLContext ctx, Broker broker, Directory dir,
-                                   Supplier<Config> config, String version) throws IOException {
+                                   Supplier<Config> config, String version, ConnectionGuard guard) throws IOException {
         SSLServerSocket s = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
         s.setReuseAddress(true);
         s.setNeedClientAuth(true);
         s.setEnabledProtocols(Tls.PROTOCOLS);
         Ports.bind(s, new InetSocketAddress(bind, port), Ports.BACKLOG, "TAK TLS");
-        return new StreamServer("tls", s, broker, dir, config, version, null);
+        return new StreamServer("tls", s, broker, dir, config, version, null, guard);
     }
 
     /** Opens a listener for an added input, using TLS when a context is given. */
     public static StreamServer input(String bind, int port, SSLContext ctx, Broker broker, Directory dir,
-                                     Supplier<Config> config, String version, org.jtak.core.Inputs.Run run)
-            throws IOException {
+                                     Supplier<Config> config, String version, org.jtak.core.Inputs.Run run,
+                                     ConnectionGuard guard) throws IOException {
         ServerSocket s;
         if (ctx != null) {
             SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
@@ -87,7 +89,7 @@ public final class StreamServer implements AutoCloseable {
         }
         s.setReuseAddress(true);
         Ports.bind(s, new InetSocketAddress(bind, port), Ports.BACKLOG, "input " + run.name());
-        return new StreamServer(run.feed() ? "feed" : "input", s, broker, dir, config, version, run);
+        return new StreamServer(run.feed() ? "feed" : "input", s, broker, dir, config, version, run, guard);
     }
 
     public int port() {
@@ -99,16 +101,7 @@ public final class StreamServer implements AutoCloseable {
     }
 
     private void acceptLoop() {
-        while (running) {
-            try {
-                Socket s = server.accept();
-                Thread.ofVirtual().name(kind + "-conn").start(() -> serve(s));
-            } catch (IOException e) {
-                if (running) {
-                    LOG.log(Level.WARNING, kind + " port " + server.getLocalPort() + " could not accept a connection", e);
-                }
-            }
-        }
+        guard.accept(server, kind + " port " + server.getLocalPort(), Thread.ofVirtual().name(kind + "-conn"), this::serve);
     }
 
     private void serve(Socket s) {
@@ -128,6 +121,9 @@ public final class StreamServer implements AutoCloseable {
                 serial = peer == null ? "" : peer.getSerialNumber().toString(16);
                 if (id == null) {
                     LOG.info("refused TLS client without a valid certificate from " + remote);
+                    org.jtak.core.Audit.context("", s.getInetAddress().getHostAddress());
+                    directory.audit("stream.refused", org.jtak.util.Json.map("serial", serial, "port", s.getLocalPort()));
+                    org.jtak.core.Audit.clearContext();
                     s.close();
                     return;
                 }
@@ -141,6 +137,7 @@ public final class StreamServer implements AutoCloseable {
                 }
                 id = Identity.anonymous(c.anonymousGroup);
             }
+            guard.ready(s);
             OutputStream out = new BufferedOutputStream(s.getOutputStream(), 16 * 1024);
             Client.Sink sink = new Client.Sink() {
                 @Override

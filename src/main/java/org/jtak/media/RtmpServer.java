@@ -93,6 +93,8 @@ public final class RtmpServer implements AutoCloseable {
 
     public final Registry registry;
     public volatile RtspServer.Auth auth;
+    // Caps connections and closes those that stall before they are ready.
+    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
     private final List<ServerSocket> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Set<Socket> conns = ConcurrentHashMap.newKeySet();
 
@@ -105,30 +107,20 @@ public final class RtmpServer implements AutoCloseable {
         ss.setReuseAddress(true);
         org.jtak.net.Ports.bind(ss, org.jtak.net.Ports.address(host, port), 0, "RTMP video");
         listeners.add(ss);
-        Thread.ofPlatform().daemon().name("rtmp-accept-" + ss.getLocalPort()).start(() -> {
-            while (!ss.isClosed()) {
-                try {
-                    Socket s = ss.accept();
+        Thread.ofPlatform().daemon().name("rtmp-accept-" + ss.getLocalPort()).start(() -> guard.accept(ss,
+                "RTMP port " + ss.getLocalPort(), Thread.ofPlatform().daemon().name("rtmp-conn"), s -> {
                     conns.add(s);
-                    Thread.ofPlatform().daemon().name("rtmp-conn").start(() -> {
-                        try {
-                            new Conn(s).run();
-                        } catch (EOFException | java.net.SocketException e) {
-                            LOG.finest("rtmp connection ended");
-                        } catch (IOException | RuntimeException e) {
-                            LOG.log(Level.INFO, "rtmp connection from " + s.getRemoteSocketAddress() + " ended: " + e.getMessage());
-                        } finally {
-                            RtspServer.closeQuietly(s);
-                            conns.remove(s);
-                        }
-                    });
-                } catch (IOException e) {
-                    if (ss.isClosed()) {
-                        return;
+                    try {
+                        new Conn(s).run();
+                    } catch (EOFException | java.net.SocketException e) {
+                        LOG.finest("rtmp connection ended");
+                    } catch (IOException | RuntimeException e) {
+                        LOG.log(Level.INFO, "rtmp connection from " + s.getRemoteSocketAddress() + " ended: " + e.getMessage());
+                    } finally {
+                        RtspServer.closeQuietly(s);
+                        conns.remove(s);
                     }
-                }
-            }
-        });
+                }));
         return ss.getLocalPort();
     }
 
@@ -238,6 +230,7 @@ public final class RtmpServer implements AutoCloseable {
         void run() throws IOException {
             socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
             handshake();
+            guard.ready(socket);
             try {
                 socket.setSoTimeout(READ_TIMEOUT_MS);
                 while (true) {

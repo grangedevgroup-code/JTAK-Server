@@ -106,6 +106,29 @@ Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it go
 
 The installer and the control service open these ports in the firewall when they are in use. Settings live in `config.json` in the data folder (`/var/lib/jtak` on Linux, `%ProgramData%\JTAK` on Windows), and federation settings in `federation.json` next to it.
 
+Every listening port closes a connection that has not finished its TLS handshake or sign-in within `limits.handshakeTimeoutSec` (60 seconds by default). On the HTTP ports this allowance also covers each request head. `limits.maxConnections` caps the open connections across all ports. The default of 0 keeps 1024 file descriptors free below the system limit, and -1 removes the cap. `limits.maxConnectionsPerAddress` caps the connections from one address. It is off (0) by default because many devices behind one NAT gateway share an address. Size it for the largest group of devices behind one address, at about four connections per device.
+
+Set `hardened` to `true` in `config.json` for deployments that must never carry data or passwords unencrypted. The server then refuses to start, and the dashboard refuses to save settings, while any of these holds, and the refusal names each setting to change:
+
+- anonymous access is on;
+- a plain TCP, UDP, multicast or HTTP port is open;
+- the HTTPS port accepts callers without a client certificate (`auth.requireClientCert`);
+- the certificate package password is still the default;
+- video ingest over RTSP or RTMP is on;
+- the Meshtastic MQTT broker is listening.
+
+Inputs added while it is on must use TLS.
+
+Security events go to `audit/audit-YYYY-MM.jsonl` in the data folder:
+
+- failed sign-ins, lockouts and dashboard sign-ins;
+- refused certificates, federates, administrator requests and connections;
+- certificates issued and revoked;
+- account, group and settings changes;
+- command-line commands.
+
+Each line gives the time, the event, the account that acted and its address. It never holds a password, key or token. Only the server's account and administrators can read these files, and the server never deletes them.
+
 Federation v1 carries positions, chat and other events. Federation v2 also carries missions with their files, logs, map layers and data feeds, and data packages sent to people on the other server. Federated servers never delete each other's missions or content unless `allowFederatedDelete` is turned on, and `allowMissionFederation` set to false keeps missions local.
 
 ## Federating with other servers
@@ -182,5 +205,7 @@ Needs JDK 25.
 ./gradlew fuzzTest
 sh scripts/package.sh 0.1.0
 ```
+
+`./gradlew loadTest` connects 300 TLS clients that each report a position every second for 30 seconds and checks that every report reaches every other client. `-Djtak.load.clients=1000 -Djtak.load.seconds=20` changes its size. On a 4-core desktop that also runs the clients, 300 clients gave a 9 ms p99 latency and 1000 clients delivered every report with a 1.4 s p99.
 
 `ARCHITECTURE.md` maps the source tree and shows where to make common changes. The dashboard scripts are formatted with prettier using `.prettierrc.json`.

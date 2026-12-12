@@ -254,18 +254,8 @@ final class FedV2 {
     }
 
     private void accept(ServerSocket ss, boolean token) {
-        while (!ss.isClosed()) {
-            Socket s;
-            try {
-                s = ss.accept();
-            } catch (IOException e) {
-                if (!ss.isClosed()) {
-                    LOG.log(Level.FINE, "federation v2 accept failed", e);
-                }
-                continue;
-            }
-            Thread.ofVirtual().name("federate-v2-in").start(() -> connection(s, token));
-        }
+        server.guard.accept(ss, "federation v2 port " + ss.getLocalPort(), Thread.ofVirtual().name("federate-v2-in"),
+                s -> connection(s, token));
     }
 
     private static void alpn(SSLSocket s) {
@@ -296,6 +286,7 @@ final class FedV2 {
             }
             alpn(tls);
             tls.startHandshake();
+            server.guard.ready(s);
             tls.setSoTimeout(0);
             Certificate[] chain = peerChain(tls);
             Http2.serve(tls, st -> call(new Grpc.ServerCall(st, MAX_MESSAGE_BYTES), chain, remote, token));

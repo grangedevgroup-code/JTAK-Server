@@ -27,6 +27,8 @@ public final class Config {
     public String nodeId = UUID.randomUUID().toString().replace("-", "");
     public String bind = "0.0.0.0";
 
+    // The Meshtastic bridge's MQTT broker port when its settings name none.
+    public static final int DEFAULT_MQTT_PORT = 1883;
     public int tcpPort = DEFAULT_TCP_PORT;
     public int udpPort = 8087;
     public int tlsPort = DEFAULT_TLS_PORT;
@@ -40,7 +42,12 @@ public final class Config {
 
     public String certOrg = "JTAK";
     public String certUnit = "JTAK";
-    public String certPassword = "atakatak";
+    public static final String DEFAULT_CERT_PASSWORD = "atakatak";
+    public String certPassword = DEFAULT_CERT_PASSWORD;
+    // Refuses to run with settings that carry data or passwords without TLS or that let unauthenticated callers in.
+    public boolean hardened = false;
+    // Requires a client certificate on the HTTPS port, so password-only callers cannot reach the dashboard or API.
+    public boolean requireClientCert = false;
     public int keyBits = 2048;
     public int clientDays = 365;
     public int serverDays = 825;
@@ -56,6 +63,12 @@ public final class Config {
     public int maxUploadMB = 400;
     public int queueLength = 2048;
     public int idleTimeoutSec = 0;
+    // Open connections allowed from one address, or zero for no cap.
+    public int maxConnectionsPerAddress = 0;
+    // Open connections allowed in total, where zero follows the file descriptor limit and a negative number means none.
+    public int maxConnections = 0;
+    // Seconds a new connection may take to finish its handshake, and an HTTP client to send each request head.
+    public int handshakeTimeoutSec = org.jtak.net.ConnectionGuard.DEFAULT_HANDSHAKE_SECONDS;
 
     public boolean protobuf = true;
     public boolean sendLatestSa = true;
@@ -156,6 +169,7 @@ public final class Config {
         address = Json.str(m, "address", address);
         nodeId = Json.str(m, "nodeId", nodeId);
         bind = Json.str(m, "bind", bind);
+        hardened = Json.bool(m, "hardened", hardened);
         Map<String, Object> ports = Json.obj(m, "ports");
         tcpPort = port(ports, "tcp", tcpPort);
         udpPort = port(ports, "udp", udpPort);
@@ -178,6 +192,7 @@ public final class Config {
         Map<String, Object> auth = Json.obj(m, "auth");
         anonymousGroup = Json.str(auth, "anonymousGroup", anonymousGroup);
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
+        requireClientCert = Json.bool(auth, "requireClientCert", requireClientCert);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
         }
@@ -226,6 +241,9 @@ public final class Config {
         maxUploadMB = (int) Math.max(1, Json.num(lim, "maxUploadMB", maxUploadMB));
         queueLength = (int) Math.max(16, Json.num(lim, "queueLength", queueLength));
         idleTimeoutSec = (int) Math.max(0, Json.num(lim, "idleTimeoutSec", idleTimeoutSec));
+        maxConnectionsPerAddress = (int) Math.max(0, Json.num(lim, "maxConnectionsPerAddress", maxConnectionsPerAddress));
+        maxConnections = (int) Math.max(-1, Json.num(lim, "maxConnections", maxConnections));
+        handshakeTimeoutSec = (int) Math.max(1, Json.num(lim, "handshakeTimeoutSec", handshakeTimeoutSec));
         protobuf = Json.bool(m, "protobuf", protobuf);
         sendLatestSa = Json.bool(m, "sendLatestSa", sendLatestSa);
         tileUrl = Json.str(m, "tileUrl", tileUrl);
@@ -294,6 +312,51 @@ public final class Config {
         }
     }
 
+    // The settings that contradict the hardened profile, each saying what to change, or none when the profile is off.
+    public List<String> hardeningProblems() {
+        List<String> out = new ArrayList<>();
+        if (!hardened) {
+            return out;
+        }
+        if (allowAnonymous) {
+            out.add("auth.allowAnonymous must be false");
+        }
+        if (!requireClientCert) {
+            out.add("auth.requireClientCert must be true");
+        }
+        if (tcpPort > 0) {
+            out.add("ports.tcp must be 0, since CoT over plain TCP is not encrypted");
+        }
+        if (udpPort > 0) {
+            out.add("ports.udp must be 0, since CoT over UDP is not encrypted");
+        }
+        if (httpPort > 0) {
+            out.add("ports.http must be 0, since plain HTTP sends passwords and data unencrypted");
+        }
+        if (multicastEnabled) {
+            out.add("multicast.enabled must be false, since multicast CoT is not encrypted");
+        }
+        if (certPassword.equals(DEFAULT_CERT_PASSWORD)) {
+            out.add("certificates.password must be changed from the default");
+        }
+        if (Json.bool(video, "enabled", true)) {
+            out.add("video.enabled must be false, since RTSP and RTMP send video and passwords unencrypted");
+        }
+        if (Json.bool(meshtastic, "enabled", false) && Json.num(meshtastic, "brokerPort", DEFAULT_MQTT_PORT) > 0) {
+            out.add("meshtastic.brokerPort must be 0, since its MQTT broker takes passwords unencrypted");
+        }
+        return out;
+    }
+
+    // Throws when the hardened profile is on and these settings contradict it.
+    public void checkHardening() {
+        List<String> problems = hardeningProblems();
+        if (!problems.isEmpty()) {
+            throw new IllegalArgumentException("the hardened profile is on and these settings contradict it: "
+                    + String.join("; ", problems));
+        }
+    }
+
     private static int port(Map<String, Object> m, String k, int def) {
         long v = Json.num(m, k, def);
         return v < 0 || v > org.jtak.net.Ports.MAX_PORT ? def : (int) v;
@@ -302,6 +365,7 @@ public final class Config {
     public Map<String, Object> toJson() {
         return Json.map(
                 "name", name, "address", address, "extraHostNames", extraHostNames, "nodeId", nodeId, "bind", bind,
+                "hardened", hardened,
                 "ports", Json.map("tcp", tcpPort, "udp", udpPort, "tls", tlsPort, "http", httpPort,
                         "https", httpsPort, "enroll", enrollPort),
                 "multicast", Json.map("enabled", multicastEnabled, "group", multicastGroup, "port", multicastPort),
@@ -309,12 +373,15 @@ public final class Config {
                         "keyBits", keyBits, "clientDays", clientDays, "serverDays", serverDays,
                         "legacyPkcs12", legacyPkcs12),
                 "auth", Json.map("anonymousGroup", anonymousGroup, "allowAnonymous", allowAnonymous,
+                        "requireClientCert", requireClientCert,
                         "defaultGroups", defaultGroups,
                         "ldap", Json.map("urls", ldapUrls, "bindDn", ldapBindDn, "bindPassword", ldapBindPassword,
                                 "userBase", ldapUserBase, "userFilter", ldapUserFilter,
                                 "groupPrefix", ldapGroupPrefix)),
                 "limits", Json.map("maxClients", maxClients, "maxMessageBytes", maxMessageBytes,
-                        "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec),
+                        "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec,
+                        "maxConnectionsPerAddress", maxConnectionsPerAddress, "maxConnections", maxConnections,
+                        "handshakeTimeoutSec", handshakeTimeoutSec),
                 "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "storeForwardChat", storeForwardChat, "repeaterSeconds", repeaterSeconds,
                 "retention", Json.map("historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays,
                         "packageDays", packageDays, "geochatDays", geochatDays, "exemptKeywords", exemptKeywords,

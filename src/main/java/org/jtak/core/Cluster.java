@@ -904,14 +904,7 @@ public final class Cluster {
     }
 
     private static void writeSecret(Path p, byte[] data) throws IOException {
-        Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
-        Files.write(tmp, data);
-        try {
-            Files.setPosixFilePermissions(tmp, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            LOG.fine("file system has no POSIX permissions");
-        }
-        Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        org.jtak.util.PrivateFiles.write(p, data);
     }
 
     /** Stops replication and closes every link; the stores stay as they are. */

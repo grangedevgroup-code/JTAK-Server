@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -31,14 +30,7 @@ public final class FedTokens {
         } else {
             key = new byte[32];
             RANDOM.nextBytes(key);
-            Files.createDirectories(keyFile.getParent());
-            Files.write(keyFile, key);
-            try {
-                Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-------"));
-            } catch (UnsupportedOperationException e) {
-                keyFile.toFile().setReadable(false, false);
-                keyFile.toFile().setReadable(true, true);
-            }
+            org.jtak.util.PrivateFiles.write(keyFile, key);
         }
         if (key.length < 32) {
             throw new IOException("the federation token key in " + keyFile + " is too short");

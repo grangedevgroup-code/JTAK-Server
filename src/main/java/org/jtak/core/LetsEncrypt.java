@@ -43,6 +43,7 @@ public final class LetsEncrypt {
 
     private final Path certDir;
     private final Supplier<Config> config;
+    private final org.jtak.net.ConnectionGuard guard;
     private final Tls.Keys keys;
     private final Map<String, String> challenges = new ConcurrentHashMap<>();
     private volatile String lastError = "";
@@ -50,8 +51,9 @@ public final class LetsEncrypt {
     private volatile boolean running;
     private volatile X509Certificate current;
 
-    public LetsEncrypt(Path certDir, Supplier<Config> config, Tls.Keys keys) {
+    public LetsEncrypt(Path certDir, Supplier<Config> config, Tls.Keys keys, org.jtak.net.ConnectionGuard guard) {
         this.certDir = certDir;
+        this.guard = guard;
         this.config = config;
         this.keys = keys;
         load();
@@ -137,14 +139,7 @@ public final class LetsEncrypt {
     }
 
     private static void writePrivate(Path p, PrivateKey k) throws IOException {
-        Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
-        Files.writeString(tmp, Pem.privateKey(k));
-        try {
-            Files.setPosixFilePermissions(tmp, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            LOG.fine("file system has no POSIX permissions");
-        }
-        Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        org.jtak.util.PrivateFiles.write(p, Pem.privateKey(k));
     }
 
     private SSLContext trust() throws IOException, GeneralSecurityException {
@@ -194,7 +189,7 @@ public final class LetsEncrypt {
                         String prefix = "/.well-known/acme-challenge/";
                         String v = path.startsWith(prefix) ? challenge(path.substring(prefix.length())) : null;
                         return v == null ? Response.text(404, "not found") : Response.text(200, v);
-                    }, () -> 0);
+                    }, () -> 0, guard);
                     helper.start();
                 } catch (IOException e) {
                     return fail("port " + port + " is needed for Let's Encrypt validation: " + e.getMessage());

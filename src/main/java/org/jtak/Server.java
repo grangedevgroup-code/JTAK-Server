@@ -52,6 +52,9 @@ public final class Server implements AutoCloseable {
     public final org.jtak.auth.Accounts accounts;
     public final org.jtak.core.Jobs backgroundJobs = new org.jtak.core.Jobs();
     public final Broker broker;
+    public final org.jtak.core.Audit audit;
+    public final org.jtak.net.ConnectionGuard guard = new org.jtak.net.ConnectionGuard(
+            () -> config().maxConnectionsPerAddress, () -> config().maxConnections, () -> config().handshakeTimeoutSec);
     public final org.jtak.core.Qos qos;
     public final Files files;
     public final History history;
@@ -120,7 +123,10 @@ public final class Server implements AutoCloseable {
             org.jtak.http.Response.ApiInfo.nodeId(config.nodeId);
             this.ca = CertAuthority.loadOrCreate(dataDir.resolve("certs"), config.certOrg, config.certUnit,
                     config.keyBits);
+            this.audit = new org.jtak.core.Audit(dataDir.resolve("audit"));
             this.directory = new Directory(dataDir.resolve("db"), this::config);
+            directory.audit = audit;
+            guard.onRefused = why -> audit.record("connection.refused", org.jtak.util.Json.map("reason", why));
             this.oidc = new org.jtak.auth.Oidc(this::config, directory);
             this.broker = new Broker(this::config);
             directory.onUserChanged(this::refreshUser);
@@ -147,19 +153,19 @@ public final class Server implements AutoCloseable {
             this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
             this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
             this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
-                    this::sslContext, version);
+                    this::sslContext, version, guard);
             this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
             this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
             this.links = new org.jtak.core.Links(this);
             this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
             this.cloudWatch = new org.jtak.core.CloudWatch(this::config);
-            this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config);
+            this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config, guard);
             this.calls = new org.jtak.core.Calls(this::config, this::publicHost);
-            this.voice = new org.jtak.core.Voice(this::config, directory, this::sslContext);
+            this.voice = new org.jtak.core.Voice(this::config, directory, this::sslContext, guard);
             this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
             this.videoConnections = store("video-connections.jsonl");
             this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
-                    dataDir.resolve("recordings"));
+                    dataDir.resolve("recordings"), guard);
             broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
             backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
             backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
@@ -208,7 +214,17 @@ public final class Server implements AutoCloseable {
 
     /** Saves new settings, which take effect for listeners on the next restart. */
     public void updateConfig(Config c) throws IOException {
+        c.checkHardening();
+        Map<String, Object> before = config.toJson();
+        Map<String, Object> after = c.toJson();
+        List<String> changed = new ArrayList<>();
+        for (String k : after.keySet()) {
+            if (!org.jtak.util.Json.write(after.get(k)).equals(org.jtak.util.Json.write(before.get(k)))) {
+                changed.add(k);
+            }
+        }
         c.save(dataDir.resolve("config.json"));
+        audit.record("settings.changed", org.jtak.util.Json.map("sections", changed));
         config = c;
         broker.setRepeaterSeconds(c.repeaterSeconds);
         telegram.apply();
@@ -466,13 +482,7 @@ public final class Server implements AutoCloseable {
             serverCert = is.cert();
             serverKey = is.key();
             java.nio.file.Files.writeString(certFile, Pem.certificate(serverCert));
-            java.nio.file.Files.writeString(keyFile, Pem.privateKey(serverKey));
-            try {
-                java.nio.file.Files.setPosixFilePermissions(keyFile,
-                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-            } catch (UnsupportedOperationException e) {
-                LOG.fine("file system has no POSIX permissions");
-            }
+            org.jtak.util.PrivateFiles.write(keyFile, Pem.privateKey(serverKey));
             LOG.info("issued server certificate for " + hosts);
         }
         X509Certificate[] chain = {serverCert, ca.cert()};
@@ -481,7 +491,7 @@ public final class Server implements AutoCloseable {
             sslContext = Tls.context(serverKeys, List.of(ca.cert()));
             enrollKeys = new Tls.Keys(serverKey, chain);
             enrollContext = Tls.context(enrollKeys, List.of(ca.cert()));
-            letsEncrypt = new org.jtak.core.LetsEncrypt(dataDir.resolve("certs"), this::config, enrollKeys);
+            letsEncrypt = new org.jtak.core.LetsEncrypt(dataDir.resolve("certs"), this::config, enrollKeys, guard);
         } else {
             serverKeys.set(serverKey, chain);
             enrollKeys.set(serverKey, chain);
@@ -513,13 +523,14 @@ public final class Server implements AutoCloseable {
     /** Opens every configured listener. */
     public void start() throws IOException {
         Config c = config;
+        c.checkHardening();
         api = new Api(this);
         long maxBody = (long) c.maxUploadMB << 20;
         if (c.tcpPort > 0) {
-            start(StreamServer.tcp(c.bind, c.tcpPort, broker, directory, this::config, version));
+            start(StreamServer.tcp(c.bind, c.tcpPort, broker, directory, this::config, version, guard));
         }
         if (c.tlsPort > 0) {
-            start(StreamServer.tls(c.bind, c.tlsPort, sslContext, broker, directory, this::config, version));
+            start(StreamServer.tls(c.bind, c.tlsPort, sslContext, broker, directory, this::config, version, guard));
         }
         if (c.udpPort > 0) {
             UdpServer u = UdpServer.unicast(c.bind, c.udpPort, broker, this::config);
@@ -536,19 +547,20 @@ public final class Server implements AutoCloseable {
             }
         }
         if (c.httpPort > 0) {
-            HttpServer h = HttpServer.plain(c.bind, c.httpPort, api::handle, () -> maxBody);
+            HttpServer h = HttpServer.plain(c.bind, c.httpPort, api::handle, () -> maxBody, guard);
             h.start();
             listeners.add(h);
         }
         if (c.httpsPort > 0) {
-            HttpServer h = HttpServer.tls(c.bind, c.httpsPort, sslContext, HttpServer.ClientAuth.WANT, api::handle,
-                    () -> maxBody);
+            HttpServer.ClientAuth https = c.requireClientCert ? HttpServer.ClientAuth.NEED : HttpServer.ClientAuth.WANT;
+            HttpServer h = HttpServer.tls(c.bind, c.httpsPort, sslContext, https, api::handle,
+                    () -> maxBody, guard);
             h.start();
             listeners.add(h);
         }
         if (c.enrollPort > 0) {
             HttpServer h = HttpServer.tls(c.bind, c.enrollPort, enrollContext, HttpServer.ClientAuth.NONE, api::handle,
-                    () -> maxBody);
+                    () -> maxBody, guard);
             h.start();
             listeners.add(h);
         }
@@ -669,6 +681,7 @@ public final class Server implements AutoCloseable {
         }
         broker.shutdown();
         closeStoresAndLock();
+        audit.close();
     }
 
     // Saves and closes every store this server opened, then lets other processes use the data folder.

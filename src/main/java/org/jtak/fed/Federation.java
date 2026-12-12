@@ -358,18 +358,8 @@ public final class Federation implements AutoCloseable {
     }
 
     private void accept(ServerSocket ss) {
-        while (!ss.isClosed()) {
-            Socket s;
-            try {
-                s = ss.accept();
-            } catch (IOException e) {
-                if (!ss.isClosed()) {
-                    LOG.log(Level.FINE, "federation accept failed", e);
-                }
-                continue;
-            }
-            Thread.ofVirtual().name("federate-in").start(() -> inbound(s));
-        }
+        server.guard.accept(ss, "federation port " + ss.getLocalPort(), Thread.ofVirtual().name("federate-in"),
+                this::inbound);
     }
 
     private void inbound(Socket s) {
@@ -390,6 +380,7 @@ public final class Federation implements AutoCloseable {
             fresh.setNeedClientAuth(true);
             fresh.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
             fresh.startHandshake();
+            server.guard.ready(s);
             fresh.setSoTimeout(0);
             Certificate[] chain = fresh.getSession().getPeerCertificates();
             X509Certificate peer = (X509Certificate) chain[0];
@@ -407,6 +398,9 @@ public final class Federation implements AutoCloseable {
                             List.of());
             if (p.disabled() || hub.denies(new FedHub.Peer(name, p.id(), p.caFingerprint(), ""))) {
                 LOG.info("refused disabled federate " + name + " from " + remote);
+                org.jtak.core.Audit.context("", s.getInetAddress().getHostAddress());
+                server.audit.record("federation.refused", Json.map("federate", name, "reason", "disabled or denied"));
+                org.jtak.core.Audit.clearContext();
                 fresh.close();
                 return;
             }

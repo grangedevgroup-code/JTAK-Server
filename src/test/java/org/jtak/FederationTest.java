@@ -59,6 +59,7 @@ class FederationTest {
         c.httpsPort = 0;
         c.enrollPort = 0;
         c.multicastEnabled = false;
+        c.handshakeTimeoutSec = 1;
         c.save(dir.resolve("config.json"));
         return new Server(dir, "test");
     }

@@ -38,6 +38,8 @@ public final class Directory implements java.io.Closeable {
             new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Collection inactive;
     private final Supplier<Config> config;
+    // The security event log, or null when this directory keeps none.
+    public volatile org.jtak.core.Audit audit;
     private final Ldap ldap;
     private final Map<String, Lockout> lockouts = new ConcurrentHashMap<>();
 
@@ -151,6 +153,8 @@ public final class Directory implements java.io.Closeable {
                 old != null ? old.created : Instant.now().toString());
         users.put(key(name), u.toJson(true));
         changed(u.name);
+        audit(old == null ? "user.created" : "user.changed", Json.map("user", u.name, "admin", admin, "inGroups", ins,
+                "outGroups", outs, "passwordChanged", old == null || !hash.equals(old.hash)));
         return u;
     }
 
@@ -162,6 +166,7 @@ public final class Directory implements java.io.Closeable {
         users.put(key(name), new User(u.name, u.hash, u.admin, u.inGroups, u.outGroups, disabled, u.created)
                 .toJson(true));
         changed(u.name);
+        audit(disabled ? "user.disabled" : "user.enabled", Json.map("user", u.name));
     }
 
     public boolean deleteUser(String name) {
@@ -169,6 +174,7 @@ public final class Directory implements java.io.Closeable {
         boolean had = users.delete(key(name));
         if (had) {
             changed(name);
+            audit("user.deleted", Json.map("user", name));
         }
         return had;
     }
@@ -208,11 +214,24 @@ public final class Directory implements java.io.Closeable {
     public void ensureGroup(String name) {
         if (validGroup(name) && !groups.has(name)) {
             groups.put(name, Json.map("name", name, "description", "", "created", Instant.now().toString()));
+            audit("group.created", Json.map("group", name));
         }
     }
 
     public boolean deleteGroup(String name) {
-        return groups.delete(name);
+        boolean had = groups.delete(name);
+        if (had) {
+            audit("group.deleted", Json.map("group", name));
+        }
+        return had;
+    }
+
+    // Records a security event when this directory keeps a log.
+    public void audit(String event, Map<String, Object> detail) {
+        org.jtak.core.Audit a = audit;
+        if (a != null) {
+            a.record(event, detail);
+        }
     }
 
     /** All group names known from the group list and user memberships. */
@@ -324,7 +343,8 @@ public final class Directory implements java.io.Closeable {
             lockouts.remove(k);
             return id;
         }
-        lockouts.compute(
+        audit("signin.failed", Json.map("user", name));
+        Lockout counted = lockouts.compute(
                 k,
                 (key, old) -> {
                     int n = old == null ? 1 : old.failures + 1;
@@ -338,6 +358,10 @@ public final class Directory implements java.io.Closeable {
                                     : 0;
                     return new Lockout(n, until);
                 });
+        if (counted.until > 0) {
+            audit("signin.locked", Json.map("user", name, "failures", counted.failures,
+                    "until", Instant.ofEpochMilli(counted.until).toString()));
+        }
         if (lockouts.size() > MAX_TRACKED_LOCKOUTS) {
             lockouts.clear();
         }
@@ -387,6 +411,8 @@ public final class Directory implements java.io.Closeable {
                 "clientUid", clientUid == null ? "" : clientUid,
                 "how", how,
                 "revoked", false));
+        audit("cert.issued", Json.map("user", user, "serial", cert.getSerialNumber().toString(16), "how", how,
+                "expires", cert.getNotAfter().toInstant().toString()));
     }
 
     public List<Map<String, Object>> certificates() {
@@ -407,6 +433,7 @@ public final class Directory implements java.io.Closeable {
         rec.put("revoked", true);
         rec.put("revokedAt", Instant.now().toString());
         certs.put(serial, rec);
+        audit("cert.revoked", Json.map("user", Json.str(rec, "user", ""), "serial", serial));
         return true;
     }
 

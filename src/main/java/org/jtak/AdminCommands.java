@@ -45,6 +45,8 @@ final class AdminCommands {
         Map<String, String> values = new LinkedHashMap<>();
         Map<String, byte[]> files = new LinkedHashMap<>();
         int code;
+        org.jtak.core.Audit.context("command line", "");
+        s.audit.record("command.run", org.jtak.util.Json.map("command", cmd));
         try {
             code = switch (cmd) {
                 case "init" -> init(s, out);
@@ -66,6 +68,8 @@ final class AdminCommands {
             LOG.log(Level.WARNING, "command " + cmd + " failed", e);
             err.println(cmd + " failed: " + e.getMessage());
             code = 1;
+        } finally {
+            org.jtak.core.Audit.clearContext();
         }
         return new Result(code, outBytes.toString(StandardCharsets.UTF_8), errBytes.toString(StandardCharsets.UTF_8),
                 values, files);

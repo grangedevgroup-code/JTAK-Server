@@ -229,12 +229,7 @@ public final class Main {
         String pw = randomPassword();
         dir.putUser("admin", pw, true, List.of(), List.of());
         Path f = data.resolve("admin-password.txt");
-        Files.writeString(f, "admin\n" + pw + "\n");
-        try {
-            Files.setPosixFilePermissions(f, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            Logger.getLogger(Main.class.getName()).fine("no POSIX permissions on " + f);
-        }
+        org.jtak.util.PrivateFiles.write(f, "admin\n" + pw + "\n");
         Logger.getLogger(Main.class.getName()).info("created user admin, password saved in " + f);
         return pw;
     }
@@ -285,7 +280,7 @@ public final class Main {
         OUT.print(r.out());
         System.err.print(r.err());
         for (Map.Entry<String, byte[]> f : r.files().entrySet()) {
-            Files.write(Path.of(f.getKey()), f.getValue());
+            org.jtak.util.PrivateFiles.write(Path.of(f.getKey()), f.getValue());
             OUT.println("wrote " + f.getKey());
         }
         return r.code();

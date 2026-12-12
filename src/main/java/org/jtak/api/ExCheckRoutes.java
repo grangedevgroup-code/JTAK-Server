@@ -190,7 +190,7 @@ final class ExCheckRoutes {
     }
 
     private static boolean canEdit(Identity id, Map<String, Object> rec) {
-        return id != null && (id.admin() || !id.anonymous() && id.name().equals(Json.str(rec, "submitter", "")));
+        return id != null && Api.mayChangeFile(id, rec);
     }
 
     private static String submitterName(Identity id) {

@@ -382,19 +382,46 @@ final class MissionRoutes {
         return first(q.query("creatorUid"), q.query("CreatorUid"), q.query("clientUid"), q.query("uid"));
     }
 
-    // True when the caller made this subscription, as its user name or a mission token for its client uid shows.
+    // True when the caller made this subscription, as its user name or a mission token for its device and user shows.
     private boolean ownSubscription(Request q, Map<String, Object> m, Map<String, Object> sub) {
         Identity id = Api.who(q);
         Map<String, Object> tok = missionToken(q);
-        boolean tokenFits = tok != null && Json.str(tok, "sub", "").equals(Json.str(sub, "clientUid", ""))
-                && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
         String user = Json.str(sub, "username", "");
-        return id.admin() || tokenFits || !id.anonymous() && !user.isEmpty() && id.name().equalsIgnoreCase(user);
+        boolean tokenFits = tok != null && !user.isEmpty()
+                && Json.str(tok, "sub", "").equals(Json.str(sub, "clientUid", ""))
+                && Json.str(tok, "SUB_USER", "").equalsIgnoreCase(user)
+                && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
+        return tokenFits || !id.anonymous() && !user.isEmpty() && id.name().equalsIgnoreCase(user);
+    }
+
+    // The caller's own subscription for this device, or null.
+    private Map<String, Object> ownSub(Request q, Map<String, Object> m, String uid) {
+        for (Map<String, Object> s : Missions.list(m, "subs")) {
+            if (uid.equals(Json.str(s, "clientUid", "")) && ownSubscription(q, m, s)) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    // The caller's subscription for this device, where anonymous callers share the one anonymous name.
+    private Map<String, Object> callerSub(Request q, Map<String, Object> m, String uid) {
+        Map<String, Object> own = ownSub(q, m, uid);
+        if (own != null) {
+            return own;
+        }
+        String name = Api.who(q).name();
+        for (Map<String, Object> s : Missions.list(m, "subs")) {
+            if (uid.equals(Json.str(s, "clientUid", "")) && name.equalsIgnoreCase(Json.str(s, "username", ""))) {
+                return s;
+            }
+        }
+        return null;
     }
 
     // True when the caller may see this subscription, which a shared container mission shows only to its maker.
     private boolean showsSubscription(Request q, Map<String, Object> m, Map<String, Object> sub) {
-        return !sharedContainer(m) || ownSubscription(q, m, sub);
+        return !sharedContainer(m) || Api.who(q).admin() || ownSubscription(q, m, sub);
     }
 
     /** The caller's role in a mission, or an empty string when the caller has none. */
@@ -403,9 +430,8 @@ final class MissionRoutes {
         if (id != null && id.admin()) {
             return Missions.OWNER;
         }
-        Map<String, Object> sub = Missions.sub(m, callerUid(q));
-        boolean unclaimed = sub != null && Json.str(sub, "username", "").isEmpty();
-        if (sub != null && (unclaimed || ownSubscription(q, m, sub))) {
+        Map<String, Object> sub = ownSub(q, m, callerUid(q));
+        if (sub != null) {
             return Missions.normalizeRole(Json.str(sub, "role", ""));
         }
         if (id != null && !id.anonymous()) {
@@ -439,6 +465,9 @@ final class MissionRoutes {
     }
 
     Map<String, Object> load(Request q, Target t) {
+        if (t.guid() == null && CiTrapRoutes.TOOL.equalsIgnoreCase(t.name())) {
+            ensureReportContainer();
+        }
         Map<String, Object> m = t.guid() != null ? ms().byGuid(t.guid()) : ms().get(t.name());
         if (m == null && t.guid() == null) {
             m = ms().byGuid(t.name());
@@ -457,10 +486,14 @@ final class MissionRoutes {
         Map<String, Object> copy = Json.parseObject(Json.write(m));
         Missions.list(copy, "contents").removeIf(c -> !showsFile(viewer, copy,
                 resourceOf(Json.str(c, "uid", ""), Json.str(c, "hash", ""))));
+        Missions.list(copy, "items").removeIf(it -> !showsItem(viewer, copy, Json.str(it, "uid", "")));
         Missions.list(copy, "changes").removeIf(c -> {
             Map<String, Object> res = Json.obj(c, "resource");
-            return !res.isEmpty() && !showsFile(viewer, copy, resourceOf(Json.str(res, "uid", ""),
-                    Json.str(res, "hash", "")));
+            Map<String, Object> it = Json.obj(c, "item");
+            boolean hiddenFile = !res.isEmpty()
+                    && !showsFile(viewer, copy, resourceOf(Json.str(res, "uid", ""), Json.str(res, "hash", "")));
+            boolean hiddenItem = !it.isEmpty() && !showsItem(viewer, copy, Json.str(it, "uid", ""));
+            return hiddenFile || hiddenItem;
         });
         return copy;
     }
@@ -586,10 +619,37 @@ final class MissionRoutes {
         return !sharedContainer(m) || Api.visible(viewer, Json.strings(res, "groups"), Json.str(res, "submitter", ""));
     }
 
+    // Refuses a change to a shared container entry that the caller may not see or, for a file, did not submit.
+    private void checkSharedEntry(Identity id, Map<String, Object> m, Map<String, Object> entry, boolean file) {
+        if (!sharedContainer(m)) {
+            return;
+        }
+        if (!file) {
+            if (!showsItem(id, m, Json.str(entry, "uid", ""))) {
+                throw new MissionException(404, "content not found in mission");
+            }
+            return;
+        }
+        Map<String, Object> res = resourceOf(Json.str(entry, "uid", ""), Json.str(entry, "hash", ""));
+        if (!showsFile(id, m, res)) {
+            throw new MissionException(404, "content not found in mission");
+        }
+        if (!Api.mayChangeFile(id, res)) {
+            throw new MissionException(403, "only the submitter or an administrator can change this file");
+        }
+    }
+
+    // True when the viewer may see an item that a shared container mission lists, judged by the item's own reports.
+    private boolean showsItem(Identity viewer, Map<String, Object> m, String uid) {
+        return !sharedContainer(m) || viewer.admin() || latestVisible(uid, viewer) != null;
+    }
+
     Map<String, Object> missionJson(Identity viewer, Map<String, Object> m, Opts o) {
         List<Map<String, Object>> uids = new ArrayList<>();
         for (Map<String, Object> it : Missions.list(m, "items")) {
-            uids.add(itemJson(it));
+            if (showsItem(viewer, m, Json.str(it, "uid", ""))) {
+                uids.add(itemJson(it));
+            }
         }
         List<Map<String, Object>> contents = new ArrayList<>();
         for (Map<String, Object> c : Missions.list(m, "contents")) {
@@ -757,12 +817,14 @@ final class MissionRoutes {
         if (groups.isEmpty()) {
             groups.addAll(identityGroups(id));
         }
+        List<String> known = api.server.directory.groupNames();
         for (String g : groups) {
-            if (api.server.directory.group(g) == null) {
-                return error(404, "group not found: " + g);
-            }
             if (!api.mayStoreIn(id, g)) {
                 return error(403, "you are not a member of group " + g);
+            }
+            boolean member = id.allGroups().contains(g) || api.writeGroups(id).contains(g);
+            if (!member && known.stream().noneMatch(g::equalsIgnoreCase)) {
+                return error(404, "group not found: " + g);
             }
         }
         Map<String, Object> m;
@@ -777,7 +839,7 @@ final class MissionRoutes {
                 if (!visible(id, m)) {
                     return error(403, "only the mission owner can change this mission");
                 }
-                Map<String, Object> sub = Missions.sub(m, creator);
+                Map<String, Object> sub = ownSub(q, m, creator);
                 String role = sub == null ? "" : Json.str(sub, "role", "");
                 boolean creatorUser = !id.anonymous() && id.name().equals(Json.str(m, "creatorUser", ""));
                 if (!id.admin() && !Missions.OWNER.equals(role) && !creatorUser) {
@@ -832,7 +894,7 @@ final class MissionRoutes {
         }
         Map<String, Object> out = missionJson(Api.who(q), m, Opts.NONE);
         if (!creator.isEmpty()) {
-            out.put("token", ms().signToken(creator, nm, Json.str(m, "guid", "")));
+            out.put("token", ms().signToken(creator, id.name(), nm, Json.str(m, "guid", "")));
         }
         if (isNew) {
             out.put("ownerRole", Missions.roleJson(Missions.OWNER));
@@ -893,6 +955,7 @@ final class MissionRoutes {
         if (m == null || !visible(Api.who(q), m)) {
             return Response.json(404, Json.map("error", "mission not found"));
         }
+        m = sharedContainer(m) ? visibleCopy(Api.who(q), m) : m;
         Map<String, Object> j = missionJson(Api.who(q), m, new Opts(true, true, null, null));
         List<Map<String, Object>> subs = new ArrayList<>();
         for (Map<String, Object> sub : Missions.list(m, "subs")) {
@@ -950,7 +1013,7 @@ final class MissionRoutes {
                     continue;
                 }
                 Map<String, Object> res = api.server.files.get(Json.str(c, "uid", ""));
-                if (res != null && (id.admin() || !id.anonymous() && id.name().equals(Json.str(res, "submitter", "")))) {
+                if (res != null && Api.mayChangeFile(id, res)) {
                     api.server.files.delete(Json.str(res, "uid", ""));
                 }
             }
@@ -984,23 +1047,26 @@ final class MissionRoutes {
 
     // Subscriptions and roles.
 
-    private void ensureSystemMission(String nm, String desc, Identity id) {
+    // Creates or repairs the incident report container that every group shares, which never federates.
+    private void ensureReportContainer() {
         synchronized (ms()) {
-            if (ms().exists(nm)) {
-                return;
+            Map<String, Object> m = ms().get(CiTrapRoutes.TOOL);
+            if (m == null) {
+                ms().put(Json.map("name", CiTrapRoutes.TOOL, "guid", CotEvent.newUid(), "description", "Reports",
+                        "tool", CiTrapRoutes.TOOL, "created", Instant.now().toString(),
+                        "defaultRole", Missions.SUBSCRIBER, "expiration", -1L, "keywords", new ArrayList<>(),
+                        "groups", new ArrayList<>()));
+            } else if (!CiTrapRoutes.TOOL.equals(Json.str(m, "tool", "")) || !Json.strings(m, "groups").isEmpty()) {
+                ms().update(name(m), x -> {
+                    x.put("tool", CiTrapRoutes.TOOL);
+                    x.put("groups", new ArrayList<>());
+                });
             }
-            ms().put(Json.map("name", nm, "guid", CotEvent.newUid(), "description", desc, "tool", "public",
-                    "created", Instant.now().toString(), "defaultRole", Missions.SUBSCRIBER, "expiration", -1L,
-                    "keywords", new ArrayList<>(), "groups",
-                    id != null && !id.anonymous() ? identityGroups(id) : new ArrayList<>()));
         }
     }
 
     private Response subscribe(Request q, Target t) {
         Identity id = Api.who(q);
-        if (t.guid() == null && "citrap".equalsIgnoreCase(t.name()) && !ms().exists("citrap")) {
-            ensureSystemMission("citrap", "Reports", id);
-        }
         Map<String, Object> m = load(q, t);
         String uid = first(q.query("uid"), q.query("clientUid"), callerUid(q));
         if (uid.isEmpty()) {
@@ -1009,7 +1075,7 @@ final class MissionRoutes {
         Map<String, Object> tok = missionToken(q);
         boolean hasToken = tok != null && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
         boolean invited = isInvited(m, uid, id);
-        if (!hasToken && Missions.sub(m, uid) == null && !id.admin()) {
+        if (!hasToken && ownSub(q, m, uid) == null && !id.admin()) {
             String hash = Json.str(m, "passwordHash", "");
             if (!hash.isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
                 return error(401, "invalid mission password");
@@ -1019,21 +1085,28 @@ final class MissionRoutes {
             }
         }
         m = ms().update(name(m), x -> {
-            if (Missions.sub(x, uid) == null) {
+            if (callerSub(q, x, uid) == null) {
                 String role = Missions.normalizeRole(Json.str(x, "defaultRole", ""));
                 for (Map<String, Object> inv : Missions.list(x, "invites")) {
                     if (inviteMatches(inv, uid, id) && !Json.str(inv, "role", "").isEmpty()) {
                         role = Missions.normalizeRole(Json.str(inv, "role", ""));
                     }
                 }
-                Missions.list(x, "subs").add(Json.map("clientUid", uid, "username", id.name(), "role", role,
+                List<Map<String, Object>> subs = Missions.list(x, "subs");
+                Map<String, Object> waiting = unclaimedSub(x, uid);
+                if (waiting != null) {
+                    role = first(Missions.normalizeRole(Json.str(waiting, "role", "")), role);
+                    subs.remove(waiting);
+                }
+                subs.add(Json.map("clientUid", uid, "username", id.name(), "role", role,
                         "created", Instant.now().toString()));
             }
             Missions.list(x, "invites").removeIf(inv -> inviteMatches(inv, uid, id));
         });
-        Map<String, Object> sub = Missions.sub(m, uid);
+        Map<String, Object> sub = callerSub(q, m, uid);
         Instant[] w = window(q);
-        Map<String, Object> data = Json.map("token", ms().signToken(uid, name(m), Json.str(m, "guid", "")),
+        Map<String, Object> data = Json.map("token", ms().signToken(uid, Json.str(sub, "username", ""), name(m),
+                Json.str(m, "guid", "")),
                 "clientUid", uid, "username", Json.str(sub, "username", ""),
                 "createTime", Missions.isoOf(Json.str(sub, "created", "")),
                 "role", Missions.roleJson(Json.str(sub, "role", "")),
@@ -1045,12 +1118,13 @@ final class MissionRoutes {
     private Response subscription(Request q, Target t) {
         Map<String, Object> m = load(q, t);
         String uid = first(q.query("uid"), callerUid(q));
-        Map<String, Object> sub = Missions.sub(m, uid);
-        if (sub == null || !ownSubscription(q, m, sub)) {
+        Map<String, Object> sub = callerSub(q, m, uid);
+        if (sub == null) {
             return error(404, "not subscribed");
         }
+        String user = Json.str(sub, "username", "");
         return Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", Json.map(
-                "token", ms().signToken(uid, name(m), Json.str(m, "guid", "")), "clientUid", uid,
+                "token", ms().signToken(uid, user, name(m), Json.str(m, "guid", "")), "clientUid", uid,
                 "username", Json.str(sub, "username", ""), "createTime", Missions.isoOf(Json.str(sub, "created", "")),
                 "role", Missions.roleJson(Json.str(sub, "role", ""))));
     }
@@ -1058,27 +1132,27 @@ final class MissionRoutes {
     private Response unsubscribe(Request q, Target t) {
         Map<String, Object> m = load(q, t);
         String uid = first(q.query("uid"), callerUid(q));
-        Map<String, Object> sub = Missions.sub(m, uid);
-        // Anonymous callers share one name, so any of them may end a subscription made under that name.
-        boolean sameName = sub != null && Api.who(q).name().equalsIgnoreCase(Json.str(sub, "username", ""));
-        if (sub == null || !ownSubscription(q, m, sub) && !sameName) {
+        Map<String, Object> sub = callerSub(q, m, uid);
+        if (sub == null) {
             return error(404, "not subscribed");
         }
+        String user = Json.str(sub, "username", "");
         if (!bool(q, "disconnectOnly")) {
-            ms().update(name(m), x -> Missions.list(x, "subs").removeIf(s -> uid.equals(Json.str(s, "clientUid", ""))));
+            ms().update(name(m), x -> Missions.list(x, "subs").removeIf(s -> uid.equals(Json.str(s, "clientUid", ""))
+                    && user.equalsIgnoreCase(Json.str(s, "username", ""))));
         }
         return Response.empty(200);
     }
 
     private Response subscriptions(Request q, Target t) {
-        List<String> uids = new ArrayList<>();
+        Set<String> uids = new LinkedHashSet<>();
         Map<String, Object> m = load(q, t);
         for (Map<String, Object> s : Missions.list(m, "subs")) {
             if (showsSubscription(q, m, s)) {
                 uids.add(Json.str(s, "clientUid", ""));
             }
         }
-        return Response.apiResult("MissionSubscription", uids);
+        return Response.apiResult("MissionSubscription", List.copyOf(uids));
     }
 
     private static Map<String, Object> subJson(Map<String, Object> s) {
@@ -1116,18 +1190,26 @@ final class MissionRoutes {
         if (!raw.isEmpty() && role.isEmpty()) {
             return error(400, "invalid role");
         }
+        String deviceUser = deviceUser(target);
         m = ms().update(name(m), x -> {
             List<Map<String, Object>> subs = Missions.list(x, "subs");
+            List<Map<String, Object>> invites = Missions.list(x, "invites");
+            invites.removeIf(inv -> "clientuid".equalsIgnoreCase(Json.str(inv, "type", ""))
+                    && target.equals(Json.str(inv, "invitee", "")));
             if (raw.isEmpty()) {
                 subs.removeIf(s -> target.equals(Json.str(s, "clientUid", "")));
                 return;
             }
-            Map<String, Object> s = Missions.sub(x, target);
-            if (s != null) {
-                s.put("role", role);
-            } else {
-                subs.add(Json.map("clientUid", target, "username", "", "role", role,
-                        "created", Instant.now().toString()));
+            boolean found = false;
+            for (Map<String, Object> s : subs) {
+                if (target.equals(Json.str(s, "clientUid", ""))) {
+                    s.put("role", role);
+                    found = true;
+                }
+            }
+            if (!found) {
+                invites.add(Json.map("type", "clientUid", "invitee", target, "role", role, "username", deviceUser,
+                        "creatorUid", callerUid(q), "created", Instant.now().toString()));
             }
         });
         CotEvent e = missionEvent(m, "t-x-m-r", "INVITE", callerUid(q));
@@ -1227,12 +1309,13 @@ final class MissionRoutes {
 
     private Response contacts(Request q, Target t) {
         List<Map<String, Object>> data = new ArrayList<>();
+        Set<String> listed = new HashSet<>();
         Map<String, Object> m = load(q, t);
         for (Map<String, Object> s : Missions.list(m, "subs")) {
-            if (!showsSubscription(q, m, s)) {
+            String uid = Json.str(s, "clientUid", "");
+            if (!showsSubscription(q, m, s) || !listed.add(uid)) {
                 continue;
             }
-            String uid = Json.str(s, "clientUid", "");
             History.Entry stored = api.server.history.latest(uid);
             boolean seen = stored != null && Api.visible(Api.who(q), List.copyOf(stored.groups()), null);
             History.Entry dev = seen ? stored : null;
@@ -1356,6 +1439,7 @@ final class MissionRoutes {
     private Response contentsRemove(Request q, Target t) {
         Map<String, Object> m = load(q, t);
         require(q, m, "MISSION_WRITE");
+        Identity id = Api.who(q);
         String hash = q.query("hash", "");
         String uid = q.query("uid", "");
         String creator = callerUid(q);
@@ -1371,6 +1455,7 @@ final class MissionRoutes {
                     if (c == null) {
                         throw new MissionException(404, "content not found in mission");
                     }
+                    checkSharedEntry(id, x, c, true);
                     contents.remove(c);
                     Map<String, Object> res = resourceOf(Json.str(c, "uid", ""), Json.str(c, "hash", ""));
                     removed[0] = res;
@@ -1383,6 +1468,7 @@ final class MissionRoutes {
                     if (it == null) {
                         throw new MissionException(404, "content not found in mission");
                     }
+                    checkSharedEntry(id, x, it, false);
                     Missions.list(x, "items").remove(it);
                     removed[1] = it;
                     Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, uid);
@@ -1467,6 +1553,7 @@ final class MissionRoutes {
     private Response itemKeywords(Request q, Target t, String kind, String key) throws IOException {
         Map<String, Object> m = load(q, t);
         require(q, m, "MISSION_WRITE");
+        Identity id = Api.who(q);
         List<String> kws = new ArrayList<>();
         if (q.method.equals("PUT")) {
             kws = readKeywords(q);
@@ -1482,6 +1569,7 @@ final class MissionRoutes {
                 List<Map<String, Object>> target = Missions.list(x, kind.equals("content") ? "contents" : "items");
                 for (Map<String, Object> e : target) {
                     if (key.equals(Json.str(e, "uid", "")) || kind.equals("content") && key.equals(Json.str(e, "hash", ""))) {
+                        checkSharedEntry(id, x, e, kind.equals("content"));
                         e.put("keywords", set);
                         found = true;
                     }
@@ -1568,12 +1656,12 @@ final class MissionRoutes {
     }
 
     // True when the caller's groups may read a live message.
-    private static boolean readable(Message live, Identity id) {
+    static boolean readable(Message live, Identity id) {
         return id.admin() || live.everyone || live.readableBy(id);
     }
 
     // The newest event for a uid that the caller's groups may see, from live traffic or else from history.
-    private CotEvent latestVisible(String uid, Identity id) {
+    CotEvent latestVisible(String uid, Identity id) {
         Message live = api.server.broker.latest(uid);
         if (live != null && readable(live, id)) {
             return live.event;
@@ -1583,16 +1671,6 @@ final class MissionRoutes {
             return stored.event();
         }
         return null;
-    }
-
-    // The newest event for a uid from live traffic or else from history, for server to server changes.
-    CotEvent latestEvent(String uid) {
-        Message live = api.server.broker.latest(uid);
-        if (live != null) {
-            return live.event;
-        }
-        History.Entry stored = api.server.history.latest(uid);
-        return stored == null ? null : stored.event();
     }
 
     private static String stripDeclaration(String x) {
@@ -1999,16 +2077,45 @@ final class MissionRoutes {
             return error(403, "wrong mission password");
         }
         return created(Response.apiResult("java.lang.String",
-                ms().signToken(CotEvent.newUid(), name(m), Json.str(m, "guid", ""))));
+                ms().signToken(CotEvent.newUid(), "", name(m), Json.str(m, "guid", ""))));
     }
 
     // Invitations.
+
+    // A subscription that an older server version gave a device before anyone subscribed it, or null.
+    private static Map<String, Object> unclaimedSub(Map<String, Object> m, String uid) {
+        for (Map<String, Object> s : Missions.list(m, "subs")) {
+            if (uid.equals(Json.str(s, "clientUid", "")) && Json.str(s, "username", "").isEmpty()) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    // The signed-in user of the connected device with this uid, or an empty string when it is offline or anonymous.
+    private String deviceUser(String uid) {
+        org.jtak.core.Client c = api.server.broker.byUid(uid);
+        return c == null || c.identity().anonymous() ? "" : c.identity().name();
+    }
+
+    // The subscription of the user streaming from this device, or null.
+    private static Map<String, Object> senderSub(Map<String, Object> m, String uid, Identity sender) {
+        for (Map<String, Object> s : Missions.list(m, "subs")) {
+            if (uid.equals(Json.str(s, "clientUid", ""))
+                    && sender.name().equalsIgnoreCase(Json.str(s, "username", ""))) {
+                return s;
+            }
+        }
+        return null;
+    }
 
     private boolean inviteMatches(Map<String, Object> inv, String uid, Identity id) {
         String invitee = Json.str(inv, "invitee", "");
         switch (Json.str(inv, "type", "").toLowerCase(Locale.ROOT)) {
             case "clientuid" -> {
-                return invitee.equals(uid);
+                String bound = Json.str(inv, "username", "");
+                boolean user = bound.isEmpty() || id != null && !id.anonymous() && id.name().equalsIgnoreCase(bound);
+                return invitee.equals(uid) && user;
             }
             case "callsign" -> {
                 History.Entry d = api.server.history.latest(uid);
@@ -2107,7 +2214,7 @@ final class MissionRoutes {
             if (match) {
                 CotEvent e = missionEvent(m, "t-x-m-i", "INVITE", Json.str(inv, "creatorUid", ""));
                 Xml mn = e.detail.child("mission");
-                mn.attr("token", ms().signToken(uid, name(m), Json.str(m, "guid", "")));
+                mn.attr("token", ms().signToken(uid, "", name(m), Json.str(m, "guid", "")));
                 addRoleXml(mn, role);
                 c.send(Message.server(e));
             }
@@ -2145,7 +2252,7 @@ final class MissionRoutes {
                         "role", Missions.roleJson(first(Json.str(inv, "role", ""), Json.str(m, "defaultRole", ""))),
                         "creatorUid", Json.str(inv, "creatorUid", ""),
                         "createTime", Missions.isoOf(Json.str(inv, "created", "")),
-                        "token", ms().signToken(uid, name(m), Json.str(m, "guid", ""))));
+                        "token", ms().signToken(uid, "", name(m), Json.str(m, "guid", ""))));
             }
         }
         return Response.apiResult("MissionInvitation", data);
@@ -2574,7 +2681,7 @@ final class MissionRoutes {
                 c.put("passwordHash", Bcrypt.hash(q.query("password")));
             }
             if (!creator.isEmpty()) {
-                Missions.list(c, "subs").add(Json.map("clientUid", creator, "username", Json.str(c, "creatorUser", ""),
+                Missions.list(c, "subs").add(Json.map("clientUid", creator, "username", id.name(),
                         "role", Missions.OWNER, "created", Instant.now().toString()));
             }
             Missions.addChange(c, Missions.change("CREATE_MISSION", creator, null));
@@ -2591,7 +2698,7 @@ final class MissionRoutes {
         fed.created(m);
         Map<String, Object> out = missionJson(Api.who(q), m, Opts.NONE);
         if (!creator.isEmpty()) {
-            out.put("token", ms().signToken(creator, name(m), Json.str(m, "guid", "")));
+            out.put("token", ms().signToken(creator, id.name(), name(m), Json.str(m, "guid", "")));
             out.put("ownerRole", Missions.roleJson(Missions.OWNER));
         }
         return Response.apiResult("Mission", List.of(out));
@@ -2812,7 +2919,7 @@ final class MissionRoutes {
             }
             if (msg.from != null) {
                 Identity id = msg.from.identity();
-                Map<String, Object> sub = Missions.sub(m, sender);
+                Map<String, Object> sub = senderSub(m, sender, id);
                 String role = "";
                 if (sub != null) {
                     role = Json.str(sub, "role", "");

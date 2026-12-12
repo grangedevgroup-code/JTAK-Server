@@ -1,5 +1,6 @@
 package org.jtak.api;
 
+import org.jtak.auth.Identity;
 import org.jtak.core.Message;
 import org.jtak.core.Missions;
 import org.jtak.cot.CotEvent;
@@ -413,9 +414,19 @@ final class MissionFederation implements Rol.App {
         };
     }
 
-    private boolean overlaps(Map<String, Object> m, List<String> groups) {
+    // True when a federate whose traffic lands in these groups may change this mission, which must itself federate.
+    private boolean accepts(Map<String, Object> m, List<String> groups) {
+        if (!federates(m)) {
+            return false;
+        }
         List<String> mg = groups(m);
         return mg.isEmpty() || mg.stream().anyMatch(groups::contains);
+    }
+
+    // The federate as a reader that sees only what its traffic's local groups may see.
+    private static Identity reader(Rol.Incoming in) {
+        return new Identity("federate:" + in.from(), false, new LinkedHashSet<>(in.groups()),
+                new LinkedHashSet<>(in.groups()), "federation");
     }
 
     private boolean mission(Rol.Incoming in) {
@@ -427,7 +438,7 @@ final class MissionFederation implements Rol.App {
             case "delete" -> {
                 String name = Json.str(p, "name", "");
                 Map<String, Object> m = name.isEmpty() ? null : ms().get(name);
-                if (!rol().deleteAllowed() || m == null || !federates(m) || !overlaps(m, in.groups())) {
+                if (!rol().deleteAllowed() || !accepts(m, in.groups())) {
                     return false;
                 }
                 ms().delete(MissionRoutes.name(m));
@@ -513,9 +524,10 @@ final class MissionFederation implements Rol.App {
                         "tool", "public"), in.groups(), in.origin());
             }
             Map<String, Object> m = ms().get(name);
-            if (m == null || !overlaps(m, in.groups())) {
+            if (!accepts(m, in.groups())) {
                 return false;
             }
+            Identity who = reader(in);
             List<Map<String, Object>> newRes = new ArrayList<>();
             List<Map<String, Object>> newItems = new ArrayList<>();
             m = ms().update(MissionRoutes.name(m), x -> {
@@ -540,7 +552,7 @@ final class MissionFederation implements Rol.App {
                     if (uid.isEmpty() || Missions.item(x, uid) != null) {
                         continue;
                     }
-                    Map<String, Object> it = routes.item(uid, creator, routes.latestEvent(uid));
+                    Map<String, Object> it = routes.item(uid, creator, routes.latestVisible(uid, who));
                     Missions.list(x, "items").add(it);
                     Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
                     ch.put("item", it);
@@ -550,7 +562,7 @@ final class MissionFederation implements Rol.App {
             });
             for (Map<String, Object> it : newItems) {
                 Message cached = api.server.broker.latest(Json.str(it, "uid", ""));
-                if (cached != null) {
+                if (cached != null && MissionRoutes.readable(cached, who)) {
                     ms().setCot(MissionRoutes.name(m), Json.str(it, "uid", ""), cached.event.toXmlString());
                 }
                 routes.notifyChange(m, "ADD_CONTENT", creator, null, it);
@@ -562,7 +574,7 @@ final class MissionFederation implements Rol.App {
         }
         if (type.equals("REMOVE_CONTENT")) {
             Map<String, Object> m = ms().get(name);
-            if (!rol().deleteAllowed() || m == null || !overlaps(m, in.groups())) {
+            if (!rol().deleteAllowed() || !accepts(m, in.groups())) {
                 return false;
             }
             List<Map<String, Object>> gone = new ArrayList<>();
@@ -619,7 +631,7 @@ final class MissionFederation implements Rol.App {
         boolean any = false;
         for (String name : Json.strings(le, "missionNames")) {
             Map<String, Object> m = ms().get(name);
-            if (m == null || !overlaps(m, in.groups())) {
+            if (!accepts(m, in.groups())) {
                 continue;
             }
             boolean[] changed = {false};
@@ -666,7 +678,7 @@ final class MissionFederation implements Rol.App {
     private boolean assign(Rol.Incoming in) {
         Map<String, Object> p = in.params();
         Map<String, Object> m = ms().get(Json.str(p, "missionName", ""));
-        if (m == null || !overlaps(m, in.groups())) {
+        if (!accepts(m, in.groups())) {
             return false;
         }
         if (p.containsKey("missionExpiration")) {
@@ -706,7 +718,7 @@ final class MissionFederation implements Rol.App {
         Map<String, Object> raw = Json.obj(mu, "mapLayer");
         String uid = Json.str(raw, "uid", "");
         Map<String, Object> m = ms().get(Json.str(mu, "missionName", ""));
-        if (uid.isEmpty() || m == null || !overlaps(m, in.groups())) {
+        if (uid.isEmpty() || !accepts(m, in.groups())) {
             return false;
         }
         String creator = Json.str(mu, "creatorUid", "");
@@ -810,7 +822,7 @@ final class MissionFederation implements Rol.App {
             return !op.equals("delete");
         }
         Map<String, Object> m = ms().get(mission);
-        if (m == null || !overlaps(m, in.groups())) {
+        if (!accepts(m, in.groups())) {
             return false;
         }
         if (op.equals("delete")) {

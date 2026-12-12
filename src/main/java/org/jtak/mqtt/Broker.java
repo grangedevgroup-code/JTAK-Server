@@ -40,6 +40,8 @@ public final class Broker implements AutoCloseable {
     public volatile Auth auth;
     public volatile Consumer<Packets.Message> onPublish;
     public volatile int maxPacket = 256 << 10;
+    // Caps connections and closes those that stall before they are ready.
+    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
     private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
     private ServerSocket server;
     private volatile boolean closed;
@@ -105,18 +107,8 @@ public final class Broker implements AutoCloseable {
         ss.setReuseAddress(true);
         org.jtak.net.Ports.bind(ss, org.jtak.net.Ports.address(host, port), 0, "MQTT");
         server = ss;
-        Thread.ofPlatform().daemon().name("mqtt-accept").start(() -> {
-            while (!ss.isClosed()) {
-                try {
-                    Socket s = ss.accept();
-                    Thread.ofPlatform().daemon().name("mqtt-conn").start(() -> handle(s));
-                } catch (IOException e) {
-                    if (ss.isClosed()) {
-                        return;
-                    }
-                }
-            }
-        });
+        Thread.ofPlatform().daemon().name("mqtt-accept").start(() -> guard.accept(ss, "MQTT port " + ss.getLocalPort(),
+                Thread.ofPlatform().daemon().name("mqtt-conn"), this::handle));
         return ss.getLocalPort();
     }
 
@@ -140,6 +132,7 @@ public final class Broker implements AutoCloseable {
 
     private void handle(Socket c) {
         Session s = null;
+        org.jtak.core.Audit.context("", c.getInetAddress().getHostAddress());
         try {
             c.setSoTimeout(CONNECT_WAIT_MS);
             InputStream in = new BufferedInputStream(c.getInputStream());
@@ -183,6 +176,7 @@ public final class Broker implements AutoCloseable {
             Thread.ofPlatform().daemon().name("mqtt-out").start(ses::writer);
             s.send(encode(Packets.CONNACK, 0, new byte[] {0, 0}));
             LOG.info("mqtt client connected client=" + clientId + " remote=" + c.getRemoteSocketAddress());
+            guard.ready(c);
             c.setSoTimeout(
                     keepAlive == 0
                             ? NO_KEEP_ALIVE_TIMEOUT_MS

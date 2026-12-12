@@ -26,6 +26,7 @@ public final class Voice implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(Voice.class.getName());
 
     private final Supplier<Config> config;
+    private final org.jtak.net.ConnectionGuard guard;
     private final Directory directory;
     private final Supplier<SSLContext> tls;
     private Mumble server;
@@ -33,8 +34,10 @@ public final class Voice implements AutoCloseable {
     private int port;
     private List<String> lastGroups = List.of();
 
-    public Voice(Supplier<Config> config, Directory directory, Supplier<SSLContext> tls) {
+    public Voice(Supplier<Config> config, Directory directory, Supplier<SSLContext> tls,
+                 org.jtak.net.ConnectionGuard guard) {
         this.config = config;
+        this.guard = guard;
         this.directory = directory;
         this.tls = tls;
     }
@@ -95,7 +98,8 @@ public final class Voice implements AutoCloseable {
                             Json.str(cfg(), "welcome", ""),
                             s,
                             c.bind,
-                            configuredPort());
+                            configuredPort(),
+                            guard);
             port = s.getLocalPort();
             lastGroups = List.of();
             refreshChannels();

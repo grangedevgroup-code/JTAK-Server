@@ -513,14 +513,10 @@ final class DataApiRoutes {
         return Response.json(rec);
     }
 
-    private boolean canEdit(Identity id, Map<String, Object> rec) {
-        return id.admin() || !id.anonymous() && id.name().equals(Json.str(rec, "submitter", ""));
-    }
-
     private Response updateFile(Request q) throws IOException {
         Identity id = Api.who(q);
         Map<String, Object> rec = api.server.files.get(q.param("uid"));
-        if (rec == null || !canEdit(id, rec)) {
+        if (rec == null || !Api.mayChangeFile(id, rec)) {
             return Response.json(404, Json.map("error", "file not found"));
         }
         Map<String, Object> b = Json.parseObject(q.bodyText());

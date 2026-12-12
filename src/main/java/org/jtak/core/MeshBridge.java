@@ -38,7 +38,7 @@ public final class MeshBridge {
     // Altitudes below this are treated as bad readings rather than real heights.
     private static final double MIN_ALTITUDE_METERS = -1000;
 
-    private static final int DEFAULT_MQTT_PORT = 1883;
+    private static final int DEFAULT_MQTT_PORT = Config.DEFAULT_MQTT_PORT;
     private static final int OUTBOX_MESSAGES = 512;
     private static final int FORGET_NODES_AFTER_HOURS = 48;
     private static final int NODE_STALE_SECONDS = 900;
@@ -53,6 +53,7 @@ public final class MeshBridge {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final Supplier<Config> config;
+    private final org.jtak.net.ConnectionGuard guard;
     private final org.jtak.core.Broker tak;
     private final Directory directory;
     private volatile Run run;
@@ -163,8 +164,10 @@ public final class MeshBridge {
         }
     }
 
-    public MeshBridge(org.jtak.core.Broker tak, Directory directory, Supplier<Config> config) {
+    public MeshBridge(org.jtak.core.Broker tak, Directory directory, Supplier<Config> config,
+                      org.jtak.net.ConnectionGuard guard) {
         this.tak = tak;
+        this.guard = guard;
         this.directory = directory;
         this.config = config;
     }
@@ -206,6 +209,7 @@ public final class MeshBridge {
         int port = (int) Json.num(cfg, "brokerPort", DEFAULT_MQTT_PORT);
         if (port > 0) {
             Broker b = new Broker();
+            b.guard = guard;
             b.auth = (id, user, pass, remote) -> Json.bool(r.cfg, "brokerAnonymous", false)
                     || !user.isEmpty() && directory.authenticate(user, pass) != null;
             b.onPublish = m -> inbound(r, m);

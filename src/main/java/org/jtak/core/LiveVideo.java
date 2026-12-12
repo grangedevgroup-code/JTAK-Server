@@ -35,6 +35,7 @@ public final class LiveVideo {
 
     public final Registry registry = new Registry();
     private final Supplier<Config> config;
+    private final org.jtak.net.ConnectionGuard guard;
     private final Directory directory;
     private final Collection videos;
     private final Supplier<String> publicHost;
@@ -47,8 +48,9 @@ public final class LiveVideo {
     private volatile int rtmpPort;
 
     public LiveVideo(Supplier<Config> config, Directory directory, Collection videos, Supplier<String> publicHost,
-            java.nio.file.Path recordingsDir) {
+            java.nio.file.Path recordingsDir, org.jtak.net.ConnectionGuard guard) {
         this.recordingsDir = recordingsDir;
+        this.guard = guard;
         this.config = config;
         this.publicHost = publicHost;
         this.directory = directory;
@@ -79,6 +81,7 @@ public final class LiveVideo {
         RtspServer s = new RtspServer(registry);
         s.auth = this::check;
         s.maxConns = c.maxClients;
+        s.guard = guard;
         int port = (int) Json.num(cfg(), "rtspPort", DEFAULT_RTSP_PORT);
         int rtp = (int) Json.num(cfg(), "rtpPort", DEFAULT_RTP_PORT);
         if (port <= 0) {
@@ -103,6 +106,7 @@ public final class LiveVideo {
         if (rtmpWanted > 0) {
             org.jtak.media.RtmpServer r = new org.jtak.media.RtmpServer(registry);
             r.auth = this::check;
+            r.guard = guard;
             try {
                 rtmpPort = r.listen(c.bind, rtmpWanted);
                 rtmp = r;

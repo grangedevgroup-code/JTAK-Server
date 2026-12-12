@@ -313,7 +313,7 @@ final class CiTrapRoutes {
         if (rep == null || !visible(id, rep)) {
             return error(404, "report not found");
         }
-        if (!id.admin() && (id.anonymous() || !id.name().equals(Json.str(rep, "submitter", "")))) {
+        if (!Api.mayChangeFile(id, rep)) {
             return error(403, "only the author or an administrator can delete a report");
         }
         String rid = Json.str(rep, "id", "");

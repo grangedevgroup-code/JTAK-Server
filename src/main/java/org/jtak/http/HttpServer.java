@@ -49,26 +49,29 @@ public final class HttpServer implements AutoCloseable {
     private final Function<Request, Response> handler;
     private final LongSupplier maxBody;
     private final boolean secure;
+    private final org.jtak.net.ConnectionGuard guard;
     private volatile boolean running = true;
 
     private HttpServer(ServerSocket server, Function<Request, Response> handler, LongSupplier maxBody,
-                       boolean secure) {
+                       boolean secure, org.jtak.net.ConnectionGuard guard) {
         this.server = server;
+        this.guard = guard;
         this.handler = handler;
         this.maxBody = maxBody;
         this.secure = secure;
     }
 
-    public static HttpServer plain(String bind, int port, Function<Request, Response> handler, LongSupplier maxBody)
-            throws IOException {
+    public static HttpServer plain(String bind, int port, Function<Request, Response> handler, LongSupplier maxBody,
+                                   org.jtak.net.ConnectionGuard guard) throws IOException {
         ServerSocket s = new ServerSocket();
         s.setReuseAddress(true);
         org.jtak.net.Ports.bind(s, new InetSocketAddress(bind, port), org.jtak.net.Ports.BACKLOG, "HTTP");
-        return new HttpServer(s, handler, maxBody, false);
+        return new HttpServer(s, handler, maxBody, false, guard);
     }
 
     public static HttpServer tls(String bind, int port, SSLContext ctx, ClientAuth auth,
-                                 Function<Request, Response> handler, LongSupplier maxBody) throws IOException {
+                                 Function<Request, Response> handler, LongSupplier maxBody,
+                                 org.jtak.net.ConnectionGuard guard) throws IOException {
         SSLServerSocket s = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
         s.setReuseAddress(true);
         s.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
@@ -78,7 +81,7 @@ public final class HttpServer implements AutoCloseable {
             s.setWantClientAuth(true);
         }
         org.jtak.net.Ports.bind(s, new InetSocketAddress(bind, port), org.jtak.net.Ports.BACKLOG, "HTTPS");
-        return new HttpServer(s, handler, maxBody, true);
+        return new HttpServer(s, handler, maxBody, true, guard);
     }
 
     public int port() {
@@ -86,18 +89,8 @@ public final class HttpServer implements AutoCloseable {
     }
 
     public void start() {
-        Thread.ofVirtual().name("http-accept-" + port()).start(() -> {
-            while (running) {
-                try {
-                    Socket s = server.accept();
-                    Thread.ofVirtual().name("http-conn").start(() -> serve(s));
-                } catch (IOException e) {
-                    if (running) {
-                        LOG.log(Level.WARNING, "HTTP accept failed", e);
-                    }
-                }
-            }
-        });
+        Thread.ofVirtual().name("http-accept-" + port()).start(
+                () -> guard.accept(server, "HTTP port " + port(), Thread.ofVirtual().name("http-conn"), this::serve));
     }
 
     private void serve(Socket s) {
@@ -121,10 +114,11 @@ public final class HttpServer implements AutoCloseable {
             OutputStream out = new BufferedOutputStream(s.getOutputStream(), 32 * 1024);
             String remote = s.getInetAddress().getHostAddress();
             while (running) {
-                if (!handleOne(in, out, remote, cert, s.getLocalPort())) {
+                if (!handleOne(s, in, out, remote, cert)) {
                     lingerClose(s, in, out);
                     return;
                 }
+                guard.expect(s);
             }
         } catch (SocketTimeoutException | EOFException e) {
             LOG.log(Level.FINEST, "HTTP connection closed", e);
@@ -154,8 +148,9 @@ public final class HttpServer implements AutoCloseable {
     }
 
     /** Reads one request and writes its response, returning whether the connection stays open. */
-    private boolean handleOne(InputStream in, OutputStream out, String remote, X509Certificate cert, int localPort)
+    private boolean handleOne(Socket s, InputStream in, OutputStream out, String remote, X509Certificate cert)
             throws IOException {
+        int localPort = s.getLocalPort();
         String line = readLine(in, true);
         if (line == null) {
             return false;
@@ -198,6 +193,7 @@ public final class HttpServer implements AutoCloseable {
             String v = h.substring(c + 1).trim();
             headers.merge(k, v, (a, b) -> k.equals("cookie") ? a + "; " + b : a + ", " + b);
         }
+        guard.ready(s);
         if (!target.startsWith("/")) {
             writeSimple(out, 400, "bad request target");
             return false;

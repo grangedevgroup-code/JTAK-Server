@@ -718,13 +718,7 @@ public final class ServerPlugins implements AutoCloseable {
             server.tokens.delete(Json.str(t, "id", ""));
         }
         String secret = server.tokens.create(user, "server plugin " + d.name(), 0).token();
-        Files.createDirectories(f.getParent());
-        Files.writeString(f, secret + "\n");
-        try {
-            Files.setPosixFilePermissions(f, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            LOG.finest("no POSIX permissions for the plugin token");
-        }
+        org.jtak.util.PrivateFiles.write(f, secret + "\n");
         return secret;
     }
 

@@ -241,6 +241,7 @@ public final class FedHub {
             return false;
         }
         LOG.warning("federation hub refused federate " + p.name + ", which is not in the policy");
+        fed.server.audit.record("federation.refused", Json.map("federate", p.name, "reason", "not in the hub policy"));
         return true;
     }
 

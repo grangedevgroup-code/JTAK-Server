@@ -76,7 +76,9 @@ tasks.jar {
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        excludeTags("load")
+    }
     maxHeapSize = "1g"
     systemProperty("junit.jupiter.execution.timeout.default", "3 m")
     systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
@@ -88,5 +90,22 @@ tasks.test {
             events("failed")
         }
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+tasks.register<Test>("loadTest") {
+    description = "Runs the load test: -Djtak.load.clients and -Djtak.load.seconds set its size."
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform {
+        includeTags("load")
+    }
+    maxHeapSize = "4g"
+    for (name in listOf("jtak.load.clients", "jtak.load.seconds")) {
+        System.getProperty(name)?.let { systemProperty(name, it) }
+    }
+    testLogging {
+        showStandardStreams = true
     }
 }

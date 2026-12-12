@@ -93,9 +93,12 @@ class GroupIsolationTest {
     private static ServerTest.TakClient blueStream;
     private static ServerTest.TakClient redStream;
     private static ServerTest.TakClient anonymousStream;
+    private static final Map<String, ServerTest.WsClient> SOCKETS = new java.util.LinkedHashMap<>();
+    private static final List<java.net.http.WebSocket> OPEN_SOCKETS = new ArrayList<>();
     private static String fileHash;
     private static String missionGuid;
     private static String templateUid;
+    private static String templateHash;
     private static String checklistUid;
     private static String markerUid;
     private static final Set<String> identifiers = new LinkedHashSet<>();
@@ -128,13 +131,31 @@ class GroupIsolationTest {
         redStream = tlsClient(RED);
         anonymousStream = new ServerTest.TakClient(new Socket("127.0.0.1", tcp));
         blueStream = tlsClient(BLUE);
+        webSocket("red /takproto/1", "/takproto/1", red());
+        webSocket("anonymous /takproto/1", "/takproto/1", null);
+        webSocket("red /api/stream", "/api/stream", red());
         assertNotNull(redStream.next("t-x-takp-v", STREAM_WAIT_MILLIS));
         assertNotNull(blueStream.next("t-x-takp-v", STREAM_WAIT_MILLIS));
         seed();
     }
 
+    // Opens a WebSocket stream on the plain HTTP port that collects every frame it receives.
+    private static void webSocket(String label, String path, String authorization) throws Exception {
+        ServerTest.WsClient l = new ServerTest.WsClient();
+        java.net.http.WebSocket.Builder b = java.net.http.HttpClient.newHttpClient().newWebSocketBuilder();
+        if (authorization != null) {
+            b.header("Authorization", authorization);
+        }
+        OPEN_SOCKETS.add(b.buildAsync(java.net.URI.create("ws://127.0.0.1:" + http + path), l)
+                .get(10, java.util.concurrent.TimeUnit.SECONDS));
+        SOCKETS.put(label, l);
+    }
+
     @AfterAll
     static void stop() throws IOException {
+        for (java.net.http.WebSocket w : OPEN_SOCKETS) {
+            w.abort();
+        }
         for (ServerTest.TakClient t : new ServerTest.TakClient[] {blueStream, redStream, anonymousStream}) {
             if (t != null) {
                 t.close();
@@ -211,14 +232,18 @@ class GroupIsolationTest {
                 + "-TEMPLATE", blue(), csv);
         expectOk(template);
         templateUid = template.text().strip();
+        templateHash = Json.str(server.files.get(templateUid), "hash", "");
         expectOk(send("PUT", "/Marti/api/missions/" + SHARED_TEMPLATES + "/subscription?uid=" + SA_UID, blue(), null));
+        expectOk(send("PUT", "/Marti/api/missions/" + SHARED_TEMPLATES + "/contents?creatorUid=" + SA_UID, blue(),
+                "{\"uids\":[\"" + SA_UID + "\"]}"));
+        expectOk(send("PUT", "/Marti/api/missions/" + SHARED_REPORTS + "/subscription?uid=" + SA_UID, blue(), null));
         Reply started = send("POST", "/Marti/api/excheck/" + templateUid + "/start?clientUid=" + SA_UID + "&name="
                 + SECRET + "-CHECKLIST", blue(), null);
         expectOk(started);
         checklistUid = ServerTest.between(started.text(), "<checklistDetails><uid>", "</uid>");
         expectOk(citrap());
         identifiers.addAll(List.of(SA_UID, CALLSIGN, POINT_UID, MISSION, VIDEO_UID, FILE_NAME, BLUE_LAT, BLUE,
-                fileHash, missionGuid, templateUid, checklistUid, markerUid));
+                fileHash, missionGuid, templateUid, templateHash, checklistUid, markerUid));
     }
 
     private static Reply citrap() throws Exception {
@@ -411,7 +436,7 @@ class GroupIsolationTest {
             return List.of(missionGuid);
         }
         if (p.contains("hash")) {
-            return List.of(fileHash);
+            return List.of(fileHash, templateHash);
         }
         if (p.contains("template")) {
             return List.of(templateUid);
@@ -542,6 +567,21 @@ class GroupIsolationTest {
                 }
             }
         }
+        redStream.send(CotEvent.create("CONTROL-RED", "a-f-G-U-C", 60).toXmlString());
+        anonymousStream.send(CotEvent.create("CONTROL-ANON", "a-f-G-U-C", 60).toXmlString());
+        for (Map.Entry<String, ServerTest.WsClient> w : SOCKETS.entrySet()) {
+            String control = w.getKey().startsWith("red") ? "CONTROL-RED" : "CONTROL-ANON";
+            boolean live = false;
+            Object f;
+            while ((f = w.getValue().got.poll(1000, java.util.concurrent.TimeUnit.MILLISECONDS)) != null) {
+                String text = f instanceof byte[] b ? new String(b, StandardCharsets.ISO_8859_1) : f.toString();
+                live |= text.contains(control);
+                if (text.contains(SECRET) || text.contains("QZID")) {
+                    seen.add(w.getKey() + " got " + text.substring(0, Math.min(200, text.length())));
+                }
+            }
+            assertTrue(live, w.getKey() + " never received " + control + ", so it proves nothing about isolation");
+        }
         assertEquals(List.of(), seen);
     }
 
@@ -574,10 +614,10 @@ class GroupIsolationTest {
         }
         s.append("file bytes ").append(server.files.exists(fileHash)).append('\n');
         Map<String, Object> shared = server.missions.get(SHARED_TEMPLATES);
-        s.append("shared template listed ").append(shared != null && Json.write(shared.get("contents"))
-                .contains(templateUid)).append('\n');
+        s.append("shared template ").append(sharedEntry(shared, "contents", templateUid)).append('\n');
         s.append("shared subscription ").append(shared != null && Json.write(shared.get("subs")).contains(SA_UID))
                 .append('\n');
+        s.append("shared item ").append(sharedEntry(shared, "items", SA_UID)).append('\n');
         s.append("video ").append(Json.write(server.videoConnections.get(VIDEO_UID))).append('\n');
         s.append("report ").append(Json.write(server.store("citrap.jsonl").get("QZID-REPORT"))).append('\n');
         for (String uid : List.of(SA_UID, POINT_UID, markerUid)) {
@@ -730,6 +770,150 @@ class GroupIsolationTest {
             Reply reader = send("GET", path, auth("qzreadsonly", "Reads-only-2026"), null);
             assertTrue(reader.text().contains(SA_UID), path + " hid Blue's contact from a user who reads Blue");
         }
+    }
+
+    private static String roleOf(String user, String password, String uid) throws Exception {
+        Reply r = send("GET", "/Marti/api/missions/" + MISSION + "/role?clientUid=" + uid, auth(user, password), null);
+        return r.status() + " " + r.text();
+    }
+
+    @Test
+    @Order(8)
+    void namingAnotherUsersDeviceGrantsNoneOfItsRights() throws Exception {
+        String mate = "qzidmate";
+        String matePass = "Blue-mate-2026";
+        String other = "qzidother";
+        String otherPass = "Blue-other-2026";
+        server.directory.putUser(mate, matePass, false, List.of("Blue"), List.of("Blue"));
+        server.directory.putUser(other, otherPass, false, List.of("Blue"), List.of("Blue"));
+        String description = Json.str(server.missions.get(MISSION), "description", "");
+
+        Reply edit = send("PUT", "/Marti/api/missions/" + MISSION + "?creatorUid=" + SA_UID + "&description=changed",
+                auth(mate, matePass), null);
+        assertEquals(403, edit.status(), "a teammate edited the mission by naming the owner's device: " + edit.text());
+        assertEquals(description, Json.str(server.missions.get(MISSION), "description", ""));
+
+        Reply joined = send("PUT", "/Marti/api/missions/" + MISSION + "/subscription?uid=" + SA_UID,
+                auth(mate, matePass), null);
+        expectOk(joined);
+        assertTrue(!joined.text().contains("MISSION_OWNER"), "subscribing the owner's device gave owner rights");
+        String token = Json.str(Json.obj(Json.parseObject(joined.text()), "data"), "token", "");
+        HttpResponse<String> withToken = mtls(mate, "GET", "/Marti/api/missions/" + MISSION + "/role?clientUid="
+                + SA_UID, "Bearer " + token);
+        assertTrue(!withToken.body().contains("MISSION_OWNER"), "the teammate's token counted as the owner's");
+        assertTrue(mtls(BLUE, "GET", "/Marti/api/missions/" + MISSION + "/role?clientUid=" + SA_UID, null).body()
+                .contains("MISSION_OWNER"), "the owner lost owner rights when a teammate named the same device");
+
+        expectOk(send("PUT", "/Marti/api/missions/QZLOCKED?creatorUid=" + SA_UID + "&password=Locked-2026", blue(),
+                null));
+        assertEquals(401, send("PUT", "/Marti/api/missions/QZLOCKED/subscription?uid=" + SA_UID, auth(mate, matePass),
+                null).status(), "naming a subscribed device skipped the mission password");
+
+        ServerTest.TakClient mateDevice = tlsClient(mate);
+        assertNotNull(mateDevice.next("t-x-takp-v", STREAM_WAIT_MILLIS));
+        CotEvent sa = CotEvent.create("QZ-MATE-DEVICE", "a-f-G-U-C", 3600);
+        sa.detail.add("contact").attr("callsign", "QZMATE").attr("endpoint", "*:-1:stcp");
+        mateDevice.send(sa.toXmlString());
+        waitUntil(() -> server.broker.byUid("QZ-MATE-DEVICE") != null, "the teammate's device did not connect");
+        expectOk(send("PUT", "/Marti/api/missions/" + MISSION + "/role?clientUid=QZ-MATE-DEVICE&role=MISSION_OWNER"
+                + "&creatorUid=" + SA_UID, blue(), null));
+        Reply taken = send("PUT", "/Marti/api/missions/" + MISSION + "/subscription?uid=QZ-MATE-DEVICE",
+                auth(other, otherPass), null);
+        expectOk(taken);
+        assertTrue(!taken.text().contains("MISSION_OWNER"), "another user took the role given to the mate's device");
+        Reply given = send("PUT", "/Marti/api/missions/" + MISSION + "/subscription?uid=QZ-MATE-DEVICE",
+                auth(mate, matePass), null);
+        assertTrue(given.text().contains("MISSION_OWNER"),
+                "the device's own user did not get its role: " + given.text());
+        String listed = send("GET", "/Marti/api/missions/" + MISSION + "/subscriptions", blue(), null).text();
+        assertEquals(1, listed.split("QZ-MATE-DEVICE", -1).length - 1, "a device with two users was listed twice");
+        String contacts = send("GET", "/Marti/api/missions/" + MISSION + "/contacts", blue(), null).text();
+        assertEquals(1, contacts.split("\"uid\":\"QZ-MATE-DEVICE\"", -1).length - 1,
+                "a device with two users was listed twice among contacts: " + contacts);
+        mateDevice.close();
+
+        server.missions.update(MISSION, x -> org.jtak.core.Missions.list(x, "subs").add(Json.map("clientUid",
+                "QZ-LEGACY", "username", "", "role", "MISSION_OWNER", "created", "2026-01-01T00:00:00Z")));
+        assertTrue(!roleOf(other, otherPass, "QZ-LEGACY").contains("MISSION_OWNER"),
+                "naming an unclaimed device gave its role");
+
+        Reply made = send("PUT", "/Marti/api/missions/QZANONLOCKED?creatorUid=QZ-ANON-A&password=Anon-2026",
+                null, null);
+        expectOk(made);
+        assertEquals(401, send("PUT", "/Marti/api/missions/QZANONLOCKED/subscription?uid=QZ-ANON-A", null, null)
+                .status(), "an anonymous caller skipped the password by naming an anonymous subscriber's device");
+        java.util.regex.Matcher creatorToken =
+                java.util.regex.Pattern.compile("\"token\":\"([^\"]+)\"").matcher(made.text());
+        assertTrue(creatorToken.find(), "creating the mission returned no token: " + made.text());
+        expectOk(send("PUT", "/Marti/api/missions/QZANONLOCKED/subscription?uid=QZ-ANON-A",
+                "Bearer " + creatorToken.group(1), null));
+
+        assertEquals(403, send("PUT", "/Marti/api/missions/QZNOSUCH?creatorUid=" + SA_UID + "&group=QzNoSuchGroup",
+                blue(), null).status(), "a mission was made in a group its maker is not in");
+        server.directory.putUser("qzadmin", "Admin-qz-2026", true, List.of("Blue"), List.of("Blue"));
+        assertEquals(404, send("PUT", "/Marti/api/missions/QZNOSUCH?creatorUid=" + SA_UID + "&group=QzNoSuchGroup",
+                auth("qzadmin", "Admin-qz-2026"), null).status(),
+                "an admin made a mission in a group that does not exist");
+        server.directory.deleteUser("qzadmin");
+    }
+
+    @Test
+    @Order(9)
+    void sharedContainersKeepOtherGroupsEntries() throws Exception {
+        server.missions.update(SHARED_REPORTS, x -> {
+            x.put("tool", "public");
+            x.put("groups", new ArrayList<>(List.of("Blue")));
+        });
+        for (Map.Entry<String, String> caller : callers().entrySet()) {
+            Reply joined = send("PUT", "/Marti/api/missions/" + SHARED_REPORTS + "/subscription?uid=QZ-JOIN-"
+                    + caller.getKey().replace(' ', '-'), caller.getValue(), null);
+            assertTrue(joined.status() / 100 == 2, caller.getKey() + " could not join the shared report container: "
+                    + joined.status() + " " + joined.text());
+        }
+        assertEquals("citrap", server.missions.get(SHARED_REPORTS).get("tool"),
+                "the shared report container would federate");
+        String before = blueState();
+        List<String> changed = new ArrayList<>();
+        for (Map.Entry<String, String> caller : callers().entrySet()) {
+            String who = caller.getKey().equals("anonymous") ? "QZ-ANON-DEVICE" : "QZ-RED-DEVICE";
+            for (String container : List.of(SHARED_TEMPLATES, SHARED_REPORTS)) {
+                send("PUT", "/Marti/api/missions/" + container + "/subscription?uid=" + who, caller.getValue(), null);
+                for (String query : List.of("hash=" + templateHash, "hash=" + templateUid, "uid=" + templateUid,
+                        "uid=QZID-REPORT", "uid=" + SA_UID)) {
+                    String target = "/Marti/api/missions/" + container + "/contents?" + query + "&creatorUid=" + who;
+                    send("DELETE", target, caller.getValue(), null);
+                    String after = blueState();
+                    if (!after.equals(before)) {
+                        changed.add(caller.getKey() + " DELETE " + target + "\n" + difference(before, after));
+                        before = after;
+                    }
+                }
+            }
+        }
+        server.directory.putUser("qzmate", "Mate-qz-2026", false, List.of("Blue"), List.of("Blue"));
+        try {
+            String mate = auth("qzmate", "Mate-qz-2026");
+            send("PUT", "/Marti/api/missions/" + SHARED_TEMPLATES + "/subscription?uid=QZ-MATE-DEVICE", mate, null);
+            Reply removal = send("DELETE", "/Marti/api/missions/" + SHARED_TEMPLATES + "/contents?hash=" + templateHash
+                    + "&creatorUid=QZ-MATE-DEVICE", mate, null);
+            assertEquals(403, removal.status(), "a teammate removed a template it did not submit: " + removal.text());
+            Reply tagged = send("PUT", "/Marti/api/missions/" + SHARED_TEMPLATES + "/content/" + templateHash
+                    + "/keywords?creatorUid=QZ-MATE-DEVICE", mate, "[\"QZMATE\"]");
+            assertEquals(403, tagged.status(), "a teammate changed a template it did not submit: " + tagged.text());
+            assertEquals(before, blueState());
+        } finally {
+            server.directory.deleteUser("qzmate");
+        }
+        assertEquals(List.of(), changed);
+    }
+
+    // One entry of a shared container as stored, keywords included, or "none" when it is gone.
+    private static String sharedEntry(Map<String, Object> container, String list, String uid) {
+        if (container == null) {
+            return "none";
+        }
+        Map<String, Object> e = org.jtak.core.Missions.find(org.jtak.core.Missions.list(container, list), "uid", uid);
+        return e == null ? "none" : Json.write(e);
     }
 
     private static String difference(String before, String after) {

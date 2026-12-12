@@ -409,6 +409,9 @@ public final class Mumble implements AutoCloseable {
     private volatile boolean closed;
     public final AtomicLong voicePackets = new AtomicLong();
 
+    // Caps connections and closes those that do not sign in within the handshake allowance.
+    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
+
     public Mumble(String name, Auth auth, int maxUsers, String welcome) {
         this.name = name;
         this.auth = auth;
@@ -526,26 +529,16 @@ public final class Mumble implements AutoCloseable {
             }
             listeners.add(ln);
         }
-        Thread.ofVirtual().name("voice-accept").start(() -> {
-            while (!closed && !ln.isClosed()) {
-                try {
-                    Socket s = ln.accept();
-                    Thread.ofVirtual().name("voice-conn").start(() -> {
-                        try {
-                            serveConn(s);
-                        } catch (RuntimeException e) {
-                            LOG.log(Level.WARNING, "voice connection from " + s.getRemoteSocketAddress() + " failed", e);
-                        } finally {
-                            closeQuietly(s);
-                        }
-                    });
-                } catch (IOException e) {
-                    if (closed || ln.isClosed()) {
-                        return;
+        Thread.ofVirtual().name("voice-accept").start(() -> guard.accept(ln, "voice port " + ln.getLocalPort(),
+                Thread.ofVirtual().name("voice-conn"), s -> {
+                    try {
+                        serveConn(s);
+                    } catch (RuntimeException e) {
+                        LOG.log(Level.WARNING, "voice connection from " + s.getRemoteSocketAddress() + " failed", e);
+                    } finally {
+                        closeQuietly(s);
                     }
-                }
-            }
-        });
+                }));
     }
 
     private static void closeQuietly(AutoCloseable c) {
@@ -612,6 +605,7 @@ public final class Mumble implements AutoCloseable {
     }
 
     private void serveConn(Socket sock) {
+        org.jtak.core.Audit.context("", sock.getInetAddress().getHostAddress());
         try {
             if (sock instanceof SSLSocket tls) {
                 tls.setSoTimeout(TLS_HANDSHAKE_TIMEOUT_MS);
@@ -656,6 +650,7 @@ public final class Mumble implements AutoCloseable {
                     }
                     if (type == AUTHENTICATE && authenticate(u, payload)) {
                         authed = true;
+                        guard.ready(sock);
                         continue;
                     }
                     return;
@@ -1345,8 +1340,10 @@ public final class Mumble implements AutoCloseable {
             String welcome,
             SSLServerSocket tcp,
             String bind,
-            int port) {
+            int port,
+            org.jtak.net.ConnectionGuard guard) {
         Mumble m = new Mumble(name, auth, maxUsers, welcome);
+        m.guard = guard;
         try {
             m.listenUdp(new DatagramSocket(new InetSocketAddress(bind == null || bind.isBlank() ? "0.0.0.0" : bind, port)));
         } catch (IOException e) {

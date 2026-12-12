@@ -78,6 +78,7 @@ class MeshtasticTest {
         c.meshtastic = new java.util.LinkedHashMap<>(Json.map("enabled", true, "brokerPort", mport, "brokerAnonymous", false,
                 "root", "msh/US", "channels", List.of(Json.map("name", "LongFast", "key", "AQ==")), "downlink", true, "intervalSec", 5,
                 "nodeNum", 0x55667788L));
+        c.handshakeTimeoutSec = 1;
         c.save(dir.resolve("config.json"));
         Server s = new Server(dir, "test");
         s.directory.putUser("gateway", "gatewaypass1", false, List.of("Blue"), List.of("Blue"));

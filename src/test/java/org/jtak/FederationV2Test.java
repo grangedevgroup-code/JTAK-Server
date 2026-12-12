@@ -83,6 +83,10 @@ class FederationV2Test {
     void positionsCrossBothWaysOverV2() throws Exception {
         assertEquals("v2", c.federation.connections().getFirst().get("version"));
         assertEquals("v2", d.federation.connections().getFirst().get("version"));
+        Object since = d.federation.connections().getFirst().get("since");
+        Thread.sleep(2500);
+        assertEquals(since, d.federation.connections().getFirst().get("since"),
+                "the v2 link dropped and reconnected while idle past the handshake allowance");
         assertEquals("CONNECTED", d.federation.linkStatus("Charlie").get("connectionStatusValue"));
         try (Tak tc = new Tak(cTcp); Tak td = new Tak(dTcp)) {
             Thread.sleep(300);

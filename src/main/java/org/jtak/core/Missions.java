@@ -9,8 +9,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -81,16 +79,7 @@ public final class Missions implements java.io.Closeable {
         }
         byte[] k = new byte[32];
         RANDOM.nextBytes(k);
-        Files.createDirectories(p.getParent());
-        Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
-        Files.write(tmp, k, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        try {
-            Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            tmp.toFile().setReadable(false, false);
-            tmp.toFile().setReadable(true, true);
-        }
-        Files.move(tmp, p, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        org.jtak.util.PrivateFiles.write(p, k);
         return k;
     }
 
@@ -366,10 +355,6 @@ public final class Missions implements java.io.Closeable {
         return null;
     }
 
-    public static Map<String, Object> sub(Map<String, Object> m, String clientUid) {
-        return find(list(m, "subs"), "clientUid", clientUid);
-    }
-
     public static Map<String, Object> item(Map<String, Object> m, String uid) {
         return find(list(m, "items"), "uid", uid);
     }
@@ -396,12 +381,12 @@ public final class Missions implements java.io.Closeable {
     }
 
     /** Signs a mission token for a client uid and mission. */
-    public String signToken(String sub, String mission, String guid) {
+    public String signToken(String sub, String user, String mission, String guid) {
         byte[] jti = new byte[9];
         RANDOM.nextBytes(jti);
         Map<String, Object> claims = Json.map("jti", Base64.getUrlEncoder().withoutPadding().encodeToString(jti),
                 "iat", Instant.now().getEpochSecond(), "sub", sub == null ? "" : sub, "iss", "JTAK-Server",
-                "MISSION_NAME", mission, "MISSION_GUID", guid);
+                "SUB_USER", user == null ? "" : user, "MISSION_NAME", mission, "MISSION_GUID", guid);
         String body = JWT_HEADER + "." + Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(Json.write(claims).getBytes(StandardCharsets.UTF_8));
         return body + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(body));

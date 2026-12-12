@@ -44,13 +44,15 @@ public final class Inputs {
     private final Supplier<Config> config;
     private final Supplier<SSLContext> ssl;
     private final String version;
+    private final org.jtak.net.ConnectionGuard guard;
     private final Map<String, Running> running = new HashMap<>();
     private final Map<String, Stats> stats = new HashMap<>();
     private volatile boolean started;
 
     public Inputs(Path dbDir, Broker broker, Directory directory, Supplier<Config> config, Supplier<SSLContext> ssl,
-                  String version) throws IOException {
+                  String version, org.jtak.net.ConnectionGuard guard) throws IOException {
         this.store = new Collection(dbDir.resolve("inputs.jsonl"));
+        this.guard = guard;
         this.broker = broker;
         this.directory = directory;
         this.config = config;
@@ -383,14 +385,20 @@ public final class Inputs {
     private AutoCloseable open(Map<String, Object> d, Run run) throws IOException {
         Config c = config.get();
         int port = (int) Json.num(d, "port", 0);
-        return switch (Json.str(d, "protocol", "").toLowerCase(Locale.ROOT)) {
-            case "tcp", "stcp" -> started(StreamServer.input(c.bind, port, null, broker, directory, config, version, run));
+        String protocol = Json.str(d, "protocol", "").toLowerCase(Locale.ROOT);
+        if (c.hardened && !protocol.equals("tls") && !protocol.equals("ssl")) {
+            throw new IOException("the hardened profile allows only TLS inputs, so " + protocol + " input "
+                    + run.name() + " stays closed");
+        }
+        return switch (protocol) {
+            case "tcp", "stcp" -> started(StreamServer.input(c.bind, port, null, broker, directory, config, version, run,
+                    guard));
             case "tls", "ssl" -> {
                 SSLContext ctx = ssl.get();
                 if (ctx == null) {
                     throw new IOException("the server certificate is not ready");
                 }
-                yield started(StreamServer.input(c.bind, port, ctx, broker, directory, config, version, run));
+                yield started(StreamServer.input(c.bind, port, ctx, broker, directory, config, version, run, guard));
             }
             case "udp" -> started(UdpServer.input(c.bind, port, null, null, broker, config, run));
             case "mcast" -> started(UdpServer.input(c.bind, port, Json.str(d, "group", ""), Json.str(d, "iface", ""),

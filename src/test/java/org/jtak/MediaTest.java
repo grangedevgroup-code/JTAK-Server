@@ -178,6 +178,7 @@ class MediaTest {
         int rtspPort = FederationTest.freePort();
         c.video = new java.util.LinkedHashMap<>(org.jtak.util.Json.map("enabled", true, "rtspPort", rtspPort, "rtpPort", 0,
                 "anonymousRead", false));
+        c.handshakeTimeoutSec = 1;
         c.save(dir.resolve("config.json"));
         Server s = new Server(dir, "test");
         s.directory.putUser("pilot", "pilotpass1", false, List.of("Blue"), List.of("Blue"));
@@ -329,6 +330,8 @@ class MediaTest {
                 org.jtak.media.RtmpServer rtmp = new org.jtak.media.RtmpServer(reg)) {
             rtsp.auth = auth;
             rtmp.auth = auth;
+            rtsp.guard = new org.jtak.net.ConnectionGuard(() -> 0, () -> -1, () -> 1);
+            rtmp.guard = rtsp.guard;
             int port = rtsp.listen("127.0.0.1", 0);
             int rport = rtmp.listen("127.0.0.1", 0);
             java.util.function.Function<String, Process> obs = url -> {
