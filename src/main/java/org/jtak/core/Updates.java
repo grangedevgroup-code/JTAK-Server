@@ -28,6 +28,10 @@ public final class Updates {
     private static final String REPO = System.getProperty("jtak.repo",
             System.getenv().getOrDefault("JTAK_REPO", "grangedevgroup-code/JTAK-Server"));
     private static final long MAX_JAR_BYTES = 512L << 20;
+    // Automatic updates are on unless the settings turn them off.
+    public static final boolean AUTO_BY_DEFAULT = true;
+    // An install hour of -1 installs at the next hourly check instead of waiting for one hour of the day.
+    public static final int ANY_HOUR = -1;
 
     private final Supplier<Config> config;
     private final AgentFiles agent;
@@ -242,13 +246,21 @@ public final class Updates {
         }
     }
 
-    /** Checks daily and installs at the chosen hour when automatic updates are on. */
+    private boolean auto() {
+        return Json.bool(cfg(), "auto", AUTO_BY_DEFAULT);
+    }
+
+    private int hour() {
+        return (int) Json.num(cfg(), "hour", ANY_HOUR);
+    }
+
+    /** Checks for a newer release and, when automatic updates are on, installs it in the allowed hour. */
     public void job() throws IOException {
         Release r = check();
-        if (r == null || !Json.bool(cfg(), "auto", false) || !newer(r.version(), version) || !blocked().isEmpty()) {
+        if (r == null || !auto() || !newer(r.version(), version) || !blocked().isEmpty()) {
             return;
         }
-        if (LocalTime.now().getHour() == (int) Json.num(cfg(), "hour", 3)) {
+        if (hour() == ANY_HOUR || LocalTime.now().getHour() == hour()) {
             install("automatic update");
         }
     }
@@ -259,6 +271,6 @@ public final class Updates {
         return Json.map("current", version, "latest", r == null ? "" : r.version(), "url", r == null ? "" : r.url(),
                 "published", r == null ? "" : r.published(), "checked", c == null ? "" : c.toString(), "error", error,
                 "available", r != null && newer(r.version(), version), "blocked", blocked(), "busy", busy,
-                "settings", Json.map("auto", Json.bool(cfg(), "auto", false), "hour", Json.num(cfg(), "hour", 3)));
+                "settings", Json.map("auto", auto(), "hour", hour()));
     }
 }

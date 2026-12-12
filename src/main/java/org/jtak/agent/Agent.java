@@ -38,6 +38,12 @@ public final class Agent implements Runnable {
     private static final Pattern HOSTNAME = Pattern.compile("[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?");
     private static final Pattern REQUEST_NAME = Pattern.compile("[0-9a-f-]{36}\\.json");
     private static final int KEEP_RESULTS = 200;
+    private static final String WINDOWS_SERVER_TASK = "JTAK Server";
+    // How long the Windows swap waits for the stopped server to let go of its program file.
+    private static final long SWAP_WAIT_MILLIS = 60_000;
+    private static final long SWAP_RETRY_MILLIS = 1000;
+    // Staged temporary files older than this were left by a crash, since a download takes minutes at most.
+    private static final java.time.Duration UNFINISHED_AGE = java.time.Duration.ofHours(1);
 
     private final AgentFiles files;
     private final Path home;
@@ -60,6 +66,7 @@ public final class Agent implements Runnable {
     public void run() {
         try {
             files.prepare(true);
+            files.removeUnfinished(UNFINISHED_AGE);
         } catch (IOException e) {
             LOG.log(Level.WARNING, "agent could not prepare its folders", e);
         }
@@ -360,6 +367,7 @@ public final class Agent implements Runnable {
     }
 
     private Outcome update(String file, String expectSha) throws IOException, InterruptedException {
+        files.removeUnfinished(UNFINISHED_AGE);
         Path staged = files.staged().resolve(file);
         if (!Files.isRegularFile(staged)) {
             return new Outcome(false, "the staged update is missing", "");
@@ -378,20 +386,110 @@ public final class Agent implements Runnable {
         if (!Files.isRegularFile(jar)) {
             return new Outcome(false, "the installed program was not found at " + jar, "");
         }
-        Path prev = jar.resolveSibling("jtak-server.jar.prev");
-        Files.copy(jar, prev, StandardCopyOption.REPLACE_EXISTING);
-        Path tmp = jar.resolveSibling("jtak-server.jar.new");
-        Files.copy(staged, tmp, StandardCopyOption.REPLACE_EXISTING);
-        Files.move(tmp, jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        Files.deleteIfExists(staged);
-        Path versionFile = home.resolve("VERSION");
-        if (Files.isRegularFile(versionFile)) {
-            Files.writeString(versionFile, version + "\n");
+        boolean windows = manager() == Installer.Manager.WINDOWS;
+        if (windows && runsFrom(jar)) {
+            Files.deleteIfExists(staged);
+            return new Outcome(false, "server control runs from the program it would replace; run the installer once"
+                    + " to turn on updates", "");
         }
-        LOG.info("installed JTAK Server " + version + "; the previous program is kept at " + prev);
+        Path next = prepareProgram(staged, jar);
+        if (windows) {
+            return replaceOnWindows(next, jar, version);
+        }
+        swapProgram(next, jar, version);
         Outcome restarted = restart();
         return new Outcome(restarted.ok(), restarted.ok() ? "updated to " + version + " and restarting"
                 : "updated to " + version + " but the restart failed; restart the service by hand", restarted.output());
+    }
+
+    // Keeps the running program as the previous one and writes the new one beside it, flushed to disk.
+    Path prepareProgram(Path staged, Path jar) throws IOException {
+        Files.copy(jar, jar.resolveSibling("jtak-server.jar.prev"), StandardCopyOption.REPLACE_EXISTING);
+        Path next = jar.resolveSibling("jtak-server.jar.new");
+        copyDurably(staged, next);
+        matchAccess(jar, next);
+        Files.deleteIfExists(staged);
+        return next;
+    }
+
+    // Gives the new program the running program's owner, group and permissions, so the service user can read it.
+    private static void matchAccess(Path from, Path to) throws IOException {
+        java.nio.file.attribute.PosixFileAttributeView source =
+                Files.getFileAttributeView(from, java.nio.file.attribute.PosixFileAttributeView.class);
+        java.nio.file.attribute.PosixFileAttributeView target =
+                Files.getFileAttributeView(to, java.nio.file.attribute.PosixFileAttributeView.class);
+        if (source == null || target == null) {
+            return;
+        }
+        java.nio.file.attribute.PosixFileAttributes a = source.readAttributes();
+        target.setOwner(a.owner());
+        target.setGroup(a.group());
+        target.setPermissions(a.permissions());
+    }
+
+    // Puts the new program in place in one step and records its version.
+    void swapProgram(Path next, Path jar, String version) throws IOException {
+        Files.move(next, jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        writeVersion(version);
+        LOG.info("installed JTAK Server " + version + "; the previous program is kept beside it");
+    }
+
+    // Copies a file and flushes it to disk, so a power loss after the following rename cannot leave it empty.
+    private static void copyDurably(Path from, Path to) throws IOException {
+        Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING);
+        try (java.nio.channels.FileChannel c = java.nio.channels.FileChannel.open(to,
+                java.nio.file.StandardOpenOption.WRITE)) {
+            c.force(true);
+        }
+    }
+
+    // Replaces the VERSION file in one step, so a crash leaves the old or the new version and never a partial one.
+    private void writeVersion(String version) throws IOException {
+        Path versionFile = home.resolve("VERSION");
+        if (!Files.isRegularFile(versionFile)) {
+            return;
+        }
+        Path tmp = versionFile.resolveSibling("VERSION.new");
+        Files.writeString(tmp, version + "\n");
+        Files.move(tmp, versionFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    // True when this agent runs from the given program file, which Windows then keeps from being replaced.
+    private static boolean runsFrom(Path jar) {
+        try {
+            Path self = Path.of(Agent.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return Files.isSameFile(self, jar);
+        } catch (java.net.URISyntaxException | IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    // Stops the Windows server task, which holds its program open, swaps the program in, and starts the task again.
+    private Outcome replaceOnWindows(Path next, Path jar, String version) throws IOException, InterruptedException {
+        String schtasks = Proc.windowsTool("schtasks");
+        exec(CHECK_TIMEOUT_SECONDS, schtasks, "/End", "/TN", WINDOWS_SERVER_TASK);
+        boolean moved = false;
+        long deadline = System.currentTimeMillis() + SWAP_WAIT_MILLIS;
+        while (!moved && System.currentTimeMillis() < deadline) {
+            try {
+                Files.move(next, jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                moved = true;
+            } catch (IOException e) {
+                Thread.sleep(SWAP_RETRY_MILLIS);
+            }
+        }
+        if (moved) {
+            writeVersion(version);
+            LOG.info("installed JTAK Server " + version + "; the previous program is kept beside it");
+        } else {
+            Files.deleteIfExists(next);
+        }
+        Run started = exec(CHECK_TIMEOUT_SECONDS, schtasks, "/Run", "/TN", WINDOWS_SERVER_TASK);
+        if (!moved) {
+            return new Outcome(false, "the server kept its program open, so the update was not installed", started.output());
+        }
+        return new Outcome(started.ok(), started.ok() ? "updated to " + version + " and restarting"
+                : "updated to " + version + " but the server task did not start", started.output());
     }
 
     /** Tailscale and ZeroTier addresses and names found in an agent status report. */

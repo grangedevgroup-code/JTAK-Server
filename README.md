@@ -88,6 +88,10 @@ docker exec jtak cat /var/lib/jtak/admin-password.txt
 
 Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it goes into the server certificate. `compose.yaml` in this repository publishes every port, federation, video, voice and calls included. Run commands from the list below with `docker exec jtak jtak ...`. Calls relayed through the built-in TURN server need `calls.relayAddress` set to the host's public address on the Settings page, or the container on the host network (`--network host`).
 
+### Updates
+
+An installed server checks the [releases of this repository](https://github.com/grangedevgroup-code/JTAK-Server/releases) every hour and installs a newer release on its own. It downloads the release program, checks it against the release's `SHA256SUMS` and its own version number, and hands it to the control service, which swaps it in and restarts the server. The swap replaces the program in one step after writing it to disk, so a crash or reboot during an update leaves the old or the new version, and an update that did not finish is tried again at the next check. The Updates panel on the Server status page turns this off, limits installs to one hour of the day, or installs a release by hand; in `config.json` the settings are `updates.auto` (true or false) and `updates.hour` (0 to 23, or -1 for any hour). Docker containers do not update themselves: pull the new image and recreate the container. Servers on 0.1.66 or older must move to a newer release once with the install command, not the Install button: their control service leaves the new program unreadable to the server.
+
 ## Ports
 
 | Port | Use |

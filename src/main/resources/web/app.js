@@ -918,13 +918,12 @@
     if (!u) return h("div");
     const note = h("div");
     const auto = h("input", { type: "checkbox", checked: !!u.settings.auto });
-    const hour = h(
-      "select",
-      null,
-      Array.from({ length: 24 }, (_, i) =>
+    const hour = h("select", null, [
+      h("option", { value: -1, selected: u.settings.hour === -1 }, "Any hour"),
+      ...Array.from({ length: 24 }, (_, i) =>
         h("option", { value: i, selected: i === u.settings.hour }, String(i).padStart(2, "0") + ":00"),
       ),
-    );
+    ]);
     const wrap = (fn) => async () => {
       try {
         await fn();
@@ -995,8 +994,15 @@
               })();
             },
           },
-          field("Automatic updates", h("label", { class: "check" }, auto, " Install new releases on their own")),
-          field("At", hour, "The hour of day, server time, when an automatic update may restart the server."),
+          field(
+            "Automatic updates",
+            h("label", { class: "check" }, auto, " Check every hour and install new releases on their own"),
+          ),
+          field(
+            "At",
+            hour,
+            "When an automatic update may restart the server, in server time. Any hour installs at the next check.",
+          ),
           h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save")),
         ),
       ),

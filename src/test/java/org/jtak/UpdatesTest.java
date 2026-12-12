@@ -26,8 +26,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Release checks and verified downloads against a fake release server. */
-class UpdatesTest {
-    static byte[] jar(String version) throws Exception {
+public class UpdatesTest {
+    // A minimal JTAK Server program file that reports the given version.
+    public static byte[] jar(String version) throws Exception {
         Manifest m = new Manifest();
         m.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
         m.getMainAttributes().put(Attributes.Name.IMPLEMENTATION_VERSION, version);
@@ -40,7 +41,7 @@ class UpdatesTest {
         return b.toByteArray();
     }
 
-    static String sha(byte[] b) throws Exception {
+    public static String sha(byte[] b) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(b));
     }
 
@@ -68,12 +69,7 @@ class UpdatesTest {
         rs.createContext("/dl/jtak-server-0.9.5.jar", x -> reply(x, wrongVersion));
         rs.start();
         try {
-            Path data = Files.createTempDirectory("jtak-update");
-            AgentFiles agent = new AgentFiles(data);
-            Files.createDirectories(agent.results());
-            Files.createDirectories(agent.requests());
-            Files.createDirectories(agent.staged());
-            Files.writeString(agent.results().resolve("agent.json"), Json.write(Json.map("alive", Instant.now().toString())));
+            AgentFiles agent = aliveAgent(Files.createTempDirectory("jtak-update"));
             Config cfg = new Config();
             cfg.updates = new java.util.LinkedHashMap<>(Json.map("url", base + "/releases"));
             Updates u = new Updates(() -> cfg, agent, "0.9.0");
@@ -111,6 +107,58 @@ class UpdatesTest {
             assertTrue(assertThrows(java.io.IOException.class, () -> dev.install("tester")).getMessage().contains("development build"));
         } finally {
             rs.stop(0);
+        }
+    }
+
+    @Test
+    void automaticUpdatesInstallAtTheNextHourlyCheckUnlessTurnedOff() throws Exception {
+        byte[] good = jar("0.9.1");
+        HttpServer rs = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String base = "http://127.0.0.1:" + rs.getAddress().getPort();
+        byte[] list = Json.write(List.of(release("v0.9.1", false, false, base))).getBytes(StandardCharsets.UTF_8);
+        rs.createContext("/releases", x -> reply(x, list));
+        byte[] sums = (sha(good) + "  jtak-server-0.9.1.jar\n").getBytes(StandardCharsets.UTF_8);
+        rs.createContext("/dl/SHA256SUMS", x -> reply(x, sums));
+        rs.createContext("/dl/jtak-server-0.9.1.jar", x -> reply(x, good));
+        rs.start();
+        try {
+            int otherHour = (java.time.LocalTime.now().getHour() + 12) % 24;
+            Map<String, Integer> requests = new java.util.LinkedHashMap<>();
+            for (Map<String, Object> settings : List.of(Json.map(),
+                    Json.map("auto", false), Json.map("hour", otherHour))) {
+                AgentFiles agent = aliveAgent(Files.createTempDirectory("jtak-auto-update"));
+                Config cfg = new Config();
+                cfg.updates = new java.util.LinkedHashMap<>(settings);
+                cfg.updates.put("url", base + "/releases");
+                Updates u = new Updates(() -> cfg, agent, "0.9.0");
+                if (settings.isEmpty()) {
+                    assertEquals(Json.map("auto", true, "hour", Updates.ANY_HOUR), u.status().get("settings"));
+                }
+                u.job();
+                try (var s = Files.list(agent.requests())) {
+                    requests.put(Json.write(settings), (int) s.count());
+                }
+            }
+            assertEquals(Map.of("{}", 1, "{\"auto\":false}", 0, "{\"hour\":" + otherHour + "}", 0), requests);
+        } finally {
+            rs.stop(0);
+        }
+    }
+
+    private static AgentFiles aliveAgent(Path data) throws Exception {
+        AgentFiles agent = new AgentFiles(data);
+        Files.createDirectories(agent.results());
+        Files.createDirectories(agent.requests());
+        Files.createDirectories(agent.staged());
+        Files.writeString(agent.results().resolve("agent.json"), Json.write(Json.map("alive", Instant.now().toString())));
+        dropBox(agent.staged());
+        return agent;
+    }
+
+    // Lets the server add files to a folder without listing it, as the installed staging folder does.
+    private static void dropBox(Path dir) throws Exception {
+        if (dir.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            Files.setPosixFilePermissions(dir, java.nio.file.attribute.PosixFilePermissions.fromString("-wx------"));
         }
     }
 

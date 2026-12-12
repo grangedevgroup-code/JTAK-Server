@@ -126,6 +126,19 @@ public final class AgentFiles {
         return id;
     }
 
+    // Deletes half written downloads and uploads that a crash or restart left in staging, once they are old.
+    public void removeUnfinished(java.time.Duration olderThan) throws IOException {
+        java.nio.file.attribute.FileTime cutoff = java.nio.file.attribute.FileTime.from(
+                java.time.Instant.now().minus(olderThan));
+        try (var listing = Files.list(staged())) {
+            for (Path p : listing.toList()) {
+                if (p.getFileName().toString().startsWith(".") && Files.getLastModifiedTime(p).compareTo(cutoff) < 0) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+    }
+
     /** Copies an uploaded program into staging and returns the staged file name. */
     public String stage(InputStream in, long limit) throws IOException {
         Path tmp = Files.createTempFile(staged(), ".up-", ".tmp");
