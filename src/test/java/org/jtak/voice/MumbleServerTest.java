@@ -61,7 +61,7 @@ class MumbleServerTest {
         c.httpsPort = 0;
         c.enrollPort = 0;
         c.multicastEnabled = false;
-        voicePort = freePort();
+        voicePort = org.jtak.TestPorts.freeTcpAndUdpPort();
         http = c.httpPort;
         c.voice = new java.util.LinkedHashMap<>(Json.map("enabled", true, "port", voicePort, "welcome", "Test voice"));
         c.calls = new java.util.LinkedHashMap<>(Json.map("turnPort", -1));

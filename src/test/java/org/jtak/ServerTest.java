@@ -71,7 +71,7 @@ class ServerTest {
         System.setProperty("jtak.localAgent", "false");
         dir = Files.createTempDirectory("jtak-test");
         tcp = freePort();
-        udp = freePort();
+        udp = TestPorts.freeTcpAndUdpPort();
         tls = freePort();
         http = freePort();
         https = freePort();
