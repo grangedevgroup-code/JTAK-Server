@@ -283,6 +283,32 @@ public final class Grpc {
             int max,
             long seconds)
             throws IOException {
+        return call(conn, authority, path, extra, req, max, seconds, true);
+    }
+
+    // Makes one request and returns its first response without waiting for the call to end, then cancels the call.
+    public static byte[] firstResponse(
+            Http2 conn,
+            String authority,
+            String path,
+            List<Hpack.Field> extra,
+            byte[] req,
+            int max,
+            long seconds)
+            throws IOException {
+        return call(conn, authority, path, extra, req, max, seconds, false);
+    }
+
+    private static byte[] call(
+            Http2 conn,
+            String authority,
+            String path,
+            List<Hpack.Field> extra,
+            byte[] req,
+            int max,
+            long seconds,
+            boolean untilEnd)
+            throws IOException {
         ClientCall c = ClientCall.open(conn, authority, path, extra, max);
         CompletableFuture<byte[]> f = new CompletableFuture<>();
         Thread.ofVirtual().start(() -> {
@@ -293,8 +319,12 @@ public final class Grpc {
                 if (m == null) {
                     throw new Status(INTERNAL, "the call ended without a response");
                 }
-                while (c.recv() != null) {
-                    continue;
+                if (untilEnd) {
+                    while (c.recv() != null) {
+                        continue;
+                    }
+                } else {
+                    c.close();
                 }
                 f.complete(m);
             } catch (IOException | RuntimeException e) {

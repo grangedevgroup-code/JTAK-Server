@@ -1,6 +1,7 @@
 package org.jtak.api;
 
 import org.jtak.auth.Identity;
+import org.jtak.core.Missions;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.HttpException;
 import org.jtak.http.Multipart;
@@ -219,7 +220,7 @@ final class SyncRoutes {
                 "Name", Json.str(r, "name", ""),
                 "Hash", Json.str(r, "hash", ""),
                 "CreatorUid", Json.str(r, "creatorUid", ""),
-                "SubmissionDateTime", Json.str(r, "submitted", ""),
+                "SubmissionDateTime", Missions.isoOf(Json.str(r, "submitted", "")),
                 "SubmissionUser", Json.str(r, "submitter", ""),
                 "EXPIRATION", Long.toString(Json.num(r, "expiration", -1)),
                 "Keywords", Json.strings(r, "keywords"),
@@ -239,7 +240,7 @@ final class SyncRoutes {
                 "keywords", Json.strings(r, "keywords"),
                 "mimeType", Json.str(r, "mimeType", ""),
                 "name", Json.str(r, "name", ""),
-                "submissionTime", Json.str(r, "submitted", ""),
+                "submissionTime", Missions.isoOf(Json.str(r, "submitted", "")),
                 "submitter", Json.str(r, "submitter", ""),
                 "uid", Json.str(r, "uid", ""),
                 "creatorUid", Json.str(r, "creatorUid", ""),

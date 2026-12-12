@@ -38,11 +38,13 @@ public final class Server implements AutoCloseable {
     // Updates are checked once an hour at an odd minute, so servers do not all ask at once.
     private static final int UPDATE_CHECK_MINUTE = 17;
     private static final int CERT_RENEW_BEFORE_DAYS = 30;
+    private static final java.time.Duration ADMIN_REQUEST_POLL = java.time.Duration.ofMillis(250);
     private static final double SECONDS_PER_DAY = java.time.Duration.ofDays(1).toSeconds();
 
     private static final Logger LOG = Logger.getLogger(Server.class.getName());
 
     public final Path dataDir;
+    private final org.jtak.store.DataFolderLock folderLock;
     public final String version;
     private volatile Config config;
     public final CertAuthority ca;
@@ -93,86 +95,106 @@ public final class Server implements AutoCloseable {
     private Api api;
 
     public Server(Path dataDir, String version) throws IOException, GeneralSecurityException {
-        this.dataDir = dataDir;
-        this.version = version;
-        java.nio.file.Files.createDirectories(dataDir);
-        Path cfgFile = dataDir.resolve("config.json");
-        this.config = Config.load(cfgFile);
-        if (!java.nio.file.Files.exists(cfgFile)) {
-            config.save(cfgFile);
+        this(dataDir, version, java.time.Duration.ZERO);
+    }
+
+    // Opens the data folder, waiting up to lockWait for another process to let go of it.
+    public Server(Path dataDir, String version, java.time.Duration lockWait)
+            throws IOException, GeneralSecurityException {
+        try {
+            this.folderLock = org.jtak.store.DataFolderLock.acquire(dataDir, lockWait);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new java.io.InterruptedIOException("stopped waiting for the data folder " + dataDir);
         }
-        CertAuthority.useCompatiblePkcs12(config.legacyPkcs12);
-        org.jtak.http.Response.ApiInfo.nodeId(config.nodeId);
-        this.ca = CertAuthority.loadOrCreate(dataDir.resolve("certs"), config.certOrg, config.certUnit,
-                config.keyBits);
-        this.directory = new Directory(dataDir.resolve("db"), this::config);
-        this.oidc = new org.jtak.auth.Oidc(this::config, directory);
-        this.broker = new Broker(this::config);
-        directory.onUserChanged(this::refreshUser);
-        this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));
-        directory.onUserChanged(name -> {
-            if (directory.user(name) == null) {
-                accounts.delete(name);
+        try {
+            this.dataDir = dataDir;
+            this.version = version;
+            java.nio.file.Files.createDirectories(dataDir);
+            Path cfgFile = dataDir.resolve("config.json");
+            this.config = Config.load(cfgFile);
+            if (!java.nio.file.Files.exists(cfgFile)) {
+                config.save(cfgFile);
             }
-        });
-        this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
-        this.broker.qos(qos);
-        broker.setRepeaterSeconds(config.repeaterSeconds);
-        this.files = new Files(dataDir.resolve("files"));
-        this.history = new History(dataDir.resolve("db"), this::config);
-        this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
-        this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
-        this.federation = new org.jtak.fed.Federation(this);
-        broker.setDeliveryFilter(federation.hub()::allows);
-        this.subscriptions = new org.jtak.core.Subscriptions(this);
-        org.jtak.util.LogBuffer.install();
-        this.plugins = new org.jtak.core.ServerPlugins(this);
-        this.metrics = new org.jtak.core.Metrics(broker, dataDir);
-        this.system = new org.jtak.core.SystemMonitor(dataDir);
-        this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
-        this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
-        this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
-                this::sslContext, version);
-        this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
-        this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
-        this.links = new org.jtak.core.Links(this);
-        this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
-        this.cloudWatch = new org.jtak.core.CloudWatch(this::config);
-        this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config);
-        this.calls = new org.jtak.core.Calls(this::config, this::publicHost);
-        this.voice = new org.jtak.core.Voice(this::config, directory, this::sslContext);
-        this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
-        this.videoConnections = store("video-connections.jsonl");
-        this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
-                dataDir.resolve("recordings"));
-        broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
-        backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
-        backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
-        backgroundJobs.register("retention", "Delete old data", "on the retention schedule, or hourly", this::runRetention);
-        backgroundJobs.register("missionarchive", "Archive inactive missions", "on the mission archive schedule",
-                this::runMissionArchive);
-        backgroundJobs.register("repeated", "Send repeated objects", "every minute", repeated::repeatAll);
-        backgroundJobs.register("updates", "Check for a newer release", "every hour", updates::job);
-        backgroundJobs.register("cloudwatch", "Send metrics to CloudWatch", "on the CloudWatch step", cloudWatch::job);
-        backgroundJobs.register("letsencrypt", "Renew the Let's Encrypt certificate", "every 12 hours", () -> {
-            if (letsEncrypt != null && letsEncrypt.enabled()) {
-                String err = letsEncrypt.renew(false);
-                if (!err.isEmpty()) {
-                    throw new java.io.IOException(err);
+            CertAuthority.useCompatiblePkcs12(config.legacyPkcs12);
+            org.jtak.http.Response.ApiInfo.nodeId(config.nodeId);
+            this.ca = CertAuthority.loadOrCreate(dataDir.resolve("certs"), config.certOrg, config.certUnit,
+                    config.keyBits);
+            this.directory = new Directory(dataDir.resolve("db"), this::config);
+            this.oidc = new org.jtak.auth.Oidc(this::config, directory);
+            this.broker = new Broker(this::config);
+            directory.onUserChanged(this::refreshUser);
+            this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));
+            directory.onUserChanged(name -> {
+                if (directory.user(name) == null) {
+                    accounts.delete(name);
                 }
-            }
-        });
-        jobs.scheduleAtFixedRate(() -> backgroundJobs.run("metrics"), 10, 10, java.util.concurrent.TimeUnit.SECONDS);
-        jobs.scheduleAtFixedRate(
-                () -> backgroundJobs.run("letsencrypt"),
-                1,
-                CERTIFICATE_CHECK_EVERY.toMinutes(),
-                java.util.concurrent.TimeUnit.MINUTES);
-        jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
-                java.util.concurrent.TimeUnit.SECONDS);
-        broker.addListener(history::record);
-        loadServerCert();
-        this.cluster = new org.jtak.core.Cluster(this);
+            });
+            this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
+            this.broker.qos(qos);
+            broker.setRepeaterSeconds(config.repeaterSeconds);
+            this.files = new Files(dataDir.resolve("files"));
+            this.history = new History(dataDir.resolve("db"), this::config);
+            this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
+            this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
+            this.federation = new org.jtak.fed.Federation(this);
+            broker.setDeliveryFilter(federation.hub()::allows);
+            this.subscriptions = new org.jtak.core.Subscriptions(this);
+            org.jtak.util.LogBuffer.install();
+            this.plugins = new org.jtak.core.ServerPlugins(this);
+            this.metrics = new org.jtak.core.Metrics(broker, dataDir);
+            this.system = new org.jtak.core.SystemMonitor(dataDir);
+            this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
+            this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
+            this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
+                    this::sslContext, version);
+            this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
+            this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
+            this.links = new org.jtak.core.Links(this);
+            this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
+            this.cloudWatch = new org.jtak.core.CloudWatch(this::config);
+            this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config);
+            this.calls = new org.jtak.core.Calls(this::config, this::publicHost);
+            this.voice = new org.jtak.core.Voice(this::config, directory, this::sslContext);
+            this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
+            this.videoConnections = store("video-connections.jsonl");
+            this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
+                    dataDir.resolve("recordings"));
+            broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
+            backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
+            backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
+            backgroundJobs.register("retention", "Delete old data", "on the retention schedule, or hourly",
+                    this::runRetention);
+            backgroundJobs.register("missionarchive", "Archive inactive missions", "on the mission archive schedule",
+                    this::runMissionArchive);
+            backgroundJobs.register("repeated", "Send repeated objects", "every minute", repeated::repeatAll);
+            backgroundJobs.register("updates", "Check for a newer release", "every hour", updates::job);
+            backgroundJobs.register("cloudwatch", "Send metrics to CloudWatch", "on the CloudWatch step",
+                    cloudWatch::job);
+            backgroundJobs.register("letsencrypt", "Renew the Let's Encrypt certificate", "every 12 hours", () -> {
+                if (letsEncrypt != null && letsEncrypt.enabled()) {
+                    String err = letsEncrypt.renew(false);
+                    if (!err.isEmpty()) {
+                        throw new java.io.IOException(err);
+                    }
+                }
+            });
+            jobs.scheduleAtFixedRate(() -> backgroundJobs.run("metrics"), 10, 10,
+                    java.util.concurrent.TimeUnit.SECONDS);
+            jobs.scheduleAtFixedRate(
+                    () -> backgroundJobs.run("letsencrypt"),
+                    1,
+                    CERTIFICATE_CHECK_EVERY.toMinutes(),
+                    java.util.concurrent.TimeUnit.MINUTES);
+            jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
+                    java.util.concurrent.TimeUnit.SECONDS);
+            broker.addListener(history::record);
+            loadServerCert();
+            this.cluster = new org.jtak.core.Cluster(this);
+        } catch (IOException | GeneralSecurityException | RuntimeException | Error e) {
+            closeStoresAndLock();
+            throw e;
+        }
     }
 
     /** The name of a data feed, or null when no feed has that uid. */
@@ -537,6 +559,9 @@ public final class Server implements AutoCloseable {
         plugins.start();
         cluster.start();
         startLocalAgentIfPrivileged();
+        AdminRequests.prepare(dataDir);
+        jobs.scheduleWithFixedDelay(() -> AdminRequests.serve(this), 0, ADMIN_REQUEST_POLL.toMillis(),
+                java.util.concurrent.TimeUnit.MILLISECONDS);
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
     }
@@ -632,12 +657,19 @@ public final class Server implements AutoCloseable {
                 LOG.log(Level.FINE, "listener close failed", e);
             }
         }
-        jobs.shutdownNow();
         broker.shutdown();
-        for (java.io.Closeable c : List.<java.io.Closeable>of(files::close, history::close, tokens::close, oauth::close,
-                missions::close, chatStore::close, repeated::close, directory::close)) {
+        closeStoresAndLock();
+    }
+
+    // Saves and closes every store this server opened, then lets other processes use the data folder.
+    private void closeStoresAndLock() {
+        jobs.shutdownNow();
+        for (java.io.Closeable c : java.util.Arrays.asList(files, history, tokens, oauth, missions, chatStore, repeated,
+                directory)) {
             try {
-                c.close();
+                if (c != null) {
+                    c.close();
+                }
             } catch (IOException e) {
                 LOG.log(Level.WARNING, "could not save a data store while shutting down", e);
             }
@@ -651,6 +683,11 @@ public final class Server implements AutoCloseable {
                 }
             }
             stores.clear();
+        }
+        try {
+            folderLock.close();
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "could not release the lock on " + dataDir, e);
         }
     }
 }

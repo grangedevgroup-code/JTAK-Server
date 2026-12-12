@@ -516,10 +516,11 @@ public final class Broker {
             }
         }
         java.util.function.BiPredicate<Message, Client> gate = deliveryFilter;
+        Message[] forClients = {m.hasRouting() ? null : m};
         if (direct) {
             for (Client t : targets) {
                 if (t != m.from && m.readableBy(t.identity()) && (gate == null || gate.test(m, t))) {
-                    deliver(t, m);
+                    deliver(t, m, forClients);
                 }
             }
             return;
@@ -528,8 +529,20 @@ public final class Broker {
             if (t == m.from || !m.readableBy(t.identity()) || !t.wants(m) || (gate != null && !gate.test(m, t))) {
                 continue;
             }
-            deliver(t, m);
+            deliver(t, m, forClients);
         }
+    }
+
+    // Gives other servers the message as sent and clients the copy without routing, made once on first use.
+    private void deliver(Client t, Message m, Message[] forClients) {
+        if (t.linksServers()) {
+            deliver(t, m);
+            return;
+        }
+        if (forClients[0] == null) {
+            forClients[0] = m.withoutRouting();
+        }
+        deliver(t, forClients[0]);
     }
 
     private void deliver(Client t, Message m) {

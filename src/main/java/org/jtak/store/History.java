@@ -26,7 +26,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /** Keeps the latest event per uid and a daily log of every routed event for search and replay. */
-public final class History {
+public final class History implements java.io.Closeable {
     private static final Logger LOG = Logger.getLogger(History.class.getName());
 
     private final Collection latest;

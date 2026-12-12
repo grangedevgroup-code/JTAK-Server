@@ -75,7 +75,7 @@ final class TlsRoutes {
         String signed = Pem.body(cert);
         String ca = Pem.body(api.server.ca.cert());
         String accept = q.header("accept") == null ? "" : q.header("accept").toLowerCase(java.util.Locale.ROOT);
-        if (accept.contains("application/xml") && !accept.contains("json")) {
+        if (wantsXml(accept)) {
             return Response.xml("<?xml version=\"1.0\" encoding=\"UTF-8\"?><enrollment><signedCert>" + signed
                     + "</signedCert><ca>" + ca + "</ca></enrollment>");
         }
@@ -84,6 +84,12 @@ final class TlsRoutes {
             r.type("text/plain");
         }
         return r;
+    }
+
+    // True when an enrollment answer should be XML, which needs XML asked for without JSON or */*.
+    static boolean wantsXml(String accept) {
+        boolean json = accept.isEmpty() || accept.contains("*/*") || accept.contains("application/json");
+        return !json && accept.contains("application/xml");
     }
 
     private Response signV1(Request q) throws Exception {

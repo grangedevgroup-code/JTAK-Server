@@ -31,7 +31,6 @@ final class AuthVideoRoutes {
     // A video feed announcement stays on the map for a day.
     private static final int VIDEO_ANNOUNCE_STALE_SECONDS = 86400;
     private static final Logger LOG = Logger.getLogger(AuthVideoRoutes.class.getName());
-    private static final String VIDEO_TYPE = "com.bbn.marti.video.VideoConnection";
 
     private final Api api;
     private final Collection videos;
@@ -220,7 +219,7 @@ final class AuthVideoRoutes {
                 out.add(v);
             }
         }
-        return Response.apiResult(VIDEO_TYPE, Json.map("videoConnections", out));
+        return Response.json(Json.map("videoConnections", out));
     }
 
     /** Checks a video connection body and fills in its ids, returning an error text or null. */
@@ -289,7 +288,7 @@ final class AuthVideoRoutes {
         if (v == null || !canSee(Api.who(q), v)) {
             return Response.text(404, "no such video connection");
         }
-        return Response.apiResult(VIDEO_TYPE, v);
+        return Response.json(v);
     }
 
     private Response videoUpdate(Request q) throws IOException {

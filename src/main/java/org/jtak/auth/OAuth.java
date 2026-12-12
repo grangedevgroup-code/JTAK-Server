@@ -19,7 +19,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Issues, checks and revokes the signed bearer tokens handed out by the OAuth token endpoint. */
-public final class OAuth {
+public final class OAuth implements java.io.Closeable {
     private static final int TOKEN_ID_BYTES = 12;
     private static final int MAX_TRACKED_TOKENS = 5000;
     public static final Duration ACCESS_LIFE = Duration.ofHours(12);

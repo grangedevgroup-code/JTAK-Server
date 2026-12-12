@@ -26,7 +26,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /** Data sync missions, their stored CoT and signed mission tokens. */
-public final class Missions {
+public final class Missions implements java.io.Closeable {
     public static final String OWNER = "MISSION_OWNER";
     public static final String SUBSCRIBER = "MISSION_SUBSCRIBER";
     public static final String READONLY = "MISSION_READONLY_SUBSCRIBER";
@@ -96,6 +96,18 @@ public final class Missions {
 
     public static String iso(Instant t) {
         return t == null ? "" : ISO.format(t);
+    }
+
+    // A stored timestamp in the millisecond form TAK clients parse, or the text unchanged when it is not a time.
+    public static String isoOf(String stored) {
+        if (stored == null || stored.isEmpty()) {
+            return "";
+        }
+        try {
+            return iso(Instant.parse(stored));
+        } catch (java.time.format.DateTimeParseException e) {
+            return stored;
+        }
     }
 
     public static String normalizeRole(String r) {

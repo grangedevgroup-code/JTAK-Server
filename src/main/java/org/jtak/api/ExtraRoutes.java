@@ -84,7 +84,8 @@ final class ExtraRoutes {
         r.add("DELETE", "/Marti/api/injectors/cot/uid/{uid}", ADMIN, this::deleteInjector);
 
         r.add("POST", "/Marti/api/iconset", ADMIN, this::uploadIconset);
-        r.add("GET", "/Marti/api/iconset/all/uid", USER, q -> Response.json(iconsets.keys()));
+        r.add("GET", "/Marti/api/iconset/all/uid", USER,
+                q -> Response.apiResult("java.lang.String", iconsets.keys()));
         r.add("GET", "/Marti/api/iconseturl/{uid}", USER, q -> iconsets.has(q.param("uid"))
                 ? Response.ok("/Marti/api/icon/" + q.param("uid")) : Response.text(404, "no such iconset"));
         r.add("GET", "/Marti/api/icon/{uid}/{group}/{name}", USER, q -> icon(q.param("uid"), q.param("group"), q.param("name")));

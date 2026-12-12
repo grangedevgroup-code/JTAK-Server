@@ -58,9 +58,10 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.processResources {
-    inputs.property("version", project.version)
+    val jtakVersion = project.version.toString()
+    inputs.property("version", jtakVersion)
     filesMatching("jtak-version.properties") {
-        expand("version" to project.version)
+        expand("version" to jtakVersion)
     }
 }
 

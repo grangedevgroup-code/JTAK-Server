@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /** API tokens that act as a user, stored only as SHA-256 hashes. */
-public final class Tokens {
+public final class Tokens implements java.io.Closeable {
     public static final String PREFIX = "jtak_";
     private static final SecureRandom RANDOM = new SecureRandom();
     private final Collection store;

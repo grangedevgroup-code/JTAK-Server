@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.logging.Logger;
 
 /** Map objects an admin chose to resend every minute and to every client that connects. */
-public final class Repeated {
+public final class Repeated implements java.io.Closeable {
     // Repeated objects stay on maps for five minutes after each send unless their record says otherwise.
     private static final int DEFAULT_LIFETIME_SECONDS = 300;
     private static final Logger LOG = Logger.getLogger(Repeated.class.getName());

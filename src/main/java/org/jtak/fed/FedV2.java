@@ -34,7 +34,8 @@ final class FedV2 {
     private static final int READ_TIMEOUT_MS = 20_000;
 
     private static final int CALL_TIMEOUT_SECONDS = 20;
-    private static final int FAILURE_WAIT_SECONDS = 30;
+    // Seconds between health checks, well under the fifteen seconds a federate waits before it drops the link.
+    private static final int HEALTH_CHECK_SECONDS = 3;
     private static final Logger LOG = Logger.getLogger(FedV2.class.getName());
     static final String SERVICE = "/com.atakmap.FederatedChannel/";
     private static final int MAX_MESSAGE_BYTES = 8 << 20;
@@ -653,18 +654,6 @@ final class FedV2 {
         if (!token.isEmpty()) {
             auth.add(new Hpack.Field("authorization", "Bearer " + token));
         }
-        byte[] health =
-                Grpc.unary(
-                        conn,
-                        authority,
-                        SERVICE + "HealthCheck",
-                        auth,
-                        FigProto.encodeHealth(FigProto.SERVING),
-                        MAX_MESSAGE_BYTES,
-                        CALL_TIMEOUT_SECONDS);
-        if (FigProto.decodeHealth(health) != FigProto.SERVING) {
-            throw new IOException("the federate reports it is not serving");
-        }
         Federation.Policy p = fed.policy(fed.config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
                 fed.caFingerprint(chain), Json.strings(o, "groups"));
         p =
@@ -792,7 +781,7 @@ final class FedV2 {
             CompletableFuture<String> failed) {
         while (!failed.isDone()) {
             try {
-                failed.get(FAILURE_WAIT_SECONDS, TimeUnit.SECONDS);
+                failed.get(HEALTH_CHECK_SECONDS, TimeUnit.SECONDS);
                 return;
             } catch (java.util.concurrent.TimeoutException e) {
                 LOG.finest("health check due");
@@ -801,7 +790,7 @@ final class FedV2 {
             }
             try {
                 byte[] r =
-                        Grpc.unary(
+                        Grpc.firstResponse(
                                 conn,
                                 authority,
                                 SERVICE + "HealthCheck",

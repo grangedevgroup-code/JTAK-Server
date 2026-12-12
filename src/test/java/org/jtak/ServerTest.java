@@ -196,10 +196,65 @@ class ServerTest {
             b.send(sa("BOB-UID", "BOB"));
             assertNotNull(a.next("a-f-G-U-C", 5000));
             b.send(direct.toXmlString());
-            assertNotNull(a.next("b-t-f", 5000));
+            CotEvent chat = a.next("b-t-f", 5000);
+            assertNotNull(chat);
+            assertNull(chat.detail.child("marti"), "the delivered chat still lists its destinations");
 
             b.send(CotEvent.create("ping", "t-x-c-t", 10).toXmlString());
             assertNotNull(b.next("t-x-c-t-r", 5000));
+        }
+    }
+
+    @Test
+    void clientEndpointsVideosAndIconsetsUseTheOfficialShapes() throws Exception {
+        try (TakClient a = TakClient.tls("alice")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            a.send(sa("ENDPOINT-UID", "ENDPOINT"));
+            Map<String, Object> entry = null;
+            for (int tries = 0; tries < 50 && entry == null; tries++) {
+                String body = call("GET", "/Marti/api/clientEndPoints", alice(), null).body();
+                Map<String, Object> list = Json.parseObject(body);
+                for (Map<String, Object> e : Json.objects(list, "data")) {
+                    if ("ENDPOINT-UID".equals(e.get("uid")) && e.containsKey("team")) {
+                        entry = e;
+                    }
+                }
+                Thread.sleep(100);
+            }
+            assertNotNull(entry, "the connected client never listed its team");
+            assertEquals("Cyan", entry.get("team"));
+            assertEquals("Team Member", entry.get("role"));
+        }
+        Map<String, Object> videos = Json.parseObject(call("GET", "/Marti/api/video", alice(), null).body());
+        assertTrue(videos.get("videoConnections") instanceof List, "video connections are not at the top level");
+        assertFalse(videos.containsKey("data"), "video connections are wrapped");
+        Map<String, Object> icons = Json.parseObject(call("GET", "/Marti/api/iconset/all/uid", alice(), null).body());
+        assertTrue(icons.get("data") instanceof List, "iconset uids are not wrapped like the official server");
+    }
+
+    @Test
+    void missionCotShowsOnlyPositionsTheCallerMaySeeAndKeepsDepartedOnes() throws Exception {
+        String alice = basic("alice", "alicepass1");
+        try (TakClient a = TakClient.tls("alice"); TakClient c = TakClient.tls("carol")) {
+            assertNotNull(a.next("t-x-takp-v", 5000));
+            assertNotNull(c.next("t-x-takp-v", 5000));
+            a.send(sa("MCOT-ALICE", "MCOT-ALICE"));
+            c.send(sa("MCOT-CAROL", "HIDDEN-CAROL"));
+            Thread.sleep(500);
+        }
+        Thread.sleep(500);
+        String base = "/Marti/api/missions/Op%20Cot";
+        assertEquals(201, call("PUT", base + "?creatorUid=mcot-a&group=Blue", alice, null).statusCode());
+        try {
+            assertEquals(200, call("PUT", base + "/contents?creatorUid=mcot-a", alice,
+                    "{\"uids\":[\"MCOT-ALICE\",\"MCOT-CAROL\"]}").statusCode());
+            String cot = call("GET", base + "/cot", alice, null).body();
+            assertTrue(cot.contains("MCOT-ALICE"), "a departed contact's last position is missing: " + cot);
+            assertFalse(cot.contains("MCOT-CAROL"), "the mission showed a position from a group the caller is not in");
+            String mission = call("GET", base, alice, null).body();
+            assertFalse(mission.contains("HIDDEN-CAROL"), "the mission item described a hidden contact: " + mission);
+        } finally {
+            call("DELETE", base + "?creatorUid=mcot-a", alice, null);
         }
     }
 
@@ -1040,6 +1095,9 @@ class ServerTest {
             HttpResponse<String> log = call("POST", "/Marti/api/missions/logs/entries", alice,
                     "{\"missionNames\":[\"Op North\"],\"content\":\"checkpoint reached\",\"creatorUid\":\"mis-a\"}");
             assertEquals(201, log.statusCode(), log.body());
+            Map<String, Object> entry = Json.obj(Json.parseObject(log.body()), "data");
+            assertEquals("checkpoint reached", entry.get("content"), "a new log entry is not one object");
+            assertEquals(List.of("Op North"), entry.get("missionNames"));
             assertTrue(call("GET", base + "/log", bob, null).body().contains("checkpoint reached"));
             assertEquals(200, call("PUT", base + "/keywords?creatorUid=mis-a", alice, "[\"alpha\"]").statusCode());
 

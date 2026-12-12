@@ -28,6 +28,7 @@ public final class Message {
     public long hops;
 
     static final String FLOW_TAGS = "_flow-tags_";
+    private static final String ROUTING = "marti";
 
     private volatile byte[] xml;
     private volatile byte[] proto;
@@ -71,13 +72,30 @@ public final class Message {
             tags = copy.detail.add(FLOW_TAGS);
         }
         tags.attr(key, java.time.Instant.now().toString());
+        return copyWith(copy);
+    }
+
+    private Message copyWith(CotEvent copy) {
         Message m = new Message(copy, from, groups);
         m.everyone = everyone;
         m.noCache = noCache;
         m.feed = feed;
         m.noHistory = noHistory;
         m.hops = hops;
+        m.viaPublish = viaPublish;
         return m;
+    }
+
+    // A copy without the marti routing element, which clients receive once the server has used it.
+    public Message withoutRouting() {
+        CotEvent copy = CotEvent.parse(xml());
+        copy.detail.remove(ROUTING);
+        return copyWith(copy);
+    }
+
+    // True when the event still carries a marti routing element.
+    public boolean hasRouting() {
+        return event.detail.child(ROUTING) != null;
     }
 
     /** True when the event already passed through the server with this flow tag key. */

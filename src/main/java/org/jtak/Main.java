@@ -1,8 +1,8 @@
 package org.jtak;
 
 import org.jtak.api.Packages;
+import org.jtak.auth.Bcrypt;
 import org.jtak.auth.Directory;
-import org.jtak.pki.CertAuthority;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,6 +29,8 @@ import java.util.logging.Logger;
 /** Command line entry point. */
 public final class Main {
     private static final PrintStream OUT = System.out;
+    private static final int ADMIN_ATTEMPTS = 3;
+    private static final Duration RUN_LOCK_WAIT = Duration.ofSeconds(60);
 
     private Main() {
     }
@@ -46,7 +48,7 @@ public final class Main {
         }
     }
 
-    private static final String USAGE = """
+    static final String USAGE = """
             usage: jtak <command> [options]
 
             commands:
@@ -209,7 +211,7 @@ public final class Main {
 
     static int run(Path data) throws Exception {
         boolean fresh = !Files.exists(data.resolve("db").resolve("users.jsonl"));
-        Server s = new Server(data, version());
+        Server s = new Server(data, version(), RUN_LOCK_WAIT);
         if (fresh && s.directory.userCount() == 0) {
             createAdmin(s.directory, data);
         }
@@ -223,7 +225,7 @@ public final class Main {
         return 0;
     }
 
-    private static String createAdmin(Directory dir, Path data) throws IOException {
+    static String createAdmin(Directory dir, Path data) throws IOException {
         String pw = randomPassword();
         dir.putUser("admin", pw, true, List.of(), List.of());
         Path f = data.resolve("admin-password.txt");
@@ -248,34 +250,70 @@ public final class Main {
     }
 
     static int qr(Path data, Map<String, String> opts) throws Exception {
-        try (Server s = new Server(data, version())) {
-            printQrCodes(s.config(), opts.getOrDefault("host", s.publicHost()));
+        AdminCommands.Result r = adminResult(data, "qr", List.of("qr"), opts, List.of());
+        int code = report(r);
+        if (code == 0) {
+            printQrCodes(Config.load(data.resolve("config.json")), r.values().get("host"));
         }
-        return 0;
+        return code;
     }
 
     static int init(Path data) throws Exception {
-        try (Server s = new Server(data, version())) {
-            if (s.directory.userCount() == 0) {
-                createAdmin(s.directory, data);
-            }
-            OUT.println("data folder:    " + data);
-            OUT.println("CA fingerprint: " + CertAuthority.fingerprint(s.ca.cert()));
-            OUT.println("server address: " + s.publicHost());
-        }
-        return 0;
+        return report(adminResult(data, "init", List.of("init"), Map.of(), List.of()));
     }
 
-    private static String readPassword(Map<String, String> opts) throws IOException {
+    // Runs a data folder command in this process, or hands it to the server process that holds the folder.
+    static AdminCommands.Result adminResult(Path data, String cmd, List<String> rest, Map<String, String> opts,
+                                            List<String> flags) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try (Server s = new Server(data, version())) {
+                return AdminCommands.run(s, cmd, rest, opts, flags);
+            } catch (org.jtak.store.DataFolderLock.InUseException e) {
+                java.util.Optional<AdminCommands.Result> answer = AdminRequests.send(data, cmd, rest, opts, flags);
+                if (answer.isPresent()) {
+                    return answer.get();
+                }
+                if (attempt == ADMIN_ATTEMPTS) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    // Prints what a command said, writes the files it made and returns its exit code.
+    private static int report(AdminCommands.Result r) throws IOException {
+        OUT.print(r.out());
+        System.err.print(r.err());
+        for (Map.Entry<String, byte[]> f : r.files().entrySet()) {
+            Files.write(Path.of(f.getKey()), f.getValue());
+            OUT.println("wrote " + f.getKey());
+        }
+        return r.code();
+    }
+
+    // Checks a new password and hashes it here, so a request handed to a running server never holds it in plain text.
+    static String hashForSending(String password) {
+        if (password.isEmpty() || Bcrypt.isHash(password)) {
+            return password;
+        }
+        Directory.checkPassword(password);
+        return Bcrypt.hash(password);
+    }
+
+    // A password and whether this command made it up, in which case the person has to be shown it.
+    private record Password(String text, boolean generated) {
+    }
+
+    private static Password readPassword(Map<String, String> opts) throws IOException {
         if (opts.containsKey("password")) {
-            return opts.get("password");
+            return new Password(opts.get("password"), false);
         }
         if (System.console() != null) {
             char[] pw = System.console().readPassword("password: ");
-            return pw == null ? "" : new String(pw);
+            return new Password(pw == null ? "" : new String(pw), false);
         }
         String line = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).strip();
-        return line.isEmpty() ? randomPassword() : line;
+        return line.isEmpty() ? new Password(randomPassword(), true) : new Password(line, false);
     }
 
     /** The installed data folder when this is an installed copy that has one, else ./data. */
@@ -348,52 +386,27 @@ public final class Main {
             System.err.print(USAGE);
             return 2;
         }
-        try (Server s = new Server(data, version())) {
-            Directory d = s.directory;
-            switch (rest.get(1)) {
-                case "add" -> {
-                    if (rest.size() < 3) {
-                        System.err.println("user add needs a name");
-                        return 2;
-                    }
-                    String pw = readPassword(opts);
-                    List<String> groups = opts.containsKey("groups")
-                            ? Arrays.stream(opts.get("groups").split(",")).map(String::trim).toList() : List.of();
-                    d.putUser(rest.get(2), pw, flags.contains("admin"), groups, groups);
-                    OUT.println("saved user " + rest.get(2));
-                    if (!opts.containsKey("password") && System.console() == null) {
-                        OUT.println("password: " + pw);
-                    }
-                }
-                case "passwd" -> {
-                    Directory.User u = d.user(rest.size() > 2 ? rest.get(2) : "");
-                    if (u == null) {
-                        System.err.println("no such user");
-                        return 1;
-                    }
-                    d.putUser(u.name(), readPassword(opts), u.admin(), u.inGroups(), u.outGroups());
-                    OUT.println("password changed for " + u.name());
-                }
-                case "list" -> {
-                    for (Directory.User u : d.users()) {
-                        OUT.println(u.name() + (u.admin() ? " (admin)" : "") + (u.disabled() ? " (disabled)" : "")
-                                + " in=" + u.inGroups() + " out=" + u.outGroups());
-                    }
-                }
-                case "del" -> {
-                    if (rest.size() < 3 || !d.deleteUser(rest.get(2))) {
-                        System.err.println("no such user");
-                        return 1;
-                    }
-                    OUT.println("deleted " + rest.get(2));
-                }
-                default -> {
-                    System.err.print(USAGE);
-                    return 2;
-                }
+        String sub = rest.get(1);
+        if (sub.equals("add") && rest.size() < 3) {
+            System.err.println("user add needs a name");
+            return 2;
+        }
+        Map<String, String> sent = new HashMap<>(opts);
+        Password pw = null;
+        if (sub.equals("add") || sub.equals("passwd")) {
+            pw = readPassword(opts);
+            try {
+                sent.put("password", hashForSending(pw.text()));
+            } catch (IllegalArgumentException e) {
+                System.err.println("user failed: " + e.getMessage());
+                return 1;
             }
         }
-        return 0;
+        int code = report(adminResult(data, "user", rest, sent, flags));
+        if (code == 0 && pw != null && pw.generated()) {
+            OUT.println("password: " + pw.text());
+        }
+        return code;
     }
 
     static int importUsers(Path data, List<String> rest) throws Exception {
@@ -401,11 +414,8 @@ public final class Main {
             System.err.print(USAGE);
             return 2;
         }
-        try (Server s = new Server(data, version())) {
-            int n = s.directory.importUserFile(Files.readString(Path.of(rest.get(2))));
-            OUT.println("imported " + n + " users");
-        }
-        return 0;
+        Map<String, String> sent = Map.of("fileContent", Files.readString(Path.of(rest.get(2))));
+        return report(adminResult(data, "users", rest, sent, List.of()));
     }
 
     static int agent(Path data) throws InterruptedException {
@@ -552,18 +562,16 @@ public final class Main {
         String password = null;
         String fingerprint;
         String host;
-        try (Server s = new Server(l.data(), version())) {
-            c = s.config();
-            if (opts.containsKey("address")) {
-                c.address = opts.get("address");
-                s.updateConfig(c);
-            }
-            if (s.directory.userCount() == 0) {
-                password = createAdmin(s.directory, l.data());
-            }
-            fingerprint = CertAuthority.fingerprint(s.ca.cert());
-            host = s.publicHost();
+        Map<String, String> prepare = opts.containsKey("address") ? Map.of("address", opts.get("address")) : Map.of();
+        AdminCommands.Result prepared = adminResult(l.data(), AdminCommands.INSTALL_PREPARE, List.of(), prepare,
+                List.of());
+        if (prepared.code() != 0) {
+            return report(prepared);
         }
+        c = Config.load(l.data().resolve("config.json"));
+        password = prepared.values().get("password");
+        fingerprint = prepared.values().get("fingerprint");
+        host = prepared.values().get("host");
         String vpnHost = dry ? null : joinVpns(l, opts);
         if (vpnHost != null) {
             host = vpnHost;
@@ -612,7 +620,7 @@ public final class Main {
         OUT.println();
         PrintStream utf8 = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true,
                 java.nio.charset.StandardCharsets.UTF_8);
-        String itak = org.jtak.api.Packages.itakString(c, host, false);
+        String itak = Packages.itakString(c, host, false);
         utf8.println("Scan to open the dashboard (https://" + h + ":" + c.httpsPort + "/):");
         utf8.print(org.jtak.util.Qr.encode("https://" + h + ":" + c.httpsPort + "/").terminal());
         utf8.println("Scan in iTAK (Settings, Network, Servers, Add, Scan QR): " + itak);
@@ -650,17 +658,13 @@ public final class Main {
         if (names.isEmpty()) {
             return null;
         }
-        try (Server s = new Server(l.data(), version())) {
-            Config c = s.config();
-            for (String n : names) {
-                if (!c.extraHostNames.contains(n)) {
-                    c.extraHostNames.add(n);
-                }
-            }
-            s.updateConfig(c);
-        }
-        try (Server s = new Server(l.data(), version())) {
-            OUT.println("  VPN names " + (s.certNeedsRestart() ? "saved, certificate update pending: "
+        AdminCommands.Result added = adminResult(l.data(), AdminCommands.ADD_HOST_NAMES, List.of(),
+                Map.of("names", String.join(",", names)), List.of());
+        if (added.code() != 0) {
+            System.err.print(added.err());
+        } else {
+            boolean pending = Boolean.parseBoolean(added.values().get("restartPending"));
+            OUT.println("  VPN names " + (pending ? "saved, certificate update pending: "
                     : "added to the server certificate: ") + String.join(", ", names));
         }
         for (String n : names) {
@@ -693,33 +697,6 @@ public final class Main {
             System.err.print(USAGE);
             return 2;
         }
-        try (Server s = new Server(data, version())) {
-            Config c = s.config();
-            String host = opts.getOrDefault("host", s.publicHost());
-            String user = opts.getOrDefault("user", "");
-            byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), s.ca.cert());
-            byte[] zip = switch (rest.get(1)) {
-                case "tcp" -> Packages.connection(c, Packages.Kind.TCP, host, "", trust, null);
-                case "enroll" -> Packages.connection(c, Packages.Kind.ENROLL, host, user, trust, null);
-                case "cert" -> {
-                    if (s.directory.user(user) == null) {
-                        System.err.println("cert packages need an existing --user");
-                        yield null;
-                    }
-                    CertAuthority.Issued is = s.ca.issueClient(user, Duration.ofDays(c.clientDays));
-                    s.directory.recordCert(is.cert(), user, "", "package");
-                    byte[] p12 = CertAuthority.keyStore(user, is.key(), c.certPassword.toCharArray(), is.cert(),
-                            s.ca.cert());
-                    yield Packages.connection(c, Packages.Kind.CERT, host, user, trust, p12);
-                }
-                default -> null;
-            };
-            if (zip == null) {
-                return 1;
-            }
-            Files.write(Path.of(opts.get("out")), zip);
-            OUT.println("wrote " + opts.get("out"));
-        }
-        return 0;
+        return report(adminResult(data, "package", rest, opts, List.of()));
     }
 }

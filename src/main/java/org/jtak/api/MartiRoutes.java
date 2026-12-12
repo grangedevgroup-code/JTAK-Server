@@ -40,8 +40,7 @@ final class MartiRoutes {
     void register(Router r) {
         r.add("GET", "/Marti/api/version", PUBLIC, q -> Response.ok("JTAK Server " + api.server.version));
         r.add("GET", "/Marti/api/version/config", PUBLIC, this::versionConfig);
-        r.add("GET", "/Marti/api/version/info", PUBLIC, q -> Response.apiResult("ServerVersion",
-                Json.map("version", api.server.version, "name", "JTAK Server")));
+        r.add("GET", "/Marti/api/version/info", PUBLIC, q -> Response.json(versionInfo(api.server.version)));
         r.add("GET", "/Marti/api/node/id", PUBLIC, q -> Response.ok(api.config().nodeId));
         r.add("GET", "/Marti/api/util/isSecure", PUBLIC, q -> Response.json(q.secure));
         r.add("GET", "/Marti/api/util/user/roles", USER, this::roles);
@@ -84,6 +83,17 @@ final class MartiRoutes {
         });
     }
 
+    // The version as major, minor and patch numbers in the shape the official server answers with.
+    static Map<String, Object> versionInfo(String version) {
+        String[] parts = version.split("[.-]");
+        long[] numbers = new long[3];
+        for (int k = 0; k < numbers.length && k < parts.length; k++) {
+            numbers[k] = parts[k].matches("[0-9]{1,9}") ? Long.parseLong(parts[k]) : 0;
+        }
+        return Json.map("major", numbers[0], "minor", numbers[1], "patch", numbers[2], "branch", "JTAK Server",
+                "variant", "DIRECT");
+    }
+
     private Response versionConfig(Request q) {
         return Response.apiResult("ServerConfig", Json.map("version", "JTAK Server " + api.server.version,
                 "api", "3", "hostname", api.hostOf(q)));
@@ -110,8 +120,10 @@ final class MartiRoutes {
             if (c.uid.isEmpty() || !visible(id, c)) {
                 continue;
             }
-            out.put(c.uid, Json.map("callsign", c.callsign, "uid", c.uid, "username", c.identity().name(),
-                    "lastEventTime", c.lastSeen.toString(), "lastStatus", "Connected"));
+            Map<String, Object> entry = Json.map("callsign", c.callsign, "uid", c.uid, "username", c.identity().name(),
+                    "lastEventTime", c.lastSeen.toString(), "lastStatus", "Connected");
+            putTeamAndRole(entry, c.team, c.role);
+            out.put(c.uid, entry);
         }
         if (!connectedOnly) {
             for (History.Entry e : api.server.history.latestAll()) {
@@ -120,11 +132,23 @@ final class MartiRoutes {
                         || !Api.visible(id, List.copyOf(e.groups()), null)) {
                     continue;
                 }
-                out.put(ev.uid, Json.map("callsign", ev.callsign(), "uid", ev.uid, "username", "",
-                        "lastEventTime", e.received().toString(), "lastStatus", "Disconnected"));
+                Map<String, Object> entry = Json.map("callsign", ev.callsign(), "uid", ev.uid, "username", "",
+                        "lastEventTime", e.received().toString(), "lastStatus", "Disconnected");
+                putTeamAndRole(entry, ev.groupName(), ev.groupRole());
+                out.put(ev.uid, entry);
             }
         }
         return Response.apiResult("com.bbn.marti.remote.ClientEndpoint", new ArrayList<>(out.values()));
+    }
+
+    // Adds the team color and role from the contact's position report, leaving out the ones it never sent.
+    private static void putTeamAndRole(Map<String, Object> entry, String team, String role) {
+        if (team != null && !team.isEmpty()) {
+            entry.put("team", team);
+        }
+        if (role != null && !role.isEmpty()) {
+            entry.put("role", role);
+        }
     }
 
     private static boolean visible(Identity id, Client c) {

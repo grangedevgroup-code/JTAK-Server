@@ -18,7 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Enterprise sync files: content stored once by SHA-256 with metadata records keyed by uid. */
-public final class Files {
+public final class Files implements java.io.Closeable {
     private final Path blobs;
     private final Collection meta;
     private final AtomicLong nextKey = new AtomicLong();

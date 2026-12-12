@@ -120,6 +120,11 @@ public final class Client {
     }
 
     /** Queues a message and returns false when it had to be dropped. */
+    // True for connections to other servers, which need an event's routing to deliver it on their side.
+    public boolean linksServers() {
+        return relay || kind.equals("federate") || kind.equals("cluster");
+    }
+
     public boolean send(Message m) {
         if (closed.get()) {
             return false;

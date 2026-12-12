@@ -115,6 +115,7 @@ These were tested by connecting JTAK to each server and exchanging positions and
 | Server | Protocol | Result |
 | --- | --- | --- |
 | TAK Server 5.7 | v2, TAK Server connecting to JTAK | Positions, chat and new missions go both ways |
+| TAK Server 5.7 | v2 and v1, JTAK connecting to TAK Server | Positions and chat go both ways |
 | OpenTAKServer 1.8 | v2, OpenTAKServer connecting to JTAK | Positions and chat go both ways |
 | FreeTAKServer 2.2 | v1, FreeTAKServer connecting to JTAK | JTAK's positions and chat reach FreeTAKServer; FreeTAKServer 2.2.1 does not send its own users' traffic to any federate |
 
@@ -133,6 +134,8 @@ jtak plugin list
 jtak plugin del NAME
 jtak uninstall
 ```
+
+Run these on the server computer whether or not the server is running; a running server carries out the change itself, so it takes effect at once.
 
 `jtak package` makes a connection data package that clients import directly. `enroll` packages ask for a user name and password instead of carrying a certificate.
 

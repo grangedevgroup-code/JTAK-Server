@@ -356,16 +356,6 @@ final class MissionRoutes {
         return new ArrayList<>(new java.util.TreeSet<>(in));
     }
 
-    private static String isoOf(String stored) {
-        if (stored == null || stored.isEmpty()) {
-            return "";
-        }
-        try {
-            return Missions.iso(Instant.parse(stored));
-        } catch (java.time.format.DateTimeParseException e) {
-            return stored;
-        }
-    }
 
     private static boolean validName(String n) {
         return n != null
@@ -475,7 +465,7 @@ final class MissionRoutes {
 
     static Map<String, Object> itemJson(Map<String, Object> it) {
         return Json.map("keywords", Json.strings(it, "keywords"), "data", Json.str(it, "uid", ""),
-                "timestamp", isoOf(Json.str(it, "added", "")), "creatorUid", Json.str(it, "creatorUid", ""),
+                "timestamp", Missions.isoOf(Json.str(it, "added", "")), "creatorUid", Json.str(it, "creatorUid", ""),
                 "details", Json.map("type", Json.str(it, "type", ""), "callsign", Json.str(it, "callsign", ""),
                         "iconsetPath", Json.str(it, "iconsetPath", ""), "color", Json.str(it, "color", ""),
                         "location", Json.map("lat", Json.dbl(it, "lat", 0), "lon", Json.dbl(it, "lon", 0))));
@@ -491,7 +481,7 @@ final class MissionRoutes {
 
     private Map<String, Object> contentJson(Map<String, Object> c) {
         Map<String, Object> out = Json.map("data", SyncRoutes.resource(resourceOf(Json.str(c, "uid", ""),
-                Json.str(c, "hash", ""))), "timestamp", isoOf(Json.str(c, "added", "")),
+                Json.str(c, "hash", ""))), "timestamp", Missions.isoOf(Json.str(c, "added", "")),
                 "creatorUid", Json.str(c, "creatorUid", ""));
         List<String> kw = Json.strings(c, "keywords");
         if (!kw.isEmpty()) {
@@ -503,8 +493,9 @@ final class MissionRoutes {
     private Map<String, Object> changeJson(Map<String, Object> m, Map<String, Object> c) {
         Map<String, Object> out = Json.map("isFederatedChange", false, "type", Json.str(c, "type", ""),
                 "contentUid", Json.str(c, "contentUid", ""), "missionName", name(m),
-                "missionGuid", Json.str(m, "guid", ""), "timestamp", isoOf(Json.str(c, "timestamp", "")),
-                "creatorUid", Json.str(c, "creatorUid", ""), "serverTime", isoOf(Json.str(c, "timestamp", "")));
+                "missionGuid", Json.str(m, "guid", ""), "timestamp", Missions.isoOf(Json.str(c, "timestamp", "")),
+                "creatorUid", Json.str(c, "creatorUid", ""),
+                "serverTime", Missions.isoOf(Json.str(c, "timestamp", "")));
         Map<String, Object> res = Json.obj(c, "resource");
         if (!res.isEmpty()) {
             out.put("contentResource", SyncRoutes.resource(res));
@@ -528,8 +519,8 @@ final class MissionRoutes {
     private static Map<String, Object> logJson(Map<String, Object> m, Map<String, Object> l) {
         return Json.map("id", Json.str(l, "id", ""), "content", Json.str(l, "content", ""),
                 "creatorUid", Json.str(l, "creatorUid", ""), "entryUid", Json.str(l, "id", ""),
-                "missionNames", List.of(name(m)), "servertime", isoOf(Json.str(l, "servertime", "")),
-                "dtg", isoOf(Json.str(l, "dtg", "")), "created", isoOf(Json.str(l, "created", "")),
+                "missionNames", List.of(name(m)), "servertime", Missions.isoOf(Json.str(l, "servertime", "")),
+                "dtg", Missions.isoOf(Json.str(l, "dtg", "")), "created", Missions.isoOf(Json.str(l, "created", "")),
                 "contentHashes", Json.strings(l, "contentHashes"), "keywords", Json.strings(l, "keywords"));
     }
 
@@ -586,7 +577,8 @@ final class MissionRoutes {
                 "bbox", Json.str(m, "bbox", ""), "path", Json.str(m, "path", ""),
                 "classification", Json.str(m, "classification", ""), "tool", first(Json.str(m, "tool", ""), "public"),
                 "keywords", Json.strings(m, "keywords"), "creatorUid", Json.str(m, "creatorUid", ""),
-                "createTime", isoOf(Json.str(m, "created", "")), "externalData", Missions.list(m, "externalData"),
+                "createTime", Missions.isoOf(Json.str(m, "created", "")),
+                "externalData", Missions.list(m, "externalData"),
                 "feeds", feeds, "mapLayers", Missions.list(m, "mapLayers"),
                 "defaultRole", Missions.roleJson(Json.str(m, "defaultRole", "")),
                 "inviteOnly", Json.bool(m, "inviteOnly", false), "expiration", Json.num(m, "expiration", -1),
@@ -1008,7 +1000,8 @@ final class MissionRoutes {
         Instant[] w = window(q);
         Map<String, Object> data = Json.map("token", ms().signToken(uid, name(m), Json.str(m, "guid", "")),
                 "clientUid", uid, "username", Json.str(sub, "username", ""),
-                "createTime", isoOf(Json.str(sub, "created", "")), "role", Missions.roleJson(Json.str(sub, "role", "")),
+                "createTime", Missions.isoOf(Json.str(sub, "created", "")),
+                "role", Missions.roleJson(Json.str(sub, "role", "")),
                 "mission", missionJson(m, new Opts(w[0] != null, false, w[0], w[1])));
         LOG.info("mission subscription: " + name(m) + " client " + uid + " user " + id.name());
         return created(Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", data));
@@ -1023,7 +1016,7 @@ final class MissionRoutes {
         }
         return Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", Json.map(
                 "token", ms().signToken(uid, name(m), Json.str(m, "guid", "")), "clientUid", uid,
-                "username", Json.str(sub, "username", ""), "createTime", isoOf(Json.str(sub, "created", "")),
+                "username", Json.str(sub, "username", ""), "createTime", Missions.isoOf(Json.str(sub, "created", "")),
                 "role", Missions.roleJson(Json.str(sub, "role", ""))));
     }
 
@@ -1046,7 +1039,8 @@ final class MissionRoutes {
 
     private static Map<String, Object> subJson(Map<String, Object> s) {
         return Json.map("clientUid", Json.str(s, "clientUid", ""), "username", Json.str(s, "username", ""),
-                "createTime", isoOf(Json.str(s, "created", "")), "role", Missions.roleJson(Json.str(s, "role", "")));
+                "createTime", Missions.isoOf(Json.str(s, "created", "")),
+                "role", Missions.roleJson(Json.str(s, "role", "")));
     }
 
     private Response roles(Request q, Target t) {
@@ -1206,16 +1200,11 @@ final class MissionRoutes {
         return Response.apiResult("MissionContent", out);
     }
 
-    Map<String, Object> itemFromCache(String uid, String creator) {
+    // A mission item for a uid, described from its newest event when there is one.
+    Map<String, Object> item(String uid, String creator, CotEvent latest) {
         Map<String, Object> it = Json.map("uid", uid, "creatorUid", creator, "added", Instant.now().toString());
-        Message c = api.server.broker.latest(uid);
-        if (c != null) {
-            fillItem(it, c.event);
-        } else {
-            History.Entry h = api.server.history.latest(uid);
-            if (h != null) {
-                fillItem(it, h.event());
-            }
+        if (latest != null) {
+            fillItem(it, latest);
         }
         return it;
     }
@@ -1246,8 +1235,10 @@ final class MissionRoutes {
         }
         List<String> hashes = Json.strings(body, "hashes");
         List<String> uids = Json.strings(body, "uids");
+        Identity id = Api.who(q);
         for (String h : hashes) {
-            if (api.server.files.get(h) == null) {
+            Map<String, Object> file = api.server.files.get(h);
+            if (file == null || !Api.visible(id, Json.strings(file, "groups"), Json.str(file, "submitter", ""))) {
                 return error(404, "no file with hash " + h);
             }
         }
@@ -1273,7 +1264,7 @@ final class MissionRoutes {
                 if (Missions.item(x, uid) != null) {
                     continue;
                 }
-                Map<String, Object> it = itemFromCache(uid, creator);
+                Map<String, Object> it = item(uid, creator, latestVisible(uid, id));
                 Missions.list(x, "items").add(it);
                 Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
                 ch.put("item", it);
@@ -1283,7 +1274,7 @@ final class MissionRoutes {
         });
         for (Map<String, Object> it : newItems) {
             Message c = api.server.broker.latest(Json.str(it, "uid", ""));
-            if (c != null) {
+            if (c != null && readable(c, id)) {
                 ms().setCot(name(m), Json.str(it, "uid", ""), c.event.toXmlString());
             }
         }
@@ -1494,20 +1485,48 @@ final class MissionRoutes {
 
     private Response cot(Request q, Target t) {
         Map<String, Object> m = load(q, t);
+        Identity id = Api.who(q);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (Map<String, Object> it : Missions.list(m, "items")) {
             String uid = Json.str(it, "uid", "");
             String x = ms().cot(name(m), uid);
+            if (x == null) {
+                CotEvent latest = latestVisible(uid, id);
+                x = latest == null ? null : latest.toXmlString();
+            }
             if (x != null) {
                 b.append(stripDeclaration(x));
-            } else {
-                Message c = api.server.broker.latest(uid);
-                if (c != null) {
-                    b.append(stripDeclaration(c.event.toXmlString()));
-                }
             }
         }
         return Response.xml(b.append("</events>").toString());
+    }
+
+    // True when the caller's groups may read a live message.
+    private static boolean readable(Message live, Identity id) {
+        return id.admin() || live.everyone || live.readableBy(id);
+    }
+
+    // The newest event for a uid that the caller's groups may see, from live traffic or else from history.
+    private CotEvent latestVisible(String uid, Identity id) {
+        Message live = api.server.broker.latest(uid);
+        if (live != null && readable(live, id)) {
+            return live.event;
+        }
+        History.Entry stored = api.server.history.latest(uid);
+        if (stored != null && Api.visible(id, List.copyOf(stored.groups()), null)) {
+            return stored.event();
+        }
+        return null;
+    }
+
+    // The newest event for a uid from live traffic or else from history, for server to server changes.
+    CotEvent latestEvent(String uid) {
+        Message live = api.server.broker.latest(uid);
+        if (live != null) {
+            return live.event;
+        }
+        History.Entry stored = api.server.history.latest(uid);
+        return stored == null ? null : stored.event();
     }
 
     private static String stripDeclaration(String x) {
@@ -1604,7 +1623,7 @@ final class MissionRoutes {
                 "created", now.toString(), "contentHashes", Json.strings(body, "contentHashes"),
                 "keywords", Json.strings(body, "keywords"));
         boolean update = q.method.equals("PUT") && !bodyId.isEmpty();
-        List<Map<String, Object>> out = new ArrayList<>();
+        Map<String, Object> out = null;
         for (String n : names) {
             Map<String, Object> m = ms().get(n);
             if (m == null || !visible(id, m)) {
@@ -1629,10 +1648,13 @@ final class MissionRoutes {
                     Missions.addChange(x, Missions.change("CHANGE", creator, null));
                 }
             });
-            out.add(logJson(mm, saved));
+            if (out == null) {
+                out = logJson(mm, saved);
+            }
             sendToSubscribers(mm, missionEvent(mm, "t-x-m-c-l", "CHANGE", creator), null);
             fed.log(mm, saved, false);
         }
+        out.put("missionNames", names);
         Response r = Response.apiResult("com.bbn.marti.sync.model.LogEntry", out);
         return update ? r : created(r);
     }
@@ -2055,7 +2077,8 @@ final class MissionRoutes {
                 data.add(Json.map("missionName", name(m), "missionGuid", Json.str(m, "guid", ""),
                         "invitee", Json.str(inv, "invitee", ""), "type", Json.str(inv, "type", ""),
                         "role", Missions.roleJson(first(Json.str(inv, "role", ""), Json.str(m, "defaultRole", ""))),
-                        "creatorUid", Json.str(inv, "creatorUid", ""), "createTime", isoOf(Json.str(inv, "created", "")),
+                        "creatorUid", Json.str(inv, "creatorUid", ""),
+                        "createTime", Missions.isoOf(Json.str(inv, "created", "")),
                         "token", ms().signToken(uid, name(m), Json.str(m, "guid", ""))));
             }
         }
@@ -2574,7 +2597,7 @@ final class MissionRoutes {
             cr.add("mimeType").text = Json.str(res, "mimeType", "");
             cr.add("name").text = Json.str(res, "name", "");
             cr.add("size").text = Long.toString(Json.num(res, "size", 0));
-            cr.add("submissionTime").text = isoOf(Json.str(res, "submitted", ""));
+            cr.add("submissionTime").text = Missions.isoOf(Json.str(res, "submitted", ""));
             cr.add("submitter").text = Json.str(res, "submitter", "");
             cr.add("tool").text = first(Json.str(res, "tool", ""), "public");
             cr.add("uid").text = Json.str(res, "uid", "");

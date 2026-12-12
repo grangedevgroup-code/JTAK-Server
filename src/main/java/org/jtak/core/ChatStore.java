@@ -14,7 +14,7 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 /** Holds direct GeoChat for offline recipients and delivers it when they reconnect. */
-public final class ChatStore {
+public final class ChatStore implements java.io.Closeable {
     private static final Duration KEEP = Duration.ofDays(7);
     private static final int MAX_PENDING = 10000;
     private final Collection pending;

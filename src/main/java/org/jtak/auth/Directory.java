@@ -20,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /** Users, groups and issued certificates. */
-public final class Directory {
+public final class Directory implements java.io.Closeable {
     private static final int MAX_TRACKED_LOCKOUTS = 100_000;
 
     private static final int MAX_NAME_CHARS = 128;
