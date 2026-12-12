@@ -54,6 +54,7 @@ public final class Directory implements java.io.Closeable {
     }
 
     /** Closes the user, group and certificate stores. */
+    @Override
     public void close() throws IOException {
         users.close();
         groups.close();

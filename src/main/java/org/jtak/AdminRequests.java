@@ -26,22 +26,25 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 // Hands command line requests to the server that holds the data folder, through files in that folder.
-final class AdminRequests {
+public final class AdminRequests {
     private static final Logger LOG = Logger.getLogger(AdminRequests.class.getName());
     private static final Duration ANSWER_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration POLL_INTERVAL = Duration.ofMillis(100);
     private static final Duration UNCLAIMED_RESULT_AGE = Duration.ofMinutes(10);
     private static final String JSON = ".json";
 
+    // The folder inside the data folder that holds requests and answers while they are in flight.
+    public static final String FOLDER = "admin";
+
     private AdminRequests() {
     }
 
     static Path requests(Path data) {
-        return data.resolve("admin").resolve("requests");
+        return data.resolve(FOLDER).resolve("requests");
     }
 
     static Path results(Path data) {
-        return data.resolve("admin").resolve("results");
+        return data.resolve(FOLDER).resolve("results");
     }
 
     // Creates the request and result folders, readable only by the data folder's owner.

@@ -241,6 +241,7 @@ public final class Files implements java.io.Closeable {
         return gone.size();
     }
 
+    @Override
     public void close() throws IOException {
         meta.close();
     }

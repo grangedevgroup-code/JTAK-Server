@@ -129,6 +129,7 @@ public final class Tokens implements java.io.Closeable {
         }
     }
 
+    @Override
     public void close() throws IOException {
         store.close();
     }

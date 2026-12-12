@@ -83,15 +83,24 @@ final class MartiRoutes {
         });
     }
 
-    // The version as major, minor and patch numbers in the shape the official server answers with.
+    // The version split into major, minor and patch numbers, with the branch and variant names.
     static Map<String, Object> versionInfo(String version) {
         String[] parts = version.split("[.-]");
         long[] numbers = new long[3];
         for (int k = 0; k < numbers.length && k < parts.length; k++) {
-            numbers[k] = parts[k].matches("[0-9]{1,9}") ? Long.parseLong(parts[k]) : 0;
+            numbers[k] = versionNumber(parts[k]);
         }
         return Json.map("major", numbers[0], "minor", numbers[1], "patch", numbers[2], "branch", "JTAK Server",
                 "variant", "DIRECT");
+    }
+
+    // One part of a version as a number, or 0 when the part is not a plain number.
+    private static long versionNumber(String part) {
+        try {
+            return Long.parseLong(part);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private Response versionConfig(Request q) {

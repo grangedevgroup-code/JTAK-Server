@@ -105,6 +105,7 @@ public final class Repeated implements java.io.Closeable {
         }
     }
 
+    @Override
     public void close() throws IOException {
         db.close();
     }

@@ -461,6 +461,7 @@ public final class Missions implements java.io.Closeable {
         return gone;
     }
 
+    @Override
     public void close() throws IOException {
         try {
             db.close();

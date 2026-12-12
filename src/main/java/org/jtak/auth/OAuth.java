@@ -128,6 +128,7 @@ public final class OAuth implements java.io.Closeable {
         }
     }
 
+    @Override
     public void close() throws IOException {
         issued.close();
     }

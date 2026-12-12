@@ -17,7 +17,8 @@ import java.util.logging.Logger;
 // Holds an operating system lock on a data folder so only one process opens its stores at a time.
 public final class DataFolderLock implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(DataFolderLock.class.getName());
-    private static final String FILE_NAME = ".lock";
+    // The lock file inside the data folder, which belongs to the running process and is never copied.
+    public static final String FILE_NAME = ".lock";
     private static final Duration RETRY_INTERVAL = Duration.ofMillis(100);
 
     private final FileChannel channel;

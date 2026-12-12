@@ -1474,12 +1474,15 @@ class ServerTest {
         assertEquals(200, call("POST", "/api/retention/run", root, null).statusCode());
         assertEquals(200, call("GET", "/api/metrics", root, null).statusCode());
         assertEquals(403, call("GET", "/api/backup", alice, null).statusCode());
+        java.nio.file.Files.writeString(org.jtak.AdminRequests.results(server.dataDir).resolve("waiting.json"), "{}");
         HttpResponse<byte[]> backup = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(
                 "http://127.0.0.1:" + http + "/api/backup")).header("Authorization", root).build(),
                 HttpResponse.BodyHandlers.ofByteArray());
         List<String> entries = zipNames(backup.body());
         assertTrue(entries.contains("config.json"));
         assertTrue(entries.contains("certs/ca-key.pem"));
+        assertFalse(entries.contains(org.jtak.store.DataFolderLock.FILE_NAME), "the backup copied the folder lock");
+        assertTrue(entries.stream().noneMatch(e -> e.startsWith("admin/")), "the backup copied command line requests");
         assertEquals(400, call("GET", "/api/tiles/google-satellite/30/0/0", alice, null).statusCode());
         assertEquals(404, call("GET", "/api/tiles/elsewhere/1/0/0", alice, null).statusCode());
         assertTrue(call("GET", "/api/basemaps", alice, null).body().contains("\"default\":\"google-satellite\""));

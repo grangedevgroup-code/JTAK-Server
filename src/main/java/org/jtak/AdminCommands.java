@@ -50,7 +50,7 @@ final class AdminCommands {
                 case "init" -> init(s, out);
                 case "user" -> user(s, rest, opts, flags, out, err);
                 case "users" -> importUsers(s, rest, opts, out, err);
-                case "package" -> pkg(s, rest, opts, files, out, err);
+                case "package" -> pkg(s, rest, opts, files, err);
                 case "qr" -> {
                     values.put("host", opts.getOrDefault("host", s.publicHost()));
                     yield 0;
@@ -131,7 +131,7 @@ final class AdminCommands {
     }
 
     private static int pkg(Server s, List<String> rest, Map<String, String> opts, Map<String, byte[]> files,
-                           PrintStream out, PrintStream err) throws Exception {
+                           PrintStream err) throws Exception {
         Config c = s.config();
         String host = opts.getOrDefault("host", s.publicHost());
         String user = opts.getOrDefault("user", "");

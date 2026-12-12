@@ -221,6 +221,7 @@ public final class History implements java.io.Closeable {
         return removed;
     }
 
+    @Override
     public synchronized void close() throws IOException {
         if (out != null) {
             out.close();

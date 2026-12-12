@@ -17,5 +17,7 @@ class MartiRoutesTest {
         assertEquals(0L, MartiRoutes.versionInfo("dev").get("major"));
         assertEquals(2L, MartiRoutes.versionInfo("1.2").get("minor"));
         assertEquals(0L, MartiRoutes.versionInfo("1.2").get("patch"));
+        assertEquals(0L, MartiRoutes.versionInfo("99999999999999999999.1.0").get("major"));
+        assertEquals(3L, MartiRoutes.versionInfo("1.2.3-SNAPSHOT").get("patch"));
     }
 }

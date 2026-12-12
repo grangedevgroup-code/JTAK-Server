@@ -1,11 +1,13 @@
 package org.jtak.api;
 
+import org.jtak.AdminRequests;
 import org.jtak.Config;
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.store.DataFolderLock;
 import org.jtak.store.History;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
@@ -362,6 +364,13 @@ final class OpsRoutes {
         return r;
     }
 
+    // True for cached tiles, unfinished writes, the running server's own state and, when asked, file contents.
+    private static boolean leftOutOfBackup(String rel, boolean withFiles) {
+        boolean runtimeState = rel.equals(DataFolderLock.FILE_NAME) || rel.startsWith(AdminRequests.FOLDER + "/");
+        boolean blob = !withFiles && rel.startsWith("files/blobs/");
+        return runtimeState || blob || rel.startsWith("tiles/") || rel.endsWith(".tmp");
+    }
+
     private static void writeBackup(Path data, boolean withFiles, OutputStream raw) throws IOException {
         ZipOutputStream zip = new ZipOutputStream(raw);
         List<Path> paths;
@@ -370,7 +379,7 @@ final class OpsRoutes {
         }
         for (Path p : paths) {
             String rel = data.relativize(p).toString().replace('\\', '/');
-            if (rel.startsWith("tiles/") || rel.endsWith(".tmp") || (!withFiles && rel.startsWith("files/blobs/"))) {
+            if (leftOutOfBackup(rel, withFiles)) {
                 continue;
             }
             zip.putNextEntry(new ZipEntry(rel));

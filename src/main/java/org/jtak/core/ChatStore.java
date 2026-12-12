@@ -71,6 +71,7 @@ public final class ChatStore implements java.io.Closeable {
         return pending.size();
     }
 
+    @Override
     public void close() throws IOException {
         pending.close();
     }
