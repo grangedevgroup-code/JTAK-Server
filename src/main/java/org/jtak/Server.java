@@ -628,8 +628,13 @@ public final class Server implements AutoCloseable {
         }
     }
 
-    /** Opens a store in the database folder that closes with the server. */
+    /** Opens a store in the database folder that closes with the server, or returns it when it is already open. */
     public synchronized org.jtak.store.Collection store(String name) throws IOException {
+        for (org.jtak.store.Collection open : stores) {
+            if (open.name().equals(name)) {
+                return open;
+            }
+        }
         org.jtak.store.Collection c = new org.jtak.store.Collection(dataDir.resolve("db").resolve(name));
         stores.add(c);
         return c;

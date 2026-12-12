@@ -138,7 +138,7 @@ final class MartiRoutes {
             for (History.Entry e : api.server.history.latestAll()) {
                 CotEvent ev = e.event();
                 if (out.containsKey(ev.uid) || !org.jtak.core.Broker.isSa(ev) || e.received().isBefore(cut)
-                        || !Api.visible(id, List.copyOf(e.groups()), null)) {
+                        || !receives(id, e.groups())) {
                     continue;
                 }
                 Map<String, Object> entry = Json.map("callsign", ev.callsign(), "uid", ev.uid, "username", "",
@@ -160,16 +160,14 @@ final class MartiRoutes {
         }
     }
 
+    // True when the contact's reports reach the viewer, so contact lists match what the viewer's stream delivers.
     private static boolean visible(Identity id, Client c) {
-        if (id.admin()) {
-            return true;
-        }
-        for (String g : c.identity().inGroups()) {
-            if (id.outGroups().contains(g) || id.inGroups().contains(g)) {
-                return true;
-            }
-        }
-        return false;
+        return id.admin() || c.identity().canReach(id);
+    }
+
+    // True when a report sent to these groups reaches the viewer.
+    private static boolean receives(Identity id, java.util.Set<String> groups) {
+        return id.admin() || groups.isEmpty() || groups.stream().anyMatch(id.outGroups()::contains);
     }
 
     private Response contacts(Request q) {

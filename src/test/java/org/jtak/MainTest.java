@@ -10,6 +10,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MainTest {
     @Test
@@ -39,5 +41,21 @@ class MainTest {
             s.store("extra.jsonl");
         }
         assertEquals(before, org.jtak.store.Collection.openCount(), "a store stayed open after the server closed");
+    }
+
+    @Test
+    void aDataFileHasOneOpenStoreAtATime(@TempDir Path dir) throws Exception {
+        System.setProperty("jtak.localAgent", "false");
+        try (Server s = new Server(dir, "test")) {
+            org.jtak.store.Collection first = s.store("extra.jsonl");
+            assertSame(first, s.store("extra.jsonl"), "asking for an open store opened the file a second time");
+            first.put("k", new java.util.HashMap<>(java.util.Map.of("v", 1)));
+            assertThrows(IllegalStateException.class,
+                    () -> new org.jtak.store.Collection(dir.resolve("db").resolve("extra.jsonl")));
+            assertEquals(1, first.size(), "the refused second open changed the store");
+        }
+        org.jtak.store.Collection again = new org.jtak.store.Collection(dir.resolve("db").resolve("extra.jsonl"));
+        assertEquals(1, again.size(), "the store could not be opened again after it closed");
+        again.close();
     }
 }

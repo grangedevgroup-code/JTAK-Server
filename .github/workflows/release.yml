@@ -31,7 +31,7 @@ jobs:
     needs: release
     permissions:
       contents: write
-    uses: ./.github/workflows/bsd-runtimes.yml
+    uses: $/.github/workflows/bsd-runtimes.yml
     with:
       tag: ${{ github.ref_name }}
 

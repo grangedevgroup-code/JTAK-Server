@@ -32,6 +32,8 @@ public final class Collection {
 
     private static final Map<Path, Map<String, Collection>> BY_DIR = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<Path, ChangeHook> HOOKS = new java.util.concurrent.ConcurrentHashMap<>();
+    // The files an open collection owns, since a second one would compact the file out from under the first.
+    private static final java.util.Set<Path> OWNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final ThreadLocal<Boolean> REMOTE = ThreadLocal.withInitial(() -> false);
 
     private BufferedWriter out;
@@ -41,6 +43,25 @@ public final class Collection {
 
     public Collection(Path path) throws IOException {
         this.path = path;
+        if (!OWNED.add(owned(path))) {
+            throw new IllegalStateException(path + " is already open in this program");
+        }
+        try {
+            load();
+        } catch (IOException | RuntimeException e) {
+            OWNED.remove(owned(path));
+            throw e;
+        }
+        OPEN.incrementAndGet();
+        BY_DIR.computeIfAbsent(dirKey(path), k -> new java.util.concurrent.ConcurrentHashMap<>()).put(name(), this);
+    }
+
+    private static Path owned(Path p) {
+        return p.toAbsolutePath().normalize();
+    }
+
+    // Reads the file into memory and rewrites it without the replaced and deleted records.
+    private void load() throws IOException {
         Files.createDirectories(path.getParent());
         if (Files.exists(path)) {
             for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
@@ -67,8 +88,6 @@ public final class Collection {
             }
         }
         compact();
-        OPEN.incrementAndGet();
-        BY_DIR.computeIfAbsent(dirKey(path), k -> new java.util.concurrent.ConcurrentHashMap<>()).put(name(), this);
     }
 
     private static Path dirKey(Path p) {
@@ -222,6 +241,7 @@ public final class Collection {
         if (!closed) {
             closed = true;
             OPEN.decrementAndGet();
+            OWNED.remove(owned(path));
             Map<String, Collection> m = BY_DIR.get(dirKey(path));
             if (m != null) {
                 m.remove(name(), this);

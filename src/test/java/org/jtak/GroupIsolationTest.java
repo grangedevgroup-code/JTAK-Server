@@ -341,14 +341,23 @@ class GroupIsolationTest {
         String head = all.substring(0, split).toLowerCase(java.util.Locale.ROOT);
         java.util.regex.Matcher length = java.util.regex.Pattern.compile("\r\ncontent-length: *(\\d+)").matcher(head);
         if (length.find()) {
-            return raw.length - split - 4 >= Long.parseLong(length.group(1));
+            return raw.length - split - 4 >= number(length.group(1), Long.MAX_VALUE);
         }
         return head.contains("\r\ntransfer-encoding: chunked") && all.endsWith("\r\n0\r\n\r\n");
     }
 
+    // The number this text holds, or the fallback when it holds no number that fits in a long.
+    private static long number(String text, long fallback) {
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
     private static Reply parse(byte[] raw) {
         String all = new String(raw, StandardCharsets.ISO_8859_1);
-        int status = all.startsWith("HTTP/1.1 ") && all.length() >= 12 ? Integer.parseInt(all.substring(9, 12)) : 0;
+        int status = all.startsWith("HTTP/1.1 ") && all.length() >= 12 ? (int) number(all.substring(9, 12), 0) : 0;
         int split = all.indexOf("\r\n\r\n");
         byte[] body = split < 0 ? new byte[0] : java.util.Arrays.copyOfRange(raw, split + 4, raw.length);
         return new Reply(status, new String(body, StandardCharsets.UTF_8) + unzipped(body));
@@ -706,6 +715,21 @@ class GroupIsolationTest {
         assertEquals(200, send("DELETE", "/Marti/api/missions/" + SHARED_TEMPLATES + "/subscription?uid=" + device
                 + "&disconnectOnly=false", null, null).status(), "an anonymous device could not end its subscription");
         assertTrue(!Json.write(server.missions.get(SHARED_TEMPLATES).get("subs")).contains(device));
+    }
+
+    @Test
+    @Order(7)
+    void contactListsShowOnlyContactsWhoseReportsReachTheViewer() throws Exception {
+        server.directory.putUser("qzsendsonly", "Sends-only-2026", false, List.of("Blue"), List.of("Other"));
+        server.directory.putUser("qzreadsonly", "Reads-only-2026", false, List.of("Other"), List.of("Blue"));
+        for (String path : List.of("/Marti/api/clientEndPoints", "/Marti/api/contacts/all")) {
+            Reply sender = send("GET", path, auth("qzsendsonly", "Sends-only-2026"), null);
+            assertEquals(200, sender.status(), sender.text());
+            assertTrue(!sender.text().contains(SA_UID),
+                    path + " showed Blue's contact to a user who only sends to Blue");
+            Reply reader = send("GET", path, auth("qzreadsonly", "Reads-only-2026"), null);
+            assertTrue(reader.text().contains(SA_UID), path + " hid Blue's contact from a user who reads Blue");
+        }
     }
 
     private static String difference(String before, String after) {
