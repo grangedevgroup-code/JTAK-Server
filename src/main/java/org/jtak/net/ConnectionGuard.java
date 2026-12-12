@@ -18,8 +18,10 @@ import java.util.logging.Logger;
 public final class ConnectionGuard {
     private static final Logger LOG = Logger.getLogger(ConnectionGuard.class.getName());
     public static final int DEFAULT_HANDSHAKE_SECONDS = 60;
-    // File descriptors kept free for stores, logs and outgoing links when the cap follows the system limit.
+    // Most file descriptors kept free for stores, logs and outgoing links when the cap follows the system limit.
     private static final long RESERVED_DESCRIPTORS = 1024;
+    // Fraction of a small descriptor limit kept free, as a divisor, so a limit of 1024 still admits 768 connections.
+    private static final long RESERVED_SHARE_DIVISOR = 4;
     private static final long WARNING_GAP_MILLIS = 10_000;
     private static final long MIN_CHECK_MILLIS = 10;
     private static final long MAX_CHECK_MILLIS = 1000;
@@ -120,7 +122,16 @@ public final class ConnectionGuard {
             return Math.max(0, set);
         }
         return ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.UnixOperatingSystemMXBean u
-                ? Math.max(1, u.getMaxFileDescriptorCount() - RESERVED_DESCRIPTORS) : 0;
+                ? capForDescriptors(u.getMaxFileDescriptorCount()) : 0;
+    }
+
+    // The connection cap for a descriptor limit, keeping a quarter of it free up to RESERVED_DESCRIPTORS.
+    static long capForDescriptors(long limit) {
+        if (limit <= 0) {
+            return 0;
+        }
+        long reserved = Math.min(RESERVED_DESCRIPTORS, limit / RESERVED_SHARE_DIVISOR);
+        return Math.max(1, limit - reserved);
     }
 
     // Closes the socket unless ready is called for it within the handshake allowance.

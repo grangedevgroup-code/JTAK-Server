@@ -186,7 +186,12 @@ class ConnectionLimitTest {
     private static int contentLength(String head) {
         for (String line : head.split("\r\n")) {
             if (line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) {
-                return Integer.parseInt(line.substring(line.indexOf(':') + 1).trim());
+                String value = line.substring(line.indexOf(':') + 1).trim();
+                try {
+                    return Integer.parseInt(value);
+                } catch (NumberFormatException e) {
+                    throw new AssertionError("the server sent a bad Content-Length: " + value, e);
+                }
             }
         }
         return 0;

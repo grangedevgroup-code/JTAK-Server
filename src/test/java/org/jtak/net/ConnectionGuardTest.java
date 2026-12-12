@@ -228,4 +228,14 @@ class ConnectionGuardTest {
         assertEquals(0, new ConnectionGuard(() -> 0, () -> -1, () -> 60).totalCap());
         assertEquals(7, new ConnectionGuard(() -> 0, () -> 7, () -> 60).totalCap());
     }
+
+    @Test
+    void aSmallDescriptorLimitStillAdmitsMostOfItsConnections() {
+        assertEquals(768, ConnectionGuard.capForDescriptors(1024));
+        assertEquals(96, ConnectionGuard.capForDescriptors(128));
+        assertEquals(3072, ConnectionGuard.capForDescriptors(4096));
+        assertEquals(1_047_552, ConnectionGuard.capForDescriptors(1_048_576));
+        assertEquals(1, ConnectionGuard.capForDescriptors(1));
+        assertEquals(0, ConnectionGuard.capForDescriptors(0));
+    }
 }
