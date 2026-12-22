@@ -48,6 +48,7 @@ final class Drawings {
             case CIRCLE, ELLIPSE, RANGE_RING -> drawing.addEllipse();
             case BATTLE_POSITION -> drawing.addBattlePosition();
             case RECTANGLE, POLYGON, LINE -> drawing.addOutline(request.points());
+            default -> throw new IllegalStateException("no builder for the drawing kind " + request.kind());
         }
         return drawing.event;
     }

@@ -8,6 +8,7 @@ import org.jtak.util.Utm;
 import org.jtak.util.Xml;
 
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -17,7 +18,6 @@ final class ShapeView {
     private static final int MAX_POINTS = 2000;
     private static final int MIN_POINTS_PER_LINE = 2;
     private static final Pattern HEX_ARGB = Pattern.compile("[0-9a-fA-F]{8}");
-    private static final int HEX_RADIX = 16;
     // ATAK numbers its range units and north references, and the map uses their names.
     private static final Map<String, String> RANGE_UNITS = Map.of("0", "english", "1", "metric", "2", "nautical");
     private static final String MAGNETIC_NORTH = "magnetic";
@@ -256,6 +256,6 @@ final class ShapeView {
             node = node == null ? null : node.child(name);
         }
         String hex = node == null ? "" : node.text.strip();
-        return HEX_ARGB.matcher(hex).matches() ? PointStyle.argbColor(Long.toString(Long.parseLong(hex, HEX_RADIX))) : "";
+        return HEX_ARGB.matcher(hex).matches() ? PointStyle.argbColor(Integer.toString(HexFormat.fromHexDigits(hex))) : "";
     }
 }
