@@ -50,6 +50,8 @@ public final class Api {
         new AccountRoutes(this).register(router);
         new ConfigRoutes(this).register(router);
         new ExtraRoutes(this).register(router);
+        new IconRoutes(this).register(router);
+        new MarkerRoutes(this).register(router);
         new AuthVideoRoutes(this).register(router);
         new FederationRoutes(this).register(router);
         profiles.register(router);

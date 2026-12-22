@@ -25,8 +25,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.USER;
@@ -37,20 +35,16 @@ final class ExtraRoutes {
 
     private static final int MAX_NAME_CHARS = 200;
     private static final int MAX_XML_CHARS = 8192;
-    private static final int MAX_ICONSET_ENTRIES = 5000;
     private static final int MAX_HISTORY_EVENTS = 10000;
     // Searches over history may cover at most a month.
     private static final java.time.Duration MAX_HISTORY_RANGE = java.time.Duration.ofDays(31);
 
     private static final Pattern SAFE = Pattern.compile("(?!\\.)[A-Za-z0-9._ -]{1,128}");
-    private static final long MAX_ICONSET_BYTES = 50L << 20;
 
     private final Api api;
     private final Collection mapLayers;
     private final Collection injectors;
-    private final Collection iconsets;
     private final Collection vbm;
-    private final Path iconDir;
     private final Path xmppDir;
 
     ExtraRoutes(Api api) {
@@ -58,12 +52,10 @@ final class ExtraRoutes {
         try {
             mapLayers = api.server.store("map-layers.jsonl");
             injectors = api.server.store("injectors.jsonl");
-            iconsets = api.server.store("iconsets.jsonl");
             vbm = api.server.store("vbm.jsonl");
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        iconDir = api.server.dataDir.resolve("iconsets");
         xmppDir = api.server.dataDir.resolve("xmpp-transfer");
         api.server.broker.addPreprocessor(this::inject);
     }
@@ -82,15 +74,6 @@ final class ExtraRoutes {
         r.add("DELETE", "/Marti/api/injectors/cot/uid", ADMIN, this::deleteInjector);
         r.add("PUT", "/Marti/api/injectors/cot/uid", ADMIN, this::addInjector);
         r.add("DELETE", "/Marti/api/injectors/cot/uid/{uid}", ADMIN, this::deleteInjector);
-
-        r.add("POST", "/Marti/api/iconset", ADMIN, this::uploadIconset);
-        r.add("GET", "/Marti/api/iconset/all/uid", USER,
-                q -> Response.apiResult("java.lang.String", iconsets.keys()));
-        r.add("GET", "/Marti/api/iconseturl/{uid}", USER, q -> iconsets.has(q.param("uid"))
-                ? Response.ok("/Marti/api/icon/" + q.param("uid")) : Response.text(404, "no such iconset"));
-        r.add("GET", "/Marti/api/icon/{uid}/{group}/{name}", USER, q -> icon(q.param("uid"), q.param("group"), q.param("name")));
-        r.add("GET", "/Marti/api/iconurl", USER, this::iconUrl);
-        r.add("GET", "/Marti/api/iconimage", USER, this::iconImage);
 
         r.add("GET", "/files/api/config", USER, q -> Response.json(Json.map("uploadSizeLimit", api.config().maxUploadMB)));
         r.add("POST", "/files/api/config", ADMIN, this::setFileConfig);
@@ -221,93 +204,6 @@ final class ExtraRoutes {
             }
         }
         return n == 0 ? Response.text(404, "no injector matched") : Response.empty(200);
-    }
-
-    private Response uploadIconset(Request q) throws IOException {
-        byte[] body = q.body(MAX_ICONSET_BYTES);
-        Map<String, byte[]> entries = new LinkedHashMap<>();
-        long total = 0;
-        try (ZipInputStream zin = new ZipInputStream(new ByteArrayInputStream(body))) {
-            ZipEntry ze;
-            while ((ze = zin.getNextEntry()) != null) {
-                if (ze.isDirectory()) {
-                    continue;
-                }
-                byte[] data = zin.readNBytes((int) Math.min(MAX_ICONSET_BYTES, 10L << 20));
-                total += data.length;
-                if (total > 2 * MAX_ICONSET_BYTES || entries.size() > MAX_ICONSET_ENTRIES) {
-                    return Response.text(413, "the iconset is too large");
-                }
-                entries.put(ze.getName().replace('\\', '/'), data);
-            }
-        }
-        byte[] manifest = entries.get("iconset.xml");
-        if (manifest == null) {
-            return Response.text(400, "the zip has no iconset.xml");
-        }
-        Xml set = Xml.parse(manifest);
-        String uid = set.attr("uid");
-        String name = set.attr("name");
-        if (!SAFE.matcher(uid).matches()) {
-            return Response.text(400, "iconset.xml needs a uid of letters, digits, dot, dash or underscore");
-        }
-        Path dir = iconDir.resolve(uid);
-        deleteTree(dir);
-        int icons = 0;
-        for (Map.Entry<String, byte[]> en : entries.entrySet()) {
-            String[] parts = en.getKey().split("/");
-            if (parts.length != 2 || !SAFE.matcher(parts[0]).matches() || !SAFE.matcher(parts[1]).matches()
-                    || !parts[1].toLowerCase(Locale.ROOT).matches(".*\\.(png|jpg|jpeg|gif|svg|bmp)")) {
-                continue;
-            }
-            Path f = dir.resolve(parts[0]).resolve(parts[1]);
-            Files.createDirectories(f.getParent());
-            Files.write(f, en.getValue());
-            icons++;
-        }
-        iconsets.put(uid, Json.map("uid", uid, "name", name, "version", set.attr("version"),
-                "defaultGroup", set.attr("defaultGroup"), "icons", icons, "uploaded", Instant.now().toString()));
-        return Response.ok(uid);
-    }
-
-    private Response icon(String uid, String group, String name) throws IOException {
-        if (!SAFE.matcher(uid).matches() || !SAFE.matcher(group).matches() || !SAFE.matcher(name).matches()) {
-            return Response.text(400, "bad icon path");
-        }
-        Path f = iconDir.resolve(uid).resolve(group).resolve(name);
-        if (!Files.isRegularFile(f)) {
-            return Response.text(404, "no such icon");
-        }
-        String n = name.toLowerCase(Locale.ROOT);
-        String type = "image/jpeg";
-        if (n.endsWith(".png")) {
-            type = "image/png";
-        } else if (n.endsWith(".svg")) {
-            type = "image/svg+xml";
-        } else if (n.endsWith(".gif")) {
-            type = "image/gif";
-        } else if (n.endsWith(".bmp")) {
-            type = "image/bmp";
-        }
-        return Response.bytes(200, type, Files.readAllBytes(f)).header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
-    }
-
-    private String[] iconPath(Request q) {
-        String[] p = q.query("iconsetpath", "").split("/");
-        return p.length == 3 ? p : null;
-    }
-
-    private Response iconUrl(Request q) {
-        String[] p = iconPath(q);
-        if (p == null) {
-            return Response.text(404, "only iconsetpath icons (uid/group/name) are served");
-        }
-        return Response.ok("/Marti/api/icon/" + p[0] + "/" + p[1] + "/" + p[2]);
-    }
-
-    private Response iconImage(Request q) throws IOException {
-        String[] p = iconPath(q);
-        return p == null ? Response.text(404, "only iconsetpath icons (uid/group/name) are served") : icon(p[0], p[1], p[2]);
     }
 
     private Response setFileConfig(Request q) throws Exception {
@@ -513,17 +409,6 @@ final class ExtraRoutes {
             return s.isEmpty() ? def : Instant.parse(s);
         } catch (java.time.format.DateTimeParseException e) {
             return def;
-        }
-    }
-
-    private static void deleteTree(Path dir) throws IOException {
-        if (!Files.exists(dir)) {
-            return;
-        }
-        try (var walk = Files.walk(dir)) {
-            for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
-                Files.delete(p);
-            }
         }
     }
 }

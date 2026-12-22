@@ -24,6 +24,7 @@ It has no third-party runtime dependencies. Release archives include a trimmed J
 - An OpenAPI 3.1 description of every route at `/api/openapi.json` and `/v3/api-docs`, generated from the route table, for any signed-in account
 
 **Collaboration**
+- A situation map with ATAK's point dropper: 2525 markers, mission points, spot map, vehicle models, reference points and uploaded icon sets, drawn the way ATAK draws them
 - Missions (Data Sync) with files, logs, keywords, roles, invitations, passwords, subscriptions and mission tokens
 - GeoChat with store and forward, emergency alerts with repeating, ExCheck checklists, CI-TRAP incident reports, image annotation
 - Live video: RTSP and RTMP ingest, viewing in the browser, recording, and video feeds shared to devices

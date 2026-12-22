@@ -5083,6 +5083,8 @@
     setLayer(layer);
     let markers = [];
     let fitted = false;
+    // A point placed here is selected once the server's map feed has it.
+    let justPlaced = "";
     const select = (uid) => {
       map.selected = uid;
       map.setTracks([]);
@@ -5124,6 +5126,7 @@
       map.draw();
     };
     map.onselect = (m) => select(m ? m.uid : "");
+    map.usersAsSymbols = stored("jtak-users-as-symbols", "on") === "on";
     const load = async () => {
       const data = await api("GET", "/api/map");
       markers = data.map((d) => ({
@@ -5139,6 +5142,10 @@
         v: d,
       }));
       map.setMarkers(markers);
+      if (markers.some((m) => m.uid === justPlaced)) {
+        select(justPlaced);
+        justPlaced = "";
+      }
       if (!fitted && markers.length && document.body.contains(canvas)) {
         map.resize();
         fitted = map.fit(
@@ -5187,6 +5194,34 @@
       }
       load().catch(() => clearInterval(poll));
     }, PAGE_REFRESH_MS);
+    const dropper = PointPalettes.create({
+      h: h,
+      api: api,
+      stored: stored,
+      store: store,
+      field: field,
+      flash: flash,
+      fmtPos: fmtPos,
+      map: map,
+      canvas: canvas,
+      userName: me.name,
+      isAdmin: me.admin,
+      names: () => markers.map((m) => m.label),
+      onplaced: (uid) => {
+        justPlaced = uid;
+        return load();
+      },
+    });
+    const symbolsBox = h("input", {
+      type: "checkbox",
+      checked: map.usersAsSymbols,
+      onchange: () => {
+        map.usersAsSymbols = symbolsBox.checked;
+        store("jtak-users-as-symbols", symbolsBox.checked ? "on" : "off");
+        map.draw();
+      },
+    });
+    const symbolsRow = h("label", { class: "check map-option" }, symbolsBox, "Show users as 2525 symbols");
     const stage = h("div", { class: "map-stage" });
     const full = h(
       "button",
@@ -5219,14 +5254,21 @@
     if (!document.fullscreenEnabled) full.hidden = true;
     stage.append(
       canvas,
-      h("div", { class: "map-overlay" }, picker, full),
+      h("div", { class: "map-overlay" }, dropper.button, picker, full),
+      dropper.panel,
+      dropper.hint,
       h("div", { class: "map-credit" }, "Drag to pan, scroll to zoom. ", credit),
     );
     return h(
       "div",
       { class: "map-layout" },
       stage,
-      h("div", { class: "map-side" }, panel("Units", h("div", { class: "body flush" }, list)), panel("Selected", info)),
+      h(
+        "div",
+        { class: "map-side" },
+        panel("Units", h("div", { class: "body flush" }, symbolsRow, list)),
+        panel("Selected", info),
+      ),
     );
   }
 

@@ -40,7 +40,6 @@ final class MapRoutes {
     // Zoom levels past 30 would overflow the tile count, so they are clamped before shifting.
     private static final int MAX_SHIFT_ZOOM = 30;
     private static final int MAX_SHAPE_POINTS = 2000;
-    private static final double MAX_COLOR_CHANNEL = 255.0;
     private static final Logger LOG = Logger.getLogger(MapRoutes.class.getName());
     private static final int MAX_TILE_BYTES = 2 << 20;
     private static final Duration TILE_MAX_AGE = Duration.ofDays(30);
@@ -129,7 +128,8 @@ final class MapRoutes {
             if (remarks != null && !remarks.text.isBlank()) {
                 m.put("remarks", remarks.text.strip());
             }
-            Map<String, Object> shape = shapeOf(ev);
+            PointStyle.addTo(m, ev);
+            Map<String, Object> shape = m.containsKey("model") ? null : shapeOf(ev);
             if (shape != null) {
                 m.put("shape", shape);
             }
@@ -270,11 +270,11 @@ final class MapRoutes {
         Map<String, Object> sv = new java.util.LinkedHashMap<>();
         Xml n = d.child("strokeColor");
         if (n != null) {
-            putIf(sv, "stroke", argbColor(n.attr("value")));
+            putIf(sv, "stroke", PointStyle.argbColor(n.attr("value")));
         }
         n = d.child("fillColor");
         if (n != null) {
-            putIf(sv, "fill", argbColor(n.attr("value")));
+            putIf(sv, "fill", PointStyle.argbColor(n.attr("value")));
         }
         n = d.child("strokeWeight");
         if (n != null) {
@@ -292,7 +292,7 @@ final class MapRoutes {
             sv.put("route", true);
             Xml la = d.child("link_attr");
             if (la != null && !sv.containsKey("stroke")) {
-                putIf(sv, "stroke", argbColor(la.attr("color")));
+                putIf(sv, "stroke", PointStyle.argbColor(la.attr("color")));
             }
         } else if (t.startsWith("u-rb-a")) {
             Double rng = num(d.child("range"));
@@ -386,20 +386,6 @@ final class MapRoutes {
             return null;
         }
         return new double[] {lat, lon};
-    }
-
-    static String argbColor(String v) {
-        if (v == null) {
-            return "";
-        }
-        long u;
-        try {
-            u = Long.parseLong(v.strip()) & 0xffffffffL;
-        } catch (NumberFormatException e) {
-            return "";
-        }
-        return String.format(Locale.ROOT, "rgba(%d,%d,%d,%.2f)", (u >> 16) & 0xff, (u >> 8) & 0xff, u & 0xff,
-                ((u >> 24) & 0xff) / MAX_COLOR_CHANNEL);
     }
 
     static double[] destination(double lat, double lon, double meters, double bearingDeg) {

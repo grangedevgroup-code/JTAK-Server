@@ -50,7 +50,6 @@ final class DashApiRoutes {
             api.server.history.forget(q.param("uid"));
             return Response.json(Json.map("ok", true));
         });
-        r.add("POST", "/api/markers", SIGNED_IN, this::marker);
         r.add("GET", "/api/qr", SIGNED_IN, this::qr);
         r.add("POST", "/api/connect/enroll", SIGNED_IN, this::enroll);
         r.add("GET", "/api/datafeeds", ADMIN, q -> Response.json(api.server.inputs.feeds()));
@@ -322,49 +321,6 @@ final class DashApiRoutes {
                     "enabled", !Json.bool(f, "disabled", false), "status", f));
         }
         return out;
-    }
-
-    private Response marker(Request q) throws IOException {
-        Identity id = Api.who(q);
-        Map<String, Object> b = Json.parseObject(q.bodyText());
-        double lat = Json.dbl(b, "lat", Double.NaN);
-        double lon = Json.dbl(b, "lon", Double.NaN);
-        if (!org.jtak.util.Geo.isOnGlobe(lat, lon)) {
-            return Response.json(400, Json.map("error", "latitude or longitude out of range"));
-        }
-        long minutes = Json.num(b, "minutes", 0);
-        if (minutes <= 0 || minutes > MAX_SHARE_MINUTES) {
-            minutes = 24 * 60;
-        }
-        String uid = Json.str(b, "uid", "").strip();
-        if (!uid.matches("[A-Za-z0-9._:-]{1,128}")) {
-            uid = CotEvent.newUid();
-        }
-        String type = Json.str(b, "type", "").strip();
-        if (!type.matches("[a-zA-Z0-9-]{1,40}")) {
-            type = "a-u-G";
-        }
-        CotEvent e = CotEvent.create(uid, type, minutes * 60);
-        e.how = "h-g-i-g-o";
-        e.lat = lat;
-        e.lon = lon;
-        e.hae = Json.dbl(b, "hae", 0);
-        String name = Json.str(b, "name", "").strip();
-        e.detail.add("contact").attr("callsign", name.isEmpty() ? "Marker" : name);
-        String remarks = Json.str(b, "remarks", "");
-        if (!remarks.isBlank()) {
-            e.detail.add("remarks").text = remarks;
-        }
-        String color = Json.str(b, "color", "").strip();
-        if (color.matches("-?[0-9]{1,11}")) {
-            e.detail.add("color").attr("argb", color);
-        }
-        e.detail.add("link").attr("uid", "JTAK-" + api.config().nodeId).attr("relation", "p-p").attr("type", "a-f-G-U-C");
-        e.detail.add("archive");
-        Message m = new Message(e, null, new LinkedHashSet<>(api.writeGroups(id)));
-        m.everyone = id.admin();
-        api.server.broker.publish(m);
-        return Response.json(Json.map("ok", true, "uid", uid));
     }
 
     private Response qr(Request q) {

@@ -21,9 +21,17 @@
 
   // Marker radii in pixels, how far past the view markers are still drawn, and the course line length.
   const MARKER_RADIUS_PX = { dot: 6, symbol: 11, emergency: 8 };
+  // ATAK fits every 2525 frame into a square about this many pixels across.
+  const SYMBOL_BOX_PX = 21.5;
+  const SYMBOL_COURSE_COLOR = "#ffffff";
+  // ATAK draws a vehicle model only once the map is closer than this, and a dot in its color at any zoom.
+  const MAX_VEHICLE_METERS_PER_PX = 1.5;
+  const VEHICLE_DOT_COLOR = "#ffffff";
+  const POINT_HIT_PX = 14;
+  const DEFAULT_SENSOR_FILL = "rgba(255,255,255,0.3)";
+  const DEFAULT_SENSOR_STROKE = "#cccccc";
   const OFFSCREEN_MARGIN_PX = 50;
   const COURSE_LINE_PX = 18;
-  const CROSS_HALF_WIDTH_PX = 1.5;
   // Items slower than this in meters per second draw no course line.
   const MIN_MOVING_SPEED_MPS = 0.5;
   // Compass courses start at north while canvas angles start at east.
@@ -74,6 +82,8 @@
       this.selected = "";
       this.tiles = new Map();
       this.onselect = null;
+      this.tool = null;
+      this.usersAsSymbols = true;
       this.onmove = null;
       this.pointers = new Map();
       this.dragged = false;
@@ -324,6 +334,7 @@
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       for (const m of this.markers) {
+        if (m.v && m.v.sensor) this.drawSensor(m, m.v.sensor);
         const sh = m.shape;
         if (!sh) continue;
         const sel = m.uid === this.selected;
@@ -357,6 +368,24 @@
           }
         }
       }
+    }
+
+    // Draws a sensor's field of view as a wedge from the sensor out to its range.
+    drawSensor(m, sensor) {
+      const ctx = this.ctx;
+      const [x, y] = this.toScreen(m.lat, m.lon);
+      const r = this.metersToPx(m.lat, sensor.range);
+      const start = ((sensor.azimuth - sensor.fov / 2 - NORTH_FROM_EAST_DEGREES) * Math.PI) / 180;
+      const end = ((sensor.azimuth + sensor.fov / 2 - NORTH_FROM_EAST_DEGREES) * Math.PI) / 180;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.arc(x, y, r, start, end);
+      ctx.closePath();
+      ctx.fillStyle = sensor.fill || DEFAULT_SENSOR_FILL;
+      ctx.fill();
+      ctx.strokeStyle = withAlpha(sensor.stroke, 1) || DEFAULT_SENSOR_STROKE;
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
 
     drawFallback(z, x, y, sx, sy) {
@@ -438,9 +467,6 @@
         case "neutral":
           ctx.rect(x - r, y - r, r * 2, r * 2);
           break;
-        case "medevac":
-          ctx.rect(x - r - 1, y - r - 1, (r + 1) * 2, (r + 1) * 2);
-          break;
         case "point":
           ctx.moveTo(x - r, y - r);
           ctx.lineTo(x + r, y + r);
@@ -467,6 +493,7 @@
       ctx.stroke();
     }
 
+    // Draws every point and puts each name in a box above its icon, as ATAK does, skipping names that would overlap.
     drawMarkers() {
       const ctx = this.ctx;
       const pal = this.palette();
@@ -476,45 +503,54 @@
         neutral: "#aaffaa",
         unknown: "#ffff80",
         emergency: "#ff4d4f",
-        medevac: "#ffffff",
       };
       const font = "'Atkinson Hyperlegible Next', system-ui, sans-serif";
-      ctx.font = "600 12px " + font;
-      ctx.textBaseline = "middle";
       const rank = { emergency: 0, medevac: 0, friend: 1, hostile: 1, unknown: 2, point: 3, neutral: 4 };
       const sorted = this.markers.slice().sort((a, b) => (a.kind === "emergency") - (b.kind === "emergency"));
       const labels = [];
+      const redraw = () => this.draw();
       for (const m of sorted) {
         if (!Number.isFinite(m.lat) || !Number.isFinite(m.lon)) continue;
         const [x, y] = this.toScreen(m.lat, m.lon);
         const margin = OFFSCREEN_MARGIN_PX;
         if (x < -margin || y < -margin || x > this.width + margin || y > this.height + margin) continue;
-        const typ = m.type || (m.v && m.v.type) || "";
+        const v = m.v || {};
+        const priority = m.uid === this.selected ? -1 : (rank[m.kind] ?? 3);
+        const nameAbove = (top) => {
+          if (m.label && !v.hideLabel)
+            labels.push({ text: m.label, x: x, bottom: y - top - TakPoints.LABEL.gap, p: priority });
+        };
+        if (m.kind === "shape") {
+          const dotColor = withAlpha(m.shape.stroke, 1) || pal.text;
+          nameAbove(m.shape.closed ? TakPoints.disc(ctx, x, y, TakPoints.RADIUS_PX.center, dotColor) : 0);
+          continue;
+        }
+        if (v.model && Vehicles.find(v.model.name)) {
+          const reach = this.drawVehicle(m, v.model, x, y);
+          if (m.uid === this.selected) this.selectionBox(x, y, reach, pal);
+          nameAbove(TakPoints.RADIUS_PX.center);
+          continue;
+        }
+        if (m.uid === this.selected) this.selectionBox(x, y, MARKER_RADIUS_PX.symbol, pal);
+        const style = TakPoints.styleOf(v, { usersAsSymbols: this.usersAsSymbols });
+        const drawn = style && TakPoints.draw(ctx, style, m, x, y, redraw);
+        if (drawn) {
+          if (!drawn.named) nameAbove(drawn.top);
+          continue;
+        }
+        const typ = m.type || v.type || "";
         const milsym =
           this.symbology !== "simple" &&
-          window.MilSym &&
           (m.kind === "friend" || m.kind === "hostile" || m.kind === "neutral" || m.kind === "unknown") &&
           typ.startsWith("a-");
         let r = milsym ? MARKER_RADIUS_PX.symbol : MARKER_RADIUS_PX.dot;
         if (m.kind === "emergency") r = MARKER_RADIUS_PX.emergency;
-        if (m.kind === "shape") {
-          if (m.label) labels.push({ m: m, x: x + 6, y: y, r: 0, p: m.uid === this.selected ? -1 : 3 });
-          continue;
-        }
-        if (m.uid === this.selected) {
-          ctx.beginPath();
-          ctx.rect(x - r - 6, y - r - 6, (r + 6) * 2, (r + 6) * 2);
-          ctx.strokeStyle = pal.select;
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
         if (milsym) {
-          MilSym.draw(ctx, typ, x, y, 8, pal.ink);
-          if (Number.isFinite(m.course) && m.speed > MIN_MOVING_SPEED_MPS) this.leader(x, y, r, m.course, pal);
-          if (m.label)
-            labels.push({ m: m, x: x + r + 6, y: y, r: r, p: m.uid === this.selected ? -1 : (rank[m.kind] ?? 3) });
+          const frame = MilSym.draw(ctx, typ, x, y, MilSym.fitSize(typ, SYMBOL_BOX_PX), pal.ink);
+          if (frame && TakPoints.isMoving(m)) {
+            TakPoints.courseWedge(ctx, x, y, TakPoints.frameReach(frame, m.course), m.course, SYMBOL_COURSE_COLOR);
+          }
+          nameAbove(frame ? -frame.top : r);
           continue;
         }
         this.shape(m.kind, x, y, r);
@@ -531,12 +567,7 @@
           ctx.strokeStyle = pal.ink;
           ctx.lineWidth = 1.5;
           ctx.stroke();
-          if (m.kind === "medevac") {
-            ctx.fillStyle = "#d92d20";
-            const arm = CROSS_HALF_WIDTH_PX;
-            ctx.fillRect(x - arm, y - r + 1, arm * 2, (r - 1) * 2);
-            ctx.fillRect(x - r + 1, y - arm, (r - 1) * 2, arm * 2);
-          } else if (m.kind === "emergency") {
+          if (m.kind === "emergency") {
             ctx.beginPath();
             ctx.arc(x, y, r + 4, 0, Math.PI * 2);
             ctx.strokeStyle = fill.emergency;
@@ -544,46 +575,74 @@
             ctx.stroke();
             ctx.fillStyle = "#ffffff";
             ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
             ctx.font = "700 11px " + font;
             ctx.fillText("!", x, y + HALF_PIXEL_PX);
-            ctx.font = "600 12px " + font;
           } else if (m.kind === "unknown") {
             ctx.fillStyle = pal.ink;
             ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
             ctx.font = "700 9px " + font;
             ctx.fillText("?", x, y + HALF_PIXEL_PX);
-            ctx.font = "600 12px " + font;
           }
           if (Number.isFinite(m.course) && m.speed > MIN_MOVING_SPEED_MPS) this.leader(x, y, r, m.course, pal);
         }
-        if (m.label)
-          labels.push({ m: m, x: x + r + 6, y: y, r: r, p: m.uid === this.selected ? -1 : (rank[m.kind] ?? 3) });
+        nameAbove(m.kind === "emergency" ? r + 4 : r);
       }
       labels.sort((a, b) => a.p - b.p);
       const placed = [];
-      ctx.textAlign = "left";
-      ctx.lineWidth = 3.5;
-      ctx.lineJoin = "round";
       for (const l of labels) {
-        const w = ctx.measureText(l.m.label).width;
-        const box = { x0: l.x - 2, y0: l.y - 8, x1: l.x + w + 2, y1: l.y + 8 };
+        const box = TakPoints.labelBox(ctx, l.text, l.x, l.bottom);
         if (placed.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) continue;
         placed.push(box);
-        ctx.strokeStyle = pal.halo;
-        ctx.strokeText(l.m.label, l.x, l.y);
-        ctx.fillStyle = pal.text;
-        ctx.fillText(l.m.label, l.x, l.y);
+        TakPoints.drawLabel(ctx, l.text, l.x, l.bottom, null);
       }
+    }
+
+    // Draws an ATAK vehicle model from above at its real size and returns how far it reaches in pixels.
+    drawVehicle(m, model, x, y) {
+      const pxPerMeter = this.metersToPx(m.lat, 1);
+      const reach = Vehicles.reachPx(model.name, pxPerMeter);
+      if (1 / pxPerMeter <= MAX_VEHICLE_METERS_PER_PX) {
+        const look = { tint: model.fill, outline: model.outline, stroke: model.stroke, weight: model.weight };
+        Vehicles.draw(this.ctx, model.name, x, y, pxPerMeter, m.course, look);
+      }
+      const dot = TakPoints.disc(
+        this.ctx,
+        x,
+        y,
+        TakPoints.RADIUS_PX.center,
+        withAlpha(model.stroke, 1) || VEHICLE_DOT_COLOR,
+      );
+      return Math.max(reach, dot);
+    }
+
+    // How far from its center a tap still picks a point, wider for a vehicle model drawn larger than its icon.
+    hitRadius(m) {
+      const model = m.v && m.v.model;
+      if (!model) return POINT_HIT_PX;
+      return Math.max(POINT_HIT_PX, Vehicles.reachPx(model.name, this.metersToPx(m.lat, 1)));
+    }
+
+    selectionBox(x, y, r, pal) {
+      const ctx = this.ctx;
+      ctx.beginPath();
+      ctx.rect(x - r - 6, y - r - 6, (r + 6) * 2, (r + 6) * 2);
+      ctx.strokeStyle = pal.select;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
 
     hit(px, py) {
       let best = null,
-        bestD = 14 * 14;
+        bestD = Infinity;
       for (const m of this.markers) {
         if (m.kind === "shape") continue;
         const [x, y] = this.toScreen(m.lat, m.lon);
-        const d = (x - px) * (x - px) + (y - py) * (y - py);
-        if (d <= bestD) {
+        const d = Math.hypot(x - px, y - py);
+        if (d <= this.hitRadius(m) && d <= bestD) {
           best = m;
           bestD = d;
         }
@@ -611,6 +670,19 @@
         }
       }
       return best;
+    }
+
+    // Hands a tap to the active map tool, or selects what is under it.
+    tap(px, py) {
+      const [lat, lon] = this.toLatLon(px, py);
+      if (this.tool) {
+        this.tool.tap(lat, lon);
+        return;
+      }
+      const m = this.hit(px, py);
+      this.selected = m ? m.uid : "";
+      this.draw();
+      if (this.onselect) this.onselect(m, lat, lon);
     }
 
     local(ev) {
@@ -672,11 +744,7 @@
         c.classList.remove("dragging");
         if (ev.type === "pointerup" && !wasDrag && this.pointers.size === 0) {
           const p = this.local(ev);
-          const m = this.hit(p[0], p[1]);
-          const [lat, lon] = this.toLatLon(p[0], p[1]);
-          this.selected = m ? m.uid : "";
-          this.draw();
-          if (this.onselect) this.onselect(m, lat, lon);
+          this.tap(p[0], p[1]);
         }
         if (this.pointers.size === 0) last = null;
         else last = [...this.pointers.values()][0];
