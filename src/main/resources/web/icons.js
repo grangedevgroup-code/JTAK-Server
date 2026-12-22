@@ -67,6 +67,29 @@
     annotate: '<rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 16l3.5-4 2.5 3 2-2 2 3M14 8.5h.01"/>',
     help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/>',
     signout: '<path d="M14 4H5v16h9M10 12h11M17.5 8.5L21 12l-3.5 3.5"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    minus: '<path d="M5 12h14"/>',
+    fit: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><circle cx="12" cy="12" r="2.5"/>',
+    crosshair: '<circle cx="12" cy="12" r="5"/><path d="M12 2v7M12 15v7M2 12h7M15 12h7"/>',
+    pin: '<path d="M12 21.5c-4-4.5-6.5-8-6.5-11.5a6.5 6.5 0 0 1 13 0c0 3.5-2.5 7-6.5 11.5z"/><circle cx="12" cy="10" r="2.3"/>',
+    shapes: '<rect x="3" y="3" width="11" height="11"/><circle cx="15.5" cy="15.5" r="5.5"/>',
+    ruler: '<path d="M3 16.5L16.5 3 21 7.5 7.5 21zM7 12.5l2 2M10 9.5l2 2M13 6.5l2 2"/>',
+    route:
+      '<circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="5" r="2.2"/><path d="M7.2 19H16a3.5 3.5 0 0 0 0-7H8a3.5 3.5 0 0 1 0-7h8.8"/>',
+    trail:
+      '<circle cx="4" cy="20" r="1.3"/><circle cx="9" cy="17" r="1.3"/><circle cx="12" cy="12" r="1.3"/><path d="M15 9l5-5M20 9V4h-5"/>',
+    fullscreen: '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>',
+    windowed: '<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>',
+    rectangle: '<rect x="3" y="6" width="18" height="12"/>',
+    polygon: '<path d="M12 3l9 7-3.5 10h-11L3 10z"/>',
+    line: '<path d="M3 18l6-9 5 5 7-9"/>',
+    freehand: '<path d="M3 16c3-9 6-11 7-7s-2 9 1 9 4-8 6-8 1 5 4 4"/>',
+    circle: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/>',
+    ellipse: '<ellipse cx="12" cy="12" rx="10" ry="5.5"/>',
+    rangering: '<circle cx="12" cy="12" r="9"/><path d="M12 12l6.5-6.5"/><circle cx="12" cy="12" r="1"/>',
+    rangebearing: '<path d="M4 20L20 4M12 4h8v8"/>',
+    edit: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>',
+    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14"/>',
   };
 
   // Outline style shared by every icon, which a shape can override with its own attributes.

@@ -20,8 +20,14 @@ JTAK Server is one Java program. It has no third-party runtime libraries: HTTP, 
 | `fed/` | Federation with other TAK servers, v1 and v2 |
 | `media/`, `voice/`, `mqtt/`, `mesh/`, `proto/` | Video streaming, Mumble voice, the MQTT broker, Meshtastic and protobuf encoding |
 | `install/` | Installing the service and firewall rules on each operating system |
-| `util/` | Small shared helpers for JSON, XML, CSV, QR codes and host names (`Hosts`) |
-| `src/main/resources/web/` | The dashboard: `app.js` (pages), `map.js` (map), `symbols.js` (military symbols), `app.css` |
+| `util/` | Small shared helpers for JSON, XML, CSV, QR codes, host names (`Hosts`), and positions: `Geo`, `Utm`, `Mgrs` and `MagneticField` |
+| `src/main/resources/web/` | The dashboard: `app.js` (pages), `app.css`, and the situation map in the files below |
+| `web/mappage.js` | The situation map page: toolbar, readouts, lists and the selected item |
+| `web/map.js` | The map itself: tiles, panning and zooming, and drawing points, shapes and tracks |
+| `web/geo.js` | Distances, bearings, areas and MGRS, and the text the map shows for them |
+| `web/maptools.js`, `web/palettes.js`, `web/drawings.js`, `web/sketch.js` | The tool panel, the point dropper, the drawing tools, and a drawing in progress |
+| `web/mapdetails.js` | The rows about a drawing's size and a casualty report |
+| `web/takpoints.js`, `web/symbols.js`, `web/vehicles.js` | ATAK's point styles, military symbols and vehicle models |
 | `src/test/java/` | Unit and integration tests, run headless with `./gradlew test` |
 | `src/fuzz/java/` | Fuzz tests for the parsers, run with `./gradlew fuzzTest` |
 | `plugin-host/` | A separate program that runs TAK Server plugins and talks to JTAK over its plugin API |

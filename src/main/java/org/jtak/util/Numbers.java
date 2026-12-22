@@ -10,4 +10,27 @@ public final class Numbers {
         double scale = Math.pow(10, places);
         return Math.round(value * scale) / scale;
     }
+
+    /** The whole number in the text, or an exception whose message names the text. */
+    public static int wholeNumber(String text) {
+        try {
+            return Integer.parseInt(text.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("\"" + text + "\" is not a whole number", e);
+        }
+    }
+
+    /** The finite number in the text, or an exception whose message names the text. */
+    public static double decimal(String text) {
+        double value = Double.NaN;
+        try {
+            value = Double.parseDouble(text.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("\"" + text + "\" is not a number", e);
+        }
+        if (!Double.isFinite(value)) {
+            throw new IllegalArgumentException("\"" + text + "\" is not a finite number");
+        }
+        return value;
+    }
 }

@@ -25,7 +25,7 @@ class UtmTest {
         assertEquals(zone, p.zone());
         assertEquals(easting, p.easting(), TOLERANCE_METERS);
         assertEquals(northing, lat < 0 ? p.northing() + SOUTHERN_FALSE_NORTHING_METERS : p.northing(), TOLERANCE_METERS);
-        Utm.Position back = Utm.toPosition(p);
+        Geo.Position back = Utm.toPosition(p);
         assertEquals(lat, back.lat(), TOLERANCE_DEGREES);
         assertEquals(lon, back.lon(), TOLERANCE_DEGREES);
     }

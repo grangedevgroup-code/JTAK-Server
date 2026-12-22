@@ -14,10 +14,31 @@
   const MAX_CACHED_TILES = 600;
 
   // Shape drawing in pixels, with a wider line for routes and selected shapes.
-  const SHAPE_FILL_ALPHA = 0.35;
-  const LINE_WIDTH_PX = { shape: 2, route: 3, min: 1.5, max: 6, selectedExtra: 1.5 };
-  const VERTEX_RADIUS_PX = 3.5;
+  const LINE_WIDTH_PX = { shape: 2, route: 3, min: 1.5, max: 10, selectedExtra: 1.5 };
+  const MIN_SHAPE_RADIUS_PX = 2;
+  const SHAPE_HIT_PX = 8;
+  const ROUTE_COLOR = "#ffffff";
+  // Dash and gap lengths as multiples of the line width, where a dot is a very short dash with round ends.
+  const DASHED = { dash: 3, gap: 2 };
+  const DOT_DASH_PX = 0.1;
+  // The white dots on the points of a drawing in progress.
+  const SKETCH_HANDLE_RADIUS_PX = 4;
+  const SKETCH_HANDLE_COLOR = "#ffffff";
+  // ATAK ends a range and bearing line in an open arrowhead of this length and spread.
+  const ARROW_HEAD = { lengthPx: 11, spreadDegrees: 28 };
+  // ATAK draws a dot at the center of these shapes, with the name above it.
+  const CENTER_DOT_KINDS = new Set(["rectangle", "polygon", "circle", "ellipse", "range-ring"]);
+  const WAYPOINT_LABEL_PRIORITY = 3;
   const HALF_PIXEL_PX = 0.5;
+
+  // The color of each affiliation, which the legend shows as well.
+  const AFFILIATION_COLORS = {
+    friend: "#80e0ff",
+    hostile: "#ff8080",
+    neutral: "#aaffaa",
+    unknown: "#ffff80",
+    emergency: "#ff4d4f",
+  };
 
   // Marker radii in pixels, how far past the view markers are still drawn, and the course line length.
   const MARKER_RADIUS_PX = { dot: 6, symbol: 11, emergency: 8 };
@@ -82,9 +103,17 @@
       this.selected = "";
       this.tiles = new Map();
       this.onselect = null;
+      // The tool that takes taps, pointer moves and, when it draws by dragging, the drags that would pan the map.
       this.tool = null;
+      this.toolDragging = false;
+      // A drawing in progress, as a marker with a shape and the points to mark.
+      this.sketch = null;
       this.usersAsSymbols = true;
       this.onmove = null;
+      // Called after every redraw, so readouts can follow the view.
+      this.onview = null;
+      // Where the pointer is over the map in pixels, or null when it is elsewhere.
+      this.pointerPx = null;
       this.pointers = new Map();
       this.dragged = false;
       this.pending = false;
@@ -114,7 +143,23 @@
       this.height = Math.max(1, Math.round(r.height));
       this.canvas.width = Math.round(this.width * this.dpr);
       this.canvas.height = Math.round(this.height * this.dpr);
+      this.zoom = Math.max(this.zoom, this.minZoom());
+      this.keepInWorld();
       this.draw();
+    }
+
+    // The lowest zoom at which the world is at least as tall as the view.
+    minZoom() {
+      return Math.max(MIN_ZOOM, Math.ceil(Math.log2(this.height / TILE)));
+    }
+
+    // Moves the center so the top and bottom edges of the world never come into view.
+    keepInWorld() {
+      const size = worldSize(this.zoom);
+      const half = Math.min(this.height / 2, size / 2);
+      const [x, y] = this.center();
+      const nearestY = Math.max(half, Math.min(size - half, y));
+      if (nearestY !== y) [this.lat, this.lon] = unproject(x, nearestY, this.zoom);
     }
 
     center() {
@@ -139,12 +184,13 @@
     setView(lat, lon, zoom) {
       this.lat = clampLat(lat);
       this.lon = lon;
-      if (zoom !== undefined) this.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoom)));
+      if (zoom !== undefined) this.zoom = Math.max(this.minZoom(), Math.min(MAX_ZOOM, Math.round(zoom)));
+      this.keepInWorld();
       this.draw();
     }
 
     zoomAt(delta, px, py) {
-      const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom + delta));
+      const next = Math.max(this.minZoom(), Math.min(MAX_ZOOM, this.zoom + delta));
       if (next === this.zoom) return;
       if (px === undefined) {
         px = this.width / 2;
@@ -156,16 +202,16 @@
       const [clat, clon] = unproject(x - (px - this.width / 2), y - (py - this.height / 2), this.zoom);
       this.lat = clampLat(clat);
       this.lon = clon;
+      this.keepInWorld();
       this.draw();
     }
 
     panBy(dx, dy) {
       const [cx, cy] = this.center();
-      const s = worldSize(this.zoom);
-      const ny = Math.max(0, Math.min(s, cy - dy));
-      const [lat, lon] = unproject(cx - dx, ny, this.zoom);
+      const [lat, lon] = unproject(cx - dx, cy - dy, this.zoom);
       this.lat = clampLat(lat);
       this.lon = lon;
+      this.keepInWorld();
       this.draw();
     }
 
@@ -185,7 +231,7 @@
         maxLon = Math.max(maxLon, p.lon);
       }
       let z = maxZoom || MAX_FIT_ZOOM;
-      for (; z > MIN_ZOOM; z--) {
+      for (; z > this.minZoom(); z--) {
         const [x1, y1] = project(maxLat, minLon, z);
         const [x2, y2] = project(minLat, maxLon, z);
         if (Math.abs(x2 - x1) < this.width * FIT_VIEW_FRACTION && Math.abs(y2 - y1) < this.height * FIT_VIEW_FRACTION)
@@ -303,6 +349,7 @@
       this.drawTracks();
       this.drawShapes();
       this.drawMarkers();
+      if (this.onview) this.onview();
     }
 
     metersToPx(lat, meters) {
@@ -315,59 +362,116 @@
       ctx.beginPath();
       if (sh.radius) {
         const [x, y] = this.toScreen(m.lat, m.lon);
-        const rx = Math.max(2, this.metersToPx(m.lat, sh.radius));
-        const ry = Math.max(2, this.metersToPx(m.lat, sh.minor || sh.radius));
-        ctx.ellipse(x, y, rx, ry, ((sh.angle || 0) * Math.PI) / 180, 0, Math.PI * 2);
+        const rx = Math.max(MIN_SHAPE_RADIUS_PX, this.metersToPx(m.lat, sh.radius));
+        const ry = Math.max(MIN_SHAPE_RADIUS_PX, this.metersToPx(m.lat, sh.minor || sh.radius));
+        ctx.ellipse(x, y, rx, ry, MapGeo.toRadians((sh.angle || 0) - NORTH_FROM_EAST_DEGREES), 0, Math.PI * 2);
         return;
       }
-      sh.points.forEach((p, i) => {
-        const [x, y] = this.toScreen(p[0], p[1]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+      for (const line of shapeLines(sh)) {
+        line.forEach((p, i) => {
+          const [x, y] = this.toScreen(p[0], p[1]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+      }
       if (sh.closed) ctx.closePath();
+    }
+
+    shapeLineWidth(sh, isSelected) {
+      const wanted = sh.width || (sh.route ? LINE_WIDTH_PX.route : LINE_WIDTH_PX.shape);
+      const extra = isSelected ? LINE_WIDTH_PX.selectedExtra : 0;
+      return Math.min(Math.max(wanted, LINE_WIDTH_PX.min), LINE_WIDTH_PX.max) + extra;
     }
 
     drawShapes() {
       const ctx = this.ctx;
       const pal = this.palette();
+      this.shapeLabels = [];
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       for (const m of this.markers) {
         if (m.v && m.v.sensor) this.drawSensor(m, m.v.sensor);
-        const sh = m.shape;
-        if (!sh) continue;
-        const sel = m.uid === this.selected;
-        const color = withAlpha(sh.stroke, 1) || (sh.route ? pal.track : pal.text);
-        this.shapePath(m);
-        if (sh.closed && sh.fill) {
-          ctx.fillStyle = withAlpha(sh.fill, SHAPE_FILL_ALPHA, true);
-          ctx.fill();
-        }
-        const wanted = sh.width || (sh.route ? LINE_WIDTH_PX.route : LINE_WIDTH_PX.shape);
-        const extra = sel ? LINE_WIDTH_PX.selectedExtra : 0;
-        const w = Math.min(Math.max(wanted, LINE_WIDTH_PX.min), LINE_WIDTH_PX.max) + extra;
-        ctx.strokeStyle = pal.halo;
-        ctx.lineWidth = w + 3;
-        ctx.stroke();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = w;
-        if (sh.route) ctx.setLineDash([10, 6]);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        if (sh.route && sh.points) {
-          for (const p of sh.points) {
-            const [x, y] = this.toScreen(p[0], p[1]);
-            ctx.beginPath();
-            ctx.arc(x, y, VERTEX_RADIUS_PX, 0, Math.PI * 2);
-            ctx.fillStyle = color;
-            ctx.fill();
-            ctx.strokeStyle = pal.ink;
-            ctx.lineWidth = 1;
-            ctx.stroke();
-          }
-        }
+        if (m.shape) this.drawShape(m, pal);
       }
+      if (this.sketch) this.drawSketch(pal);
+    }
+
+    // Draws one drawing the way ATAK does, in its own colors.
+    drawShape(m, pal) {
+      const ctx = this.ctx;
+      const sh = m.shape;
+      const color = withAlpha(sh.stroke, 1) || (sh.route ? ROUTE_COLOR : pal.text);
+      const width = this.shapeLineWidth(sh, m.uid === this.selected);
+      this.shapePath(m);
+      if (sh.closed && isVisible(sh.fill)) {
+        ctx.fillStyle = sh.fill;
+        ctx.fill();
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dashPattern(sh.dash, width));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (sh.kind === "range-bearing") this.drawRangeBearing(sh, color, width);
+      if (sh.route) this.drawWaypoints(sh, color);
+      if (sh.labels && sh.radius && sh.kind !== "ellipse") this.drawRadiusLabel(m);
+    }
+
+    drawSketch(pal) {
+      if (this.sketch.marker) this.drawShape(this.sketch.marker, pal);
+      for (const [lat, lon] of this.sketch.handles) {
+        const [x, y] = this.toScreen(lat, lon);
+        TakPoints.disc(this.ctx, x, y, SKETCH_HANDLE_RADIUS_PX, SKETCH_HANDLE_COLOR);
+      }
+    }
+
+    // Draws the open arrowhead of a range and bearing line, and its readout once the line is long enough to hold it.
+    drawRangeBearing(sh, color, width) {
+      const ctx = this.ctx;
+      const [start, end] = sh.points.map((p) => this.toScreen(p[0], p[1]));
+      const heading = Math.atan2(end[1] - start[1], end[0] - start[0]);
+      const headLength = ARROW_HEAD.lengthPx + width;
+      const spread = MapGeo.toRadians(ARROW_HEAD.spreadDegrees);
+      ctx.beginPath();
+      for (const angle of [heading - spread, heading + spread]) {
+        ctx.moveTo(end[0], end[1]);
+        ctx.lineTo(end[0] - Math.cos(angle) * headLength, end[1] - Math.sin(angle) * headLength);
+      }
+      ctx.stroke();
+
+      const isLeftToRight = Math.abs(heading) <= Math.PI / 2;
+      const arrow = isLeftToRight ? "→ " : "← ";
+      const bearing = MapGeo.bearingText(sh.shownBearing, sh.northRef);
+      const text = arrow + bearing + "   " + MapGeo.rangeText(sh.range, sh.units);
+      const box = TakPoints.labelBox(ctx, text, 0, 0);
+      const lineLength = Math.hypot(end[0] - start[0], end[1] - start[1]);
+      if (lineLength < box.x1 - box.x0 + headLength * 2) return;
+      ctx.save();
+      ctx.translate((start[0] + end[0]) / 2, (start[1] + end[1]) / 2);
+      ctx.rotate(isLeftToRight ? heading : heading + Math.PI);
+      TakPoints.drawLabel(ctx, text, 0, TakPoints.LABEL.height / 2, null);
+      ctx.restore();
+    }
+
+    drawWaypoints(sh, color) {
+      const r = TakPoints.RADIUS_PX.waypoint;
+      sh.points.forEach((p, i) => {
+        const [x, y] = this.toScreen(p[0], p[1]);
+        TakPoints.disc(this.ctx, x, y, r, color);
+        const name = sh.names && sh.names[i];
+        const bottom = y - r - TakPoints.LABEL.gap;
+        if (name) this.shapeLabels.push({ text: name, x: x, bottom: bottom, p: WAYPOINT_LABEL_PRIORITY });
+      });
+    }
+
+    // Writes a circle's radius on the bottom of its ring once the ring is wider than the text, as ATAK does.
+    drawRadiusLabel(m) {
+      const [x, y] = this.toScreen(m.lat, m.lon);
+      const r = this.metersToPx(m.lat, m.shape.radius);
+      const text = MapGeo.rangeText(m.shape.radius, "metric");
+      const box = TakPoints.labelBox(this.ctx, text, x, y);
+      if (r < box.x1 - box.x0) return;
+      TakPoints.drawLabel(this.ctx, text, x, y + r + TakPoints.LABEL.height / 2, null);
     }
 
     // Draws a sensor's field of view as a wedge from the sensor out to its range.
@@ -375,8 +479,8 @@
       const ctx = this.ctx;
       const [x, y] = this.toScreen(m.lat, m.lon);
       const r = this.metersToPx(m.lat, sensor.range);
-      const start = ((sensor.azimuth - sensor.fov / 2 - NORTH_FROM_EAST_DEGREES) * Math.PI) / 180;
-      const end = ((sensor.azimuth + sensor.fov / 2 - NORTH_FROM_EAST_DEGREES) * Math.PI) / 180;
+      const start = MapGeo.toRadians(sensor.azimuth - sensor.fov / 2 - NORTH_FROM_EAST_DEGREES);
+      const end = MapGeo.toRadians(sensor.azimuth + sensor.fov / 2 - NORTH_FROM_EAST_DEGREES);
       ctx.beginPath();
       ctx.moveTo(x, y);
       ctx.arc(x, y, r, start, end);
@@ -497,17 +601,11 @@
     drawMarkers() {
       const ctx = this.ctx;
       const pal = this.palette();
-      const fill = {
-        friend: "#80e0ff",
-        hostile: "#ff8080",
-        neutral: "#aaffaa",
-        unknown: "#ffff80",
-        emergency: "#ff4d4f",
-      };
+      const fill = AFFILIATION_COLORS;
       const font = "'Atkinson Hyperlegible Next', system-ui, sans-serif";
       const rank = { emergency: 0, medevac: 0, friend: 1, hostile: 1, unknown: 2, point: 3, neutral: 4 };
       const sorted = this.markers.slice().sort((a, b) => (a.kind === "emergency") - (b.kind === "emergency"));
-      const labels = [];
+      const labels = this.shapeLabels.slice();
       const redraw = () => this.draw();
       for (const m of sorted) {
         if (!Number.isFinite(m.lat) || !Number.isFinite(m.lon)) continue;
@@ -522,7 +620,9 @@
         };
         if (m.kind === "shape") {
           const dotColor = withAlpha(m.shape.stroke, 1) || pal.text;
-          nameAbove(m.shape.closed ? TakPoints.disc(ctx, x, y, TakPoints.RADIUS_PX.center, dotColor) : 0);
+          if (CENTER_DOT_KINDS.has(m.shape.kind)) {
+            nameAbove(TakPoints.disc(ctx, x, y, TakPoints.RADIUS_PX.center, dotColor));
+          }
           continue;
         }
         if (v.model && Vehicles.find(v.model.name)) {
@@ -639,7 +739,7 @@
       let best = null,
         bestD = Infinity;
       for (const m of this.markers) {
-        if (m.kind === "shape") continue;
+        if (m.shape && !CENTER_DOT_KINDS.has(m.shape.kind)) continue;
         const [x, y] = this.toScreen(m.lat, m.lon);
         const d = Math.hypot(x - px, y - py);
         if (d <= this.hitRadius(m) && d <= bestD) {
@@ -648,7 +748,7 @@
         }
       }
       if (best) return best;
-      bestD = 8 * 8;
+      bestD = SHAPE_HIT_PX ** 2;
       for (const m of this.markers) {
         const sh = m.shape;
         if (!sh) continue;
@@ -658,11 +758,13 @@
           const r = this.metersToPx(m.lat, sh.radius);
           const c = Math.hypot(px - x, py - y);
           d = c <= r ? 0 : (c - r) * (c - r);
-        } else if (sh.points) {
-          const pts = sh.points.map((p) => this.toScreen(p[0], p[1]));
-          if (sh.closed) pts.push(pts[0]);
-          for (let i = 1; i < pts.length; i++) d = Math.min(d, segDist2(px, py, pts[i - 1], pts[i]));
-          if (sh.closed && sh.fill && inPoly(px, py, pts)) d = 0;
+        } else {
+          for (const line of shapeLines(sh)) {
+            const pts = line.map((p) => this.toScreen(p[0], p[1]));
+            if (sh.closed) pts.push(pts[0]);
+            for (let i = 1; i < pts.length; i++) d = Math.min(d, segDist2(px, py, pts[i - 1], pts[i]));
+            if (sh.closed && isVisible(sh.fill) && inPoly(px, py, pts)) d = 0;
+          }
         }
         if (d <= bestD) {
           best = m;
@@ -685,6 +787,12 @@
       if (this.onselect) this.onselect(m, lat, lon);
     }
 
+    endToolDrag() {
+      if (!this.toolDragging) return;
+      this.toolDragging = false;
+      if (this.tool) this.tool.dragEnd();
+    }
+
     local(ev) {
       const r = this.canvas.getBoundingClientRect();
       return [ev.clientX - r.left, ev.clientY - r.top];
@@ -699,17 +807,31 @@
         this.pointers.set(ev.pointerId, this.local(ev));
         this.dragged = false;
         if (this.pointers.size === 2) {
+          this.endToolDrag();
           const [a, b] = [...this.pointers.values()];
           pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]) };
         }
         last = this.local(ev);
+        if (this.tool && this.tool.drags && this.pointers.size === 1) {
+          this.toolDragging = true;
+          this.tool.dragStart(...this.toLatLon(last[0], last[1]));
+        }
+      });
+      c.addEventListener("pointerleave", () => {
+        this.pointerPx = null;
       });
       c.addEventListener("pointermove", (ev) => {
         const p = this.local(ev);
+        this.pointerPx = p;
         if (this.onmove) {
           const [lat, lon] = this.toLatLon(p[0], p[1]);
           this.onmove(lat, lon);
         }
+        if (this.toolDragging && this.pointers.has(ev.pointerId)) {
+          this.tool.drag(...this.toLatLon(p[0], p[1]));
+          return;
+        }
+        if (this.tool && this.pointers.size === 0) this.tool.hover(...this.toLatLon(p[0], p[1]));
         if (!this.pointers.has(ev.pointerId)) return;
         this.pointers.set(ev.pointerId, p);
         if (this.pointers.size === 2 && pinch) {
@@ -742,6 +864,11 @@
         this.pointers.delete(ev.pointerId);
         if (this.pointers.size < 2) pinch = null;
         c.classList.remove("dragging");
+        if (this.toolDragging) {
+          this.endToolDrag();
+          last = null;
+          return;
+        }
         if (ev.type === "pointerup" && !wasDrag && this.pointers.size === 0) {
           const p = this.local(ev);
           this.tap(p[0], p[1]);
@@ -766,18 +893,34 @@
         { passive: false },
       );
       c.addEventListener("dblclick", (ev) => {
+        if (this.tool) return;
         const p = this.local(ev);
         this.zoomAt(ev.shiftKey ? -1 : 1, p[0], p[1]);
       });
     }
   }
 
-  function withAlpha(c, a, cap) {
-    const m = /^rgba\((\d+),(\d+),(\d+),([\d.]+)\)$/.exec(c || "");
-    if (!m) return "";
-    const cur = Number(m[4]);
-    if (!cap && cur === 0) return "";
-    return "rgba(" + m[1] + "," + m[2] + "," + m[3] + "," + (cap ? Math.min(cur, a) : a) + ")";
+  // Gives a color from the server another opacity, or returns nothing for a missing or fully clear one.
+  function withAlpha(color, alpha) {
+    const channels = /^rgba\((\d+,\d+,\d+),([\d.]+)\)$/.exec(color || "");
+    if (!channels || Number(channels[2]) === 0) return "";
+    return "rgba(" + channels[1] + "," + alpha + ")";
+  }
+
+  // Says whether a color from the server can be seen, which a fully clear one cannot.
+  function isVisible(color) {
+    return Boolean(withAlpha(color, 1));
+  }
+
+  // The lines a shape is drawn with, where only freehand drawings have more than one.
+  function shapeLines(sh) {
+    return sh.lines || [sh.points];
+  }
+
+  function dashPattern(dash, width) {
+    if (dash === "dashed") return [width * DASHED.dash, width * DASHED.gap];
+    if (dash === "dotted") return [DOT_DASH_PX, width * DASHED.gap];
+    return [];
   }
 
   function segDist2(px, py, a, b) {
@@ -814,6 +957,8 @@
     }
     return "point";
   };
+
+  SlippyMap.AFFILIATION_COLORS = AFFILIATION_COLORS;
 
   window.SlippyMap = SlippyMap;
 })();

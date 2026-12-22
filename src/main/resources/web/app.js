@@ -12,7 +12,6 @@
   const BYTES_PER_KB = 1024;
   const BYTES_PER_MB = 1024 * 1024;
   const MAX_LATITUDE_DEGREES = 90;
-  const KMH_PER_METER_PER_SECOND = 3.6;
 
   // Ports the server uses when the matching setting is empty.
   const DEFAULT_PORT = {
@@ -53,7 +52,6 @@
   // Widths of the level and source columns in a copied log, in characters.
   const LOG_COLUMN_CHARS = { level: 7, source: 14 };
   const CALL_ID_BYTES = 12;
-  const STREET_ZOOM = 13;
   const SCROLL_SLACK_PX = 20;
 
   // Live video keeps this many seconds buffered, and jumps ahead when it falls too far behind.
@@ -5052,224 +5050,21 @@
     return h("button", Object.assign({ type: "button" }, attrs || {}), label);
   }
 
-  async function pageMap() {
-    const canvas = h("canvas", { class: "map-canvas" });
-    const info = h("div", { class: "body" }, h("div", { class: "empty" }, "Select a marker or a name in the list."));
-    const list = h("div", { class: "map-list" });
-    const bm = await api("GET", "/api/basemaps");
-    let layer = stored("jtak-basemap", "") || bm.default;
-    if (!bm.basemaps.some((b) => b.id === layer)) layer = bm.default;
-    const credit = h("span", { class: "hint" });
-    const picker = h(
-      "select",
-      { "aria-label": "Base map", onchange: () => setLayer(picker.value) },
-      bm.basemaps.map((b) => h("option", { value: b.id, selected: b.id === layer }, b.name)),
-    );
-    const map = new SlippyMap(canvas, {
-      tileUrl: "/api/tiles/" + layer + "/{z}/{x}/{y}",
-      lat: 39,
-      lon: -98,
-      zoom: 4,
-      dark: true,
-    });
-    const setLayer = (id) => {
-      layer = id;
-      store("jtak-basemap", id);
-      map.setTileUrl("/api/tiles/" + id + "/{z}/{x}/{y}");
-      const b = bm.basemaps.find((x) => x.id === id);
-      credit.textContent = (b && b.attribution) || "";
-      map.setStyle("none", id !== "osm");
-    };
-    setLayer(layer);
-    let markers = [];
-    let fitted = false;
-    // A point placed here is selected once the server's map feed has it.
-    let justPlaced = "";
-    const select = (uid) => {
-      map.selected = uid;
-      map.setTracks([]);
-      const m = markers.find((x) => x.uid === uid);
-      if (!m) {
-        info.replaceChildren(h("div", { class: "empty" }, "Select a marker or a name in the list."));
-        map.draw();
-        return;
-      }
-      const d = m.v;
-      info.replaceChildren(
-        kv([
-          ["Callsign", d.callsign || d.uid],
-          ["Type", h("span", { class: "mono" }, d.type)],
-          ["Team / Role", [d.team, d.role].filter(Boolean).join(" / ")],
-          ["Position", h("span", { class: "mono" }, fmtPos(d.lat, d.lon))],
-          d.hae !== undefined ? ["Altitude", Math.round(d.hae) + " m HAE"] : null,
-          d.speed !== undefined
-            ? [
-                "Speed / Course",
-                (d.speed * KMH_PER_METER_PER_SECOND).toFixed(1) + " km/h, " + Math.round(d.course || 0) + "°",
-              ]
-            : null,
-          ["Last report", fmtTime(d.time) + (d.stale ? " (stale)" : "")],
-          d.remarks ? ["Remarks", d.remarks] : null,
-        ]),
-        h(
-          "p",
-          null,
-          btn("map", "Show track (last 6 hours)", {
-            onclick: async () => {
-              const t = await api("GET", "/api/tracks/" + encodeURIComponent(uid) + "?hours=6");
-              map.setTracks([{ points: t.points.map((p) => ({ lat: p[0], lon: p[1] })) }]);
-              map.draw();
-            },
-          }),
-        ),
-      );
-      map.draw();
-    };
-    map.onselect = (m) => select(m ? m.uid : "");
-    map.usersAsSymbols = stored("jtak-users-as-symbols", "on") === "on";
-    const load = async () => {
-      const data = await api("GET", "/api/map");
-      markers = data.map((d) => ({
-        uid: d.uid,
-        lat: d.lat,
-        lon: d.lon,
-        label: d.callsign || "",
-        kind: d.shape ? "shape" : SlippyMap.affiliation(d.type),
-        shape: d.shape,
-        type: d.type,
-        course: d.course,
-        speed: d.speed,
-        v: d,
-      }));
-      map.setMarkers(markers);
-      if (markers.some((m) => m.uid === justPlaced)) {
-        select(justPlaced);
-        justPlaced = "";
-      }
-      if (!fitted && markers.length && document.body.contains(canvas)) {
-        map.resize();
-        fitted = map.fit(
-          markers.filter((m) => !m.shape),
-          15,
-        );
-      }
-      const units = data
-        .filter((d) => !d.shape)
-        .sort((a, b) => (a.callsign || a.uid).localeCompare(b.callsign || b.uid));
-      list.replaceChildren(
-        units.length
-          ? table(
-              [
-                [
-                  "Name",
-                  (r) =>
-                    h(
-                      "a",
-                      {
-                        href: "#/map",
-                        onclick: (e) => {
-                          e.preventDefault();
-                          select(r.uid);
-                          map.setView(r.lat, r.lon, Math.max(map.zoom, STREET_ZOOM));
-                        },
-                      },
-                      r.callsign || r.uid,
-                    ),
-                ],
-                ["Last report", (r) => (r.stale ? h("span", { class: "status-off" }, fmtAgo(r.time)) : fmtAgo(r.time))],
-              ],
-              units,
-            )
-          : h("div", { class: "empty" }, "Nothing has reported a position in the last 24 hours."),
-      );
-      map.draw();
-    };
-    await load();
-    setTimeout(() => load().catch(() => {}), 0);
-    const poll = setInterval(() => {
-      if (!document.body.contains(canvas)) {
-        clearInterval(poll);
-        map.destroy();
-        return;
-      }
-      load().catch(() => clearInterval(poll));
-    }, PAGE_REFRESH_MS);
-    const dropper = PointPalettes.create({
+  function pageMap() {
+    return MapPage.render({
       h: h,
       api: api,
       stored: stored,
       store: store,
       field: field,
       flash: flash,
+      kv: kv,
+      fmtTime: fmtTime,
+      fmtAgo: fmtAgo,
       fmtPos: fmtPos,
-      map: map,
-      canvas: canvas,
       userName: me.name,
       isAdmin: me.admin,
-      names: () => markers.map((m) => m.label),
-      onplaced: (uid) => {
-        justPlaced = uid;
-        return load();
-      },
     });
-    const symbolsBox = h("input", {
-      type: "checkbox",
-      checked: map.usersAsSymbols,
-      onchange: () => {
-        map.usersAsSymbols = symbolsBox.checked;
-        store("jtak-users-as-symbols", symbolsBox.checked ? "on" : "off");
-        map.draw();
-      },
-    });
-    const symbolsRow = h("label", { class: "check map-option" }, symbolsBox, "Show users as 2525 symbols");
-    const stage = h("div", { class: "map-stage" });
-    const full = h(
-      "button",
-      {
-        type: "button",
-        class: "map-full",
-        "aria-label": "Full screen",
-        title: "Full screen",
-        onclick: () => {
-          if (document.fullscreenElement) document.exitFullscreen();
-          else if (stage.requestFullscreen)
-            stage
-              .requestFullscreen()
-              .catch((ex) => flash(info, "error", "Full screen is not available: " + ex.message));
-        },
-      },
-      "Full screen",
-    );
-    const onFull = () => {
-      if (!document.body.contains(stage)) {
-        document.removeEventListener("fullscreenchange", onFull);
-        return;
-      }
-      const on = document.fullscreenElement === stage;
-      full.textContent = on ? "Exit full screen" : "Full screen";
-      full.setAttribute("aria-label", full.textContent);
-      full.title = on ? "Exit full screen (Esc)" : "Full screen";
-    };
-    document.addEventListener("fullscreenchange", onFull);
-    if (!document.fullscreenEnabled) full.hidden = true;
-    stage.append(
-      canvas,
-      h("div", { class: "map-overlay" }, dropper.button, picker, full),
-      dropper.panel,
-      dropper.hint,
-      h("div", { class: "map-credit" }, "Drag to pan, scroll to zoom. ", credit),
-    );
-    return h(
-      "div",
-      { class: "map-layout" },
-      stage,
-      h(
-        "div",
-        { class: "map-side" },
-        panel("Units", h("div", { class: "body flush" }, symbolsRow, list)),
-        panel("Selected", info),
-      ),
-    );
   }
 
   async function pageChat() {
@@ -5303,6 +5098,9 @@
     );
     const text = h("input", { type: "text", maxlength: 4000, autocomplete: "off", class: "chat-input" });
     const note = h("div");
+    const wanted = decodeURIComponent(location.hash.split("/")[2] || "");
+    if (contacts.some((c) => c.uid === wanted)) to.value = wanted;
+    else if (wanted) flash(note, "notice", "That device is not connected, so this message would go to all chat rooms.");
     const poll = setInterval(() => {
       if (!document.body.contains(log)) {
         clearInterval(poll);

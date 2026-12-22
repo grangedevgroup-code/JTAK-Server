@@ -5,12 +5,15 @@ import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.store.Collection;
 import org.jtak.store.History;
+import org.jtak.util.Geo;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.file.Files;
@@ -24,6 +27,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 
 import static org.jtak.api.Api.SIGNED_IN;
 
@@ -39,14 +43,21 @@ final class MapRoutes {
     private static final int MAX_TILE_ZOOM = 19;
     // Zoom levels past 30 would overflow the tile count, so they are clamped before shifting.
     private static final int MAX_SHIFT_ZOOM = 30;
-    private static final int MAX_SHAPE_POINTS = 2000;
+    private static final int MAX_MEDEVAC_VALUES = 64;
     private static final Logger LOG = Logger.getLogger(MapRoutes.class.getName());
     private static final int MAX_TILE_BYTES = 2 << 20;
     private static final Duration TILE_MAX_AGE = Duration.ofDays(30);
+    private static final String SERVER_LAYER_PREFIX = "layer-";
     private final Api api;
+    private final Collection serverLayers;
 
     MapRoutes(Api api) {
         this.api = api;
+        try {
+            serverLayers = api.server.store("map-layers.jsonl");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     void register(Router r) {
@@ -64,6 +75,16 @@ final class MapRoutes {
                     "https://mt{g}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", "Imagery \u00a9 Google"),
             new Basemap("google-hybrid", "Google hybrid",
                     "https://mt{g}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", "Imagery and labels \u00a9 Google"),
+            new Basemap("google-roads", "Google roads",
+                    "https://mt{g}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", "Map data \u00a9 Google"),
+            new Basemap("google-terrain", "Google terrain",
+                    "https://mt{g}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}", "Map data \u00a9 Google"),
+            new Basemap("google-terrain-plain", "Google terrain without labels",
+                    "https://mt{g}.google.com/vt/lyrs=t&x={x}&y={y}&z={z}", "Map data \u00a9 Google"),
+            new Basemap("google-roads-light", "Google roads, lighter",
+                    "https://mt{g}.google.com/vt/lyrs=r&x={x}&y={y}&z={z}", "Map data \u00a9 Google"),
+            new Basemap("google-labels", "Google roads and labels only",
+                    "https://mt{g}.google.com/vt/lyrs=h&x={x}&y={y}&z={z}", "Map data \u00a9 Google"),
             new Basemap("esri-imagery", "Esri World Imagery",
                     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
                     "Imagery \u00a9 Esri, Maxar, Earthstar Geographics"),
@@ -75,17 +96,29 @@ final class MapRoutes {
             String url = api.config().tileUrl;
             return url == null || url.isBlank() ? null : new Basemap("custom", "Custom", url, "");
         }
-        for (Basemap b : BASEMAPS) {
-            if (b.id().equals(id)) {
-                return b;
-            }
-        }
-        return null;
+        return Stream.concat(BASEMAPS.stream(), serverBasemaps().stream())
+                .filter(b -> b.id().equals(id))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** The enabled map layers kept on this server whose address names a tile. */
+    private List<Basemap> serverBasemaps() {
+        return serverLayers.values().stream()
+                .filter(layer -> Json.bool(layer, "enabled", true))
+                .filter(layer -> Json.str(layer, "url", "").contains("{z}"))
+                .map(layer -> new Basemap(
+                        SERVER_LAYER_PREFIX + Json.str(layer, "uid", ""),
+                        Json.str(layer, "name", ""),
+                        Json.str(layer, "url", ""),
+                        ""))
+                .toList();
     }
 
     private Response basemaps(Request q) {
         List<Map<String, Object>> out = new ArrayList<>();
         List<Basemap> all = new ArrayList<>(BASEMAPS);
+        all.addAll(serverBasemaps());
         Basemap custom = basemap("custom");
         if (custom != null) {
             all.add(custom);
@@ -107,14 +140,16 @@ final class MapRoutes {
             if (!Api.visible(id, List.copyOf(e.groups()), null) || ev.stale.isBefore(oldest)) {
                 continue;
             }
-            if (!org.jtak.util.Geo.isOnGlobe(ev.lat, ev.lon) || (ev.lat == 0 && ev.lon == 0)) {
-                continue;
-            }
             if (ev.type.startsWith("b-t-f") || ev.type.startsWith("b-f-t")) {
                 continue;
             }
+            Map<String, Object> shape = ev.detail.child("model") == null ? ShapeView.of(ev) : null;
+            Geo.Position position = positionOf(ev, shape);
+            if (position == null) {
+                continue;
+            }
             Map<String, Object> m = Json.map("uid", ev.uid, "type", ev.type, "callsign", ev.callsign(),
-                    "lat", ev.lat, "lon", ev.lon, "time", ev.time.toString(), "stale", ev.isStale(now),
+                    "lat", position.lat(), "lon", position.lon(), "time", ev.time.toString(), "stale", ev.isStale(now),
                     "team", ev.groupName(), "role", ev.groupRole(), "how", ev.how);
             if (ev.hae != CotEvent.UNKNOWN) {
                 m.put("hae", ev.hae);
@@ -129,13 +164,56 @@ final class MapRoutes {
                 m.put("remarks", remarks.text.strip());
             }
             PointStyle.addTo(m, ev);
-            Map<String, Object> shape = m.containsKey("model") ? null : shapeOf(ev);
-            if (shape != null) {
-                m.put("shape", shape);
+            PointStyle.putIfPresent(m, "shape", shape);
+            PointStyle.putIfPresent(m, "medevac", medevacOf(ev.detail));
+            if (DataApiRoutes.imageOf(ev) != null) {
+                m.put("image", true);
+            }
+            if (ev.isSituationalAwareness()) {
+                m.put("chat", true);
             }
             out.add(m);
         }
         return Response.json(out);
+    }
+
+    /** Where an event is drawn, which for a drawing without a position is its first point. */
+    private static Geo.Position positionOf(CotEvent ev, Map<String, Object> shape) {
+        if (!Geo.isOnGlobe(ev.lat, ev.lon)) {
+            return null;
+        }
+        boolean hasNoPosition = ev.lat == 0 && ev.lon == 0;
+        if (hasNoPosition) {
+            return shape == null ? null : ShapeView.firstPoint(shape);
+        }
+        return new Geo.Position(ev.lat, ev.lon);
+    }
+
+    /** The fields of a casualty report, with each patient's own fields under a numbered name. */
+    private static Map<String, Object> medevacOf(Xml detail) {
+        Xml report = detail.child("_medevac_");
+        if (report == null) {
+            return null;
+        }
+        Map<String, Object> out = Json.map();
+        addFilled(out, "", report);
+        Xml patients = report.child("zMistsMap");
+        if (patients != null) {
+            int number = 1;
+            for (Xml patient : patients.all("zMist")) {
+                addFilled(out, "zmist" + number + "_", patient);
+                number++;
+            }
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    private static void addFilled(Map<String, Object> out, String prefix, Xml source) {
+        source.attrs.forEach((name, value) -> {
+            if (!value.isBlank() && out.size() < MAX_MEDEVAC_VALUES) {
+                out.put(prefix + name, value.strip());
+            }
+        });
     }
 
     private static void putNumber(Map<String, Object> m, String key, String v) {
@@ -169,7 +247,7 @@ final class MapRoutes {
         List<List<Object>> points = new ArrayList<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
-            if (!Api.visible(id, List.copyOf(e.groups()), null) || !org.jtak.util.Geo.isLatitude(ev.lat)) {
+            if (!Api.visible(id, List.copyOf(e.groups()), null) || !Geo.isLatitude(ev.lat)) {
                 continue;
             }
             points.add(List.of(ev.lat, ev.lon, ev.time.toString()));
@@ -262,144 +340,5 @@ final class MapRoutes {
         } finally {
             c.disconnect();
         }
-    }
-
-    static Map<String, Object> shapeOf(CotEvent e) {
-        String t = e.type;
-        Xml d = e.detail;
-        Map<String, Object> sv = new java.util.LinkedHashMap<>();
-        Xml n = d.child("strokeColor");
-        if (n != null) {
-            putIf(sv, "stroke", PointStyle.argbColor(n.attr("value")));
-        }
-        n = d.child("fillColor");
-        if (n != null) {
-            putIf(sv, "fill", PointStyle.argbColor(n.attr("value")));
-        }
-        n = d.child("strokeWeight");
-        if (n != null) {
-            putNumber(sv, "width", n.attr("value"));
-        }
-        List<double[]> pts = new ArrayList<>();
-        for (Xml l : d.all("link")) {
-            double[] p = parsePoint(l.attr("point"));
-            if (p != null) {
-                pts.add(p);
-            }
-        }
-        boolean closed = false;
-        if (t.startsWith("b-m-r")) {
-            sv.put("route", true);
-            Xml la = d.child("link_attr");
-            if (la != null && !sv.containsKey("stroke")) {
-                putIf(sv, "stroke", PointStyle.argbColor(la.attr("color")));
-            }
-        } else if (t.startsWith("u-rb-a")) {
-            Double rng = num(d.child("range"));
-            Double brg = num(d.child("bearing"));
-            if (rng == null || brg == null || rng <= 0) {
-                return null;
-            }
-            pts = List.of(new double[] {e.lat, e.lon}, destination(e.lat, e.lon, rng, brg));
-        } else if (t.startsWith("u-d-c") || t.startsWith("u-r-b-c")) {
-            Xml shape = d.child("shape");
-            Xml el = shape == null ? null : shape.child("ellipse");
-            if (el == null) {
-                return null;
-            }
-            double major = parse(el.attr("major"));
-            if (!(major > 0)) {
-                return null;
-            }
-            sv.put("radius", major);
-            double minor = parse(el.attr("minor"));
-            if (minor > 0) {
-                sv.put("minor", minor);
-            }
-            double angle = parse(el.attr("angle"));
-            if (Double.isFinite(angle)) {
-                sv.put("angle", angle);
-            }
-            sv.put("closed", true);
-            return sv;
-        } else if (t.startsWith("u-d-r")) {
-            closed = true;
-        } else if (t.startsWith("u-d-")) {
-            if (sv.containsKey("fill") || (pts.size() > 2 && java.util.Arrays.equals(pts.getFirst(), pts.getLast()))) {
-                closed = true;
-            }
-            Xml shape = d.child("shape");
-            Xml pl = shape == null ? null : shape.child("polyline");
-            if (pl != null && "true".equals(pl.attr("closed"))) {
-                closed = true;
-            }
-        } else {
-            return null;
-        }
-        if (pts.size() < 2) {
-            return null;
-        }
-        List<List<Double>> out = new ArrayList<>();
-        for (double[] p : pts.subList(0, Math.min(pts.size(), MAX_SHAPE_POINTS))) {
-            out.add(List.of(p[0], p[1]));
-        }
-        sv.put("points", out);
-        if (closed) {
-            sv.put("closed", true);
-        }
-        return sv;
-    }
-
-    private static void putIf(Map<String, Object> m, String k, String v) {
-        if (v != null && !v.isEmpty()) {
-            m.put(k, v);
-        }
-    }
-
-    private static double parse(String v) {
-        try {
-            return v == null ? Double.NaN : Double.parseDouble(v.strip());
-        } catch (NumberFormatException e) {
-            return Double.NaN;
-        }
-    }
-
-    private static Double num(Xml n) {
-        if (n == null) {
-            return null;
-        }
-        double v = parse(n.attr("value"));
-        return Double.isFinite(v) ? v : null;
-    }
-
-    private static double[] parsePoint(String s) {
-        if (s == null) {
-            return null;
-        }
-        String[] f = s.split(",");
-        if (f.length < 2) {
-            return null;
-        }
-        double lat = parse(f[0]);
-        double lon = parse(f[1]);
-        if (!org.jtak.util.Geo.isOnGlobe(lat, lon)) {
-            return null;
-        }
-        return new double[] {lat, lon};
-    }
-
-    static double[] destination(double lat, double lon, double meters, double bearingDeg) {
-        double earthRadiusMeters = 6371008.8;
-        double d = meters / earthRadiusMeters;
-        double b = Math.toRadians(bearingDeg);
-        double p1 = Math.toRadians(lat);
-        double l1 = Math.toRadians(lon);
-        double p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
-        double l2 =
-                l1
-                        + Math.atan2(
-                                Math.sin(b) * Math.sin(d) * Math.cos(p1),
-                                Math.cos(d) - Math.sin(p1) * Math.sin(p2));
-        return new double[] {Math.toDegrees(p2), org.jtak.util.Geo.normalizeLongitude(Math.toDegrees(l2))};
     }
 }

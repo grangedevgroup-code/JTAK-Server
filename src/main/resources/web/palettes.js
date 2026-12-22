@@ -8,22 +8,7 @@
   const VEHICLE_SWATCH_PX = 56;
   const ICON_PX = 24;
 
-  const OPAQUE_ALPHA = 0xff;
-  const ALPHA_SHIFT = 24;
   const OPAQUE_WHITE_ARGB = "-1";
-  const COLORS = [
-    ["White", "ffffff"],
-    ["Yellow", "ffff00"],
-    ["Orange", "ff7700"],
-    ["Red", "ff0000"],
-    ["Magenta", "ff00ff"],
-    ["Purple", "800080"],
-    ["Blue", "0000ff"],
-    ["Cyan", "00ffff"],
-    ["Green", "00ff00"],
-    ["Brown", "a0714f"],
-    ["Black", "000000"],
-  ];
 
   // ATAK's marker subtypes, each the part of the CoT type after the affiliation letter.
   const MARKER_SUBTYPES = [
@@ -81,20 +66,6 @@
   // The server keeps icons that sit outside any folder in this group.
   const NO_GROUP = "_";
 
-  const KEEP_CHOICES = [
-    ["60", "1 hour"],
-    ["1440", "1 day"],
-    ["10080", "7 days"],
-    ["43200", "30 days"],
-  ];
-  const DEFAULT_KEEP_MINUTES = "1440";
-  const MAX_NAME_CHARS = 200;
-
-  // Turns RGB hex into the signed, fully opaque ARGB number TAK clients write.
-  function argbOf(hex) {
-    return (OPAQUE_ALPHA << ALPHA_SHIFT) | parseInt(hex, 16);
-  }
-
   // ATAK names a dropped point by a lead, the day and the time, such as R.21.175526.
   function timeStampedName(lead) {
     const now = new Date();
@@ -103,134 +74,47 @@
     return lead + "." + two(now.getDate()) + "." + clock;
   }
 
-  // The next free number after a name ATAK counts up, such as R 3 after R 2, or 4 after 3 with no prefix.
-  function nextNumberedName(prefix, names) {
-    const lead = prefix ? prefix + " " : "";
-    const numbers = names
-      .filter((name) => name.startsWith(lead))
-      .map((name) => name.slice(lead.length))
-      .filter((rest) => /^\d+$/.test(rest))
-      .map(Number);
-    return lead + (Math.max(0, ...numbers) + 1);
-  }
-
-  /*
-   * Builds the point dropper for a map.
-   * The ui object carries the dashboard's helpers, the map and its canvas, and the names already on the map.
-   */
-  function create(ui) {
-    const { h, api, stored, store, field, flash, map, canvas } = ui;
-    const body = h("div", { class: "drop-scroll" });
-    const panel = h("section", { class: "drop-panel", "aria-label": "Add marker", hidden: true });
-    const hint = h("div", { class: "map-hint", role: "status", hidden: true });
-    const button = h("button", { type: "button", "aria-expanded": "false", onclick: toggle }, "Add marker");
+  // Builds the point dropper, which opens in the map's tool panel.
+  function create(ui, tools, drawings) {
+    const { h, api, stored, store, field, flash } = ui;
+    const { options, colorChoice, checkedHex, choiceButton } = tools;
+    const { argbOf } = MapTools;
+    const button = tools.panelButton("Add marker", "pin", showDropper);
     let iconSets = null;
     let iconSetError = "";
 
-    panel.append(
-      h(
-        "div",
-        { class: "drop-title" },
-        h("span", null, "Add marker"),
-        h("button", { type: "button", onclick: close }, "Close"),
-      ),
-      body,
-    );
-
-    function toggle() {
-      const wasOpen = !panel.hidden;
-      close();
-      if (!wasOpen) showDropper();
-    }
-
-    function show(...content) {
-      body.replaceChildren(...content);
-      body.scrollTop = 0;
-      panel.hidden = false;
-      button.setAttribute("aria-expanded", "true");
-      document.addEventListener("keydown", onKey);
-    }
-
-    function close() {
-      stopPlacing();
-      panel.hidden = true;
-      button.setAttribute("aria-expanded", "false");
-      document.removeEventListener("keydown", onKey);
-    }
-
-    function onKey(ev) {
-      if (!document.body.contains(panel)) document.removeEventListener("keydown", onKey);
-      else if (ev.key === "Escape") close();
-    }
-
-    function stopPlacing() {
-      map.tool = null;
-      canvas.classList.remove("placing");
-      hint.hidden = true;
-      hint.replaceChildren();
-    }
+    const numberedName = (prefix) => MapTools.nextNumberedName(prefix, ui.names());
 
     // Waits for a tap on the map, then asks for the point's details.
     function startPlacing(choice) {
-      panel.hidden = true;
-      canvas.classList.add("placing");
-      hint.replaceChildren(
-        choice.picture(),
-        h("span", null, "Select a spot on the map"),
-        h("button", { type: "button", onclick: close }, "Cancel"),
-      );
-      hint.hidden = false;
-      map.tool = {
-        tap: (lat, lon) => {
-          stopPlacing();
-          showForm(choice, lat, lon);
-        },
+      const tap = (lat, lon) => {
+        tools.endSession();
+        if (choice.place) choice.place(lat, lon, choice);
+        else showForm(choice, lat, lon);
       };
-    }
-
-    function options(choices, selected) {
-      return choices.map(([value, title]) => h("option", { value: value, selected: value === selected }, title));
+      tools.begin({ tap: tap }, "Select a spot on the map", choice.picture());
     }
 
     function showForm(choice, lat, lon) {
-      const note = h("div");
-      const name = h("input", { type: "text", value: choice.name(), required: true, maxlength: MAX_NAME_CHARS });
+      const name = tools.nameInput(choice.name());
       const heading = h("input", { type: "number", value: 0, min: 0, max: 360, step: 1, required: true });
-      const remarks = h("input", { type: "text" });
-      const keep = h("select", null, options(KEEP_CHOICES, DEFAULT_KEEP_MINUTES));
-      const place = async (ev) => {
-        ev.preventDefault();
-        const point = { name: name.value, lat: lat, lon: lon, remarks: remarks.value, minutes: Number(keep.value) };
-        if (choice.request.model) point.course = Number(heading.value);
-        try {
-          const placed = await api("POST", choice.path || "/api/markers", Object.assign(point, choice.request));
-          if (choice.placed) choice.placed();
-          close();
-          ui.onplaced(placed.uid);
-        } catch (ex) {
-          flash(note, "error", ex.message);
-        }
+      const closing = tools.closingFields();
+      const hasHeading = Boolean(choice.request.model);
+      const run = async () => {
+        const point = { name: name.value, lat: lat, lon: lon, course: hasHeading ? Number(heading.value) : undefined };
+        const placed = await api("POST", "/api/markers", Object.assign(point, closing.read(), choice.request));
+        if (choice.placed) choice.placed();
+        tools.close();
+        await ui.onplaced(placed.uid);
       };
-      show(
-        note,
-        h(
-          "form",
-          { class: "fields", onsubmit: place },
-          field("Name", name),
-          field("Position", h("span", { class: "mono" }, ui.fmtPos(lat, lon))),
-          choice.request.model ? field("Heading", heading, "Degrees from true north") : null,
-          field("Remarks", remarks),
-          field("Keep for", keep),
-          h(
-            "div",
-            { class: "actions" },
-            h("button", { type: "submit", class: "primary" }, "Place marker"),
-            " ",
-            h("button", { type: "button", onclick: showDropper }, "Back"),
-          ),
-        ),
-      );
-      name.focus();
+      const position = h("span", { class: "mono" }, MapGeo.toMgrs(lat, lon), h("br"), ui.fmtPos(lat, lon));
+      const rows = [field("Name", name), field("Position", position)];
+      if (hasHeading) rows.push(field("Heading", heading, "Degrees from true north"));
+      tools.showForm("New marker", [...rows, ...closing.rows], {
+        label: "Place marker",
+        run: run,
+        back: showDropper,
+      });
     }
 
     function swatchCanvas(sizePx, className, paint) {
@@ -264,30 +148,6 @@
       return box;
     }
 
-    function choiceButton(picture, title, onclick) {
-      return h(
-        "button",
-        { type: "button", class: "point-choice", title: title, onclick: onclick },
-        picture,
-        h("span", null, title),
-      );
-    }
-
-    function colorChoice(name, label, selectedHex) {
-      const swatch = ([title, hex]) => {
-        const face = h("i");
-        face.style.background = "#" + hex;
-        const pick = h("input", { type: "radio", name: name, value: hex, checked: hex === selectedHex });
-        pick.setAttribute("aria-label", title);
-        return h("label", { class: "color-swatch", title: title }, pick, face);
-      };
-      return h("div", { class: "color-choice", role: "radiogroup", "aria-label": label }, COLORS.map(swatch));
-    }
-
-    function checkedHex(group) {
-      return group.querySelector("input:checked").value;
-    }
-
     function markersPalette(place) {
       const subtype = h(
         "select",
@@ -316,15 +176,19 @@
     }
 
     function missionPalette(place) {
+      const battlePosition = {
+        place: drawings.placeBattlePosition,
+        name: drawings.nextBattlePositionName,
+        picture: () => h("span", { class: "bpha-swatch", "aria-hidden": "true" }),
+      };
+      const missionPoint = (type) => ({
+        request: { type: type, color: OPAQUE_WHITE_ARGB },
+        name: () => timeStampedName(ui.userName),
+        picture: () => pointSwatch({ type: type }),
+      });
       const missionButton = ([type, title]) => {
-        const isBattlePosition = type === BATTLE_POSITION;
-        const picture = () =>
-          isBattlePosition ? h("span", { class: "bpha-swatch", "aria-hidden": "true" }) : pointSwatch({ type: type });
-        const choice = isBattlePosition
-          ? { path: "/api/battle-positions", request: {}, name: () => nextNumberedName("BP HA", ui.names()) }
-          : { request: { type: type, color: OPAQUE_WHITE_ARGB }, name: () => timeStampedName(ui.userName) };
-        choice.picture = picture;
-        return choiceButton(picture(), title, () => place(choice));
+        const choice = type === BATTLE_POSITION ? battlePosition : missionPoint(type);
+        return choiceButton(choice.picture(), title, () => place(choice));
       };
       return h("div", { class: "point-grid" }, MISSION_POINTS.map(missionButton));
     }
@@ -334,19 +198,19 @@
         const argb = String(argbOf(hex));
         const spot = { type: SPOT_TYPE, icon: "COT_MAPPING_SPOTMAP/" + SPOT_TYPE + "/" + argb, color: argb };
         const picture = () => pointSwatch(spot);
-        const choice = { request: spot, name: () => nextNumberedName(title.charAt(0), ui.names()), picture: picture };
+        const choice = { request: spot, name: () => numberedName(title.charAt(0)), picture: picture };
         return choiceButton(picture(), title, () => place(choice));
       };
       const labelPicture = () => labelSwatch("Aa");
       const label = {
         request: { type: SPOT_TYPE, icon: "COT_MAPPING_SPOTMAP/" + SPOT_TYPE + "/LABEL", color: OPAQUE_WHITE_ARGB },
-        name: () => nextNumberedName("", ui.names()),
+        name: () => numberedName(""),
         picture: labelPicture,
       };
       return h(
         "div",
         { class: "point-grid" },
-        COLORS.map(spotButton),
+        MapTools.COLORS.map(spotButton),
         choiceButton(labelPicture(), "Label", () => place(label)),
       );
     }
@@ -442,7 +306,7 @@
           h("img", { src: TakPoints.iconUrl(path), alt: "", loading: "lazy", width: ICON_PX, height: ICON_PX });
         const choice = {
           request: { type: icon.type || DEFAULT_ICON_TYPE, icon: path, color: OPAQUE_WHITE_ARGB },
-          name: () => nextNumberedName(title, ui.names()),
+          name: () => numberedName(title),
           picture: picture,
         };
         const attributes = { type: "button", class: "icon-choice", title: title, "aria-label": title };
@@ -567,14 +431,14 @@
       });
       render();
       const problem = iconSetError ? h("div", { class: "error" }, "Icon sets did not load. " + iconSetError) : "";
-      show(problem, palette, slot);
+      tools.show("Add marker", problem, palette, slot);
       if (iconSets === null && !iconSetError)
         loadIconSets().then(() => {
-          if (document.body.contains(palette) && !panel.hidden) showDropper();
+          if (document.body.contains(palette) && !tools.panel.hidden) showDropper();
         });
     }
 
-    return { button: button, panel: panel, hint: hint };
+    return { button: button };
   }
 
   window.PointPalettes = { create: create };

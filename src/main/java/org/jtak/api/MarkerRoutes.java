@@ -8,13 +8,10 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.util.Geo;
 import org.jtak.util.Json;
-import org.jtak.util.Utm;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -41,15 +38,6 @@ final class MarkerRoutes {
     private static final int RGB_MASK = 0x00ffffff;
     private static final int MODEL_STROKE_WEIGHT = 4;
 
-    // ATAK draws a battle position as a purple square 2 km across with a light purple fill.
-    private static final double BATTLE_POSITION_HALF_METERS = 1000;
-    private static final int BATTLE_POSITION_STROKE = 0xff7f007f;
-    private static final int BATTLE_POSITION_FILL = 0x267f007f;
-    private static final int BATTLE_POSITION_STROKE_WEIGHT = 3;
-    // UTM covers the globe between these latitudes.
-    private static final double MIN_GRID_LATITUDE = -80;
-    private static final double MAX_GRID_LATITUDE = 84;
-
     private final Api api;
 
     /** A request the caller has to correct, with a message that says how. */
@@ -67,7 +55,6 @@ final class MarkerRoutes {
 
     void register(Router r) {
         r.add("POST", "/api/markers", SIGNED_IN, q -> place(q, this::marker));
-        r.add("POST", "/api/battle-positions", SIGNED_IN, q -> place(q, this::battlePosition));
     }
 
     private interface Builder {
@@ -137,37 +124,6 @@ final class MarkerRoutes {
             e.detail.add("color").attr("argb", color);
         }
         addCreator(e);
-    }
-
-    private void battlePosition(CotEvent e, Map<String, Object> body) throws BadMarker {
-        if (e.lat < MIN_GRID_LATITUDE || e.lat > MAX_GRID_LATITUDE) {
-            throw new BadMarker("a battle position follows the UTM grid, so its latitude must be from -80 to 84");
-        }
-        e.type = "u-d-r";
-        e.how = TYPED_IN;
-        addName(e, body, "BP HA");
-        for (Utm.Position corner : gridSquare(e.lat, e.lon, BATTLE_POSITION_HALF_METERS)) {
-            e.detail.add("link").attr("point", corner.lat() + "," + corner.lon());
-        }
-        e.detail.add("__shapeExtras").attr("cpvis", "true").attr("editable", "true");
-        e.detail.add("labels_on").attr("value", "false");
-        addStrokeAndFill(e.detail, BATTLE_POSITION_STROKE, BATTLE_POSITION_STROKE_WEIGHT, BATTLE_POSITION_FILL);
-        addRemarks(e, body);
-        e.detail.add("BPHA").attr("value", "BPHA");
-        addCreator(e);
-    }
-
-    /** The corners of a square along the UTM grid around a point, clockwise from the northwest. */
-    static List<Utm.Position> gridSquare(double lat, double lon, double halfMeters) {
-        Utm.GridPoint center = Utm.fromPosition(lat, lon);
-        int[][] corners = {{-1, 1}, {1, 1}, {1, -1}, {-1, -1}};
-        List<Utm.Position> out = new ArrayList<>();
-        for (int[] c : corners) {
-            double easting = center.easting() + c[0] * halfMeters;
-            double northing = center.northing() + c[1] * halfMeters;
-            out.add(Utm.toPosition(new Utm.GridPoint(center.zone(), easting, northing)));
-        }
-        return out;
     }
 
     private static void addName(CotEvent e, Map<String, Object> body, String fallback) throws BadMarker {

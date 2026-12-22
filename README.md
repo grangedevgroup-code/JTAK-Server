@@ -25,6 +25,8 @@ It has no third-party runtime dependencies. Release archives include a trimmed J
 
 **Collaboration**
 - A situation map with ATAK's point dropper: 2525 markers, mission points, spot map, vehicle models, reference points and uploaded icon sets, drawn the way ATAK draws them
+- Drawing on the map for every connected device: rectangles, polygons, lines, freehand, circles, ellipses, range rings, range and bearing lines from true, magnetic or grid north, routes with named waypoints, and BP/HA boxes, with editing afterwards
+- Map tools: go to an MGRS or latitude and longitude, MGRS readout and scale bar, tracks, Google, Esri, OpenStreetMap and your own base maps, casualty report details, attached photos, a searchable list of units and markers, and full screen
 - Missions (Data Sync) with files, logs, keywords, roles, invitations, passwords, subscriptions and mission tokens
 - GeoChat with store and forward, emergency alerts with repeating, ExCheck checklists, CI-TRAP incident reports, image annotation
 - Live video: RTSP and RTMP ingest, viewing in the browser, recording, and video feeds shared to devices

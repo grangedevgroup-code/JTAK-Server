@@ -1,6 +1,7 @@
 package org.jtak.api;
 
 import org.jtak.cot.CotEvent;
+import org.jtak.util.Geo;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
@@ -102,7 +103,7 @@ final class PointStyle {
         if (!usable) {
             return null;
         }
-        Map<String, Object> out = Json.map("azimuth", (azimuth % FULL_TURN_DEGREES + FULL_TURN_DEGREES) % FULL_TURN_DEGREES, "fov", fov, "range", range);
+        Map<String, Object> out = Json.map("azimuth", Geo.normalizeBearing(azimuth), "fov", fov, "range", range);
         putIfPresent(out, "stroke", argbColor(sensor.attr("strokeColor")));
         putIfPresent(out, "fill", fractionColor(sensor));
         return out;
@@ -125,12 +126,14 @@ final class PointStyle {
         return v >= 0 && v <= 1;
     }
 
-    private static String valueOf(Xml detail, String name) {
+    /** The value attribute of a detail element, or null without that element. */
+    static String valueOf(Xml detail, String name) {
         Xml n = detail.child(name);
         return n == null ? null : n.attr("value");
     }
 
-    private static double parse(String v) {
+    /** The number in the text, or NaN when there is none. */
+    static double parse(String v) {
         try {
             return v == null ? Double.NaN : Double.parseDouble(v.strip());
         } catch (NumberFormatException e) {
@@ -138,7 +141,7 @@ final class PointStyle {
         }
     }
 
-    private static void putIfPresent(Map<String, Object> m, String key, Object value) {
+    static void putIfPresent(Map<String, Object> m, String key, Object value) {
         boolean isEmptyText = value instanceof String text && text.isEmpty();
         if (value != null && !isEmptyText) {
             m.put(key, value);

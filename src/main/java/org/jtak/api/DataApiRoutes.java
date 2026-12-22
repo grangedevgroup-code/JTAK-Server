@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -31,6 +32,8 @@ import static org.jtak.api.Api.SIGNED_IN;
 final class DataApiRoutes {
     private static final int MAX_QUERY_ROWS = 100_000;
     private static final int MAX_TRACK_POINTS = 200_000;
+    private static final double MAX_COURSE_DEGREES = 360;
+    private static final double MAX_SPEED_MPS = 100_000;
     private static final int MAX_KML_POINTS = 100_000;
 
     // A WebP file is a 12-byte RIFF header naming the WEBP format.
@@ -331,8 +334,8 @@ final class DataApiRoutes {
         Instant from = to.minus(Duration.ofMinutes(minutes));
         List<String> uids = splitList(q.query("uid", ""));
         if (uids.isEmpty()) {
-            for (Message m : api.server.broker.latest()) {
-                uids.add(m.event.uid);
+            for (History.Entry shown : api.server.history.latestAll()) {
+                uids.add(shown.event().uid);
             }
         }
         Set<String> want = new LinkedHashSet<>(uids);
@@ -344,25 +347,31 @@ final class DataApiRoutes {
                                 want.contains(Json.str(rec, "uid", ""))
                                         && Api.visible(id, Json.strings(rec, "groups"), null),
                         MAX_TRACK_POINTS);
-        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        Map<String, String> callsigns = new HashMap<>();
+        Map<String, List<Map<String, Object>>> points = new LinkedHashMap<>();
         for (History.Entry h : hits) {
             CotEvent e = h.event();
             if (!org.jtak.util.Geo.isOnGlobe(e.lat, e.lon)) {
                 continue;
             }
-            Map<String, Object> t = out.computeIfAbsent(e.uid, k -> Json.map("callsign", "", "points", new ArrayList<>()));
             if (!e.callsign().isEmpty()) {
-                t.put("callsign", e.callsign());
+                callsigns.put(e.uid, e.callsign());
             }
-            Map<String, Object> p = Json.map("lat", e.lat, "lon", e.lon, "hae", e.hae, "time", e.time.toString());
-            Xml track = e.detail.child("track");
-            if (track != null) {
-                number(p, "course", track.attr("course"), 0, 360);
-                number(p, "speed", track.attr("speed"), 0, 1e5);
-            }
-            Json.objects(t, "points").add(p);
+            points.computeIfAbsent(e.uid, uid -> new ArrayList<>()).add(trackPoint(e));
         }
+        Map<String, Object> out = new LinkedHashMap<>();
+        points.forEach((uid, track) -> out.put(uid, Json.map("callsign", callsigns.getOrDefault(uid, ""), "points", track)));
         return Response.json(out);
+    }
+
+    private static Map<String, Object> trackPoint(CotEvent e) {
+        Map<String, Object> point = Json.map("lat", e.lat, "lon", e.lon, "hae", e.hae, "time", e.time.toString());
+        Xml track = e.detail.child("track");
+        if (track != null) {
+            number(point, "course", track.attr("course"), 0, MAX_COURSE_DEGREES);
+            number(point, "speed", track.attr("speed"), 0, MAX_SPEED_MPS);
+        }
+        return point;
     }
 
     private Response kml(Request q) throws IOException {

@@ -2,7 +2,6 @@ package org.jtak;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,11 +15,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
+import org.jtak.store.History;
 import org.jtak.util.Json;
 import org.jtak.util.Utm;
 import org.junit.jupiter.api.AfterAll;
@@ -32,6 +35,7 @@ import org.junit.jupiter.api.io.TempDir;
 class MapPointsTest {
     private static final HttpClient CLIENT = HttpClient.newHttpClient();
     private static final long WAIT_MS = 5000;
+    private static final long POLL_MS = 20;
     @TempDir
     static Path dir;
     static Server server;
@@ -83,12 +87,25 @@ class MapPointsTest {
         HttpResponse<String> r = post(path, json);
         assertEquals(200, r.statusCode(), r.body());
         String uid = Json.str(Json.parseObject(r.body()), "uid", "");
-        long deadline = System.currentTimeMillis() + WAIT_MS;
-        while (server.history.latest(uid) == null && System.currentTimeMillis() < deadline) {
-            Thread.sleep(20);
-        }
-        assertNotNull(server.history.latest(uid), "the placed point never reached the server's history");
+        waitForHistory(() -> server.history.latest(uid) != null);
         return server.history.latest(uid).event();
+    }
+
+    /** Sends an event the way a device does and waits until the server has stored it. */
+    private static void publish(CotEvent e) throws Exception {
+        server.broker.publish(new Message(e, null, new LinkedHashSet<>(List.of("Blue"))));
+        waitForHistory(() -> {
+            History.Entry latest = server.history.latest(e.uid);
+            return latest != null && latest.event().lat == e.lat;
+        });
+    }
+
+    private static void waitForHistory(BooleanSupplier isStored) throws Exception {
+        long deadline = System.currentTimeMillis() + WAIT_MS;
+        while (!isStored.getAsBoolean() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(POLL_MS);
+        }
+        assertTrue(isStored.getAsBoolean(), "the event never reached the server's history");
     }
 
     private static Map<String, Object> onMap(String uid) throws Exception {
@@ -140,7 +157,7 @@ class MapPointsTest {
 
     @Test
     void aBattlePositionIsASquareAlongTheGrid() throws Exception {
-        CotEvent e = place("/api/battle-positions", "{\"lat\":38.8624137,\"lon\":-77.0469492}");
+        CotEvent e = place("/api/drawings", "{\"kind\":\"bpha\",\"points\":[[38.8624137,-77.0469492]]}");
         assertEquals("u-d-r", e.type);
         assertEquals("BP HA", e.callsign());
         assertEquals("BPHA", e.detail.child("BPHA").attr("value"));
@@ -160,9 +177,82 @@ class MapPointsTest {
             assertEquals(2000, Math.max(east, north), 0.01);
             assertEquals(0, Math.min(east, north), 0.01);
         }
-        HttpResponse<String> polar = post("/api/battle-positions", "{\"lat\":88,\"lon\":0}");
+        HttpResponse<String> polar = post("/api/drawings", "{\"kind\":\"bpha\",\"points\":[[88,0]]}");
         assertEquals(400, polar.statusCode());
         assertTrue(polar.body().contains("-80 to 84"), polar.body());
+    }
+
+    @Test
+    void aRouteIsShownFromItsFirstPoint() throws Exception {
+        CotEvent e = place("/api/drawings", "{\"kind\":\"route\",\"name\":\"Route 1\",\"method\":\"Walking\","
+                + "\"points\":[[38.86,-77.04],[38.87,-77.03]]}");
+        assertEquals("b-m-r", e.type);
+        assertEquals(0, e.lat, "ATAK sends a route without a position");
+        Map<String, Object> shown = onMap(e.uid);
+        assertEquals(38.86, Json.dbl(shown, "lat", 0));
+        assertEquals(List.of("Route 1 SP", "CP1"), Json.obj(shown, "shape").get("names"));
+        assertEquals("Walking", Json.obj(shown, "shape").get("method"));
+    }
+
+    @Test
+    void tracksListEveryPlaceADeviceHasBeen() throws Exception {
+        CotEvent before = CotEvent.create("walker-1", "a-f-G-U-C", 600);
+        before.lat = 38.88;
+        before.lon = -77.05;
+        before.detail.add("contact").attr("callsign", "WALKER");
+        CotEvent after = CotEvent.create("walker-1", "a-f-G-U-C", 600);
+        after.lat = 38.89;
+        after.lon = -77.05;
+        after.detail.add("track").attr("course", "10").attr("speed", "1.5");
+        publish(before);
+        publish(after);
+        Map<String, Object> track = Json.obj(Json.parseObject(get("/api/tracks?minutes=60").body()), "walker-1");
+        assertEquals("WALKER", track.get("callsign"));
+        List<Map<String, Object>> points = Json.objects(track, "points");
+        assertEquals(List.of(38.88, 38.89), points.stream().map(point -> point.get("lat")).toList());
+        assertEquals(1.5, points.getLast().get("speed"));
+    }
+
+    @Test
+    void aCasualtyReportShowsItsFieldsAndPatients() throws Exception {
+        CotEvent e = CotEvent.create("casevac-1", "b-r-f-h-c", 600);
+        e.lat = 38.91;
+        e.lon = -77.01;
+        org.jtak.util.Xml report = e.detail.add("_medevac_").attr("urgent", "2").attr("freq", "38.90").attr("title", " ");
+        report.add("zMistsMap").add("zMist").attr("m", "gunshot");
+        publish(e);
+        assertEquals(Map.of("urgent", "2", "freq", "38.90", "zmist1_m", "gunshot"), onMap(e.uid).get("medevac"));
+    }
+
+    @Test
+    void goToAndDeclinationAnswerForAPlace() throws Exception {
+        HttpResponse<String> found = get("/api/goto?q=18S+UJ+23478+06483");
+        assertEquals(200, found.statusCode(), found.body());
+        assertEquals("18S UJ 23478 06483", Json.parseObject(found.body()).get("mgrs"));
+        HttpResponse<String> unknown = get("/api/goto?q=somewhere");
+        assertEquals(400, unknown.statusCode());
+        assertTrue(unknown.body().contains("enter MGRS"), unknown.body());
+        Map<String, Object> north = Json.parseObject(get("/api/declination?lat=38.889&lon=-77.037").body());
+        assertEquals(-11, Math.round(Json.dbl(north, "magnetic", 0)));
+        assertEquals(-1.28, Json.dbl(north, "grid", 0), 0.01);
+        assertEquals(400, get("/api/declination?lat=north&lon=0").statusCode());
+    }
+
+    @Test
+    void enabledServerLayersAreOfferedAsBaseMaps() throws Exception {
+        String layer = "{\"uid\":\"%s\",\"name\":\"%s\",\"url\":\"https://tiles.example.com/%s\",\"enabled\":%s}";
+        for (String body : List.of(
+                String.format(layer, "topo", "Topo", "{z}/{x}/{y}.png", true),
+                String.format(layer, "off", "Off", "{z}/{x}/{y}.png", false),
+                String.format(layer, "wms", "WMS", "wms?layers=a", true))) {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            assertEquals(200, send("POST", "/Marti/api/maplayers", "root", bytes).statusCode());
+        }
+        List<Object> ids = Json.objects(Json.parseObject(get("/api/basemaps").body()), "basemaps").stream()
+                .map(b -> b.get("id"))
+                .toList();
+        assertTrue(ids.contains("layer-topo"), ids.toString());
+        assertFalse(ids.contains("layer-off") || ids.contains("layer-wms"), ids.toString());
     }
 
     @Test
