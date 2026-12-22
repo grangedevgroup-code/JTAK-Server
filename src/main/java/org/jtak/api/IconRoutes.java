@@ -66,7 +66,7 @@ final class IconRoutes {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        iconDir = api.server.dataDir.resolve("iconsets");
+        iconDir = api.server.dataDir.resolve("iconsets").toAbsolutePath().normalize();
     }
 
     void register(Router r) {
@@ -179,8 +179,13 @@ final class IconRoutes {
         return path.substring(path.lastIndexOf('/') + 1);
     }
 
+    // The names are checked first, and the finished path must still be inside the icon folder.
     private Path fileOf(IconPath icon) {
-        return iconDir.resolve(icon.uid()).resolve(icon.group()).resolve(icon.name());
+        Path f = iconDir.resolve(icon.uid()).resolve(icon.group()).resolve(icon.name()).normalize();
+        if (!f.startsWith(iconDir)) {
+            throw new IllegalArgumentException("bad icon path");
+        }
+        return f;
     }
 
     /** Every icon set with its icons, sorted by name. */

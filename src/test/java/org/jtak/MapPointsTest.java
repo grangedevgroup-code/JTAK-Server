@@ -147,10 +147,9 @@ class MapPointsTest {
         Map<String, Object> shape = Json.obj(onMap(e.uid), "shape");
         assertEquals(true, shape.get("closed"));
         assertEquals("rgba(127,0,127,1.00)", shape.get("stroke"));
-        List<Utm.GridPoint> corners = e.detail.all("link").stream()
-                .filter(l -> !l.attr("point").isEmpty())
-                .map(l -> l.attr("point").split(","))
-                .map(p -> Utm.fromPosition(Double.parseDouble(p[0]), Double.parseDouble(p[1])))
+        List<Utm.GridPoint> corners = ((List<?>) shape.get("points")).stream()
+                .map(p -> (List<?>) p)
+                .map(p -> Utm.fromPosition(((Number) p.get(0)).doubleValue(), ((Number) p.get(1)).doubleValue()))
                 .toList();
         assertEquals(4, corners.size());
         for (int i = 0; i < corners.size(); i++) {
@@ -201,12 +200,12 @@ class MapPointsTest {
         assertEquals("rgba(255,0,0,0.30)", sensor.get("fill"));
     }
 
-    private static byte[] zip(String... namesAndTexts) throws IOException {
+    private static byte[] zip(Map<String, String> textByName) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream z = new ZipOutputStream(out)) {
-            for (int i = 0; i < namesAndTexts.length; i += 2) {
-                z.putNextEntry(new ZipEntry(namesAndTexts[i]));
-                z.write(namesAndTexts[i + 1].getBytes(StandardCharsets.UTF_8));
+            for (Map.Entry<String, String> file : textByName.entrySet()) {
+                z.putNextEntry(new ZipEntry(file.getKey()));
+                z.write(file.getValue().getBytes(StandardCharsets.UTF_8));
             }
         }
         return out.toByteArray();
@@ -214,14 +213,14 @@ class MapPointsTest {
 
     @Test
     void anUploadedIconSetIsListedWithItsGroupsAndTypes() throws Exception {
-        byte[] set = zip(
+        byte[] set = zip(Map.of(
                 "My Set/iconset.xml", "<iconset uid='fire-1' name='Fire &amp; Rescue' version='1'>"
                         + "<icon name='Engine (Type 1).png' type2525b='a-f-G-E-V'/></iconset>",
                 "My Set/Fire & Rescue/Engine (Type 1).png", "engine",
                 "My Set/Fire & Rescue/._hidden.png", "hidden",
                 "My Set/Fire & Rescue/notes.txt", "notes",
                 "loose.png", "loose",
-                "../escape.png", "escape");
+                "../escape.png", "escape"));
         assertEquals(403, send("POST", "/Marti/api/iconset", "alice", set).statusCode());
         HttpResponse<String> up = send("POST", "/Marti/api/iconset", "root", set);
         assertEquals(200, up.statusCode(), up.body());
@@ -245,11 +244,11 @@ class MapPointsTest {
     @Test
     void aBadIconSetLeavesTheOldOneInPlace() throws Exception {
         String manifest = "<iconset uid='keep-1' name='Keep'/>";
-        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip("iconset.xml", manifest, "g/a.png", "a")).statusCode());
-        HttpResponse<String> empty = send("POST", "/Marti/api/iconset", "root", zip("iconset.xml", manifest));
+        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", manifest, "g/a.png", "a"))).statusCode());
+        HttpResponse<String> empty = send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", manifest)));
         assertEquals(400, empty.statusCode());
         assertTrue(empty.body().contains("no icons"), empty.body());
-        assertEquals(400, send("POST", "/Marti/api/iconset", "root", zip("iconset.xml", "<iconset", "g/a.png", "a")).statusCode());
+        assertEquals(400, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", "<iconset", "g/a.png", "a"))).statusCode());
         assertEquals("a", get("/Marti/api/icon/keep-1/g/a.png").body());
     }
 }

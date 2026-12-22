@@ -1,32 +1,27 @@
 version: 2
+multi-ecosystem-groups:
+  updates:
+    schedule:
+      interval: weekly
 updates:
   - package-ecosystem: gradle
     directory: /
-    schedule:
-      interval: weekly
+    patterns:
+      - "*"
+    multi-ecosystem-group: updates
     cooldown:
       default-days: 7
-    groups:
-      gradle:
-        patterns:
-          - "*"
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    patterns:
+      - "*"
+    multi-ecosystem-group: updates
     cooldown:
       default-days: 7
-    groups:
-      actions:
-        patterns:
-          - "*"
   - package-ecosystem: docker
     directory: /
-    schedule:
-      interval: weekly
+    patterns:
+      - "*"
+    multi-ecosystem-group: updates
     cooldown:
       default-days: 7
-    groups:
-      docker:
-        patterns:
-          - "*"

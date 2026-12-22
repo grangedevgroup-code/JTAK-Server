@@ -15,7 +15,7 @@ java {
     }
 }
 
-val protobufVersion = "4.36.2"
+val protobufVersion = "4.37.0"
 
 val protoc: Configuration = configurations.create("protoc")
 
@@ -32,8 +32,8 @@ fun protocClassifier(): String {
 dependencies {
     implementation(project(":"))
     implementation("com.google.protobuf:protobuf-java:$protobufVersion")
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
-    implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.23.0")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
+    implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.23.1")
     implementation("org.yaml:snakeyaml:2.7")
     implementation("org.dom4j:dom4j:2.2.0")
     implementation("org.locationtech.jts:jts-core:1.20.0")

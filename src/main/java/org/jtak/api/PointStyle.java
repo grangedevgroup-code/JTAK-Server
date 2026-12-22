@@ -139,7 +139,8 @@ final class PointStyle {
     }
 
     private static void putIfPresent(Map<String, Object> m, String key, Object value) {
-        if (value != null && !"".equals(value)) {
+        boolean isEmptyText = value instanceof String text && text.isEmpty();
+        if (value != null && !isEmptyText) {
             m.put(key, value);
         }
     }
