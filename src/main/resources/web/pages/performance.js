@@ -132,17 +132,7 @@ export async function pagePerformance() {
             ["Runs", (r) => r.every],
             ["Last run", (r) => (r.lastRun ? fmtTime(r.lastRun) : "Not yet")],
             ["Took", (r) => (r.runs ? r.durationMs + " ms" : ""), "num"],
-            [
-              "Result",
-              (r) =>
-                r.running
-                  ? "Running"
-                  : r.error
-                    ? h("span", { class: "status-alert" }, r.error)
-                    : r.runs
-                      ? h("span", { class: "status-on" }, "OK")
-                      : "",
-            ],
+            ["Result", jobResult],
             [
               "",
               (r) => [
@@ -163,4 +153,10 @@ export async function pagePerformance() {
     ),
     h("p", null, btn("Refresh", { onclick: route })),
   );
+}
+
+function jobResult(job) {
+  if (job.running) return "Running";
+  if (job.error) return h("span", { class: "status-alert" }, job.error);
+  return job.runs ? h("span", { class: "status-on" }, "OK") : "";
 }

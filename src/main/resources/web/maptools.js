@@ -62,26 +62,8 @@
     return lead + (Math.max(0, ...numbers) + 1);
   }
 
-  // Builds the tool panel and hint for one map, where only one tool is in use at a time.
-  function create(ui) {
-    const { h, field, flash, map, canvas } = ui;
-    const heading = h("span");
-    const body = h("div", { class: "drop-scroll" });
-    const closeButton = h("button", { type: "button", class: "icon-button", "aria-label": "Close", title: "Close" });
-    const panel = h(
-      "section",
-      { class: "drop-panel", hidden: true },
-      h("div", { class: "drop-title" }, heading, closeButton),
-      body,
-    );
-    const hint = h("div", { class: "map-hint", role: "status", hidden: true });
-    const panelButtons = [];
-    // The drawing or placing that map taps go to, or null when taps select items.
-    let session = null;
-
-    closeButton.append(Icon("close"));
-    closeButton.addEventListener("click", close);
-
+  // The buttons and form fields the map's tools are made of.
+  function createControls({ h, field }) {
     function options(choices, selected) {
       return choices.map(([value, title]) => h("option", { value: value, selected: value === selected }, title));
     }
@@ -110,6 +92,57 @@
         h("span", null, title),
       );
     }
+
+    function nameInput(value) {
+      return h("input", { type: "text", value: value, required: true, maxlength: MAX_NAME_CHARS });
+    }
+
+    // The remarks and how long to keep it, which every point and drawing asks for last.
+    function closingFields(remarksText) {
+      const remarks = h("input", { type: "text", value: remarksText || "" });
+      const keep = h("select", null, options(KEEP_CHOICES, DEFAULT_KEEP_MINUTES));
+      return {
+        rows: [field("Remarks", remarks), field("Keep for", keep)],
+        read: () => ({ remarks: remarks.value, minutes: Number(keep.value) }),
+      };
+    }
+
+    function iconButton(label, iconName, onclick) {
+      const attributes = { type: "button", class: "icon-button", title: label, "aria-label": label, onclick: onclick };
+      return h("button", attributes, Icon(iconName, TOOLBAR_ICON_PX));
+    }
+
+    return {
+      options: options,
+      colorChoice: colorChoice,
+      checkedHex: checkedHex,
+      choiceButton: choiceButton,
+      nameInput: nameInput,
+      closingFields: closingFields,
+      iconButton: iconButton,
+    };
+  }
+
+  // Builds the tool panel and hint for one map, where only one tool is in use at a time.
+  function create(ui) {
+    const { h, flash, map, canvas } = ui;
+    const controls = createControls(ui);
+    const heading = h("span");
+    const body = h("div", { class: "drop-scroll" });
+    const closeButton = h("button", { type: "button", class: "icon-button", "aria-label": "Close", title: "Close" });
+    const panel = h(
+      "section",
+      { class: "drop-panel", hidden: true },
+      h("div", { class: "drop-title" }, heading, closeButton),
+      body,
+    );
+    const hint = h("div", { class: "map-hint", role: "status", hidden: true });
+    const panelButtons = [];
+    // The drawing or placing that map taps go to, or null when taps select items.
+    let session = null;
+
+    closeButton.append(Icon("close"));
+    closeButton.addEventListener("click", close);
 
     function onKey(ev) {
       if (!document.body.contains(panel)) {
@@ -196,28 +229,9 @@
       if (first) first.focus();
     }
 
-    function nameInput(value) {
-      return h("input", { type: "text", value: value, required: true, maxlength: MAX_NAME_CHARS });
-    }
-
-    // The remarks and how long to keep it, which every point and drawing asks for last.
-    function closingFields(remarksText) {
-      const remarks = h("input", { type: "text", value: remarksText || "" });
-      const keep = h("select", null, options(KEEP_CHOICES, DEFAULT_KEEP_MINUTES));
-      return {
-        rows: [field("Remarks", remarks), field("Keep for", keep)],
-        read: () => ({ remarks: remarks.value, minutes: Number(keep.value) }),
-      };
-    }
-
-    function iconButton(label, iconName, onclick) {
-      const attributes = { type: "button", class: "icon-button", title: label, "aria-label": label, onclick: onclick };
-      return h("button", attributes, Icon(iconName, TOOLBAR_ICON_PX));
-    }
-
     // A toolbar button that opens a panel, or closes it when it is already open.
     function panelButton(label, iconName, open) {
-      const button = iconButton(label, iconName, () => {
+      const button = controls.iconButton(label, iconName, () => {
         const wasOpen = button.getAttribute("aria-expanded") === "true";
         close();
         if (wasOpen) return;
@@ -229,7 +243,7 @@
       return button;
     }
 
-    return {
+    return Object.assign(controls, {
       panel: panel,
       hint: hint,
       show: show,
@@ -237,15 +251,8 @@
       begin: begin,
       endSession: endSession,
       showForm: showForm,
-      nameInput: nameInput,
-      closingFields: closingFields,
-      options: options,
-      colorChoice: colorChoice,
-      checkedHex: checkedHex,
-      choiceButton: choiceButton,
-      iconButton: iconButton,
       panelButton: panelButton,
-    };
+    });
   }
 
   window.MapTools = {

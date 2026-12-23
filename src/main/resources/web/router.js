@@ -1,4 +1,4 @@
-import { h, message } from "./dom.js";
+import { flash, h, message } from "./dom.js";
 import { session } from "./session.js";
 
 // Every page of the dashboard, in menu order.
@@ -27,8 +27,13 @@ function pagePluginView(p) {
   );
 }
 
+let openings = 0;
+
 export async function route() {
   if (!session.me) return;
+  const opening = ++openings;
+  // A slow page must not replace one opened after it.
+  const isCurrent = () => opening === openings;
   const id = (location.hash.replace(/^#\//, "") || "overview").split("/")[0];
   const page = visiblePages().find((p) => p.id === id) || dashboardPages.find((p) => p.id === "overview");
   for (const a of document.querySelectorAll(".navmenu a[data-page]"))
@@ -40,8 +45,21 @@ export async function route() {
   document.title = page.title + " - JTAK Server";
   try {
     const body = await page.render();
-    main.replaceChildren(title(), body);
+    if (isCurrent()) main.replaceChildren(title(), body);
   } catch (ex) {
-    if (ex.message !== "signed out") main.replaceChildren(title(), message("error", ex.message));
+    if (isCurrent() && ex.message !== "signed out") main.replaceChildren(title(), message("error", ex.message));
   }
+}
+
+// Runs one change to the server, then reloads the page or shows what went wrong in the note.
+export function actionRunner(note) {
+  return async (change, doneText) => {
+    try {
+      await change();
+      if (doneText) flash(note, "ok", doneText);
+      route();
+    } catch (ex) {
+      flash(note, "error", ex.message);
+    }
+  };
 }

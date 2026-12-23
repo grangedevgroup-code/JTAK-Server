@@ -133,73 +133,149 @@
     return meters > 0 ? "Length " + MapGeo.distanceText(meters) : "";
   }
 
-  function create(ui, tools) {
-    const { h, api, stored, store, field, flash, map } = ui;
+  // The color a new drawing starts with, which is its kind's own color or the last one picked.
+  function startColor(stored, kind) {
+    if (KINDS[kind].color) return KINDS[kind].color;
+    if (kind === "route") return DEFAULT_ROUTE_COLOR;
+    return stored("jtak-draw-color", DEFAULT_COLOR);
+  }
 
-    // The color a new drawing starts with, which is its kind's own color or the last one picked.
-    function startColor(kind) {
-      if (KINDS[kind].color) return KINDS[kind].color;
-      if (kind === "route") return DEFAULT_ROUTE_COLOR;
-      return stored("jtak-draw-color", DEFAULT_COLOR);
-    }
+  function select(kit, choices, selected) {
+    return kit.h("select", null, kit.options(choices, selected));
+  }
 
-    function select(choices, selected) {
-      return h("select", null, tools.options(choices, selected));
-    }
+  // The fields for a drawing's line and fill, and what they add to the request.
+  function styleFields(kit, kind, shape) {
+    const { field, store, colorChoice, checkedHex } = kit;
+    const meta = KINDS[kind];
+    const stroke = MapTools.colorParts(shape.stroke) || { hex: startColor(kit.stored, kind) };
+    const colors = colorChoice("drawing-color", "Color", stroke.hex);
+    const weights = LINE_WEIGHTS.map((weight) => [String(weight), String(weight)]);
+    const weight = select(kit, weights, String(nearest(LINE_WEIGHTS, shape.width || DEFAULT_LINE_WEIGHT)));
+    const style = select(kit, LINE_STYLES, shape.dash || "solid");
+    const rows = [field("Color", colors), field("Line weight", weight), field("Line style", style)];
 
-    // The fields for a drawing's line and fill, and what they add to the request.
-    function styleFields(kind, shape) {
-      const meta = KINDS[kind];
-      const stroke = MapTools.colorParts(shape.stroke) || { hex: startColor(kind) };
-      const colors = tools.colorChoice("drawing-color", "Color", stroke.hex);
-      const weights = LINE_WEIGHTS.map((weight) => [String(weight), String(weight)]);
-      const weight = select(weights, String(nearest(LINE_WEIGHTS, shape.width || DEFAULT_LINE_WEIGHT)));
-      const style = select(LINE_STYLES, shape.dash || "solid");
-      const rows = [field("Color", colors), field("Line weight", weight), field("Line style", style)];
+    const canPickFill = meta.isFilled && !meta.fillPercent;
+    const oldFill = MapTools.colorParts(shape.fill);
+    const isNew = !shape.kind;
+    const oldPercent = oldFill ? oldFill.percent : 0;
+    const fills = FILL_PERCENTS.map((percent) => [String(percent), percent === 0 ? "None" : percent + "%"]);
+    const fill = select(kit, fills, String(isNew ? DEFAULT_FILL_PERCENT : nearest(FILL_PERCENTS, oldPercent)));
+    if (canPickFill) rows.push(field("Fill", fill));
 
-      const canPickFill = meta.isFilled && !meta.fillPercent;
-      const oldFill = MapTools.colorParts(shape.fill);
-      const isNew = !shape.kind;
-      const oldPercent = oldFill ? oldFill.percent : 0;
-      const fills = FILL_PERCENTS.map((percent) => [String(percent), percent === 0 ? "None" : percent + "%"]);
-      const fill = select(fills, String(isNew ? DEFAULT_FILL_PERCENT : nearest(FILL_PERCENTS, oldPercent)));
-      if (canPickFill) rows.push(field("Fill", fill));
-
-      const read = () => {
-        const hex = tools.checkedHex(colors);
-        const isUsersColor = !meta.color && kind !== "route";
-        if (isUsersColor) store("jtak-draw-color", hex);
-        const fillPercent = meta.fillPercent || Number(fill.value);
-        return {
-          stroke: MapTools.argbOf(hex),
-          fill: meta.isFilled ? MapTools.argbOf(hex, fillPercent) : undefined,
-          weight: Number(weight.value),
-          style: style.value,
-        };
+    const read = () => {
+      const hex = checkedHex(colors);
+      const isUsersColor = !meta.color && kind !== "route";
+      if (isUsersColor) store("jtak-draw-color", hex);
+      const fillPercent = meta.fillPercent || Number(fill.value);
+      return {
+        stroke: MapTools.argbOf(hex),
+        fill: meta.isFilled ? MapTools.argbOf(hex, fillPercent) : undefined,
+        weight: Number(weight.value),
+        style: style.value,
       };
-      return { rows: rows, read: read };
+    };
+    return { rows: rows, read: read };
+  }
+
+  // The fields only some kinds have, such as a route's way of travel.
+  function kindFields(kit, kind, shape) {
+    const { h, field } = kit;
+    if (KINDS[kind].hasRadiusLabel) {
+      const isOn = shape.kind ? shape.labels : true;
+      const labels = h("input", { type: "checkbox", checked: isOn });
+      const row = h("label", { class: "check" }, labels, "Show the radius");
+      return { rows: [field("Label", row)], read: () => ({ labels: labels.checked }) };
+    }
+    if (kind === "range-bearing") {
+      const north = select(kit, NORTHS, shape.northRef || DEFAULT_NORTH);
+      const units = select(kit, RANGE_UNITS, shape.units || DEFAULT_RANGE_UNITS);
+      const read = () => ({ northRef: codeOf(NORTHS, north.value), units: codeOf(RANGE_UNITS, units.value) });
+      return { rows: [field("Bearing from", north), field("Units", units)], read: read };
+    }
+    if (kind === "route") {
+      const method = select(kit, TRAVEL_METHODS, shape.method || TRAVEL_METHODS[0][0]);
+      return { rows: [field("Travel", method)], read: () => ({ method: method.value }) };
+    }
+    return { rows: [], read: () => ({}) };
+  }
+
+  // Draws one kind on the map with a live preview and readout, then opens its form.
+  function start(kit, kind) {
+    const { h, api, map, begin, endSession, showForm } = kit;
+    const hex = startColor(kit.stored, kind);
+    const sketch = new MapSketch.Sketch(kind, {
+      stroke: MapTools.cssOf(hex, OPAQUE_PERCENT),
+      fill: KINDS[kind].isFilled ? MapTools.cssOf(hex, DEFAULT_FILL_PERCENT) : "",
+      width: DEFAULT_LINE_WEIGHT,
+      northRef: DEFAULT_NORTH,
+      units: DEFAULT_RANGE_UNITS,
+    });
+    let declination = 0;
+    const readout = h("span", { class: "hint-measure mono" });
+    const undoButton = h("button", { type: "button", onclick: undo }, "Undo");
+    const finishButton = h("button", { type: "button", class: "primary", onclick: finish }, "Finish");
+    const isFinishedByHand = !MapSketch.TOOLS[kind].taps;
+
+    function refresh() {
+      const marker = sketch.preview((bearing) => MapGeo.normalizeDegrees(bearing - declination));
+      map.sketch = { marker: marker, handles: sketch.handles() };
+      readout.textContent = readoutText(marker);
+      undoButton.disabled = sketch.isEmpty();
+      finishButton.disabled = !sketch.isReady();
+      map.draw();
     }
 
-    // The fields only some kinds have, such as a route's way of travel.
-    function kindFields(kind, shape) {
-      if (KINDS[kind].hasRadiusLabel) {
-        const isOn = shape.kind ? shape.labels : true;
-        const labels = h("input", { type: "checkbox", checked: isOn });
-        const row = h("label", { class: "check" }, labels, "Show the radius");
-        return { rows: [field("Label", row)], read: () => ({ labels: labels.checked }) };
-      }
-      if (kind === "range-bearing") {
-        const north = select(NORTHS, shape.northRef || DEFAULT_NORTH);
-        const units = select(RANGE_UNITS, shape.units || DEFAULT_RANGE_UNITS);
-        const read = () => ({ northRef: codeOf(NORTHS, north.value), units: codeOf(RANGE_UNITS, units.value) });
-        return { rows: [field("Bearing from", north), field("Units", units)], read: read };
-      }
-      if (kind === "route") {
-        const method = select(TRAVEL_METHODS, shape.method || TRAVEL_METHODS[0][0]);
-        return { rows: [field("Travel", method)], read: () => ({ method: method.value }) };
-      }
-      return { rows: [], read: () => ({}) };
+    function undo() {
+      sketch.undo();
+      refresh();
     }
+
+    function finish() {
+      if (!sketch.isReady()) return;
+      endSession();
+      sketch.hoverPoint = null;
+      refresh();
+      showForm(kind, sketch.geometry(), {});
+    }
+
+    // The preview shows true north until the server has answered with the magnetic declination.
+    async function loadDeclination(lat, lon) {
+      try {
+        declination = (await api("GET", "/api/declination?lat=" + lat + "&lon=" + lon)).magnetic;
+      } catch (ex) {
+        console.warn("The magnetic declination did not load, so the preview shows true bearings.", ex);
+      }
+    }
+
+    function tap(lat, lon) {
+      if (kind === "range-bearing" && sketch.isEmpty()) loadDeclination(lat, lon);
+      sketch.tap(lat, lon);
+      if (sketch.isComplete()) finish();
+      else refresh();
+    }
+
+    const thenRefresh = (change) => (lat, lon) => {
+      change(lat, lon);
+      refresh();
+    };
+    const session = {
+      drags: sketch.drags,
+      tap: tap,
+      hover: thenRefresh((lat, lon) => sketch.hover(lat, lon)),
+      dragStart: thenRefresh((lat, lon) => sketch.startStroke(lat, lon)),
+      drag: thenRefresh((lat, lon) => sketch.extendStroke(lat, lon)),
+      dragEnd: thenRefresh(() => sketch.endStroke()),
+      undo: undo,
+      finish: finish,
+    };
+    begin(session, KINDS[kind].help, readout, undoButton, isFinishedByHand ? finishButton : null);
+    refresh();
+  }
+
+  function create(ui, tools) {
+    const { h, api, field, flash, map } = ui;
+    const kit = Object.assign({}, ui, tools, { showForm: showForm });
 
     function startName(kind, existing, choice) {
       if (existing) return existing.callsign;
@@ -211,8 +287,8 @@
     function showForm(kind, geometry, { existing, choice }) {
       const shape = existing ? existing.shape : {};
       const title = tools.nameInput(startName(kind, existing, choice));
-      const style = styleFields(kind, shape);
-      const extra = kindFields(kind, shape);
+      const style = styleFields(kit, kind, shape);
+      const extra = kindFields(kit, kind, shape);
       const closing = tools.closingFields(existing && existing.remarks);
       const run = async () => {
         const identity = { uid: existing ? existing.uid : undefined, kind: kind, name: title.value };
@@ -227,81 +303,9 @@
       tools.showForm(heading, rows, { label: existing ? "Save" : "Send", run: run });
     }
 
-    // Draws one kind on the map with a live preview and readout, then opens its form.
-    function start(kind) {
-      const hex = startColor(kind);
-      const sketch = new MapSketch.Sketch(kind, {
-        stroke: MapTools.cssOf(hex, OPAQUE_PERCENT),
-        fill: KINDS[kind].isFilled ? MapTools.cssOf(hex, DEFAULT_FILL_PERCENT) : "",
-        width: DEFAULT_LINE_WEIGHT,
-        northRef: DEFAULT_NORTH,
-        units: DEFAULT_RANGE_UNITS,
-      });
-      let declination = 0;
-      const readout = h("span", { class: "hint-measure mono" });
-      const undoButton = h("button", { type: "button", onclick: undo }, "Undo");
-      const finishButton = h("button", { type: "button", class: "primary", onclick: finish }, "Finish");
-      const isFinishedByHand = !MapSketch.TOOLS[kind].taps;
-
-      function refresh() {
-        const marker = sketch.preview((bearing) => MapGeo.normalizeDegrees(bearing - declination));
-        map.sketch = { marker: marker, handles: sketch.handles() };
-        readout.textContent = readoutText(marker);
-        undoButton.disabled = sketch.isEmpty();
-        finishButton.disabled = !sketch.isReady();
-        map.draw();
-      }
-
-      function undo() {
-        sketch.undo();
-        refresh();
-      }
-
-      function finish() {
-        if (!sketch.isReady()) return;
-        tools.endSession();
-        sketch.hoverPoint = null;
-        refresh();
-        showForm(kind, sketch.geometry(), {});
-      }
-
-      // The preview shows true north until the server has answered with the magnetic declination.
-      async function loadDeclination(lat, lon) {
-        try {
-          declination = (await api("GET", "/api/declination?lat=" + lat + "&lon=" + lon)).magnetic;
-        } catch (ex) {
-          console.warn("The magnetic declination did not load, so the preview shows true bearings.", ex);
-        }
-      }
-
-      function tap(lat, lon) {
-        if (kind === "range-bearing" && sketch.isEmpty()) loadDeclination(lat, lon);
-        sketch.tap(lat, lon);
-        if (sketch.isComplete()) finish();
-        else refresh();
-      }
-
-      const thenRefresh = (change) => (lat, lon) => {
-        change(lat, lon);
-        refresh();
-      };
-      const session = {
-        drags: sketch.drags,
-        tap: tap,
-        hover: thenRefresh((lat, lon) => sketch.hover(lat, lon)),
-        dragStart: thenRefresh((lat, lon) => sketch.startStroke(lat, lon)),
-        drag: thenRefresh((lat, lon) => sketch.extendStroke(lat, lon)),
-        dragEnd: thenRefresh(() => sketch.endStroke()),
-        undo: undo,
-        finish: finish,
-      };
-      tools.begin(session, KINDS[kind].help, readout, undoButton, isFinishedByHand ? finishButton : null);
-      refresh();
-    }
-
     function kindMenu(title, kinds) {
       const button = (kind) =>
-        tools.choiceButton(Icon(KINDS[kind].icon, KIND_ICON_PX), KINDS[kind].title, () => start(kind));
+        tools.choiceButton(Icon(KINDS[kind].icon, KIND_ICON_PX), KINDS[kind].title, () => start(kit, kind));
       tools.show(title, h("div", { class: "point-grid" }, kinds.map(button)));
     }
 
@@ -330,7 +334,7 @@
         goTo: tools.panelButton("Go to coordinates", "crosshair", showGoTo),
         draw: tools.panelButton("Draw", "shapes", () => kindMenu("Draw", SHAPE_KINDS)),
         range: tools.panelButton("Range and bearing", "ruler", () => kindMenu("Range and bearing", RANGE_KINDS)),
-        route: tools.iconButton("Route", "route", () => start("route")),
+        route: tools.iconButton("Route", "route", () => start(kit, "route")),
       },
       placeBattlePosition: (lat, lon, choice) => showForm("bpha", { points: [[lat, lon]] }, { choice: choice }),
       nextBattlePositionName: () => MapTools.nextNumberedName(KINDS.bpha.name, ui.names()),

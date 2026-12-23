@@ -1,7 +1,7 @@
 import { field, flash, h, panel } from "./dom.js";
 import { route } from "./router.js";
 import { api, session } from "./session.js";
-import { DEFAULT_PORT } from "./units.js";
+import { DEFAULT_PORT, MAX_PORT } from "./units.js";
 
 // Calls reconnect with growing delays up to this, ring for this long, and beep on this beat.
 const CALL_RECONNECT_MAX_MS = 30000;
@@ -356,8 +356,8 @@ function videoSender(p) {
 function showCallOverlay() {
   if (CALL.overlay) CALL.overlay.remove();
   CALL.grid = h("div", { class: "call-grid" });
-  const me1 = callTile("You", true);
-  me1.video.srcObject = CALL.local;
+  const ownTile = callTile("You", true);
+  ownTile.video.srcObject = CALL.local;
   let micOff = false,
     camOff = false;
   const mic = h(
@@ -385,6 +385,22 @@ function showCallOverlay() {
     },
     "Camera off",
   );
+  const share = shareButton(ownTile);
+  const { pick, add } = addPersonButton();
+  const hang = h("button", { type: "button", class: "danger", onclick: endCall }, "Hang up");
+  CALL.overlay = h(
+    "div",
+    { class: "call-overlay", role: "dialog", "aria-label": "Call" },
+    CALL.grid,
+    pick,
+    h("div", { class: "call-bar" }, mic, cam, share, add, hang),
+  );
+  CALL.grid.append(ownTile.el);
+  document.body.append(CALL.overlay);
+  layoutTiles();
+}
+
+function shareButton(ownTile) {
   const stopShare = () => {
     if (!CALL.screen) return;
     for (const t of CALL.screen.getTracks()) t.stop();
@@ -394,7 +410,7 @@ function showCallOverlay() {
       const s = videoSender(p);
       if (s) s.replaceTrack(cameraTrack || null);
     }
-    me1.video.srcObject = CALL.local;
+    ownTile.video.srcObject = CALL.local;
     share.textContent = "Share screen";
   };
   const share = h(
@@ -419,12 +435,16 @@ function showCallOverlay() {
           if (s) s.replaceTrack(track);
           else p.pc.addTrack(track, CALL.screen);
         }
-        me1.video.srcObject = CALL.screen;
+        ownTile.video.srcObject = CALL.screen;
         share.textContent = "Stop sharing";
       },
     },
     "Share screen",
   );
+  return share;
+}
+
+function addPersonButton() {
   const pick = h("div", { class: "call-pick", hidden: true });
   const add = h(
     "button",
@@ -457,17 +477,7 @@ function showCallOverlay() {
     },
     "Add people",
   );
-  const hang = h("button", { type: "button", class: "danger", onclick: endCall }, "Hang up");
-  CALL.overlay = h(
-    "div",
-    { class: "call-overlay", role: "dialog", "aria-label": "Call" },
-    CALL.grid,
-    pick,
-    h("div", { class: "call-bar" }, mic, cam, share, add, hang),
-  );
-  CALL.grid.append(me1.el);
-  document.body.append(CALL.overlay);
-  layoutTiles();
+  return { pick, add };
 }
 
 export function renderCallList(target) {
@@ -503,7 +513,7 @@ export async function callSettingsPanel() {
   const calls = cfg.calls || {};
   const note = h("div");
   const on = h("input", { type: "checkbox", checked: !calls.disabled });
-  const port = h("input", { type: "number", min: -1, max: 65535, value: calls.turnPort || DEFAULT_PORT.callRelay });
+  const port = h("input", { type: "number", min: -1, max: MAX_PORT, value: calls.turnPort || DEFAULT_PORT.callRelay });
   const ports = h("input", { type: "text", value: calls.relayPorts || "", placeholder: "49160-49200" });
   const addr = h("input", { type: "text", value: calls.relayAddress || "", placeholder: "Server address" });
   return panel(

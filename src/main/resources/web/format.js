@@ -8,6 +8,14 @@ const BYTES_PER_MB = 1024 * 1024;
 
 const MAX_LATITUDE_DEGREES = 90;
 
+// The entries of a comma-separated list, without spaces and empty ones.
+export function commaList(text) {
+  return text
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 export function fmtTime(s) {
   if (!s) return "";
   const d = new Date(s);

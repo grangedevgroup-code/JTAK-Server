@@ -117,36 +117,40 @@ function recoveryList(codes) {
   );
 }
 
+function turnOffTwoStepPanel(acct, note, body) {
+  const pw = h("input", { type: "password", autocomplete: "current-password" });
+  body.append(
+    kv([
+      ["Method", acct.twoFactor === "totp" ? "Authenticator app" : "Emailed code"],
+      ["Recovery codes left", String(acct.recoveryCodes)],
+    ]),
+    h(
+      "form",
+      {
+        class: "fields",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          if (!confirm("Turn off two-step sign-in?")) return;
+          try {
+            await api("DELETE", "/api/account/2fa", { password: pw.value });
+            route();
+          } catch (ex) {
+            flash(note, "error", ex.message);
+          }
+        },
+      },
+      field("Current password", pw),
+      h("div", { class: "actions" }, h("button", { class: "danger", type: "submit" }, "Turn off two-step sign-in")),
+    ),
+  );
+  return panel("Two-step sign-in", body);
+}
+
 function twoStepPanel(acct) {
   const note = h("div");
   const body = h("div", { class: "body" }, note);
   if (acct.twoFactor) {
-    const pw = h("input", { type: "password", autocomplete: "current-password" });
-    body.append(
-      kv([
-        ["Method", acct.twoFactor === "totp" ? "Authenticator app" : "Emailed code"],
-        ["Recovery codes left", String(acct.recoveryCodes)],
-      ]),
-      h(
-        "form",
-        {
-          class: "fields",
-          onsubmit: async (e) => {
-            e.preventDefault();
-            if (!confirm("Turn off two-step sign-in?")) return;
-            try {
-              await api("DELETE", "/api/account/2fa", { password: pw.value });
-              route();
-            } catch (ex) {
-              flash(note, "error", ex.message);
-            }
-          },
-        },
-        field("Current password", pw),
-        h("div", { class: "actions" }, h("button", { class: "danger", type: "submit" }, "Turn off two-step sign-in")),
-      ),
-    );
-    return panel("Two-step sign-in", body);
+    return turnOffTwoStepPanel(acct, note, body);
   }
   const area = h("div");
   const confirmForm = (method, intro) => {

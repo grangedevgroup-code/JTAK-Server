@@ -1,6 +1,6 @@
 import { btn, field, flash, h, panel, table } from "../dom.js";
 import { fmtSize, fmtTime } from "../format.js";
-import { route } from "../router.js";
+import { actionRunner } from "../router.js";
 import { api } from "../session.js";
 
 const PROFILE_TYPES = [
@@ -96,124 +96,125 @@ async function pageProfile(name) {
   const p = (await api("GET", base)).data;
   const files = (await api("GET", base + "/files")).data || [];
   const note = h("div");
-  const act = async (fn, ok) => {
-    try {
-      await fn();
-      if (ok) flash(note, "ok", ok);
-      route();
-    } catch (ex) {
-      flash(note, "error", ex.message);
-    }
-  };
-  const pick = h("input", { type: "file", required: true });
-  const active = h("input", { type: "checkbox", checked: p.active });
-  const onConnect = h("input", { type: "checkbox", checked: p.applyOnConnect });
-  const onEnroll = h("input", { type: "checkbox", checked: p.applyOnEnrollment });
-  const profileType = { TOOL: "Tool " + p.tool, ENROLLMENT: "Enrollment" }[p.type] || "Connection";
+  const act = actionRunner(note);
+
   return h(
     "div",
     null,
     h("p", { class: "back" }, h("a", { href: "#/profiles" }, "All profiles")),
     note,
-    panel(
-      p.name,
+    profileSettingsPanel(base, p, files, act),
+    profileFilesPanel(base, files, act),
+  );
+}
+
+function profileSettingsPanel(base, p, files, act) {
+  const active = h("input", { type: "checkbox", checked: p.active });
+  const onConnect = h("input", { type: "checkbox", checked: p.applyOnConnect });
+  const onEnroll = h("input", { type: "checkbox", checked: p.applyOnEnrollment });
+  const profileType = { TOOL: "Tool " + p.tool, ENROLLMENT: "Enrollment" }[p.type] || "Connection";
+  return panel(
+    p.name,
+    h(
+      "div",
+      { class: "body" },
+      h(
+        "form",
+        {
+          class: "fields",
+          onsubmit: (e) => {
+            e.preventDefault();
+            act(
+              () =>
+                api("PUT", base, {
+                  active: active.checked,
+                  applyOnConnect: onConnect.checked,
+                  applyOnEnrollment: onEnroll.checked,
+                }),
+              "Profile saved.",
+            );
+          },
+        },
+        field("Type", profileType),
+        field("Groups", (p.groupNames || []).join(", ") || "Everyone"),
+        field("Active", active),
+        p.type === "TOOL" ? null : field("Send on connect", onConnect),
+        p.type === "TOOL" ? null : field("Send on enrollment", onEnroll),
+        h(
+          "div",
+          { class: "actions" },
+          h("button", { class: "primary", type: "submit" }, "Save"),
+          " ",
+          files.length
+            ? btn("Download as data package", {
+                onclick: () => {
+                  location.href = base + "/missionpackage";
+                },
+              })
+            : null,
+          " ",
+          btn("Delete profile", {
+            class: "danger",
+            onclick: () =>
+              confirm("Delete the profile " + p.name + " and its files?") &&
+              act(async () => {
+                await api("DELETE", base);
+                location.hash = "#/profiles";
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+}
+
+function profileFilesPanel(base, files, act) {
+  const pick = h("input", { type: "file", required: true });
+  return panel(
+    files.length + " file(s)",
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
+          ["Name", (f) => h("a", { href: base + "/file/" + f.id }, f.name)],
+          ["Size", (f) => fmtSize(f.size), "num"],
+          [
+            "",
+            (f) =>
+              btn("Remove", {
+                class: "danger",
+                onclick: () => act(() => api("DELETE", base + "/file/" + f.id), "File removed."),
+              }),
+          ],
+        ],
+        files,
+        "No files yet. Add ATAK preference files (.pref), maps, or anything a device should receive.",
+      ),
       h(
         "div",
         { class: "body" },
         h(
           "form",
           {
-            class: "fields",
+            class: "inline",
             onsubmit: (e) => {
               e.preventDefault();
-              act(
-                () =>
-                  api("PUT", base, {
-                    active: active.checked,
-                    applyOnConnect: onConnect.checked,
-                    applyOnEnrollment: onEnroll.checked,
-                  }),
-                "Profile saved.",
-              );
+              const f = pick.files[0];
+              if (!f) return;
+              act(async () => {
+                const r = await fetch(base + "/file?filename=" + encodeURIComponent(f.name), {
+                  method: "PUT",
+                  credentials: "same-origin",
+                  body: f,
+                });
+                if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+              }, "File added.");
             },
           },
-          field("Type", profileType),
-          field("Groups", (p.groupNames || []).join(", ") || "Everyone"),
-          field("Active", active),
-          p.type === "TOOL" ? null : field("Send on connect", onConnect),
-          p.type === "TOOL" ? null : field("Send on enrollment", onEnroll),
-          h(
-            "div",
-            { class: "actions" },
-            h("button", { class: "primary", type: "submit" }, "Save"),
-            " ",
-            files.length
-              ? btn("Download as data package", {
-                  onclick: () => {
-                    location.href = base + "/missionpackage";
-                  },
-                })
-              : null,
-            " ",
-            btn("Delete profile", {
-              class: "danger",
-              onclick: () =>
-                confirm("Delete the profile " + p.name + " and its files?") &&
-                act(async () => {
-                  await api("DELETE", base);
-                  location.hash = "#/profiles";
-                }),
-            }),
-          ),
-        ),
-      ),
-    ),
-    panel(
-      files.length + " file(s)",
-      h(
-        "div",
-        { class: "body flush" },
-        table(
-          [
-            ["Name", (f) => h("a", { href: base + "/file/" + f.id }, f.name)],
-            ["Size", (f) => fmtSize(f.size), "num"],
-            [
-              "",
-              (f) =>
-                btn("Remove", {
-                  class: "danger",
-                  onclick: () => act(() => api("DELETE", base + "/file/" + f.id), "File removed."),
-                }),
-            ],
-          ],
-          files,
-          "No files yet. Add ATAK preference files (.pref), maps, or anything a device should receive.",
-        ),
-        h(
-          "div",
-          { class: "body" },
-          h(
-            "form",
-            {
-              class: "inline",
-              onsubmit: (e) => {
-                e.preventDefault();
-                const f = pick.files[0];
-                if (!f) return;
-                act(async () => {
-                  const r = await fetch(base + "/file?filename=" + encodeURIComponent(f.name), {
-                    method: "PUT",
-                    credentials: "same-origin",
-                    body: f,
-                  });
-                  if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
-                }, "File added.");
-              },
-            },
-            pick,
-            " ",
-            h("button", { type: "submit" }, "Add file"),
-          ),
+          pick,
+          " ",
+          h("button", { type: "submit" }, "Add file"),
         ),
       ),
     ),

@@ -25,11 +25,7 @@ export async function pageRemote() {
       ),
     );
   }
-  const tailscale = c.agent.vpn.tailscale || {};
-  const zerotier = c.agent.vpn.zerotier || {};
-  const key = h("input", { type: "password", autocomplete: "off", placeholder: "tskey-auth-..." });
-  const host = h("input", { type: "text", maxlength: 63, placeholder: "jtak" });
-  const net = h("input", { type: "text", maxlength: 16, placeholder: "16 hexadecimal characters" });
+
   const go = (action, args) => async () => {
     try {
       await runAction(note, action, args);
@@ -48,109 +44,114 @@ export async function pageRemote() {
           "New VPN addresses were added. Restart the server from Server status so its certificate includes them.",
         )
       : null,
+    h("div", { class: "grid" }, tailscalePanel(go, c), zeroTierPanel(go, c)),
+  );
+}
+
+function tailscalePanel(go, c) {
+  const tailscale = c.agent.vpn.tailscale || {};
+  const key = h("input", { type: "password", autocomplete: "off", placeholder: "tskey-auth-..." });
+  const host = h("input", { type: "text", maxlength: 63, placeholder: "jtak" });
+  return panel(
+    "Tailscale",
     h(
       "div",
-      { class: "grid" },
-      panel(
-        "Tailscale",
-        h(
-          "div",
-          { class: "body" },
-          kv([
-            ["Installed", tailscale.installed ? "Yes" : "No, it is installed when you connect"],
-            tailscale.installed
-              ? [
-                  "State",
-                  tailscale.state === "Running"
-                    ? h("span", { class: "status-on" }, "Connected")
-                    : tailscale.state || "Not connected",
-                ]
-              : null,
-            tailscale.dnsName ? ["Name", h("span", { class: "mono" }, tailscale.dnsName)] : null,
-            (tailscale.addresses || []).length ? ["Addresses", (tailscale.addresses || []).join(", ")] : null,
-            tailscale.tailnet ? ["Tailnet", tailscale.tailnet] : null,
-          ]),
-          h(
-            "form",
-            {
-              class: "fields",
-              onsubmit: (e) => {
-                e.preventDefault();
-                const args = {};
-                if (key.value.trim()) args.authKey = key.value.trim();
-                if (host.value.trim()) args.hostname = host.value.trim();
-                go("tailscale-up", args)();
-              },
-            },
-            field(
-              "Auth key",
-              key,
-              "Create one in the Tailscale admin console under Settings, Keys. Without a key, the result shows a sign-in link.",
-            ),
-            field("Device name", host, "Optional. The name this server gets on your tailnet."),
-            h(
-              "div",
-              { class: "actions" },
-              h("button", { class: "primary", type: "submit" }, "Connect"),
-              " ",
-              tailscale.state === "Running" ? btn("Disconnect", { onclick: go("tailscale-down", {}) }) : null,
-            ),
-          ),
+      { class: "body" },
+      kv([
+        ["Installed", tailscale.installed ? "Yes" : "No, it is installed when you connect"],
+        tailscale.installed
+          ? [
+              "State",
+              tailscale.state === "Running"
+                ? h("span", { class: "status-on" }, "Connected")
+                : tailscale.state || "Not connected",
+            ]
+          : null,
+        tailscale.dnsName ? ["Name", h("span", { class: "mono" }, tailscale.dnsName)] : null,
+        (tailscale.addresses || []).length ? ["Addresses", (tailscale.addresses || []).join(", ")] : null,
+        tailscale.tailnet ? ["Tailnet", tailscale.tailnet] : null,
+      ]),
+      h(
+        "form",
+        {
+          class: "fields",
+          onsubmit: (e) => {
+            e.preventDefault();
+            const args = {};
+            if (key.value.trim()) args.authKey = key.value.trim();
+            if (host.value.trim()) args.hostname = host.value.trim();
+            go("tailscale-up", args)();
+          },
+        },
+        field(
+          "Auth key",
+          key,
+          "Create one in the Tailscale admin console under Settings, Keys. Without a key, the result shows a sign-in link.",
         ),
-      ),
-      panel(
-        "ZeroTier",
+        field("Device name", host, "Optional. The name this server gets on your tailnet."),
         h(
           "div",
-          { class: "body" },
-          kv([
-            ["Installed", zerotier.installed ? "Yes" : "No, it is installed when you join"],
-            zerotier.node ? ["Node id", h("span", { class: "mono" }, zerotier.node)] : null,
-          ]),
-          table(
-            [
-              ["Network", (n) => h("span", { class: "mono" }, n.id)],
-              ["Name", (n) => n.name],
-              [
-                "Status",
-                (n) =>
-                  n.status === "OK"
-                    ? h("span", { class: "status-on" }, "Connected")
-                    : n.status === "ACCESS_DENIED"
-                      ? "Waiting for approval"
-                      : n.status,
-              ],
-              ["Addresses", (n) => (n.addresses || []).join(", ")],
-              [
-                "",
-                (n) =>
-                  btn("Leave", {
-                    class: "danger",
-                    onclick: () => confirm("Leave network " + n.id + "?") && go("zerotier-leave", { network: n.id })(),
-                  }),
-              ],
-            ],
-            zerotier.networks || [],
-            "Not in any network.",
-          ),
-          h(
-            "form",
-            {
-              class: "fields",
-              onsubmit: (e) => {
-                e.preventDefault();
-                go("zerotier-join", { network: net.value.trim() })();
-              },
-            },
-            field(
-              "Network id",
-              net,
-              "From my.zerotier.com. On a private network, approve this server's node id in the member list.",
-            ),
-            h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")),
-          ),
+          { class: "actions" },
+          h("button", { class: "primary", type: "submit" }, "Connect"),
+          " ",
+          tailscale.state === "Running" ? btn("Disconnect", { onclick: go("tailscale-down", {}) }) : null,
         ),
       ),
     ),
   );
+}
+
+function zeroTierPanel(go, c) {
+  const zerotier = c.agent.vpn.zerotier || {};
+  const net = h("input", { type: "text", maxlength: 16, placeholder: "16 hexadecimal characters" });
+  return panel(
+    "ZeroTier",
+    h(
+      "div",
+      { class: "body" },
+      kv([
+        ["Installed", zerotier.installed ? "Yes" : "No, it is installed when you join"],
+        zerotier.node ? ["Node id", h("span", { class: "mono" }, zerotier.node)] : null,
+      ]),
+      table(
+        [
+          ["Network", (n) => h("span", { class: "mono" }, n.id)],
+          ["Name", (n) => n.name],
+          ["Status", networkStatus],
+          ["Addresses", (n) => (n.addresses || []).join(", ")],
+          [
+            "",
+            (n) =>
+              btn("Leave", {
+                class: "danger",
+                onclick: () => confirm("Leave network " + n.id + "?") && go("zerotier-leave", { network: n.id })(),
+              }),
+          ],
+        ],
+        zerotier.networks || [],
+        "Not in any network.",
+      ),
+      h(
+        "form",
+        {
+          class: "fields",
+          onsubmit: (e) => {
+            e.preventDefault();
+            go("zerotier-join", { network: net.value.trim() })();
+          },
+        },
+        field(
+          "Network id",
+          net,
+          "From my.zerotier.com. On a private network, approve this server's node id in the member list.",
+        ),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")),
+      ),
+    ),
+  );
+}
+
+function networkStatus(network) {
+  if (network.status === "OK") return h("span", { class: "status-on" }, "Connected");
+  return network.status === "ACCESS_DENIED" ? "Waiting for approval" : network.status;
 }

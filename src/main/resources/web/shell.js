@@ -34,25 +34,7 @@ export function renderShell() {
   nav.append(
     h("div", { class: "menuhead" }, h("b", null, "Tools"), h("div", { class: "menuactions" }, viewButton, closeButton)),
   );
-  const items = h("div", { class: "items" });
-  for (const p of visiblePages()) {
-    items.append(
-      h(
-        "a",
-        { href: "#/" + p.id, "data-page": p.id, title: p.title },
-        Icon(p.icon, ICON_SIZE_PX.nav),
-        h("span", null, p.title),
-      ),
-    );
-  }
-  items.append(
-    h(
-      "a",
-      { class: "signout", href: "#", onclick: logout, title: "Sign out" },
-      Icon("signout", ICON_SIZE_PX.nav),
-      h("span", null, "Sign out"),
-    ),
-  );
+  const items = toolLinks();
   nav.append(
     items,
     h(
@@ -66,19 +48,7 @@ export function renderShell() {
   const saved = stored("jtak-menu-view", "grid");
   setView(saved === "list" ? "list" : "grid");
   const main = h("div", { class: "main", id: "main" });
-  const toggle = h(
-    "button",
-    {
-      type: "button",
-      class: "navtoggle",
-      "aria-label": "Menu",
-      "aria-expanded": "false",
-      "aria-controls": "navmenu",
-    },
-    h("span"),
-    h("span"),
-    h("span"),
-  );
+  const toggle = menuToggle();
   const wide = window.matchMedia("(min-width: 1100px)");
   const setOpen = (open) => {
     nav.hidden = !open;
@@ -128,6 +98,45 @@ export function renderShell() {
   const wasOpen = stored("jtak-menu-open", "0") === "1";
   setOpen(wasOpen && wide.matches);
   updateToolbar();
+}
+
+function toolLinks() {
+  const items = h("div", { class: "items" });
+  for (const p of visiblePages()) {
+    items.append(
+      h(
+        "a",
+        { href: "#/" + p.id, "data-page": p.id, title: p.title },
+        Icon(p.icon, ICON_SIZE_PX.nav),
+        h("span", null, p.title),
+      ),
+    );
+  }
+  items.append(
+    h(
+      "a",
+      { class: "signout", href: "#", onclick: logout, title: "Sign out" },
+      Icon("signout", ICON_SIZE_PX.nav),
+      h("span", null, "Sign out"),
+    ),
+  );
+  return items;
+}
+
+function menuToggle() {
+  return h(
+    "button",
+    {
+      type: "button",
+      class: "navtoggle",
+      "aria-label": "Menu",
+      "aria-expanded": "false",
+      "aria-controls": "navmenu",
+    },
+    h("span"),
+    h("span"),
+    h("span"),
+  );
 }
 
 export function updateToolbar() {

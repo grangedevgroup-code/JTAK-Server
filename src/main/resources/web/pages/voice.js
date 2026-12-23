@@ -2,7 +2,7 @@ import { btn, field, flash, h, kv, message, panel, table } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { route } from "../router.js";
 import { api, session } from "../session.js";
-import { DEFAULT_PORT } from "../units.js";
+import { DEFAULT_PORT, MAX_PORT } from "../units.js";
 
 const DEFAULT_VOICE_USERS = 200;
 
@@ -11,7 +11,7 @@ async function voiceSettingsPanel() {
   const voice = cfg.voice || {};
   const note = h("div");
   const on = h("input", { type: "checkbox", checked: voice.enabled === undefined ? true : !!voice.enabled });
-  const port = h("input", { type: "number", min: 1, max: 65535, value: voice.port || DEFAULT_PORT.voice });
+  const port = h("input", { type: "number", min: 1, max: MAX_PORT, value: voice.port || DEFAULT_PORT.voice });
   const guests = h("input", { type: "checkbox", checked: !!voice.anonymous });
   const max = h("input", { type: "number", min: 1, max: 5000, value: voice.maxUsers || DEFAULT_VOICE_USERS });
   const welcome = h("input", {

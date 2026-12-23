@@ -2,6 +2,7 @@ import { btn, field, flash, h, panel, table } from "../dom.js";
 import { fmtAgo, fmtTime } from "../format.js";
 import { route } from "../router.js";
 import { api } from "../session.js";
+import { MAX_PORT } from "../units.js";
 
 export async function pageClients() {
   const list = await api("GET", "/api/clients");
@@ -60,7 +61,7 @@ async function staticSubscriptionsPanel() {
     ["tcp", "stcp", "tls", "udp"].map((p) => h("option", { value: p }, p)),
   );
   const host = h("input", { type: "text", required: true });
-  const port = h("input", { type: "number", required: true, min: 1, max: 65535 });
+  const port = h("input", { type: "number", required: true, min: 1, max: MAX_PORT });
   const groups = h("input", { type: "text", placeholder: "Group A, Group B" });
   return panel(
     list.length + " static subscription(s)",

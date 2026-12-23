@@ -1,6 +1,6 @@
-import { btn, field, flash, h, panel, table } from "../dom.js";
+import { btn, field, h, panel, table } from "../dom.js";
 import { fmtSize } from "../format.js";
-import { route } from "../router.js";
+import { actionRunner } from "../router.js";
 import { api } from "../session.js";
 
 export async function takPluginsPanel(act) {
@@ -61,115 +61,109 @@ export async function takPluginsPanel(act) {
 export async function pageAtakPlugins() {
   const list = await api("GET", "/api/plugins");
   const note = h("div");
-  const act = async (fn, ok) => {
-    try {
-      await fn();
-      if (ok) flash(note, "ok", ok);
-      route();
-    } catch (ex) {
-      flash(note, "error", ex.message);
-    }
-  };
+  const act = actionRunner(note);
+
+  return h("div", null, note, atakPluginListPanel(list, act), addAtakPluginPanel(act), repositoryPanel());
+}
+
+function atakPluginListPanel(list, act) {
+  return panel(
+    list.length + " plugin(s)",
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
+          ["Name", (r) => h("a", { href: "/api/packages/" + encodeURIComponent(r.file) }, r.name)],
+          ["Package", (r) => r.package, "mono"],
+          ["Version", (r) => r.version + (r.revision ? " (" + r.revision + ")" : "")],
+          ["ATAK", (r) => r.atakVersion || "Any"],
+          ["Size", (r) => fmtSize(r.size), "num"],
+          [
+            "Sent with",
+            (r) =>
+              [r.enrollment ? "enrollment" : "", r.connection ? "connection" : ""].filter(Boolean).join(", ") ||
+              "Nothing",
+          ],
+          [
+            "",
+            (r) =>
+              btn("Remove", {
+                class: "danger",
+                onclick: () =>
+                  confirm("Remove " + r.name + " from the repository?") &&
+                  act(() => api("DELETE", "/api/plugins/" + encodeURIComponent(r.id)), "Removed."),
+              }),
+          ],
+        ],
+        list,
+        "No ATAK plugins yet.",
+      ),
+    ),
+  );
+}
+
+function addAtakPluginPanel(act) {
   const pick = h("input", { type: "file", accept: ".apk,application/vnd.android.package-archive", required: true });
   const atak = h("input", { type: "text", maxlength: 64, placeholder: "Any version" });
   const desc = h("input", { type: "text", maxlength: 300 });
   const onEnroll = h("input", { type: "checkbox" });
   const onConnect = h("input", { type: "checkbox" });
-  const repo = location.origin + "/api/packages";
-  return h(
-    "div",
-    null,
-    note,
-    panel(
-      list.length + " plugin(s)",
+  return panel(
+    "Add a plugin",
+    h(
+      "div",
+      { class: "body" },
       h(
-        "div",
-        { class: "body flush" },
-        table(
-          [
-            ["Name", (r) => h("a", { href: "/api/packages/" + encodeURIComponent(r.file) }, r.name)],
-            ["Package", (r) => r.package, "mono"],
-            ["Version", (r) => r.version + (r.revision ? " (" + r.revision + ")" : "")],
-            ["ATAK", (r) => r.atakVersion || "Any"],
-            ["Size", (r) => fmtSize(r.size), "num"],
-            [
-              "Sent with",
-              (r) =>
-                [r.enrollment ? "enrollment" : "", r.connection ? "connection" : ""].filter(Boolean).join(", ") ||
-                "Nothing",
-            ],
-            [
-              "",
-              (r) =>
-                btn("Remove", {
-                  class: "danger",
-                  onclick: () =>
-                    confirm("Remove " + r.name + " from the repository?") &&
-                    act(() => api("DELETE", "/api/plugins/" + encodeURIComponent(r.id)), "Removed."),
-                }),
-            ],
-          ],
-          list,
-          "No ATAK plugins yet.",
-        ),
-      ),
-    ),
-    panel(
-      "Add a plugin",
-      h(
-        "div",
-        { class: "body" },
-        h(
-          "form",
-          {
-            class: "fields",
-            onsubmit: (e) => {
-              e.preventDefault();
-              const f = pick.files[0];
-              if (!f) return;
-              const qs = new URLSearchParams({
-                file: f.name,
-                atakVersion: atak.value.trim(),
-                description: desc.value.trim(),
-                enrollment: onEnroll.checked,
-                connection: onConnect.checked,
+        "form",
+        {
+          class: "fields",
+          onsubmit: (e) => {
+            e.preventDefault();
+            const f = pick.files[0];
+            if (!f) return;
+            const qs = new URLSearchParams({
+              file: f.name,
+              atakVersion: atak.value.trim(),
+              description: desc.value.trim(),
+              enrollment: onEnroll.checked,
+              connection: onConnect.checked,
+            });
+            act(async () => {
+              const r = await fetch("/api/plugins?" + qs, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/vnd.android.package-archive" },
+                body: f,
               });
-              act(async () => {
-                const r = await fetch("/api/plugins?" + qs, {
-                  method: "POST",
-                  credentials: "same-origin",
-                  headers: { "Content-Type": "application/vnd.android.package-archive" },
-                  body: f,
-                });
-                if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
-              }, "Plugin added.");
-            },
+              if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+            }, "Plugin added.");
           },
-          field("APK file", pick, "The package name, version and minimum Android version are read from the APK."),
-          field("ATAK version", atak, "Leave empty to offer it to every ATAK version."),
-          field("Description", desc),
-          field("Send on enrollment", onEnroll),
-          field("Send on connect", onConnect),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Upload")),
-        ),
+        },
+        field("APK file", pick, "The package name, version and minimum Android version are read from the APK."),
+        field("ATAK version", atak, "Leave empty to offer it to every ATAK version."),
+        field("Description", desc),
+        field("Send on enrollment", onEnroll),
+        field("Send on connect", onConnect),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Upload")),
       ),
     ),
-    panel(
-      "Point ATAK at this repository",
+  );
+}
+
+function repositoryPanel() {
+  const repo = location.origin + "/api/packages";
+  return panel(
+    "Point ATAK at this repository",
+    h(
+      "div",
+      { class: "body" },
+      h("p", null, "In ATAK open Settings, Tool Preferences, Package Management, Edit, and set the update server to:"),
+      h("pre", { class: "mono" }, repo),
       h(
-        "div",
-        { class: "body" },
-        h(
-          "p",
-          null,
-          "In ATAK open Settings, Tool Preferences, Package Management, Edit, and set the update server to:",
-        ),
-        h("pre", { class: "mono" }, repo),
-        h(
-          "p",
-          { class: "hint" },
-          "ATAK reads product.infz from that address and lists the plugins above as available or updatable.",
-        ),
+        "p",
+        { class: "hint" },
+        "ATAK reads product.infz from that address and lists the plugins above as available or updatable.",
       ),
     ),
   );

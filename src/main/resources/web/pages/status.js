@@ -13,40 +13,7 @@ export async function pageServerStatus() {
   const stat = (label, value) =>
     h("div", { class: "stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value));
   const out = h("div");
-  if (emergencies.length) {
-    out.append(
-      panel(
-        "Active emergencies",
-        table(
-          [
-            ["Callsign", (r) => h("span", { class: "status-alert" }, r.callsign || r.uid)],
-            ["Type", (r) => r.type, "mono"],
-            ["Since", (r) => fmtTime(r.time)],
-            ["Position", (r) => fmtPos(r.lat, r.lon), "mono"],
-            [
-              "",
-              (r) =>
-                session.me.admin
-                  ? h(
-                      "button",
-                      {
-                        class: "danger",
-                        onclick: async () => {
-                          if (!confirm("Stop repeating the emergency for " + (r.callsign || r.uid) + "?")) return;
-                          await api("DELETE", "/api/emergencies/" + encodeURIComponent(r.uid));
-                          route();
-                        },
-                      },
-                      "Clear",
-                    )
-                  : "",
-            ],
-          ],
-          emergencies,
-        ),
-      ),
-    );
-  }
+  if (emergencies.length) out.append(emergenciesPanel(emergencies));
   out.append(
     panel(
       "Summary",
@@ -107,4 +74,37 @@ export async function pageServerStatus() {
   );
   if (session.me.admin) out.append(await controlPanel(), await updatesPanel(), await systemPanels());
   return out;
+}
+
+function emergenciesPanel(emergencies) {
+  return panel(
+    "Active emergencies",
+    table(
+      [
+        ["Callsign", (r) => h("span", { class: "status-alert" }, r.callsign || r.uid)],
+        ["Type", (r) => r.type, "mono"],
+        ["Since", (r) => fmtTime(r.time)],
+        ["Position", (r) => fmtPos(r.lat, r.lon), "mono"],
+        [
+          "",
+          (r) =>
+            session.me.admin
+              ? h(
+                  "button",
+                  {
+                    class: "danger",
+                    onclick: async () => {
+                      if (!confirm("Stop repeating the emergency for " + (r.callsign || r.uid) + "?")) return;
+                      await api("DELETE", "/api/emergencies/" + encodeURIComponent(r.uid));
+                      route();
+                    },
+                  },
+                  "Clear",
+                )
+              : "",
+        ],
+      ],
+      emergencies,
+    ),
+  );
 }

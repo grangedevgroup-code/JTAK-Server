@@ -100,14 +100,7 @@ export async function pageVideo() {
     player = livePlayer(st.path, codec, note);
     stage.replaceChildren(h("div", { class: "live-title" }, st.path), player.el);
   };
-  const copy = async (text) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      flash(note, "ok", "Copied " + text);
-    } catch (ex) {
-      flash(note, "notice", text);
-    }
-  };
+
   if (!v.enabled) {
     return panel(
       "Live video",
@@ -118,91 +111,9 @@ export async function pageVideo() {
       ),
     );
   }
-  const recordButton = (st) =>
-    btn(st.recording ? "Stop recording" : "Record", {
-      onclick: async () => {
-        try {
-          await api(st.recording ? "DELETE" : "POST", "/api/video-record/" + st.path);
-          route();
-        } catch (ex) {
-          flash(note, "error", ex.message);
-        }
-      },
-    });
-  const list = panel(
-    "Live streams",
-    h(
-      "div",
-      { class: "body" },
-      note,
-      table(
-        [
-          ["Path", (st) => st.path],
-          ["From", (st) => st.publisher || "anonymous"],
-          ["Video", (st) => (st.codecs || []).join(", ")],
-          ["Watching", (st) => st.readers],
-          ["Since", (st) => fmtTime(st.started)],
-          [
-            "",
-            (st) =>
-              h(
-                "span",
-                null,
-                st.browser ? btn("Watch", { class: "primary", onclick: () => watch(st) }) : null,
-                " ",
-                btn("Copy RTSP link", { onclick: () => copy(st.rtsp) }),
-                " ",
-                session.me.admin ? recordButton(st) : null,
-                " ",
-                session.me.admin
-                  ? btn("Stop", {
-                      class: "danger",
-                      onclick: async () => {
-                        if (!confirm("Stop " + st.path + " and disconnect its camera?")) return;
-                        try {
-                          await api("DELETE", "/api/video/streams/" + st.path);
-                          route();
-                        } catch (ex) {
-                          flash(note, "error", ex.message);
-                        }
-                      },
-                    })
-                  : null,
-              ),
-          ],
-        ],
-        v.streams,
-        "No stream is live. Send one from a camera, drone or ffmpeg to the address below.",
-      ),
-    ),
-  );
-  const how = panel(
-    "Send video",
-    h(
-      "div",
-      { class: "body" },
-      h(
-        "p",
-        null,
-        "Cameras, drones and encoders publish over RTSP or RTMP with a JTAK user name and password. Readers in the publisher's groups can watch here, in ATAK's video player, or in VLC.",
-      ),
-      kv([
-        ["RTSP", h("span", { class: "mono" }, v.publishURL)],
-        v.rtmpURL
-          ? ["RTMP (OBS, DJI)", h("span", { class: "mono" }, v.rtmpURL + "/NAME?user=USER&pass=PASSWORD")]
-          : null,
-        ["RTSP port", v.rtspPort],
-        ["RTP port (UDP)", v.rtpPort || "Off"],
-        ["RTMP port", v.rtmpPort || "Off"],
-      ]),
-      h(
-        "pre",
-        { class: "codes wrap" },
-        "ffmpeg -re -i input.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://USER:PASSWORD@" +
-          v.publishURL.replace(/^rtsp:\/\//, ""),
-      ),
-    ),
-  );
+
+  const list = liveStreamsPanel(v, note, watch);
+  const how = sendVideoPanel(v);
   const recUrl = (m) => "/api/video/recordings/" + m.path + "/" + m.file;
   const recordings = panel(
     "Recordings",
@@ -258,4 +169,103 @@ export async function pageVideo() {
     ),
   );
   return h("div", null, stage, list, recordings, how);
+}
+
+function liveStreamsPanel(v, note, watch) {
+  const copy = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      flash(note, "ok", "Copied " + text);
+    } catch (ex) {
+      flash(note, "notice", text);
+    }
+  };
+  const recordButton = (st) =>
+    btn(st.recording ? "Stop recording" : "Record", {
+      onclick: async () => {
+        try {
+          await api(st.recording ? "DELETE" : "POST", "/api/video-record/" + st.path);
+          route();
+        } catch (ex) {
+          flash(note, "error", ex.message);
+        }
+      },
+    });
+  return panel(
+    "Live streams",
+    h(
+      "div",
+      { class: "body" },
+      note,
+      table(
+        [
+          ["Path", (st) => st.path],
+          ["From", (st) => st.publisher || "anonymous"],
+          ["Video", (st) => (st.codecs || []).join(", ")],
+          ["Watching", (st) => st.readers],
+          ["Since", (st) => fmtTime(st.started)],
+          [
+            "",
+            (st) =>
+              h(
+                "span",
+                null,
+                st.browser ? btn("Watch", { class: "primary", onclick: () => watch(st) }) : null,
+                " ",
+                btn("Copy RTSP link", { onclick: () => copy(st.rtsp) }),
+                " ",
+                session.me.admin ? recordButton(st) : null,
+                " ",
+                session.me.admin
+                  ? btn("Stop", {
+                      class: "danger",
+                      onclick: async () => {
+                        if (!confirm("Stop " + st.path + " and disconnect its camera?")) return;
+                        try {
+                          await api("DELETE", "/api/video/streams/" + st.path);
+                          route();
+                        } catch (ex) {
+                          flash(note, "error", ex.message);
+                        }
+                      },
+                    })
+                  : null,
+              ),
+          ],
+        ],
+        v.streams,
+        "No stream is live. Send one from a camera, drone or ffmpeg to the address below.",
+      ),
+    ),
+  );
+}
+
+function sendVideoPanel(v) {
+  return panel(
+    "Send video",
+    h(
+      "div",
+      { class: "body" },
+      h(
+        "p",
+        null,
+        "Cameras, drones and encoders publish over RTSP or RTMP with a JTAK user name and password. Readers in the publisher's groups can watch here, in ATAK's video player, or in VLC.",
+      ),
+      kv([
+        ["RTSP", h("span", { class: "mono" }, v.publishURL)],
+        v.rtmpURL
+          ? ["RTMP (OBS, DJI)", h("span", { class: "mono" }, v.rtmpURL + "/NAME?user=USER&pass=PASSWORD")]
+          : null,
+        ["RTSP port", v.rtspPort],
+        ["RTP port (UDP)", v.rtpPort || "Off"],
+        ["RTMP port", v.rtmpPort || "Off"],
+      ]),
+      h(
+        "pre",
+        { class: "codes wrap" },
+        "ffmpeg -re -i input.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://USER:PASSWORD@" +
+          v.publishURL.replace(/^rtsp:\/\//, ""),
+      ),
+    ),
+  );
 }

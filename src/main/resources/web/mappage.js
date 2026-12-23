@@ -423,6 +423,43 @@
     map.fit(places, MAX_SHAPE_ZOOM);
   }
 
+  function createToolbar({ h, map, stage, lifetime, say, tools, drawings, layers, tracks, fitAll, toolUi }) {
+    const palettes = PointPalettes.create(toolUi, tools, drawings);
+    const tracksButton = tools.iconButton("Tracks, last hour", "trail", async () => {
+      const isOn = tracksButton.getAttribute("aria-pressed") !== "true";
+      try {
+        await tracks.showEveryone(isOn);
+        tracksButton.setAttribute("aria-pressed", String(isOn));
+      } catch (ex) {
+        say("The tracks did not load. " + ex.message);
+      }
+    });
+    tracksButton.setAttribute("aria-pressed", "false");
+
+    const group = (...buttons) => h("div", { class: "map-tools" }, buttons);
+    return h(
+      "div",
+      { class: "map-toolbar", role: "toolbar", "aria-label": "Map tools", "aria-orientation": "vertical" },
+      group(
+        tools.iconButton("Zoom in", "plus", () => map.zoomAt(1)),
+        tools.iconButton("Zoom out", "minus", () => map.zoomAt(-1)),
+        tools.iconButton("Show all", "fit", fitAll),
+      ),
+      group(
+        drawings.buttons.goTo,
+        palettes.button,
+        drawings.buttons.draw,
+        drawings.buttons.range,
+        drawings.buttons.route,
+      ),
+      group(
+        tracksButton,
+        tools.panelButton("Base map and symbols", "layers", () => tools.show("Base map and symbols", layers.content())),
+        createFullScreenButton(tools, stage, say, lifetime.signal),
+      ),
+    );
+  }
+
   async function render(ui) {
     const { h, api } = ui;
     const basemaps = await api("GET", "/api/basemaps");
@@ -453,7 +490,7 @@
     });
     const tools = MapTools.create(toolUi);
     const drawings = MapDrawings.create(toolUi, tools);
-    const palettes = PointPalettes.create(toolUi, tools, drawings);
+
     const layers = createLayers(ui, map, basemaps);
     const readouts = createReadouts(ui, map, canvas);
     const tracks = createTracks(ui, map);
@@ -547,39 +584,7 @@
       }
     }
 
-    const tracksButton = tools.iconButton("Tracks, last hour", "trail", async () => {
-      const isOn = tracksButton.getAttribute("aria-pressed") !== "true";
-      try {
-        await tracks.showEveryone(isOn);
-        tracksButton.setAttribute("aria-pressed", String(isOn));
-      } catch (ex) {
-        say("The tracks did not load. " + ex.message);
-      }
-    });
-    tracksButton.setAttribute("aria-pressed", "false");
-
-    const group = (...buttons) => h("div", { class: "map-tools" }, buttons);
-    const toolbar = h(
-      "div",
-      { class: "map-toolbar", role: "toolbar", "aria-label": "Map tools", "aria-orientation": "vertical" },
-      group(
-        tools.iconButton("Zoom in", "plus", () => map.zoomAt(1)),
-        tools.iconButton("Zoom out", "minus", () => map.zoomAt(-1)),
-        tools.iconButton("Show all", "fit", fitAll),
-      ),
-      group(
-        drawings.buttons.goTo,
-        palettes.button,
-        drawings.buttons.draw,
-        drawings.buttons.range,
-        drawings.buttons.route,
-      ),
-      group(
-        tracksButton,
-        tools.panelButton("Base map and symbols", "layers", () => tools.show("Base map and symbols", layers.content())),
-        createFullScreenButton(tools, stage, say, lifetime.signal),
-      ),
-    );
+    const toolbar = createToolbar({ h, map, stage, lifetime, say, tools, drawings, layers, tracks, fitAll, toolUi });
     const open = h("div", { class: "map-open" }, notice, tools.hint, tools.panel);
     const controls = h("div", { class: "map-controls" }, toolbar, open);
     const footer = h("div", { class: "map-footer" }, readouts.elements);

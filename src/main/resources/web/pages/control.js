@@ -1,4 +1,4 @@
-import { btn, field, flash, h, kv, message, panel } from "../dom.js";
+import { btn, errorReporter, field, flash, h, kv, message, panel } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { route } from "../router.js";
 import { api } from "../session.js";
@@ -41,20 +41,8 @@ export async function updatesPanel() {
       h("option", { value: i, selected: i === u.settings.hour }, String(i).padStart(2, "0") + ":00"),
     ),
   ]);
-  const wrap = (fn) => async () => {
-    try {
-      await fn();
-    } catch (ex) {
-      flash(note, "error", ex.message);
-    }
-  };
-  const latest = u.latest
-    ? u.url
-      ? h("a", { href: u.url, target: "_blank", rel: "noopener" }, u.latest)
-      : u.latest
-    : u.checked
-      ? "Unknown"
-      : "Not checked yet";
+  const wrap = errorReporter(note);
+  const latest = latestVersion(u);
   return panel(
     "Updates",
     h(
@@ -146,14 +134,8 @@ export async function controlPanel() {
       ),
     );
   }
-  const pick = h("input", { type: "file", accept: ".jar" });
-  const wrap = (fn) => async () => {
-    try {
-      await fn();
-    } catch (ex) {
-      flash(note, "error", ex.message);
-    }
-  };
+
+  const wrap = errorReporter(note);
   return panel(
     "Server control",
     h(
@@ -169,57 +151,8 @@ export async function controlPanel() {
         ["Service manager", c.agent.serviceManager],
         ["Operating system", c.agent.os],
       ]),
-      h(
-        "p",
-        { class: "actions" },
-        btn("Restart JTAK Server", {
-          class: "primary",
-          onclick: wrap(async () => {
-            if (!confirm("Restart JTAK Server? Connected devices reconnect on their own within a minute.")) return;
-            await runAction(note, "restart", {}, "Restarting. This page reloads when the server is back.");
-          }),
-        }),
-        " ",
-        btn("Reboot this computer", {
-          class: "danger",
-          onclick: wrap(async () => {
-            if (prompt("This reboots the whole computer. Type REBOOT to go ahead.") !== "REBOOT") return;
-            await runAction(note, "reboot", {});
-          }),
-        }),
-      ),
-      h(
-        "form",
-        {
-          class: "inline",
-          onsubmit: (e) => {
-            e.preventDefault();
-            const f = pick.files[0];
-            if (!f) return;
-            wrap(async () => {
-              if (!confirm("Install " + f.name + " and restart the server?")) return;
-              flash(note, "notice", "Uploading...");
-              const r = await fetch("/api/control/update", {
-                method: "POST",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/java-archive" },
-                body: f,
-              });
-              const j = await r.json().catch(() => ({}));
-              if (!r.ok) throw new Error(j.error || "upload failed (" + r.status + ")");
-              flash(
-                note,
-                "ok",
-                "Update uploaded. The server installs it and restarts; this page reloads when it is back.",
-              );
-            })();
-          },
-        },
-        h("label", null, "Update from file "),
-        pick,
-        " ",
-        h("button", { type: "submit" }, "Install update"),
-      ),
+      serviceButtons(note, wrap),
+      installBuildForm(note, wrap),
       h(
         "p",
         { class: "hint" },
@@ -227,4 +160,64 @@ export async function controlPanel() {
       ),
     ),
   );
+}
+
+function serviceButtons(note, wrap) {
+  return h(
+    "p",
+    { class: "actions" },
+    btn("Restart JTAK Server", {
+      class: "primary",
+      onclick: wrap(async () => {
+        if (!confirm("Restart JTAK Server? Connected devices reconnect on their own within a minute.")) return;
+        await runAction(note, "restart", {}, "Restarting. This page reloads when the server is back.");
+      }),
+    }),
+    " ",
+    btn("Reboot this computer", {
+      class: "danger",
+      onclick: wrap(async () => {
+        if (prompt("This reboots the whole computer. Type REBOOT to go ahead.") !== "REBOOT") return;
+        await runAction(note, "reboot", {});
+      }),
+    }),
+  );
+}
+
+function installBuildForm(note, wrap) {
+  const pick = h("input", { type: "file", accept: ".jar" });
+  return h(
+    "form",
+    {
+      class: "inline",
+      onsubmit: (e) => {
+        e.preventDefault();
+        const f = pick.files[0];
+        if (!f) return;
+        wrap(async () => {
+          if (!confirm("Install " + f.name + " and restart the server?")) return;
+          flash(note, "notice", "Uploading...");
+          const r = await fetch("/api/control/update", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/java-archive" },
+            body: f,
+          });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(j.error || "upload failed (" + r.status + ")");
+          flash(note, "ok", "Update uploaded. The server installs it and restarts; this page reloads when it is back.");
+        })();
+      },
+    },
+    h("label", null, "Update from file "),
+    pick,
+    " ",
+    h("button", { type: "submit" }, "Install update"),
+  );
+}
+
+function latestVersion(update) {
+  if (!update.latest) return update.checked ? "Unknown" : "Not checked yet";
+  if (!update.url) return update.latest;
+  return h("a", { href: update.url, target: "_blank", rel: "noopener" }, update.latest);
 }

@@ -1,8 +1,8 @@
 import { btn, field, flash, h, kv, message, panel, table } from "../dom.js";
-import { fmtTime } from "../format.js";
+import { commaList, fmtTime } from "../format.js";
 import { route } from "../router.js";
 import { api } from "../session.js";
-import { DEFAULT_PORT, MS_PER_DAY } from "../units.js";
+import { DEFAULT_PORT, MAX_PORT, MS_PER_DAY } from "../units.js";
 import { clusterPanel } from "./cluster.js";
 import { fedHubPanel } from "./fedhub.js";
 
@@ -29,27 +29,39 @@ export async function pageFederation() {
       flash(note, "error", ex.message);
     }
   };
+  const settings = federationSettingsPanel(cfg, act);
+  const live = connectedFederatesPanel(cfg, conns);
+  const outgoing = outgoingConnectionsPanel(outs, act);
+  const trust = trustedAuthoritiesPanel(cas, act);
+  const tokens = federationTokensPanel();
+  const serverLinks = serverLinksPanel(links, act);
+  return h(
+    "div",
+    null,
+    note,
+    settings,
+    live,
+    serverLinks,
+    await fedHubPanel(),
+    await clusterPanel(),
+    outgoing,
+    trust,
+    tokens,
+  );
+}
+
+function federationSettingsPanel(cfg, act) {
   const tok = (cfg.federationTokenAuthentication || [])[0] || { enabled: false, port: 9002 };
-  const num = (v, min) => h("input", { type: "number", min: min || 1, max: 65535, value: v });
-  const check = (on) => h("input", { type: "checkbox", checked: on });
-  const on = check(cfg.enabled),
-    v1On = check(cfg.serverPortEnabled),
-    v2On = check(cfg.serverPortEnabledv2),
-    tokOn = check(tok.enabled);
-  const v1 = num(cfg.serverPortv1 || DEFAULT_PORT.federationV1),
-    v2 = num(cfg.serverPortv2 || DEFAULT_PORT.federationV2),
-    tokPort = num(tok.port || DEFAULT_PORT.federationToken),
-    hops = num(cfg.maxHops || 4);
+  const on = checkbox(cfg.enabled),
+    v1On = checkbox(cfg.serverPortEnabled),
+    v2On = checkbox(cfg.serverPortEnabledv2),
+    tokOn = checkbox(tok.enabled);
+  const v1 = numberInput(cfg.serverPortv1 || DEFAULT_PORT.federationV1),
+    v2 = numberInput(cfg.serverPortv2 || DEFAULT_PORT.federationV2),
+    tokPort = numberInput(tok.port || DEFAULT_PORT.federationToken),
+    hops = numberInput(cfg.maxHops || 4);
   const groups = h("input", { type: "text", value: (cfg.groups || []).join(", ") });
-  const listen = (port, enabled) =>
-    !cfg.enabled
-      ? "Off"
-      : !enabled
-        ? "Off"
-        : port > 0
-          ? h("span", { class: "status-on" }, "Listening on " + port)
-          : "Not listening, check the event log";
-  const settings = panel(
+  return panel(
     "Settings",
     h(
       "div",
@@ -60,9 +72,9 @@ export async function pageFederation() {
         "Federation shares positions, chat and contacts with other TAK servers. Each side trusts the other's certificate authority, then one side connects to the other.",
       ),
       kv([
-        ["Federation v1", listen(cfg.listeningPort, cfg.serverPortEnabled)],
-        ["Federation v2", listen(cfg.listeningPortv2, cfg.serverPortEnabledv2)],
-        ["Token sign-in", listen(cfg.listeningTokenPort, tok.enabled)],
+        ["Federation v1", listenText(cfg.enabled && cfg.serverPortEnabled, cfg.listeningPort)],
+        ["Federation v2", listenText(cfg.enabled && cfg.serverPortEnabledv2, cfg.listeningPortv2)],
+        ["Token sign-in", listenText(cfg.enabled && tok.enabled, cfg.listeningTokenPort)],
         [
           "This server's CA",
           h("a", { href: "/api/ca.pem", download: "ca.pem" }, "Download ca.pem to give to the other server"),
@@ -83,10 +95,7 @@ export async function pageFederation() {
                 serverPortv2: Number(v2.value),
                 maxHops: Number(hops.value),
                 federationTokenAuthentication: [{ enabled: tokOn.checked, port: Number(tokPort.value) }],
-                groups: groups.value
-                  .split(",")
-                  .map((g) => g.trim())
-                  .filter((g) => g),
+                groups: commaList(groups.value),
               }),
             )();
           },
@@ -113,7 +122,10 @@ export async function pageFederation() {
       ),
     ),
   );
-  const live = panel(
+}
+
+function connectedFederatesPanel(cfg, conns) {
+  return panel(
     "Connected federates",
     table(
       [
@@ -129,22 +141,25 @@ export async function pageFederation() {
       cfg.enabled ? "No federate is connected." : "Federation is off.",
     ),
   );
-  const oName = h("input", { type: "text", maxlength: 100 }),
-    oAddr = h("input", { type: "text", maxlength: 255 });
-  const oPort = num(DEFAULT_PORT.federationV2),
-    oVer = h("select", null, h("option", { value: 2 }, "Version 2 (gRPC)"), h("option", { value: 1 }, "Version 1"));
-  oVer.onchange = () => {
-    oPort.value = oVer.value === "2" ? DEFAULT_PORT.federationV2 : DEFAULT_PORT.federationV1;
+}
+
+function outgoingConnectionsPanel(outs, act) {
+  const name = h("input", { type: "text", maxlength: 100 }),
+    address = h("input", { type: "text", maxlength: 255 });
+  const port = numberInput(DEFAULT_PORT.federationV2),
+    version = h("select", null, h("option", { value: 2 }, "Version 2 (gRPC)"), h("option", { value: 1 }, "Version 1"));
+  version.onchange = () => {
+    port.value = version.value === "2" ? DEFAULT_PORT.federationV2 : DEFAULT_PORT.federationV1;
   };
-  const oAuth = h(
+  const signIn = h(
     "select",
     null,
     h("option", { value: "cert" }, "This server's certificate"),
     h("option", { value: "auto" }, "Token requested with this server's certificate"),
     h("option", { value: "token" }, "Token from the other server"),
   );
-  const oToken = h("input", { type: "password", autocomplete: "off", placeholder: "Paste the token" });
-  const outgoing = panel(
+  const token = h("input", { type: "password", autocomplete: "off", placeholder: "Paste the token" });
+  return panel(
     "Outgoing connections",
     h(
       "div",
@@ -158,21 +173,7 @@ export async function pageFederation() {
           ],
           ["Version", (o) => "v" + o.outgoingConnection.protocolVersion],
           ["Sign-in", (o) => (o.outgoingConnection.useToken ? "Token" : "Certificate")],
-          [
-            "Status",
-            (o) => {
-              const st = o.connectionInfoSummary || {};
-              const v = st.connectionStatusValue || "DISABLED";
-              return v === "CONNECTED"
-                ? h("span", { class: "status-on" }, "Connected")
-                : h(
-                    "span",
-                    null,
-                    { DISABLED: "Turned off", CONNECTING: "Connecting" }[v] || "Retrying",
-                    st.lastError ? h("div", { class: "hint" }, st.lastError) : null,
-                  );
-            },
-          ],
+          ["Status", (o) => outgoingState(o.connectionInfoSummary || {})],
           [
             "",
             (o) => {
@@ -207,30 +208,33 @@ export async function pageFederation() {
           onsubmit: (e) => {
             e.preventDefault();
             const body = {
-              displayName: oName.value.trim(),
-              address: oAddr.value.trim(),
-              port: Number(oPort.value),
-              protocolVersion: Number(oVer.value),
+              displayName: name.value.trim(),
+              address: address.value.trim(),
+              port: Number(port.value),
+              protocolVersion: Number(version.value),
               enabled: true,
             };
-            if (oAuth.value === "auto") body.useToken = true;
-            if (oAuth.value === "token") {
+            if (signIn.value === "auto") body.useToken = true;
+            if (signIn.value === "token") {
               body.useToken = true;
-              body.connectionToken = oToken.value.trim();
+              body.connectionToken = token.value.trim();
             }
             act(() => api("POST", "/Marti/api/outgoingconnections", body))();
           },
         },
-        field("Name", oName, "A name for the other server."),
-        field("Address", oAddr, "Its host name or IP address."),
-        field("Protocol", oVer),
-        field("Port", oPort),
-        field("Sign in with", oAuth),
-        field("Token", oToken, "Only for a token from the other server."),
+        field("Name", name, "A name for the other server."),
+        field("Address", address, "Its host name or IP address."),
+        field("Protocol", version),
+        field("Port", port),
+        field("Sign in with", signIn),
+        field("Token", token, "Only for a token from the other server."),
         h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Add connection")),
       ),
     ),
   );
+}
+
+function trustedAuthoritiesPanel(cas, act) {
   const pem = h("textarea", { rows: 5, placeholder: "-----BEGIN CERTIFICATE-----" });
   const file = h("input", { type: "file", accept: ".pem,.crt,.cer,.der" });
   const uploadCa = async () => {
@@ -245,7 +249,7 @@ export async function pageFederation() {
     });
     if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
   };
-  const trust = panel(
+  return panel(
     "Trusted certificate authorities",
     h(
       "div",
@@ -305,8 +309,11 @@ export async function pageFederation() {
       ),
     ),
   );
-  const tName = h("input", { type: "text", maxlength: 100 });
-  const tDays = h(
+}
+
+function federationTokensPanel() {
+  const name = h("input", { type: "text", maxlength: 100 });
+  const days = h(
     "select",
     null,
     [
@@ -317,8 +324,8 @@ export async function pageFederation() {
       [-1, "Never expires"],
     ].map(([v, t]) => h("option", { value: v, selected: v === DEFAULT_TOKEN_DAYS }, t)),
   );
-  const tOut = h("div", { class: "token-out" });
-  const tokens = panel(
+  const out = h("div", { class: "token-out" });
+  return panel(
     "Federation tokens",
     h(
       "div",
@@ -331,48 +338,32 @@ export async function pageFederation() {
           onsubmit: async (e) => {
             e.preventDefault();
             try {
-              const d = Number(tDays.value);
+              const d = Number(days.value);
               const r = await api("POST", "/Marti/api/generateAndSaveFederationJwtToken", {
-                attributes: { name: tName.value.trim() },
+                attributes: { name: name.value.trim() },
                 expiration: d < 0 ? -1 : Date.now() + d * MS_PER_DAY,
               });
-              tOut.replaceChildren(
+              out.replaceChildren(
                 message("notice", "Copy this token now. It is not shown again."),
                 h("pre", { class: "codes token" }, r.data.token),
               );
             } catch (ex) {
-              tOut.replaceChildren(message("error", ex.message));
+              out.replaceChildren(message("error", ex.message));
             }
           },
         },
-        field("Federate name", tName, "The name the other server appears under here."),
-        field("Valid for", tDays),
+        field("Federate name", name, "The name the other server appears under here."),
+        field("Valid for", days),
         h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create token")),
       ),
-      tOut,
+      out,
     ),
   );
-  const iName = h("input", { type: "text", maxlength: 40, placeholder: "hq" });
-  const iGroups = h("input", { type: "text", placeholder: "Blue, Red" });
-  const iOut = h("div", { class: "token-out" });
-  const jCode = h("textarea", { rows: 4, placeholder: "jtak-link:..." });
-  const jName = h("input", { type: "text", maxlength: 40 });
-  const jGroups = h("input", { type: "text", placeholder: "Blue, Red" });
-  const groupList = (el) =>
-    el.value
-      .split(",")
-      .map((g) => g.trim())
-      .filter((g) => g);
-  const linkState = (l) =>
-    l.state === "connected"
-      ? h("span", { class: "status-on" }, "Connected")
-      : h(
-          "span",
-          null,
-          { waiting: "Waiting for the other server", stopped: "Stopped" }[l.state] || "Retrying",
-          l.error ? h("div", { class: "hint" }, l.error) : null,
-        );
-  const serverLinks = panel(
+}
+
+function serverLinksPanel(links, act) {
+  const out = h("div", { class: "token-out" });
+  return panel(
     "Server links",
     h(
       "div",
@@ -406,90 +397,117 @@ export async function pageFederation() {
         "No server links.",
       ),
       h("h3", null, "Invite another server"),
-      h(
-        "form",
-        {
-          class: "fields",
-          onsubmit: async (e) => {
-            e.preventDefault();
-            try {
-              const r = await api("POST", "/api/links/invite", {
-                name: iName.value.trim(),
-                groups: groupList(iGroups),
-              });
-              const box = h("textarea", { readonly: true, rows: 4, class: "mono link-code" });
-              box.value = r.code;
-              const copied = h("span", { class: "hint" });
-              const file = URL.createObjectURL(new Blob([r.code + "\n"], { type: "text/plain" }));
-              iOut.replaceChildren(
-                message(
-                  "notice",
-                  "Give this code to the other server. It holds a key, so send it privately. It is not shown again.",
-                ),
-                box,
-                h(
-                  "div",
-                  { class: "actions" },
-                  btn("Copy code", {
-                    onclick: async () => {
-                      try {
-                        await navigator.clipboard.writeText(r.code);
-                        copied.textContent = " Copied.";
-                      } catch (ex) {
-                        box.select();
-                        copied.textContent = " Press Ctrl+C to copy.";
-                      }
-                    },
-                  }),
-                  " ",
-                  h("a", { class: "button", href: file, download: r.user + "-link-code.txt" }, "Download code"),
-                  copied,
-                ),
-              );
-            } catch (ex) {
-              iOut.replaceChildren(message("error", ex.message));
-            }
-          },
-        },
-        field("Other server's name", iName, "Used for its sign-in here, for example hq or partner-team."),
-        field("Groups", iGroups, "Groups it may read and write, separated by commas. Empty uses the default groups."),
-        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create link code")),
-      ),
-      iOut,
+      inviteForm(out),
+      out,
       h("h3", null, "Join another server"),
-      h(
-        "form",
-        {
-          class: "fields",
-          onsubmit: (e) => {
-            e.preventDefault();
-            act(() =>
-              api("POST", "/api/links/join", {
-                code: jCode.value.trim(),
-                name: jName.value.trim(),
-                groups: groupList(jGroups),
-              }),
-            )();
-          },
-        },
-        field("Link code", jCode, "A code from another JTAK Server or GolangTAKServer."),
-        field("Name", jName, "Optional. Defaults to the other server's name."),
-        field("Groups", jGroups, "Groups to share over this link, separated by commas."),
-        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")),
-      ),
+      joinForm(act),
     ),
   );
+}
+
+function numberInput(value, min) {
+  return h("input", { type: "number", min: min || 1, max: MAX_PORT, value: value });
+}
+
+function checkbox(isChecked) {
+  return h("input", { type: "checkbox", checked: isChecked });
+}
+
+function listenText(isOn, port) {
+  if (!isOn) return "Off";
+  if (port > 0) return h("span", { class: "status-on" }, "Listening on " + port);
+  return "Not listening, check the event log";
+}
+
+function inviteForm(out) {
+  const name = h("input", { type: "text", maxlength: 40, placeholder: "hq" });
+  const groups = h("input", { type: "text", placeholder: "Blue, Red" });
   return h(
-    "div",
-    null,
-    note,
-    settings,
-    live,
-    serverLinks,
-    await fedHubPanel(),
-    await clusterPanel(),
-    outgoing,
-    trust,
-    tokens,
+    "form",
+    {
+      class: "fields",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        try {
+          const r = await api("POST", "/api/links/invite", {
+            name: name.value.trim(),
+            groups: commaList(groups.value),
+          });
+          const box = h("textarea", { readonly: true, rows: 4, class: "mono link-code" });
+          box.value = r.code;
+          const copied = h("span", { class: "hint" });
+          const file = URL.createObjectURL(new Blob([r.code + "\n"], { type: "text/plain" }));
+          out.replaceChildren(
+            message(
+              "notice",
+              "Give this code to the other server. It holds a key, so send it privately. It is not shown again.",
+            ),
+            box,
+            h(
+              "div",
+              { class: "actions" },
+              btn("Copy code", {
+                onclick: async () => {
+                  try {
+                    await navigator.clipboard.writeText(r.code);
+                    copied.textContent = " Copied.";
+                  } catch (ex) {
+                    box.select();
+                    copied.textContent = " Press Ctrl+C to copy.";
+                  }
+                },
+              }),
+              " ",
+              h("a", { class: "button", href: file, download: r.user + "-link-code.txt" }, "Download code"),
+              copied,
+            ),
+          );
+        } catch (ex) {
+          out.replaceChildren(message("error", ex.message));
+        }
+      },
+    },
+    field("Other server's name", name, "Used for its sign-in here, for example hq or partner-team."),
+    field("Groups", groups, "Groups it may read and write, separated by commas. Empty uses the default groups."),
+    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Create link code")),
   );
+}
+
+function joinForm(act) {
+  const code = h("textarea", { rows: 4, placeholder: "jtak-link:..." });
+  const name = h("input", { type: "text", maxlength: 40 });
+  const groups = h("input", { type: "text", placeholder: "Blue, Red" });
+  return h(
+    "form",
+    {
+      class: "fields",
+      onsubmit: (e) => {
+        e.preventDefault();
+        act(() =>
+          api("POST", "/api/links/join", {
+            code: code.value.trim(),
+            name: name.value.trim(),
+            groups: commaList(groups.value),
+          }),
+        )();
+      },
+    },
+    field("Link code", code, "A code from another JTAK Server or GolangTAKServer."),
+    field("Name", name, "Optional. Defaults to the other server's name."),
+    field("Groups", groups, "Groups to share over this link, separated by commas."),
+    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")),
+  );
+}
+
+function linkState(link) {
+  if (link.state === "connected") return h("span", { class: "status-on" }, "Connected");
+  const text = { waiting: "Waiting for the other server", stopped: "Stopped" }[link.state] || "Retrying";
+  return h("span", null, text, link.error ? h("div", { class: "hint" }, link.error) : null);
+}
+
+function outgoingState(summary) {
+  const state = summary.connectionStatusValue || "DISABLED";
+  if (state === "CONNECTED") return h("span", { class: "status-on" }, "Connected");
+  const text = { DISABLED: "Turned off", CONNECTING: "Connecting" }[state] || "Retrying";
+  return h("span", null, text, summary.lastError ? h("div", { class: "hint" }, summary.lastError) : null);
 }

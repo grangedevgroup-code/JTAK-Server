@@ -1,5 +1,5 @@
 import { field, flash, h, panel, table } from "../dom.js";
-import { fmtTime } from "../format.js";
+import { commaList, fmtTime } from "../format.js";
 import { route } from "../router.js";
 import { api, session } from "../session.js";
 
@@ -16,13 +16,114 @@ export async function pageUsers() {
       .slice(0, 3)
       .join(", "),
   });
+
+  return h(
+    "div",
+    null,
+    accountsPanel({ list, note, name, passwordInput, admin, grp }),
+    editAccountPanel({ note, name, passwordInput, admin, grp }),
+    invitePanel(),
+  );
+}
+
+function accountsPanel({ list, note, name, passwordInput, admin, grp }) {
+  const edit = (u) => {
+    name.value = u.name;
+    passwordInput.value = "";
+    admin.checked = u.admin;
+    grp.value = u.inGroups.join(", ");
+    flash(note, "notice", "Editing " + u.name + ". Leave the password empty to keep it.");
+    name.focus();
+  };
+  return panel(
+    list.length + " account(s)",
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
+          ["User name", (r) => r.name],
+          ["Role", (r) => (r.admin ? "Administrator" : "User")],
+          ["Groups (in)", (r) => r.inGroups.join(", ")],
+          ["Groups (out)", (r) => r.outGroups.join(", ")],
+          ["Email", (r) => r.email || ""],
+          ["Two-step", (r) => ({ totp: "App", email: "Email" })[r.twoFactor] || "Off"],
+          ["State", accountState],
+          ["Created", (r) => fmtTime(r.created)],
+          [
+            "",
+            (r) => [
+              r.pending
+                ? [
+                    h(
+                      "button",
+                      { class: "primary", onclick: () => userAction(note, "POST", r.name, "approve") },
+                      "Approve",
+                    ),
+                    " ",
+                  ]
+                : "",
+              h("button", { onclick: () => edit(r) }, "Edit"),
+              " ",
+              r.twoFactor
+                ? [
+                    h(
+                      "button",
+                      {
+                        onclick: () =>
+                          confirm(
+                            "Turn off two-step sign-in for " +
+                              r.name +
+                              "? They can sign in with the password alone until they turn it on again.",
+                          ) && userAction(note, "DELETE", r.name, "2fa"),
+                      },
+                      "Reset two-step",
+                    ),
+                    " ",
+                  ]
+                : "",
+              h(
+                "button",
+                {
+                  onclick: async () => {
+                    await api("POST", "/api/users/" + encodeURIComponent(r.name) + "/disabled", {
+                      disabled: !r.disabled,
+                    });
+                    route();
+                  },
+                },
+                r.disabled ? "Enable" : "Disable",
+              ),
+              " ",
+              r.name === session.me.name
+                ? ""
+                : h(
+                    "button",
+                    {
+                      class: "danger",
+                      onclick: async () => {
+                        if (!confirm("Delete the account " + r.name + "?")) return;
+                        await api("DELETE", "/api/users/" + encodeURIComponent(r.name));
+                        route();
+                      },
+                    },
+                    "Delete",
+                  ),
+            ],
+          ],
+        ],
+        list,
+      ),
+    ),
+    h("a", { class: "button", href: "/api/users/export" }, "Export UserAuthenticationFile.xml"),
+  );
+}
+
+function editAccountPanel({ note, name, passwordInput, admin, grp }) {
   const save = async (e) => {
     e.preventDefault();
     try {
-      const groupsList = grp.value
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const groupsList = commaList(grp.value);
       await api("POST", "/api/users", {
         name: name.value.trim(),
         password: passwordInput.value,
@@ -34,127 +135,22 @@ export async function pageUsers() {
       flash(note, "error", ex.message);
     }
   };
-  const edit = (u) => {
-    name.value = u.name;
-    passwordInput.value = "";
-    admin.checked = u.admin;
-    grp.value = u.inGroups.join(", ");
-    flash(note, "notice", "Editing " + u.name + ". Leave the password empty to keep it.");
-    name.focus();
-  };
-  return h(
-    "div",
-    null,
-    panel(
-      list.length + " account(s)",
+  return panel(
+    "Add or update an account",
+    h(
+      "div",
+      { class: "body" },
+      note,
       h(
-        "div",
-        { class: "body flush" },
-        table(
-          [
-            ["User name", (r) => r.name],
-            ["Role", (r) => (r.admin ? "Administrator" : "User")],
-            ["Groups (in)", (r) => r.inGroups.join(", ")],
-            ["Groups (out)", (r) => r.outGroups.join(", ")],
-            ["Email", (r) => r.email || ""],
-            ["Two-step", (r) => ({ totp: "App", email: "Email" })[r.twoFactor] || "Off"],
-            [
-              "State",
-              (r) =>
-                r.pending === "verify"
-                  ? h("span", { class: "status-alert" }, "Email not confirmed")
-                  : r.pending === "approval"
-                    ? h("span", { class: "status-alert" }, "Waiting for approval")
-                    : r.disabled
-                      ? h("span", { class: "status-alert" }, "Disabled")
-                      : h("span", { class: "status-on" }, "Active"),
-            ],
-            ["Created", (r) => fmtTime(r.created)],
-            [
-              "",
-              (r) => [
-                r.pending
-                  ? [
-                      h(
-                        "button",
-                        { class: "primary", onclick: () => userAction(note, "POST", r.name, "approve") },
-                        "Approve",
-                      ),
-                      " ",
-                    ]
-                  : "",
-                h("button", { onclick: () => edit(r) }, "Edit"),
-                " ",
-                r.twoFactor
-                  ? [
-                      h(
-                        "button",
-                        {
-                          onclick: () =>
-                            confirm(
-                              "Turn off two-step sign-in for " +
-                                r.name +
-                                "? They can sign in with the password alone until they turn it on again.",
-                            ) && userAction(note, "DELETE", r.name, "2fa"),
-                        },
-                        "Reset two-step",
-                      ),
-                      " ",
-                    ]
-                  : "",
-                h(
-                  "button",
-                  {
-                    onclick: async () => {
-                      await api("POST", "/api/users/" + encodeURIComponent(r.name) + "/disabled", {
-                        disabled: !r.disabled,
-                      });
-                      route();
-                    },
-                  },
-                  r.disabled ? "Enable" : "Disable",
-                ),
-                " ",
-                r.name === session.me.name
-                  ? ""
-                  : h(
-                      "button",
-                      {
-                        class: "danger",
-                        onclick: async () => {
-                          if (!confirm("Delete the account " + r.name + "?")) return;
-                          await api("DELETE", "/api/users/" + encodeURIComponent(r.name));
-                          route();
-                        },
-                      },
-                      "Delete",
-                    ),
-              ],
-            ],
-          ],
-          list,
-        ),
-      ),
-      h("a", { class: "button", href: "/api/users/export" }, "Export UserAuthenticationFile.xml"),
-    ),
-    panel(
-      "Add or update an account",
-      h(
-        "div",
-        { class: "body" },
-        note,
-        h(
-          "form",
-          { class: "fields", onsubmit: save },
-          field("User name", name),
-          field("Password", passwordInput, "At least 8 characters."),
-          field("Groups", grp, "Comma separated. Empty uses the default groups."),
-          field("Administrator", admin),
-          h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save account")),
-        ),
+        "form",
+        { class: "fields", onsubmit: save },
+        field("User name", name),
+        field("Password", passwordInput, "At least 8 characters."),
+        field("Groups", grp, "Comma separated. Empty uses the default groups."),
+        field("Administrator", admin),
+        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save account")),
       ),
     ),
-    invitePanel(),
   );
 }
 
@@ -189,11 +185,7 @@ function invitePanel() {
           onsubmit: async (e) => {
             e.preventDefault();
             const q = new URLSearchParams({ emailAddress: email.value.trim() });
-            for (const g of groups.value
-              .split(",")
-              .map((x) => x.trim())
-              .filter(Boolean))
-              q.append("group", g);
+            for (const g of commaList(groups.value)) q.append("group", g);
             try {
               await api("POST", "/register/admin/invite?" + q);
               flash(note, "ok", "Invitation sent to " + email.value.trim() + ".");
@@ -209,4 +201,12 @@ function invitePanel() {
       ),
     ),
   );
+}
+
+function accountState(account) {
+  const alert = (text) => h("span", { class: "status-alert" }, text);
+  if (account.pending === "verify") return alert("Email not confirmed");
+  if (account.pending === "approval") return alert("Waiting for approval");
+  if (account.disabled) return alert("Disabled");
+  return h("span", { class: "status-on" }, "Active");
 }

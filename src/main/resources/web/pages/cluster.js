@@ -1,4 +1,4 @@
-import { btn, field, flash, h, kv, message, panel, table } from "../dom.js";
+import { btn, errorReporter, field, flash, h, kv, message, panel, table } from "../dom.js";
 import { route } from "../router.js";
 import { api } from "../session.js";
 
@@ -7,14 +7,8 @@ export async function clusterPanel() {
   if (!clusterStatus) return h("div");
   const note = h("div");
   const out = h("div", { class: "token-out" });
-  const code = h("textarea", { rows: 4, placeholder: "jtak-cluster:..." });
-  const wrap = (fn) => async () => {
-    try {
-      await fn();
-    } catch (ex) {
-      flash(note, "error", ex.message);
-    }
-  };
+
+  const wrap = errorReporter(note);
   const state = (n) => {
     if (n.state === "connected") {
       return h("span", { class: "status-on" }, n.synced ? "Connected, in sync" : "Connected, syncing");
@@ -49,61 +43,10 @@ export async function clusterPanel() {
         clusterStatus.enabled ? "No other node is connected." : "This server is not in a cluster.",
       ),
       h("h3", null, "Add a node"),
-      h(
-        "p",
-        { class: "actions" },
-        btn("Create join code", {
-          class: "primary",
-          onclick: wrap(async () => {
-            const r = await api("POST", "/api/cluster/invite");
-            const box = h("textarea", { readonly: true, rows: 4, class: "mono link-code" });
-            box.value = r.code;
-            out.replaceChildren(
-              message(
-                "notice",
-                "Paste this on the new node. It holds this server's certificate authority key and the cluster secret, so send it privately.",
-              ),
-              box,
-              h(
-                "div",
-                { class: "actions" },
-                btn("Copy code", {
-                  onclick: async () => {
-                    try {
-                      await navigator.clipboard.writeText(r.code);
-                    } catch (ex) {
-                      box.select();
-                    }
-                  },
-                }),
-              ),
-            );
-          }),
-        }),
-      ),
+      clusterButtons(out, wrap),
       out,
       h("h3", null, "Join a cluster"),
-      h(
-        "form",
-        {
-          class: "fields",
-          onsubmit: (e) => {
-            e.preventDefault();
-            if (
-              !confirm(
-                "Joining replaces this server's certificate authority with the cluster's. Certificates this server issued stop working. Join?",
-              )
-            )
-              return;
-            wrap(async () => {
-              const r = await api("POST", "/api/cluster/join", { code: code.value.trim() });
-              flash(note, "ok", r.message);
-            })();
-          },
-        },
-        field("Join code", code, "From another node's Create join code."),
-        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")),
-      ),
+      joinClusterForm(note, wrap),
       clusterStatus.enabled
         ? h(
             "p",
@@ -119,5 +62,65 @@ export async function clusterPanel() {
           )
         : null,
     ),
+  );
+}
+
+function clusterButtons(out, wrap) {
+  return h(
+    "p",
+    { class: "actions" },
+    btn("Create join code", {
+      class: "primary",
+      onclick: wrap(async () => {
+        const r = await api("POST", "/api/cluster/invite");
+        const box = h("textarea", { readonly: true, rows: 4, class: "mono link-code" });
+        box.value = r.code;
+        out.replaceChildren(
+          message(
+            "notice",
+            "Paste this on the new node. It holds this server's certificate authority key and the cluster secret, so send it privately.",
+          ),
+          box,
+          h(
+            "div",
+            { class: "actions" },
+            btn("Copy code", {
+              onclick: async () => {
+                try {
+                  await navigator.clipboard.writeText(r.code);
+                } catch (ex) {
+                  box.select();
+                }
+              },
+            }),
+          ),
+        );
+      }),
+    }),
+  );
+}
+
+function joinClusterForm(note, wrap) {
+  const code = h("textarea", { rows: 4, placeholder: "jtak-cluster:..." });
+  return h(
+    "form",
+    {
+      class: "fields",
+      onsubmit: (e) => {
+        e.preventDefault();
+        if (
+          !confirm(
+            "Joining replaces this server's certificate authority with the cluster's. Certificates this server issued stop working. Join?",
+          )
+        )
+          return;
+        wrap(async () => {
+          const r = await api("POST", "/api/cluster/join", { code: code.value.trim() });
+          flash(note, "ok", r.message);
+        })();
+      },
+    },
+    field("Join code", code, "From another node's Create join code."),
+    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Join")),
   );
 }

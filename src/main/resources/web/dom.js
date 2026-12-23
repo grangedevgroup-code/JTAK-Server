@@ -86,3 +86,14 @@ export function field(label, input, hint) {
 export function btn(label, attrs) {
   return h("button", Object.assign({ type: "button" }, attrs || {}), label);
 }
+
+// Wraps a click handler so a failure is shown in the note.
+export function errorReporter(note) {
+  return (handler) => async () => {
+    try {
+      await handler();
+    } catch (ex) {
+      flash(note, "error", ex.message);
+    }
+  };
+}

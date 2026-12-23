@@ -1,7 +1,7 @@
 import { btn, field, flash, h, kv, panel } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { api } from "../session.js";
-import { DEFAULT_PORT } from "../units.js";
+import { DEFAULT_PORT, MAX_PORT } from "../units.js";
 
 export async function pageSecurity() {
   const cfg = await api("GET", "/api/config");
@@ -115,14 +115,10 @@ async function acmePanel(cfg) {
   const port = h("input", {
     type: "number",
     min: 1,
-    max: 65535,
+    max: MAX_PORT,
     value: acme.challengePort || DEFAULT_PORT.acmeChallenge,
   });
-  const state = st.expires
-    ? h("span", { class: "status-on" }, "Valid until " + fmtTime(st.expires) + " for " + (st.names || []).join(", "))
-    : st.running
-      ? "Requesting a certificate"
-      : "No certificate yet";
+  const state = certificateState(st);
   return panel(
     "Let's Encrypt",
     h(
@@ -278,4 +274,12 @@ function oidcPanel(cfg) {
       ),
     ),
   );
+}
+
+function certificateState(certificate) {
+  if (certificate.expires) {
+    const names = (certificate.names || []).join(", ");
+    return h("span", { class: "status-on" }, "Valid until " + fmtTime(certificate.expires) + " for " + names);
+  }
+  return certificate.running ? "Requesting a certificate" : "No certificate yet";
 }

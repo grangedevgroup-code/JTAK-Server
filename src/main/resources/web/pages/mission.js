@@ -1,6 +1,6 @@
 import { btn, flash, h, kv, panel, table } from "../dom.js";
 import { fmtPos, fmtSize, fmtTime } from "../format.js";
-import { route } from "../router.js";
+import { actionRunner } from "../router.js";
 import { api } from "../session.js";
 import { MISSION_ROLES, missionPath, roleName } from "./missionroles.js";
 
@@ -80,17 +80,107 @@ export async function pageMission(name) {
   const isOwner = mine.type === "MISSION_OWNER";
   const note = h("div");
   const back = h("p", { class: "back" }, h("a", { href: "#/missions" }, "All missions"));
-  const act = async (fn, ok) => {
-    try {
-      await fn();
-      if (ok) flash(note, "ok", ok);
-      route();
-    } catch (ex) {
-      flash(note, "error", ex.message);
-    }
-  };
-  const logText = h("textarea", { rows: 2, maxlength: 4000, "aria-label": "New log entry" });
+  const act = actionRunner(note);
+
   const files = canWrite ? await api("GET", "/api/files").catch(() => []) : [];
+
+  return h(
+    "div",
+    null,
+    back,
+    note,
+    missionSummaryPanel({ base, mission, mine, isOwner, act }),
+    canWrite ? await missionSharePanel(base, mission, note) : null,
+    missionItemsPanel(base, mission, canWrite, act),
+    missionFilesPanel({ base, mission, canWrite, act, files }),
+    missionSubscribersPanel(base, roles, isOwner, act),
+    missionLogPanel(mission, canWrite, act),
+  );
+}
+
+function missionSummaryPanel({ base, mission, mine, isOwner, act }) {
+  return panel(
+    mission.name,
+    h(
+      "div",
+      { class: "body" },
+      kv([
+        ["Description", mission.description || ""],
+        ["Groups", (mission.groups || []).join(", ") || "Everyone"],
+        ["Default role", roleName(mission.defaultRole)],
+        ["Your role", roleName(mine)],
+        [
+          "Access",
+          [mission.passwordProtected ? "Password protected" : null, mission.inviteOnly ? "Invite only" : null]
+            .filter(Boolean)
+            .join(", ") || "Open",
+        ],
+        ["Keywords", (mission.keywords || []).join(", ")],
+        ["Created", fmtTime(mission.createTime)],
+        ["Mission id", h("span", { class: "mono" }, mission.guid)],
+      ]),
+      h(
+        "p",
+        { class: "actions" },
+        btn("Download as data package", {
+          onclick: () => {
+            location.href = base + "/archive";
+          },
+        }),
+        " ",
+        btn("Export KML", {
+          onclick: () => {
+            location.href = base + "/kml";
+          },
+        }),
+        " ",
+        isOwner
+          ? btn("Delete mission", {
+              class: "danger",
+              onclick: () =>
+                confirm("Delete the mission " + mission.name + "? Its files stay on the server.") &&
+                act(async () => {
+                  await api("DELETE", base);
+                  location.hash = "#/missions";
+                }),
+            })
+          : null,
+      ),
+    ),
+  );
+}
+
+function missionItemsPanel(base, mission, canWrite, act) {
+  return panel(
+    (mission.uids || []).length + " map item(s)",
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
+          ["Name", (r) => r.details.callsign || r.data],
+          ["Type", (r) => h("span", { class: "mono" }, r.details.type)],
+          ["Position", (r) => fmtPos(r.details.location.lat, r.details.location.lon)],
+          ["Added", (r) => fmtTime(r.timestamp)],
+          canWrite
+            ? [
+                "",
+                (r) =>
+                  btn("Remove", {
+                    class: "danger",
+                    onclick: () => act(() => api("DELETE", base + "/contents?uid=" + encodeURIComponent(r.data))),
+                  }),
+              ]
+            : null,
+        ].filter(Boolean),
+        mission.uids || [],
+        "No map items. Items appear when someone adds them to the mission in ATAK.",
+      ),
+    ),
+  );
+}
+
+function missionFilesPanel({ base, mission, canWrite, act, files }) {
   const filePick = h(
     "select",
     null,
@@ -99,232 +189,155 @@ export async function pageMission(name) {
       .filter((f) => !(mission.contents || []).some((c) => c.data.hash === f.hash))
       .map((f) => h("option", { value: f.hash }, f.name || f.hash)),
   );
-  return h(
-    "div",
-    null,
-    back,
-    note,
-    panel(
-      mission.name,
-      h(
-        "div",
-        { class: "body" },
-        kv([
-          ["Description", mission.description || ""],
-          ["Groups", (mission.groups || []).join(", ") || "Everyone"],
-          ["Default role", roleName(mission.defaultRole)],
-          ["Your role", roleName(mine)],
+  return panel(
+    (mission.contents || []).length + " file(s)",
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
           [
-            "Access",
-            [mission.passwordProtected ? "Password protected" : null, mission.inviteOnly ? "Invite only" : null]
-              .filter(Boolean)
-              .join(", ") || "Open",
+            "Name",
+            (r) =>
+              h(
+                "a",
+                { href: "/Marti/sync/content?hash=" + encodeURIComponent(r.data.hash) },
+                r.data.name || r.data.hash,
+              ),
           ],
-          ["Keywords", (mission.keywords || []).join(", ")],
-          ["Created", fmtTime(mission.createTime)],
-          ["Mission id", h("span", { class: "mono" }, mission.guid)],
-        ]),
-        h(
-          "p",
-          { class: "actions" },
-          btn("Download as data package", {
-            onclick: () => {
-              location.href = base + "/archive";
-            },
-          }),
-          " ",
-          btn("Export KML", {
-            onclick: () => {
-              location.href = base + "/kml";
-            },
-          }),
-          " ",
-          isOwner
-            ? btn("Delete mission", {
-                class: "danger",
-                onclick: () =>
-                  confirm("Delete the mission " + mission.name + "? Its files stay on the server.") &&
-                  act(async () => {
-                    await api("DELETE", base);
-                    location.hash = "#/missions";
+          ["Size", (r) => fmtSize(r.data.size || 0), "num"],
+          ["Added", (r) => fmtTime(r.timestamp)],
+          canWrite
+            ? [
+                "",
+                (r) =>
+                  btn("Remove", {
+                    class: "danger",
+                    onclick: () => act(() => api("DELETE", base + "/contents?hash=" + encodeURIComponent(r.data.hash))),
                   }),
-              })
+              ]
             : null,
-        ),
+        ].filter(Boolean),
+        mission.contents || [],
+        "No files in this mission.",
       ),
-    ),
-    canWrite ? await missionSharePanel(base, mission, note) : null,
-    panel(
-      (mission.uids || []).length + " map item(s)",
-      h(
-        "div",
-        { class: "body flush" },
-        table(
-          [
-            ["Name", (r) => r.details.callsign || r.data],
-            ["Type", (r) => h("span", { class: "mono" }, r.details.type)],
-            ["Position", (r) => fmtPos(r.details.location.lat, r.details.location.lon)],
-            ["Added", (r) => fmtTime(r.timestamp)],
-            canWrite
-              ? [
-                  "",
-                  (r) =>
-                    btn("Remove", {
-                      class: "danger",
-                      onclick: () => act(() => api("DELETE", base + "/contents?uid=" + encodeURIComponent(r.data))),
-                    }),
-                ]
-              : null,
-          ].filter(Boolean),
-          mission.uids || [],
-          "No map items. Items appear when someone adds them to the mission in ATAK.",
-        ),
-      ),
-    ),
-    panel(
-      (mission.contents || []).length + " file(s)",
-      h(
-        "div",
-        { class: "body flush" },
-        table(
-          [
-            [
-              "Name",
-              (r) =>
-                h(
-                  "a",
-                  { href: "/Marti/sync/content?hash=" + encodeURIComponent(r.data.hash) },
-                  r.data.name || r.data.hash,
-                ),
-            ],
-            ["Size", (r) => fmtSize(r.data.size || 0), "num"],
-            ["Added", (r) => fmtTime(r.timestamp)],
-            canWrite
-              ? [
-                  "",
-                  (r) =>
-                    btn("Remove", {
-                      class: "danger",
-                      onclick: () =>
-                        act(() => api("DELETE", base + "/contents?hash=" + encodeURIComponent(r.data.hash))),
-                    }),
-                ]
-              : null,
-          ].filter(Boolean),
-          mission.contents || [],
-          "No files in this mission.",
-        ),
-        canWrite
-          ? h(
-              "div",
-              { class: "body" },
-              h(
-                "form",
-                {
-                  class: "inline",
-                  onsubmit: (e) => {
-                    e.preventDefault();
-                    if (filePick.value)
-                      act(() => api("PUT", base + "/contents", { hashes: [filePick.value] }), "File added.");
-                  },
+      canWrite
+        ? h(
+            "div",
+            { class: "body" },
+            h(
+              "form",
+              {
+                class: "inline",
+                onsubmit: (e) => {
+                  e.preventDefault();
+                  if (filePick.value)
+                    act(() => api("PUT", base + "/contents", { hashes: [filePick.value] }), "File added.");
                 },
-                filePick,
-                " ",
-                h("button", { type: "submit" }, "Add file"),
-              ),
-            )
-          : null,
-      ),
+              },
+              filePick,
+              " ",
+              h("button", { type: "submit" }, "Add file"),
+            ),
+          )
+        : null,
     ),
-    panel(
-      roles.length + " subscriber(s)",
-      h(
-        "div",
-        { class: "body flush" },
-        table(
+  );
+}
+
+function missionSubscribersPanel(base, roles, isOwner, act) {
+  return panel(
+    roles.length + " subscriber(s)",
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
+          ["Device", (r) => h("span", { class: "mono" }, r.clientUid)],
+          ["User", (r) => r.username],
           [
-            ["Device", (r) => h("span", { class: "mono" }, r.clientUid)],
-            ["User", (r) => r.username],
-            [
-              "Role",
-              (r) =>
-                isOwner
-                  ? h(
-                      "select",
-                      {
-                        "aria-label": "Role for " + r.clientUid,
-                        onchange: (e) =>
-                          act(
-                            () =>
-                              api(
-                                "PUT",
-                                base + "/role?clientUid=" + encodeURIComponent(r.clientUid) + "&role=" + e.target.value,
-                              ),
-                            "Role changed.",
-                          ),
-                      },
-                      MISSION_ROLES.map(([v, t]) => h("option", { value: v, selected: r.role.type === v }, t)),
-                    )
-                  : roleName(r.role),
-            ],
-            ["Since", (r) => fmtTime(r.createTime)],
+            "Role",
+            (r) =>
+              isOwner
+                ? h(
+                    "select",
+                    {
+                      "aria-label": "Role for " + r.clientUid,
+                      onchange: (e) =>
+                        act(
+                          () =>
+                            api(
+                              "PUT",
+                              base + "/role?clientUid=" + encodeURIComponent(r.clientUid) + "&role=" + e.target.value,
+                            ),
+                          "Role changed.",
+                        ),
+                    },
+                    MISSION_ROLES.map(([v, t]) => h("option", { value: v, selected: r.role.type === v }, t)),
+                  )
+                : roleName(r.role),
           ],
-          roles,
-          "Nobody has subscribed.",
-        ),
+          ["Since", (r) => fmtTime(r.createTime)],
+        ],
+        roles,
+        "Nobody has subscribed.",
       ),
     ),
-    panel(
-      (mission.logs || []).length + " log entr" + ((mission.logs || []).length === 1 ? "y" : "ies"),
-      h(
-        "div",
-        { class: "body flush" },
-        table(
-          [
-            ["Time", (r) => fmtTime(r.dtg)],
-            ["Entry", (r) => r.content],
-            ["By", (r) => h("span", { class: "mono" }, r.creatorUid)],
-            canWrite
-              ? [
-                  "",
-                  (r) =>
-                    btn("Delete", {
-                      class: "danger",
-                      onclick: () =>
-                        act(() => api("DELETE", "/Marti/api/missions/logs/entries/" + encodeURIComponent(r.id))),
-                    }),
-                ]
-              : null,
-          ].filter(Boolean),
-          mission.logs || [],
-          "No log entries.",
-        ),
-        canWrite
-          ? h(
-              "div",
-              { class: "body" },
-              h(
-                "form",
-                {
-                  class: "inline",
-                  onsubmit: (e) => {
-                    e.preventDefault();
-                    if (logText.value.trim())
-                      act(() =>
-                        api("POST", "/Marti/api/missions/logs/entries", {
-                          missionNames: [mission.name],
-                          content: logText.value.trim(),
-                        }),
-                      );
-                  },
-                },
-                logText,
-                " ",
-                h("button", { type: "submit" }, "Add entry"),
-              ),
-            )
-          : null,
+  );
+}
+
+function missionLogPanel(mission, canWrite, act) {
+  const logText = h("textarea", { rows: 2, maxlength: 4000, "aria-label": "New log entry" });
+  return panel(
+    (mission.logs || []).length + " log entr" + ((mission.logs || []).length === 1 ? "y" : "ies"),
+    h(
+      "div",
+      { class: "body flush" },
+      table(
+        [
+          ["Time", (r) => fmtTime(r.dtg)],
+          ["Entry", (r) => r.content],
+          ["By", (r) => h("span", { class: "mono" }, r.creatorUid)],
+          canWrite
+            ? [
+                "",
+                (r) =>
+                  btn("Delete", {
+                    class: "danger",
+                    onclick: () =>
+                      act(() => api("DELETE", "/Marti/api/missions/logs/entries/" + encodeURIComponent(r.id))),
+                  }),
+              ]
+            : null,
+        ].filter(Boolean),
+        mission.logs || [],
+        "No log entries.",
       ),
+      canWrite
+        ? h(
+            "div",
+            { class: "body" },
+            h(
+              "form",
+              {
+                class: "inline",
+                onsubmit: (e) => {
+                  e.preventDefault();
+                  if (logText.value.trim())
+                    act(() =>
+                      api("POST", "/Marti/api/missions/logs/entries", {
+                        missionNames: [mission.name],
+                        content: logText.value.trim(),
+                      }),
+                    );
+                },
+              },
+              logText,
+              " ",
+              h("button", { type: "submit" }, "Add entry"),
+            ),
+          )
+        : null,
     ),
   );
 }

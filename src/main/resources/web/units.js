@@ -11,3 +11,5 @@ export const DEFAULT_PORT = {
   voice: 64738,
   acmeChallenge: 80,
 };
+
+export const MAX_PORT = 65535;
