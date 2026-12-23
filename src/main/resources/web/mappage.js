@@ -599,7 +599,6 @@
       }
       clearInterval(poll);
       lifetime.abort();
-      topWatch.disconnect();
       map.destroy();
     }, REFRESH_MS);
 
