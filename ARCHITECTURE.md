@@ -21,7 +21,7 @@ JTAK Server is one Java program. It has no third-party runtime libraries: HTTP, 
 | `media/`, `voice/`, `mqtt/`, `mesh/`, `proto/` | Video streaming, Mumble voice, the MQTT broker, Meshtastic and protobuf encoding |
 | `install/` | Installing the service and firewall rules on each operating system |
 | `util/` | Small shared helpers for JSON, XML, CSV, QR codes, host names (`Hosts`), and positions: `Geo`, `Utm`, `Mgrs` and `MagneticField` |
-| `src/main/resources/web/` | The dashboard: `app.js` (pages), `app.css`, and the situation map in the files below |
+| `src/main/resources/web/` | The dashboard: `app.js` starts it, `pages/` holds one file per page, `app.css` the styles, and the situation map is in the files below |
 | `web/mappage.js` | The situation map page: toolbar, readouts, lists and the selected item |
 | `web/map.js` | The map itself: tiles, panning and zooming, and drawing points, shapes and tracks |
 | `web/geo.js` | Distances, bearings, areas and MGRS, and the text the map shows for them |
@@ -57,9 +57,9 @@ Everything the server keeps is in one data folder: `config.json`, the certificat
 | Change | Start in |
 | --- | --- |
 | A new API endpoint | The matching `api/*Routes.java`, in its `register` method; a new class is added in `api/Api.java`. The OpenAPI description picks it up on its own |
-| A dashboard page | `src/main/resources/web/app.js`, the `page...` function for that page |
+| A dashboard page | Its file in `src/main/resources/web/pages/`, listed in `app.js` |
 | Who receives a message | `core/Broker.java` |
-| A new setting | `Config.java`, then the settings page in `app.js` |
+| A new setting | `Config.java`, then `src/main/resources/web/pages/settings.js` |
 | A new listener or port | `Server.java` and `net/`, opening the socket with `Ports.bind` |
 
 ## Decisions
