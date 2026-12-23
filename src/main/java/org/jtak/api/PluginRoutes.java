@@ -510,38 +510,15 @@ final class PluginRoutes {
         SyncRoutes.Upload up = SyncRoutes.openUpload(q);
         Files.createDirectories(repoDir());
         Path tmp = Files.createTempFile(repoDir(), "upload", ".apk");
-        String hash;
-        long size;
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            long limit = (long) api.config().maxUploadMB << 20;
-            try (InputStream in = new DigestInputStream(up.in(), md); OutputStream os = Files.newOutputStream(tmp)) {
-                byte[] buf = new byte[COPY_BUFFER_BYTES];
-                long total = 0;
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    total += n;
-                    if (total > limit) {
-                        throw new HttpException(413, "the APK is larger than the upload limit");
-                    }
-                    os.write(buf, 0, n);
-                }
-                size = total;
-            }
-            hash = HexFormat.of().formatHex(md.digest());
+            Received apk = receive(up.in(), tmp);
+            String hash = apk.sha256();
             Apk.Info meta = Apk.read(tmp);
             String pkg = first(q.query("package", ""), meta.packageName());
             if (pkg.isEmpty() || !pkg.matches("[A-Za-z0-9_.]{1,200}")) {
                 throw new HttpException(400, "could not read the package name from the APK; pass ?package=");
             }
-            String file =
-                    first(
-                                    SyncRoutes.safeName(first(q.query("file", ""), up.filename())),
-                                    pkg + ".apk")
-                            .replaceAll("[,\\s]+", "_");
-            if (!file.toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                file += ".apk";
-            }
+            String file = apkName(first(q.query("file", ""), up.filename()), pkg);
             String atak = q.query("atakVersion", "");
             if (!atak.isEmpty() && !atak.matches("[A-Za-z0-9._-]{1,64}")) {
                 throw new HttpException(400, "bad atakVersion");
@@ -558,49 +535,11 @@ final class PluginRoutes {
                     old = m;
                 }
             }
-            Map<String, Object> rec =
-                    Json.map(
-                            "id",
-                            id,
-                            "platform",
-                            first(q.query("platform", ""), "Android"),
-                            "type",
-                            first(
-                                    q.query("type", ""),
-                                    meta.packageName().isEmpty() || !meta.pluginApi().isEmpty()
-                                            ? "plugin"
-                                            : "app"),
-                            "package",
-                            pkg,
-                            "name",
-                            first(
-                                    q.query("name", ""),
-                                    meta.label(),
-                                    file.substring(0, file.length() - 4)),
-                            "version",
-                            first(q.query("version", ""), meta.versionName(), "1.0"),
-                            "revision",
-                            first(q.query("revision", ""), meta.versionCode(), "1"),
-                            "file",
-                            file,
-                            "hash",
-                            hash,
-                            "size",
-                            size,
-                            "description",
-                            q.query("description", ""),
-                            "osRequired",
-                            first(q.query("osRequired", ""), meta.minSdk()),
-                            "takPrereq",
-                            first(q.query("takPrereq", ""), meta.pluginApi()),
-                            "atakVersion",
-                            atak,
-                            "enrollment",
-                            "true".equals(q.query("enrollment", "")),
-                            "connection",
-                            "true".equals(q.query("connection", "")),
-                            "updated",
-                            Instant.now().toString());
+            Map<String, Object> rec = describe(q, meta);
+            rec.putAll(Json.map("id", id, "package", pkg, "file", file, "hash", hash, "size", apk.size(), "atakVersion", atak));
+            if (Json.str(rec, "name", "").isEmpty()) {
+                rec.put("name", file.substring(0, file.length() - ".apk".length()));
+            }
             repo().put(id, rec);
             if (old != null && !Json.str(old, "hash", "").equals(hash)) {
                 dropBlob(Json.str(old, "hash", ""));
@@ -610,6 +549,56 @@ final class PluginRoutes {
         } finally {
             Files.deleteIfExists(tmp);
         }
+    }
+
+    /** An uploaded file's SHA-256 and size in bytes. */
+    private record Received(String sha256, long size) {
+    }
+
+    private Received receive(InputStream source, Path target) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        long total = 0;
+        long limit = (long) api.config().maxUploadMB << 20;
+        try (InputStream in = new DigestInputStream(source, md); OutputStream os = Files.newOutputStream(target)) {
+            byte[] buf = new byte[COPY_BUFFER_BYTES];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > limit) {
+                    throw new HttpException(413, "the APK is larger than the upload limit");
+                }
+                os.write(buf, 0, n);
+            }
+        }
+        return new Received(HexFormat.of().formatHex(md.digest()), total);
+    }
+
+    private static String apkName(String wanted, String packageName) {
+        String file = first(SyncRoutes.safeName(wanted), packageName + ".apk").replaceAll("[,\\s]+", "_");
+        return file.toLowerCase(Locale.ROOT).endsWith(".apk") ? file : file + ".apk";
+    }
+
+    /** The listing fields that come from the request, or from the APK where the request leaves them out. */
+    private static Map<String, Object> describe(Request q, Apk.Info meta) {
+        boolean isPlugin = meta.packageName().isEmpty() || !meta.pluginApi().isEmpty();
+        return Json.map(
+                "id", "",
+                "platform", first(q.query("platform", ""), "Android"),
+                "type", first(q.query("type", ""), isPlugin ? "plugin" : "app"),
+                "package", "",
+                "name", first(q.query("name", ""), meta.label()),
+                "version", first(q.query("version", ""), meta.versionName(), "1.0"),
+                "revision", first(q.query("revision", ""), meta.versionCode(), "1"),
+                "file", "",
+                "hash", "",
+                "size", 0L,
+                "description", q.query("description", ""),
+                "osRequired", first(q.query("osRequired", ""), meta.minSdk()),
+                "takPrereq", first(q.query("takPrereq", ""), meta.pluginApi()),
+                "atakVersion", "",
+                "enrollment", "true".equals(q.query("enrollment", "")),
+                "connection", "true".equals(q.query("connection", "")),
+                "updated", Instant.now().toString());
     }
 
     private static String first(String... v) {

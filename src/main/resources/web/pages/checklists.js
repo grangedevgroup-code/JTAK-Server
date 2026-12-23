@@ -1,7 +1,7 @@
 import { btn, field, h, panel, table } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api, session } from "../session.js";
+import { api, requireUploaded, session } from "../session.js";
 
 function xmlText(node, name) {
   const c = node.getElementsByTagName(name)[0];
@@ -153,7 +153,7 @@ function uploadTemplatePanel(act) {
                   body: f,
                 },
               );
-              if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+              await requireUploaded(r);
             }, "Template saved.");
           },
         },

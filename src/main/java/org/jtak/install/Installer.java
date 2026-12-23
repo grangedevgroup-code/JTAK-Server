@@ -732,24 +732,7 @@ public final class Installer {
                 run("rc-service", "jtak-agent", "restart");
                 run("rc-service", "jtak", "restart");
             }
-            case RUNIT -> {
-                Path svRoot = exists("/etc/runit/sv") ? Path.of("/etc/runit/sv") : Path.of("/etc/sv");
-                Path enabledRoot = exists("/var/service") ? Path.of("/var/service")
-                        : Path.of("/etc/runit/runsvdir/default");
-                write(svRoot.resolve("jtak-agent").resolve("run"), agentRunitScript(layout), "rwxr-xr-x");
-                write(svRoot.resolve("jtak").resolve("run"), runitScript(layout), "rwxr-xr-x");
-                for (String svc : List.of("jtak-agent", "jtak")) {
-                    write(svRoot.resolve(svc).resolve("log").resolve("run"), runitLogScript(svc), "rwxr-xr-x");
-                }
-                for (String svc : List.of("jtak-agent", "jtak")) {
-                    Path enabled = enabledRoot.resolve(svc);
-                    if (!Files.exists(enabled)) {
-                        run("ln", "-s", svRoot.resolve(svc).toString(), enabled.toString());
-                    } else {
-                        run("sv", "restart", svc);
-                    }
-                }
-            }
+            case RUNIT -> installRunit();
             case RCD -> {
                 write(Path.of("/usr/local/etc/rc.d/jtak"), rcdScript(layout), "rwxr-xr-x");
                 write(Path.of("/usr/local/etc/rc.d/jtak_agent"), agentRcdScript(layout), "rwxr-xr-x");
@@ -758,26 +741,7 @@ public final class Installer {
                 run("service", "jtak_agent", "restart");
                 run("service", "jtak", "restart");
             }
-            case SYSVINIT -> {
-                for (String cmd : List.of("agent", "run")) {
-                    String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
-                    write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
-                    write(Path.of("/etc/init.d/" + svc), sysvinitScript(layout, cmd), "rwxr-xr-x");
-                    if (have("update-rc.d")) {
-                        run("update-rc.d", svc, "defaults");
-                    } else if (have("chkconfig")) {
-                        run("chkconfig", "--add", svc);
-                        run("chkconfig", svc, "on");
-                    } else {
-                        for (String lvl : List.of("2", "3", "4", "5")) {
-                            Path dir = exists("/etc/rc.d/rc" + lvl + ".d") ? Path.of("/etc/rc.d/rc" + lvl + ".d")
-                                    : Path.of("/etc/rc" + lvl + ".d");
-                            run("ln", "-sf", "/etc/init.d/" + svc, dir.resolve("S90" + svc).toString());
-                        }
-                    }
-                    run("/etc/init.d/" + svc, "restart");
-                }
-            }
+            case SYSVINIT -> installSysvinit();
             case OPENBSD_RC -> {
                 for (String cmd : List.of("agent", "run")) {
                     String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
@@ -805,22 +769,7 @@ public final class Installer {
                     run("launchctl", "bootstrap", "system", plist.toString());
                 }
             }
-            case WINDOWS -> {
-                for (String cmd : List.of("agent", "run")) {
-                    String task = cmd.equals("run") ? "JTAK Server" : "JTAK Server Control";
-                    quiet(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
-                    Path xml = layout.data.resolve(cmd.equals("run") ? "jtak-task.xml" : "jtak-agent-task.xml");
-                    actions.add("write " + xml);
-                    if (!dryRun) {
-                        Files.createDirectories(layout.data);
-                        Files.write(xml, taskXmlBytes(windowsTaskXml(layout, cmd)));
-                    }
-                    if (run(org.jtak.util.Proc.windowsTool("schtasks"), "/Create", "/F", "/TN", task, "/XML", xml.toString()) != 0) {
-                        throw new IOException("could not create the startup task " + task);
-                    }
-                    run(org.jtak.util.Proc.windowsTool("schtasks"), "/Run", "/TN", task);
-                }
-            }
+            case WINDOWS -> installWindows();
             case NONE -> {
                 actions.add("start in background: " + command());
                 if (!dryRun) {
@@ -834,6 +783,63 @@ public final class Installer {
         }
         followUp = Firewall.open(this, layout.os, tcpPorts, udpPorts);
         return m;
+    }
+
+    private void installRunit() throws IOException, InterruptedException {
+        Path svRoot = exists("/etc/runit/sv") ? Path.of("/etc/runit/sv") : Path.of("/etc/sv");
+        Path enabledRoot = exists("/var/service") ? Path.of("/var/service")
+                : Path.of("/etc/runit/runsvdir/default");
+        write(svRoot.resolve("jtak-agent").resolve("run"), agentRunitScript(layout), "rwxr-xr-x");
+        write(svRoot.resolve("jtak").resolve("run"), runitScript(layout), "rwxr-xr-x");
+        for (String svc : List.of("jtak-agent", "jtak")) {
+            write(svRoot.resolve(svc).resolve("log").resolve("run"), runitLogScript(svc), "rwxr-xr-x");
+        }
+        for (String svc : List.of("jtak-agent", "jtak")) {
+            Path enabled = enabledRoot.resolve(svc);
+            if (!Files.exists(enabled)) {
+                run("ln", "-s", svRoot.resolve(svc).toString(), enabled.toString());
+            } else {
+                run("sv", "restart", svc);
+            }
+        }
+    }
+
+    private void installSysvinit() throws IOException, InterruptedException {
+        for (String cmd : List.of("agent", "run")) {
+            String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
+            write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+            write(Path.of("/etc/init.d/" + svc), sysvinitScript(layout, cmd), "rwxr-xr-x");
+            if (have("update-rc.d")) {
+                run("update-rc.d", svc, "defaults");
+            } else if (have("chkconfig")) {
+                run("chkconfig", "--add", svc);
+                run("chkconfig", svc, "on");
+            } else {
+                for (String lvl : List.of("2", "3", "4", "5")) {
+                    Path dir = exists("/etc/rc.d/rc" + lvl + ".d") ? Path.of("/etc/rc.d/rc" + lvl + ".d")
+                            : Path.of("/etc/rc" + lvl + ".d");
+                    run("ln", "-sf", "/etc/init.d/" + svc, dir.resolve("S90" + svc).toString());
+                }
+            }
+            run("/etc/init.d/" + svc, "restart");
+        }
+    }
+
+    private void installWindows() throws IOException, InterruptedException {
+        for (String cmd : List.of("agent", "run")) {
+            String task = cmd.equals("run") ? "JTAK Server" : "JTAK Server Control";
+            quiet(org.jtak.util.Proc.windowsTool("schtasks"), "/End", "/TN", task);
+            Path xml = layout.data.resolve(cmd.equals("run") ? "jtak-task.xml" : "jtak-agent-task.xml");
+            actions.add("write " + xml);
+            if (!dryRun) {
+                Files.createDirectories(layout.data);
+                Files.write(xml, taskXmlBytes(windowsTaskXml(layout, cmd)));
+            }
+            if (run(org.jtak.util.Proc.windowsTool("schtasks"), "/Create", "/F", "/TN", task, "/XML", xml.toString()) != 0) {
+                throw new IOException("could not create the startup task " + task);
+            }
+            run(org.jtak.util.Proc.windowsTool("schtasks"), "/Run", "/TN", task);
+        }
     }
 
     /** Sets or clears an rc.conf switch with sysrc, or by editing rc.conf where sysrc is missing. */
@@ -900,24 +906,7 @@ public final class Installer {
                     }
                 }
             }
-            case RUNIT -> {
-                run("sv", "stop", "jtak");
-                run("sv", "stop", "jtak-agent");
-                for (String p : List.of("/var/service/jtak", "/etc/runit/runsvdir/default/jtak",
-                        "/var/service/jtak-agent", "/etc/runit/runsvdir/default/jtak-agent")) {
-                    if (!dryRun) {
-                        Files.deleteIfExists(Path.of(p));
-                    }
-                }
-                for (String root : List.of("/etc/sv", "/etc/runit/sv")) {
-                    for (String svc : List.of("jtak", "jtak-agent")) {
-                        Path dir = Path.of(root, svc);
-                        if (Files.isDirectory(dir)) {
-                            run("rm", "-rf", dir.toString());
-                        }
-                    }
-                }
-            }
+            case RUNIT -> uninstallRunit();
             case RCD -> {
                 run("service", "jtak", "stop");
                 run("service", "jtak_agent", "stop");
@@ -928,42 +917,8 @@ public final class Installer {
                     Files.deleteIfExists(Path.of("/usr/local/etc/rc.d/jtak_agent"));
                 }
             }
-            case SYSVINIT -> {
-                for (String cmd : List.of("run", "agent")) {
-                    String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
-                    run("/etc/init.d/" + svc, "stop");
-                    if (have("update-rc.d")) {
-                        run("update-rc.d", "-f", svc, "remove");
-                    } else if (have("chkconfig")) {
-                        run("chkconfig", "--del", svc);
-                    }
-                    if (!dryRun) {
-                        for (String lvl : List.of("2", "3", "4", "5")) {
-                            Files.deleteIfExists(Path.of("/etc/rc.d/rc" + lvl + ".d", "S90" + svc));
-                            Files.deleteIfExists(Path.of("/etc/rc" + lvl + ".d", "S90" + svc));
-                        }
-                        Files.deleteIfExists(Path.of("/etc/init.d/" + svc));
-                        Files.deleteIfExists(supervisePath(layout, cmd));
-                    }
-                }
-            }
-            case OPENBSD_RC, NETBSD_RC -> {
-                boolean open = detect() == Manager.OPENBSD_RC;
-                for (String cmd : List.of("run", "agent")) {
-                    String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
-                    if (open) {
-                        run("rcctl", "stop", svc);
-                        run("rcctl", "disable", svc);
-                    } else {
-                        run("/etc/rc.d/" + svc, "stop");
-                        disableInRcConf(Path.of("/etc/rc.conf"), svc + "=YES");
-                    }
-                    if (!dryRun) {
-                        Files.deleteIfExists(Path.of("/etc/rc.d/" + svc));
-                        Files.deleteIfExists(supervisePath(layout, cmd));
-                    }
-                }
-            }
+            case SYSVINIT -> uninstallSysvinit();
+            case OPENBSD_RC, NETBSD_RC -> uninstallBsd(detect() == Manager.OPENBSD_RC);
             case LAUNCHD -> {
                 for (String label : List.of("org.jtak.server", "org.jtak.agent")) {
                     run("launchctl", "bootout", "system/" + label);
@@ -982,5 +937,61 @@ public final class Installer {
             default -> throw new IllegalStateException();
         }
         Firewall.close(this, layout.os);
+    }
+
+    private void uninstallRunit() throws IOException, InterruptedException {
+        run("sv", "stop", "jtak");
+        run("sv", "stop", "jtak-agent");
+        for (String p : List.of("/var/service/jtak", "/etc/runit/runsvdir/default/jtak",
+                "/var/service/jtak-agent", "/etc/runit/runsvdir/default/jtak-agent")) {
+            if (!dryRun) {
+                Files.deleteIfExists(Path.of(p));
+            }
+        }
+        for (String root : List.of("/etc/sv", "/etc/runit/sv")) {
+            for (String svc : List.of("jtak", "jtak-agent")) {
+                Path dir = Path.of(root, svc);
+                if (Files.isDirectory(dir)) {
+                    run("rm", "-rf", dir.toString());
+                }
+            }
+        }
+    }
+
+    private void uninstallSysvinit() throws IOException, InterruptedException {
+        for (String cmd : List.of("run", "agent")) {
+            String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
+            run("/etc/init.d/" + svc, "stop");
+            if (have("update-rc.d")) {
+                run("update-rc.d", "-f", svc, "remove");
+            } else if (have("chkconfig")) {
+                run("chkconfig", "--del", svc);
+            }
+            if (!dryRun) {
+                for (String lvl : List.of("2", "3", "4", "5")) {
+                    Files.deleteIfExists(Path.of("/etc/rc.d/rc" + lvl + ".d", "S90" + svc));
+                    Files.deleteIfExists(Path.of("/etc/rc" + lvl + ".d", "S90" + svc));
+                }
+                Files.deleteIfExists(Path.of("/etc/init.d/" + svc));
+                Files.deleteIfExists(supervisePath(layout, cmd));
+            }
+        }
+    }
+
+    private void uninstallBsd(boolean open) throws IOException, InterruptedException {
+        for (String cmd : List.of("run", "agent")) {
+            String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
+            if (open) {
+                run("rcctl", "stop", svc);
+                run("rcctl", "disable", svc);
+            } else {
+                run("/etc/rc.d/" + svc, "stop");
+                disableInRcConf(Path.of("/etc/rc.conf"), svc + "=YES");
+            }
+            if (!dryRun) {
+                Files.deleteIfExists(Path.of("/etc/rc.d/" + svc));
+                Files.deleteIfExists(supervisePath(layout, cmd));
+            }
+        }
     }
 }

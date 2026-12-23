@@ -506,7 +506,7 @@ final class InputRoutes {
         if (points.isEmpty() && q.method.equals("POST")) {
             points.add(q.bodyText());
         }
-        double[][] poly = parsePolygon(MissionRoutes.polygonParam(points));
+        double[][] poly = parsePolygon(MissionLayers.polygonParam(points));
         if (poly == null) {
             return error(400, "expected a polygon of at least three lat,lon points");
         }

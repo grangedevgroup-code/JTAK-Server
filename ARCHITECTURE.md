@@ -13,7 +13,7 @@ JTAK Server is one Java program. It has no third-party runtime libraries: HTTP, 
 | `net/` | TCP, TLS and UDP listeners, the TURN relay, and `Ports`, which opens every listening port and explains why one could not open |
 | `core/` | Routing (`Broker`), connected clients, missions, inputs, subscriptions, video, voice, mesh and other server features |
 | `store/` | Storage: latest events and history, sync files, JSON collections on disk |
-| `api/` | HTTP routes, one class per area (`MissionRoutes`, `FederationRoutes`, `AdminRoutes`), and `OpenApi`, which describes every route |
+| `api/` | HTTP routes, one class per area (`MissionRoutes`, `FederationRoutes`, `AdminRoutes`), and `OpenApi`, which describes every route. `MissionRoutes` picks the handler for a mission request, and the other `Mission*` classes hold them |
 | `http/`, `http2/` | The HTTP/1.1 and HTTP/2 server, request and response types, the router |
 | `auth/` | Users, groups, passwords, tokens, LDAP, OAuth and OIDC |
 | `pki/` | The certificate authority, ACME (Let's Encrypt) and certificate encoding |

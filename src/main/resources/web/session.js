@@ -41,3 +41,9 @@ export async function api(method, path, body) {
     );
   return data;
 }
+
+// Throws the server's reason when it turned an upload down.
+export async function requireUploaded(response) {
+  if (response.ok) return;
+  throw new Error((await response.text()) || "upload failed (" + response.status + ")");
+}

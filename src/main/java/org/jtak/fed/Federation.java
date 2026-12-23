@@ -1,7 +1,6 @@
 package org.jtak.fed;
 
 import org.jtak.Server;
-import org.jtak.auth.Identity;
 import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
@@ -50,13 +49,14 @@ public final class Federation implements AutoCloseable {
     public final FedConfig config;
     private final Collection seen;
     private final Map<Client, Session> sessions = new ConcurrentHashMap<>();
-    private final Map<String, Link> links = new ConcurrentHashMap<>();
+    final Map<String, Link> links = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile ServerSocket listener;
     private volatile int listenerPort = -1;
     private final FedV2 v2;
     private final FedTokens tokens;
     final Rol rol;
+    final FedPolicies policies;
     private final FedHub hub;
     private static final long ECHO_MS = 10 * 60_000L;
     private final Map<String, Long> sent =
@@ -70,6 +70,7 @@ public final class Federation implements AutoCloseable {
 
     public Federation(Server server) throws IOException {
         this.server = server;
+        this.policies = new FedPolicies(server, this);
         this.config = new FedConfig(server.dataDir.resolve("federation.json"), FedConfig.DEFAULT_V2_PORT);
         this.seen = server.store("federates-seen.jsonl");
         this.tokens = new FedTokens(server.dataDir.resolve("federation-token.key"));
@@ -187,9 +188,9 @@ public final class Federation implements AutoCloseable {
         }
         for (Session s : sessions.values()) {
             Policy old = s.policy;
-            Policy p = policy(c, old.id(), old.name(), old.caFingerprint(), linkGroups(s));
+            Policy p = policies.policy(c, old.id(), old.name(), old.caFingerprint(), policies.linkGroups(s));
             s.policy = p;
-            s.client.identity(identity(p));
+            s.client.identity(FedPolicies.identity(p));
             if (p.disabled() || !on) {
                 s.client.close();
             }
@@ -221,15 +222,6 @@ public final class Federation implements AutoCloseable {
 
     private static boolean same(Map<String, Object> a, Map<String, Object> b) {
         return Json.write(a).equals(Json.write(b));
-    }
-
-    private List<String> linkGroups(Session s) {
-        for (Link l : links.values()) {
-            if (l.session == s) {
-                return Json.strings(l.cfg, "groups");
-            }
-        }
-        return List.of();
     }
 
     public int port() {
@@ -390,7 +382,7 @@ public final class Federation implements AutoCloseable {
                 name += " (" + issuer + ")";
             }
             Policy p =
-                    policy(
+                    policies.policy(
                             config.snapshot(),
                             FedConfig.norm(CertAuthority.fingerprint(peer)),
                             name,
@@ -452,7 +444,7 @@ public final class Federation implements AutoCloseable {
                     s.setSoTimeout(0);
                     X509Certificate peer = (X509Certificate) s.getSession().getPeerCertificates()[0];
                     Certificate[] chain = s.getSession().getPeerCertificates();
-                    Policy p = policy(config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
+                    Policy p = policies.policy(config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
                             caFingerprint(chain), Json.strings(o, "groups"));
                     p =
                             new Policy(
@@ -508,127 +500,6 @@ public final class Federation implements AutoCloseable {
                 LOG.log(Level.FINEST, "socket close failed", e);
             }
         }
-    }
-
-    // Policy.
-
-    Policy policy(Map<String, Object> c, String id, String name, String caFp, List<String> linkGroups) {
-        List<String> in = Json.strings(c, "groups");
-        List<String> out = Json.strings(c, "groups");
-        if (!linkGroups.isEmpty()) {
-            in = linkGroups;
-            out = linkGroups;
-        }
-        int maxHops = (int) Json.num(c, "maxHops", 4);
-        Map<String, Object> ca = FedConfig.federateCa(c, caFp);
-        if (ca != null) {
-            if (!Json.strings(ca, "inboundGroups").isEmpty()) {
-                in = Json.strings(ca, "inboundGroups");
-            }
-            if (!Json.strings(ca, "outboundGroups").isEmpty()) {
-                out = Json.strings(ca, "outboundGroups");
-            }
-            if (Json.num(ca, "maxHops", 0) > 0) {
-                maxHops = (int) Json.num(ca, "maxHops", 0);
-            }
-        }
-        Map<String, List<String>> groupMap = Map.of();
-        Map<String, Integer> hopLimits = Map.of();
-        boolean auto = false;
-        boolean fallback = false;
-        boolean noAlerts = false;
-        boolean noArchive = false;
-        boolean disabled = false;
-        Map<String, Object> f = FedConfig.federate(c, id, name);
-        if (f != null) {
-            if (!Json.strings(f, "inboundGroups").isEmpty()) {
-                in = Json.strings(f, "inboundGroups");
-            }
-            if (!Json.strings(f, "outboundGroups").isEmpty()) {
-                out = Json.strings(f, "outboundGroups");
-            }
-            Map<String, List<String>> gm = new java.util.LinkedHashMap<>();
-            Map<String, Object> raw = Json.obj(f, "groupMap");
-            for (String k : raw.keySet()) {
-                gm.put(k, Json.strings(raw, k));
-            }
-            groupMap = gm;
-            auto = Json.bool(f, "automaticGroupMapping", false);
-            fallback = Json.bool(f, "fallbackWhenNoGroupMappings", false);
-            if (Json.num(f, "maxHops", 0) > 0) {
-                maxHops = (int) Json.num(f, "maxHops", 0);
-            }
-            if (Json.bool(f, "useGroupHopLimiting", false)) {
-                Map<String, Integer> hl = new java.util.LinkedHashMap<>();
-                Map<String, Object> rawHl = Json.obj(f, "groupHopLimits");
-                for (String k : rawHl.keySet()) {
-                    hl.put(k, (int) Json.num(rawHl, k, 0));
-                }
-                hopLimits = hl;
-            }
-            noAlerts = Json.bool(f, "noAlerts", false);
-            noArchive = Json.bool(f, "noArchive", false);
-            disabled = Json.bool(f, "disabled", false);
-            if (!Json.str(f, "name", "").isEmpty() && linkGroups.isEmpty()) {
-                name = Json.str(f, "name", "");
-            }
-        }
-        for (String g : in) {
-            server.directory.ensureGroup(g);
-        }
-        for (String g : out) {
-            server.directory.ensureGroup(g);
-        }
-        return new Policy(id, name, caFp, List.copyOf(in), List.copyOf(out), groupMap, auto, fallback,
-                Math.max(1, maxHops), hopLimits, noAlerts, noArchive, disabled);
-    }
-
-    private static Identity identity(Policy p) {
-        return new Identity("federate:" + p.name(), false, new LinkedHashSet<>(p.in()), new LinkedHashSet<>(p.out()), "federation");
-    }
-
-    /** Local groups for an event that arrived with the remote server's group names, or null to drop it. */
-    Set<String> inboundGroups(Policy p, List<String> remote) {
-        if (remote.isEmpty()) {
-            return new LinkedHashSet<>(p.in());
-        }
-        Set<String> mapped = new LinkedHashSet<>();
-        for (String g : remote) {
-            List<String> locals = p.groupMap().get(g);
-            if (locals != null) {
-                mapped.addAll(locals);
-            } else if (p.auto() || p.in().contains(g)) {
-                mapped.add(g);
-            }
-        }
-        if (!mapped.isEmpty()) {
-            return mapped;
-        }
-        if (!p.groupMap().isEmpty() && !p.fallback() && !p.auto()) {
-            return null;
-        }
-        return new LinkedHashSet<>(p.in());
-    }
-
-    /** Remote group names to send a message with, or null when hop limits stop it. */
-    static List<String> outboundGroups(Policy p, Message m, long hops) {
-        List<String> groups = new ArrayList<>();
-        for (String g : p.out()) {
-            if (m.everyone || m.groups.contains(g)) {
-                groups.add(g);
-            }
-        }
-        if (p.hopLimits().isEmpty()) {
-            return groups;
-        }
-        List<String> kept = new ArrayList<>();
-        for (String g : groups) {
-            Integer lim = p.hopLimits().get(g);
-            if (lim == null || lim <= 0 || hops <= lim) {
-                kept.add(g);
-            }
-        }
-        return kept.isEmpty() && !groups.isEmpty() ? null : kept;
     }
 
     // Sessions.
@@ -703,7 +574,7 @@ public final class Federation implements AutoCloseable {
                 out.close();
             }
         };
-        Client c = new Client("federate", remote, identity(p), sink, server.config().queueLength);
+        Client c = new Client("federate", remote, FedPolicies.identity(p), sink, server.config().queueLength);
         c.callsign = p.name();
         Session ses = new Session(c, direction, version, p, out);
         holder[0] = ses;
@@ -851,7 +722,7 @@ public final class Federation implements AutoCloseable {
         }
         Policy p = ses.policy;
         remoteGroups(ses, f.groups);
-        Set<String> groups = inboundGroups(p, f.groups);
+        Set<String> groups = policies.inboundGroups(p, f.groups);
         if (groups == null) {
             return;
         }
@@ -893,7 +764,7 @@ public final class Federation implements AutoCloseable {
         FedProto.Event f = new FedProto.Event();
         if (e.type.equals(CONTACT)) {
             f.contact = new FedProto.Contact(FedProto.CREATE, e.uid, e.callsign());
-            f.groups = outboundGroups(p, m, 1);
+            f.groups = FedPolicies.outboundGroups(p, m, 1);
             return f.groups == null ? null : f;
         }
         if (e.type.startsWith("t-x-c") || e.type.startsWith("t-x-takp")) {
@@ -903,7 +774,7 @@ public final class Federation implements AutoCloseable {
         if (hops > p.maxHops()) {
             return null;
         }
-        List<String> groups = outboundGroups(p, m, hops);
+        List<String> groups = FedPolicies.outboundGroups(p, m, hops);
         if (groups == null) {
             return null;
         }

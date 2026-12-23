@@ -262,18 +262,10 @@ public final class FedProto {
 
     private static void decodeGeo(Wire.Reader r, Event f) {
         CotEvent e = new CotEvent();
-        String other = "";
-        long battery = 0;
-        String ploc = "";
-        String palt = "";
-        double speed = 0;
-        double course = 0;
+        GeoExtras extras = new GeoExtras();
         boolean hae = false;
         boolean ce = false;
         boolean le = false;
-        List<String> ptpUids = new ArrayList<>();
-        List<String> ptpCallsigns = new ArrayList<>();
-        List<String> missions = new ArrayList<>();
         while (r.next()) {
             switch (r.field) {
                 case GeoField.TIME -> e.time = time(r.varint());
@@ -296,16 +288,16 @@ public final class FedProto {
                 case GeoField.UID -> e.uid = r.string();
                 case GeoField.TYPE -> e.type = r.string();
                 case GeoField.HOW -> e.how = r.string();
-                case GeoField.OTHER_DETAIL -> other = r.string();
-                case GeoField.BATTERY -> battery = (int) r.varint();
-                case GeoField.LOCATION_SOURCE -> ploc = r.string();
-                case GeoField.ALTITUDE_SOURCE -> palt = r.string();
-                case GeoField.SPEED -> speed = finite(r.dbl(), 0);
-                case GeoField.COURSE -> course = finite(r.dbl(), 0);
-                case GeoField.DEST_UID -> ptpUids.add(r.string());
-                case GeoField.DEST_CALLSIGN -> ptpCallsigns.add(r.string());
+                case GeoField.OTHER_DETAIL -> extras.detail = r.string();
+                case GeoField.BATTERY -> extras.battery = (int) r.varint();
+                case GeoField.LOCATION_SOURCE -> extras.locationSource = r.string();
+                case GeoField.ALTITUDE_SOURCE -> extras.altitudeSource = r.string();
+                case GeoField.SPEED -> extras.speed = finite(r.dbl(), 0);
+                case GeoField.COURSE -> extras.course = finite(r.dbl(), 0);
+                case GeoField.DEST_UID -> extras.uids.add(r.string());
+                case GeoField.DEST_CALLSIGN -> extras.callsigns.add(r.string());
                 case GeoField.FEED_UID -> f.feedUid = r.string();
-                case GeoField.DEST_MISSION -> missions.add(r.string());
+                case GeoField.DEST_MISSION -> extras.missions.add(r.string());
                 case GeoField.ACCESS -> e.access = r.string();
                 case GeoField.CAVEAT -> e.caveat = r.string();
                 case GeoField.RELEASABLE_TO -> e.releasableTo = r.string();
@@ -325,48 +317,65 @@ public final class FedProto {
         if (e.uid.isEmpty() || e.type.isEmpty()) {
             throw new Wire.WireException("a federated event needs a uid and a type");
         }
-        Xml d = new Xml("detail");
-        if (!other.isBlank()) {
-            try {
-                Xml n = Xml.parse(other);
-                if (n.name.equals("detail")) {
-                    d = n;
-                } else {
-                    d.add(n);
-                }
-            } catch (Xml.XmlException ex) {
-                d = new Xml("detail");
-            }
-        }
-        if (d.child("track") == null) {
-            d.add("track").attr("speed", fmt(speed)).attr("course", fmt(course));
-        }
-        if (d.child("status") == null && battery > 0) {
-            d.add("status").attr("battery", Long.toString(battery));
-        }
-        if (d.child("precisionlocation") == null && (!ploc.isEmpty() || !palt.isEmpty())) {
-            Xml pl = d.add("precisionlocation");
-            if (!ploc.isEmpty()) {
-                pl.attr("geopointsrc", ploc);
-            }
-            if (!palt.isEmpty()) {
-                pl.attr("altsrc", palt);
-            }
-        }
-        if (d.child("marti") == null && (!ptpUids.isEmpty() || !ptpCallsigns.isEmpty() || !missions.isEmpty())) {
-            Xml marti = d.add("marti");
-            for (String u : ptpUids) {
-                marti.add("dest").attr("uid", u);
-            }
-            for (String c : ptpCallsigns) {
-                marti.add("dest").attr("callsign", c);
-            }
-            for (String m : missions) {
-                marti.add("dest").attr("mission", m);
-            }
-        }
-        e.detail = d;
+        e.detail = extras.toXml();
         f.event = e;
+    }
+
+    /** The parts of a federated event that become its CoT detail. */
+    private static final class GeoExtras {
+        String detail = "";
+        long battery = 0;
+        String locationSource = "";
+        String altitudeSource = "";
+        double speed = 0;
+        double course = 0;
+        final List<String> uids = new ArrayList<>();
+        final List<String> callsigns = new ArrayList<>();
+        final List<String> missions = new ArrayList<>();
+
+        Xml toXml() {
+            Xml d = new Xml("detail");
+            if (!detail.isBlank()) {
+                try {
+                    Xml n = Xml.parse(detail);
+                    if (n.name.equals("detail")) {
+                        d = n;
+                    } else {
+                        d.add(n);
+                    }
+                } catch (Xml.XmlException ex) {
+                    d = new Xml("detail");
+                }
+            }
+            if (d.child("track") == null) {
+                d.add("track").attr("speed", fmt(speed)).attr("course", fmt(course));
+            }
+            if (d.child("status") == null && battery > 0) {
+                d.add("status").attr("battery", Long.toString(battery));
+            }
+            if (d.child("precisionlocation") == null && (!locationSource.isEmpty() || !altitudeSource.isEmpty())) {
+                Xml pl = d.add("precisionlocation");
+                if (!locationSource.isEmpty()) {
+                    pl.attr("geopointsrc", locationSource);
+                }
+                if (!altitudeSource.isEmpty()) {
+                    pl.attr("altsrc", altitudeSource);
+                }
+            }
+            if (d.child("marti") == null && (!uids.isEmpty() || !callsigns.isEmpty() || !missions.isEmpty())) {
+                Xml marti = d.add("marti");
+                for (String u : uids) {
+                    marti.add("dest").attr("uid", u);
+                }
+                for (String c : callsigns) {
+                    marti.add("dest").attr("callsign", c);
+                }
+                for (String m : missions) {
+                    marti.add("dest").attr("mission", m);
+                }
+            }
+            return d;
+        }
     }
 
     private static String fmt(double v) {

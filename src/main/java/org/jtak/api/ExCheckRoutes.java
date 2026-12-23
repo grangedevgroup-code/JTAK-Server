@@ -257,7 +257,7 @@ final class ExCheckRoutes {
         List<String> groups = existing != null && !Json.strings(existing, "groups").isEmpty()
                 ? Json.strings(existing, "groups") : missions.identityGroups(id);
         Map<String, Object> res = storeXml(uid, doc(cl), List.of(name, desc, callsign), submitterName(id), groups);
-        missions.putContent(TEMPLATES, res, clientUid);
+        missions.contents.putContent(TEMPLATES, res, clientUid);
         LOG.info("checklist template saved: " + name + " (" + uid + ") by " + submitterName(id));
         return Response.text(200, uid);
     }
@@ -366,7 +366,7 @@ final class ExCheckRoutes {
             return Response.text(403, "only the author or an administrator can delete this template");
         }
         ensureTemplates();
-        if (!missions.dropContent(TEMPLATES, uid, q.query("clientUid", ""))) {
+        if (!missions.contents.dropContent(TEMPLATES, uid, q.query("clientUid", ""))) {
             return Response.text(404, "template not found");
         }
         files().delete(uid);
@@ -418,7 +418,7 @@ final class ExCheckRoutes {
         Map<String, Object> res = storeXml(uid, doc(cl), List.of(childText(d, "name"), childText(d, "description")),
                 Json.str(rec, "submitter", ""), Json.strings(rec, "groups"));
         ensureTemplates();
-        missions.putContent(TEMPLATES, res, q.query("clientUid", ""));
+        missions.contents.putContent(TEMPLATES, res, q.query("clientUid", ""));
         return Response.empty(q.method.equals("PUT") && found == null ? 201 : 200);
     }
 
@@ -458,7 +458,7 @@ final class ExCheckRoutes {
             }
         }
         String who = submitterName(id);
-        missions.putContent(uid, storeXml(uid, doc(skeleton), List.of("Template"), who, groups), clientUid);
+        missions.contents.putContent(uid, storeXml(uid, doc(skeleton), List.of("Template"), who, groups), clientUid);
         for (int i = 0; i < taskNodes.size(); i++) {
             Xml t = taskNodes.get(i);
             if (childText(t, "uid").isEmpty()) {
@@ -467,7 +467,7 @@ final class ExCheckRoutes {
             if (childText(t, "number").isEmpty()) {
                 setChildText(t, "number", Integer.toString(i));
             }
-            missions.putContent(uid, storeXml(childText(t, "uid"), doc(t), List.of("Task"), who, groups), clientUid);
+            missions.contents.putContent(uid, storeXml(childText(t, "uid"), doc(t), List.of("Task"), who, groups), clientUid);
         }
         return ms().get(uid);
     }
@@ -540,7 +540,7 @@ final class ExCheckRoutes {
             return Response.text(500, "checklist content missing");
         }
         LOG.info("checklist started: " + childText(details, "name") + " (" + uid + ")");
-        missions.notifyAll(m, "t-x-m-n", "CREATE", q.query("clientUid", ""));
+        missions.notices.notifyAll(m, "t-x-m-n", "CREATE", q.query("clientUid", ""));
         return xml(doc(cl));
     }
 
@@ -571,7 +571,7 @@ final class ExCheckRoutes {
                     if (childText(t, "uid").isEmpty()) {
                         setChildText(t, "uid", CotEvent.newUid());
                     }
-                    missions.putContent(uid, storeXml(childText(t, "uid"), doc(t), List.of("Task"), who, groups), clientUid);
+                    missions.contents.putContent(uid, storeXml(childText(t, "uid"), doc(t), List.of("Task"), who, groups), clientUid);
                 }
             }
             Xml skeleton = copy(cl);
@@ -579,10 +579,10 @@ final class ExCheckRoutes {
             if (st != null) {
                 st.children.clear();
             }
-            missions.putContent(uid, storeXml(uid, doc(skeleton), List.of("Template"), who, groups), clientUid);
+            missions.contents.putContent(uid, storeXml(uid, doc(skeleton), List.of("Template"), who, groups), clientUid);
         } else {
             Map<String, Object> m = createChecklistMission(q, cl, clientUid, q.query("defaultRole", ""));
-            missions.notifyAll(m, "t-x-m-n", "CREATE", clientUid);
+            missions.notices.notifyAll(m, "t-x-m-n", "CREATE", clientUid);
         }
         return Response.text(200, uid);
     }
@@ -631,7 +631,7 @@ final class ExCheckRoutes {
                 files().delete(Json.str(c, "uid", ""));
             }
         }
-        missions.notifyAll(m, "t-x-m-d", "DELETE", q.query("clientUid", ""));
+        missions.notices.notifyAll(m, "t-x-m-d", "DELETE", q.query("clientUid", ""));
         return Response.empty(200);
     }
 
@@ -646,7 +646,7 @@ final class ExCheckRoutes {
         }
         missions.require(q, m, "MISSION_WRITE");
         if (q.method.equals("DELETE")) {
-            if (!missions.dropContent(MissionRoutes.name(m), taskUid, clientUid)) {
+            if (!missions.contents.dropContent(MissionRoutes.name(m), taskUid, clientUid)) {
                 return Response.text(404, "task not found");
             }
             files().delete(taskUid);
@@ -663,7 +663,7 @@ final class ExCheckRoutes {
         Xml previous = inMission ? loadXml(taskUid) : null;
         Map<String, Object> res = storeXml(taskUid, doc(task), List.of("Task"), submitterName(Api.who(q)),
                 Json.strings(m, "groups"));
-        m = missions.putContent(MissionRoutes.name(m), res, clientUid);
+        m = missions.contents.putContent(MissionRoutes.name(m), res, clientUid);
         String op = "added";
         if (previous != null) {
             op = "updated";
@@ -710,7 +710,7 @@ final class ExCheckRoutes {
                 }
                 Missions.addChange(x, Missions.change("CHANGE", clientUid, null));
             });
-            missions.sendToSubscribers(ref, missions.missionEvent(ref, "t-x-m-c-e", "CHANGE", clientUid), "");
+            missions.notices.sendToSubscribers(ref, missions.notices.missionEvent(ref, "t-x-m-c-e", "CHANGE", clientUid), "");
         }
     }
 
@@ -767,7 +767,7 @@ final class ExCheckRoutes {
         }
         childOrAdd(cl, "checklistTasks").children.clear();
         String checklist = MissionRoutes.name(m);
-        missions.putContent(checklist, storeXml(checklist, doc(cl), List.of("Template"), submitterName(Api.who(q)),
+        missions.contents.putContent(checklist, storeXml(checklist, doc(cl), List.of("Template"), submitterName(Api.who(q)),
                 Json.strings(m, "groups")), clientUid);
         String base = api.baseUrl(q) + "/Marti/api/excheck/checklist/" + checklist;
         String clName = childText(d, "name");
@@ -780,7 +780,7 @@ final class ExCheckRoutes {
             }
             Missions.addChange(x, Missions.change("CHANGE", clientUid, null));
         });
-        missions.sendToSubscribers(updated, missions.missionEvent(updated, "t-x-m-c-e", "CHANGE", clientUid), "");
+        missions.notices.sendToSubscribers(updated, missions.notices.missionEvent(updated, "t-x-m-c-e", "CHANGE", clientUid), "");
         return Response.empty(200);
     }
 }

@@ -170,6 +170,47 @@ public final class Config {
         nodeId = Json.str(m, "nodeId", nodeId);
         bind = Json.str(m, "bind", bind);
         hardened = Json.bool(m, "hardened", hardened);
+        applyPorts(m);
+        applyCertificates(Json.obj(m, "certificates"));
+        applySignIn(Json.obj(m, "auth"));
+        voice = section(m, "voice", voice);
+        calls = section(m, "calls", calls);
+        meshtastic = section(m, "meshtastic", meshtastic);
+        cloudwatch = section(m, "cloudwatch", cloudwatch);
+        cluster = section(m, "cluster", cluster);
+        video = section(m, "video", video);
+        telegram = section(m, "telegram", telegram);
+        updates = section(m, "updates", updates);
+        acme = section(m, "acme", acme);
+        oauth = section(m, "oauth", oauth);
+        applyLimits(Json.obj(m, "limits"));
+        protobuf = Json.bool(m, "protobuf", protobuf);
+        sendLatestSa = Json.bool(m, "sendLatestSa", sendLatestSa);
+        tileUrl = Json.str(m, "tileUrl", tileUrl);
+        basemap = Json.str(m, "basemap", basemap);
+        repeaterSeconds = (int) Json.num(m, "repeaterSeconds", repeaterSeconds);
+        if (m.get("extraHostNames") instanceof List<?>) {
+            extraHostNames = new ArrayList<>(Json.strings(m, "extraHostNames"));
+        }
+        applyRetention(Json.obj(m, "retention"));
+        storeForwardChat = Json.bool(m, "storeForwardChat", storeForwardChat);
+        Map<String, Object> mp = Json.obj(m, "missionPolicy");
+        missionCreateGroupsRegex = Json.str(mp, "createGroupsRegex", missionCreateGroupsRegex);
+        missionDeleteRequiresOwner = Json.bool(mp, "deleteRequiresOwner", missionDeleteRequiresOwner);
+        missionAllowGroupChange = Json.bool(mp, "allowGroupChange", missionAllowGroupChange);
+        missionStrictUidMembership = Json.bool(mp, "strictUidMembership", missionStrictUidMembership);
+        Map<String, Object> mt = Json.obj(m, "metrics");
+        metricsEnabled = Json.bool(mt, "enabled", metricsEnabled);
+        metricsToken = Json.str(mt, "token", metricsToken);
+        applyEmail(Json.obj(m, "email"));
+    }
+
+    /** A copy of a section kept as it was written, or the current one when the settings leave it out. */
+    private static Map<String, Object> section(Map<String, Object> m, String name, Map<String, Object> current) {
+        return m.get(name) instanceof Map<?, ?> ? new java.util.LinkedHashMap<>(Json.obj(m, name)) : current;
+    }
+
+    private void applyPorts(Map<String, Object> m) {
         Map<String, Object> ports = Json.obj(m, "ports");
         tcpPort = port(ports, "tcp", tcpPort);
         udpPort = port(ports, "udp", udpPort);
@@ -181,7 +222,9 @@ public final class Config {
         multicastEnabled = Json.bool(mc, "enabled", multicastEnabled);
         multicastGroup = Json.str(mc, "group", multicastGroup);
         multicastPort = port(mc, "port", multicastPort);
-        Map<String, Object> certs = Json.obj(m, "certificates");
+    }
+
+    private void applyCertificates(Map<String, Object> certs) {
         certOrg = Json.str(certs, "organization", certOrg);
         certUnit = Json.str(certs, "unit", certUnit);
         certPassword = Json.str(certs, "password", certPassword);
@@ -189,42 +232,14 @@ public final class Config {
         clientDays = (int) Math.max(1, Json.num(certs, "clientDays", clientDays));
         serverDays = (int) Math.max(1, Json.num(certs, "serverDays", serverDays));
         legacyPkcs12 = Json.bool(certs, "legacyPkcs12", legacyPkcs12);
-        Map<String, Object> auth = Json.obj(m, "auth");
+    }
+
+    private void applySignIn(Map<String, Object> auth) {
         anonymousGroup = Json.str(auth, "anonymousGroup", anonymousGroup);
         allowAnonymous = Json.bool(auth, "allowAnonymous", allowAnonymous);
         requireClientCert = Json.bool(auth, "requireClientCert", requireClientCert);
         if (auth.containsKey("defaultGroups")) {
             defaultGroups = new ArrayList<>(Json.strings(auth, "defaultGroups"));
-        }
-        if (m.get("voice") instanceof Map<?, ?>) {
-            voice = new java.util.LinkedHashMap<>(Json.obj(m, "voice"));
-        }
-        if (m.get("calls") instanceof Map<?, ?>) {
-            calls = new java.util.LinkedHashMap<>(Json.obj(m, "calls"));
-        }
-        if (m.get("meshtastic") instanceof Map<?, ?>) {
-            meshtastic = new java.util.LinkedHashMap<>(Json.obj(m, "meshtastic"));
-        }
-        if (m.get("cloudwatch") instanceof Map<?, ?>) {
-            cloudwatch = new java.util.LinkedHashMap<>(Json.obj(m, "cloudwatch"));
-        }
-        if (m.get("cluster") instanceof Map<?, ?>) {
-            cluster = new java.util.LinkedHashMap<>(Json.obj(m, "cluster"));
-        }
-        if (m.get("video") instanceof Map<?, ?>) {
-            video = new java.util.LinkedHashMap<>(Json.obj(m, "video"));
-        }
-        if (m.get("telegram") instanceof Map<?, ?>) {
-            telegram = new java.util.LinkedHashMap<>(Json.obj(m, "telegram"));
-        }
-        if (m.get("updates") instanceof Map<?, ?>) {
-            updates = new java.util.LinkedHashMap<>(Json.obj(m, "updates"));
-        }
-        if (m.get("acme") instanceof Map<?, ?>) {
-            acme = new java.util.LinkedHashMap<>(Json.obj(m, "acme"));
-        }
-        if (m.get("oauth") instanceof Map<?, ?>) {
-            oauth = new java.util.LinkedHashMap<>(Json.obj(m, "oauth"));
         }
         Map<String, Object> ldap = Json.obj(auth, "ldap");
         if (ldap.containsKey("urls")) {
@@ -235,7 +250,9 @@ public final class Config {
         ldapUserBase = Json.str(ldap, "userBase", ldapUserBase);
         ldapUserFilter = Json.str(ldap, "userFilter", ldapUserFilter);
         ldapGroupPrefix = Json.str(ldap, "groupPrefix", ldapGroupPrefix);
-        Map<String, Object> lim = Json.obj(m, "limits");
+    }
+
+    private void applyLimits(Map<String, Object> lim) {
         maxClients = (int) Json.num(lim, "maxClients", maxClients);
         maxMessageBytes = (int) Math.max(MIN_MESSAGE_BYTES, Json.num(lim, "maxMessageBytes", maxMessageBytes));
         maxUploadMB = (int) Math.max(1, Json.num(lim, "maxUploadMB", maxUploadMB));
@@ -244,15 +261,9 @@ public final class Config {
         maxConnectionsPerAddress = (int) Math.max(0, Json.num(lim, "maxConnectionsPerAddress", maxConnectionsPerAddress));
         maxConnections = (int) Math.max(-1, Json.num(lim, "maxConnections", maxConnections));
         handshakeTimeoutSec = (int) Math.max(1, Json.num(lim, "handshakeTimeoutSec", handshakeTimeoutSec));
-        protobuf = Json.bool(m, "protobuf", protobuf);
-        sendLatestSa = Json.bool(m, "sendLatestSa", sendLatestSa);
-        tileUrl = Json.str(m, "tileUrl", tileUrl);
-        basemap = Json.str(m, "basemap", basemap);
-        repeaterSeconds = (int) Json.num(m, "repeaterSeconds", repeaterSeconds);
-        if (m.get("extraHostNames") instanceof List<?>) {
-            extraHostNames = new ArrayList<>(Json.strings(m, "extraHostNames"));
-        }
-        Map<String, Object> ret = Json.obj(m, "retention");
+    }
+
+    private void applyRetention(Map<String, Object> ret) {
         historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
         fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
         missionDays = (int) Math.max(0, Json.num(ret, "missionDays", missionDays));
@@ -268,16 +279,9 @@ public final class Config {
         archiveRemoveDays = Math.max(0, Json.dbl(arc, "removeAfterDays", archiveRemoveDays));
         archiveByContent = Json.bool(arc, "byNoContentActivity", archiveByContent);
         archiveBySubscription = Json.bool(arc, "byNoSubscriptionActivity", archiveBySubscription);
-        storeForwardChat = Json.bool(m, "storeForwardChat", storeForwardChat);
-        Map<String, Object> mp = Json.obj(m, "missionPolicy");
-        missionCreateGroupsRegex = Json.str(mp, "createGroupsRegex", missionCreateGroupsRegex);
-        missionDeleteRequiresOwner = Json.bool(mp, "deleteRequiresOwner", missionDeleteRequiresOwner);
-        missionAllowGroupChange = Json.bool(mp, "allowGroupChange", missionAllowGroupChange);
-        missionStrictUidMembership = Json.bool(mp, "strictUidMembership", missionStrictUidMembership);
-        Map<String, Object> mt = Json.obj(m, "metrics");
-        metricsEnabled = Json.bool(mt, "enabled", metricsEnabled);
-        metricsToken = Json.str(mt, "token", metricsToken);
-        Map<String, Object> em = Json.obj(m, "email");
+    }
+
+    private void applyEmail(Map<String, Object> em) {
         emailEnabled = Json.bool(em, "enabled", emailEnabled);
         emailHost = Json.str(em, "host", emailHost).strip();
         emailPort = port(em, "port", emailPort);
@@ -298,6 +302,10 @@ public final class Config {
         if (em.get("registrationGroups") instanceof List<?>) {
             registrationGroups = new ArrayList<>(Json.strings(em, "registrationGroups"));
         }
+        applyWhitelist(em);
+    }
+
+    private void applyWhitelist(Map<String, Object> em) {
         if (em.get("whitelist") instanceof List<?> wl) {
             registrationWhitelist = new ArrayList<>();
             for (Object o : wl) {

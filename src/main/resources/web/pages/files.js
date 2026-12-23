@@ -1,7 +1,7 @@
 import { field, flash, h, panel, table } from "../dom.js";
 import { fmtSize, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api } from "../session.js";
+import { api, requireUploaded } from "../session.js";
 
 export async function pageDataPackages() {
   const list = await api("GET", "/api/files");
@@ -35,7 +35,7 @@ async function uploadPanel() {
                 headers: { "Content-Type": f.type || "application/octet-stream" },
                 body: f,
               });
-              if (!r.ok) throw new Error((await r.text()) || "upload failed");
+              await requireUploaded(r);
               route();
             } catch (ex) {
               flash(note, "error", ex.message);

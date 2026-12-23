@@ -123,14 +123,14 @@ class MumbleServerTest {
                     in.add(new Object[] {-1, new byte[0]});
                 }
             });
-            send(Mumble.VERSION, new Pb.Buf().uint(1, 1 << 16 | 5 << 8).str(2, "test").toBytes());
-            send(Mumble.AUTHENTICATE, new Pb.Buf().str(1, user).str(2, password).bool(5, true).toBytes());
+            send(MumbleProtocol.VERSION, new Pb.Buf().uint(1, 1 << 16 | 5 << 8).str(2, "test").toBytes());
+            send(MumbleProtocol.AUTHENTICATE, new Pb.Buf().str(1, user).str(2, password).bool(5, true).toBytes());
             while (true) {
                 Object[] m = next(5000);
                 assertNotNull(m, "no reply to sign-in");
                 int t = (int) m[0];
                 Pb.Msg msg = Pb.parse((byte[]) m[1]);
-                if (t == Mumble.REJECT) {
+                if (t == MumbleProtocol.REJECT) {
                     rejected = msg.str(2);
                     return;
                 }
@@ -138,15 +138,15 @@ class MumbleServerTest {
                     rejected = "closed";
                     return;
                 }
-                if (t == Mumble.CRYPT_SETUP) {
+                if (t == MumbleProtocol.CRYPT_SETUP) {
                     key = msg.bytes(1);
                     clientNonce = msg.bytes(2);
                     serverNonce = msg.bytes(3);
                 }
-                if (t == Mumble.CHANNEL_STATE) {
+                if (t == MumbleProtocol.CHANNEL_STATE) {
                     channels.put(msg.str(3), (int) msg.uint(1));
                 }
-                if (t == Mumble.SERVER_SYNC) {
+                if (t == MumbleProtocol.SERVER_SYNC) {
                     session = (int) msg.uint(1);
                     assertEquals("Test voice", msg.str(3));
                     return;
@@ -180,7 +180,7 @@ class MumbleServerTest {
         }
 
         void join(String channel) throws IOException {
-            send(Mumble.USER_STATE, new Pb.Buf().uint(5, channels.get(channel)).toBytes());
+            send(MumbleProtocol.USER_STATE, new Pb.Buf().uint(5, channels.get(channel)).toBytes());
         }
 
         @Override
@@ -192,7 +192,7 @@ class MumbleServerTest {
     private static byte[] opus(int seq, String body) {
         java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
         b.write(4 << 5);
-        Mumble.appendVarint(b, seq);
+        MumbleVoice.appendVarint(b, seq);
         b.writeBytes(body.getBytes(StandardCharsets.UTF_8));
         return b.toByteArray();
     }
@@ -209,7 +209,7 @@ class MumbleServerTest {
             assertEquals(16, ann.key.length);
 
             cat.join("Red");
-            byte[] denied = cat.await(Mumble.PERMISSION_DENIED, 3000);
+            byte[] denied = cat.await(MumbleProtocol.PERMISSION_DENIED, 3000);
             assertNotNull(denied, "a Blue member entered the Red channel");
 
             ann.join("Red");
@@ -220,19 +220,19 @@ class MumbleServerTest {
             ben.in.clear();
             cat.in.clear();
 
-            ann.send(Mumble.UDP_TUNNEL, opus(1, "hello red"));
-            byte[] heard = ben.await(Mumble.UDP_TUNNEL, 3000);
+            ann.send(MumbleProtocol.UDP_TUNNEL, opus(1, "hello red"));
+            byte[] heard = ben.await(MumbleProtocol.UDP_TUNNEL, 3000);
             assertNotNull(heard, "ben did not hear ann in the same channel");
             assertEquals(4 << 5, heard[0] & 0xff);
             assertEquals(ann.session, heard[1]);
             assertTrue(new String(heard, StandardCharsets.UTF_8).endsWith("hello red"));
-            assertNull(cat.await(Mumble.UDP_TUNNEL, 500), "cat heard a channel she is not in");
+            assertNull(cat.await(MumbleProtocol.UDP_TUNNEL, 500), "cat heard a channel she is not in");
 
-            ann.send(Mumble.USER_STATE, new Pb.Buf().bool(9, true).toBytes());
+            ann.send(MumbleProtocol.USER_STATE, new Pb.Buf().bool(9, true).toBytes());
             Thread.sleep(200);
             ben.in.clear();
-            ann.send(Mumble.UDP_TUNNEL, opus(2, "muted"));
-            assertNull(ben.await(Mumble.UDP_TUNNEL, 500), "a self-muted user was heard");
+            ann.send(MumbleProtocol.UDP_TUNNEL, opus(2, "muted"));
+            assertNull(ben.await(MumbleProtocol.UDP_TUNNEL, 500), "a self-muted user was heard");
 
             HttpResponse<String> st = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/api/voice"))
                     .header("Authorization", "Basic " + Base64.getEncoder().encodeToString("boss:Voice-pass-1".getBytes(StandardCharsets.UTF_8))).build(),
@@ -329,7 +329,7 @@ class MumbleServerTest {
                                             .build(),
                                     HttpResponse.BodyHandlers.ofString())
                             .statusCode());
-            assertNotNull(cat.await(Mumble.USER_REMOVE, 3000), "the kicked user was not told");
+            assertNotNull(cat.await(MumbleProtocol.USER_REMOVE, 3000), "the kicked user was not told");
             assertEquals(404, h.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/api/voice/users/9999")).DELETE()
                     .header("Authorization", admin).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
         }

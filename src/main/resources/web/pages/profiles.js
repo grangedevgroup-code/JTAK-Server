@@ -1,7 +1,7 @@
 import { btn, field, flash, h, panel, table } from "../dom.js";
 import { fmtSize, fmtTime } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api } from "../session.js";
+import { api, requireUploaded } from "../session.js";
 
 const PROFILE_TYPES = [
   ["CONNECTION", "Sent when a device connects"],
@@ -208,7 +208,7 @@ function profileFilesPanel(base, files, act) {
                   credentials: "same-origin",
                   body: f,
                 });
-                if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+                await requireUploaded(r);
               }, "File added.");
             },
           },

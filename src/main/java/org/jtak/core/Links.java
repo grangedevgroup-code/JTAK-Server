@@ -367,7 +367,36 @@ public final class Links {
 
     private void session(Run r) throws IOException, GeneralSecurityException {
         Target t = target(Json.str(r.cfg, "url", ""));
-        Socket s;
+        Socket s = connect(r, t);
+        s.setTcpNoDelay(true);
+        s.setSoTimeout(LINK_READ_TIMEOUT_MS);
+        OutputStream out = s.getOutputStream();
+        Object writeLock = new Object();
+        String direction = Json.str(r.cfg, "direction", "both");
+        Client c = new Client("link", t.scheme() + "://" + t.host() + ":" + t.port(), identity(r.cfg), sink(s, out, writeLock, direction), server.config().queueLength);
+        c.uid = "link:" + Json.str(r.cfg, "name", "");
+        c.callsign = Json.str(r.cfg, "name", "");
+        c.relay = true;
+        c.flowKey = server.broker.flowKey();
+        r.client = c;
+        if (!server.broker.register(c)) {
+            throw new IOException("the server is at its client limit");
+        }
+        r.state = "connected";
+        r.error = "";
+        r.since = Instant.now();
+        LOG.info("server link " + c.callsign + " connected to " + c.remote);
+        boolean presence = !Json.bool(r.cfg, "noPresence", false);
+        Thread keepAlive = Thread.ofVirtual().start(() -> keepAlive(c, out, writeLock, presence));
+        try {
+            readEvents(s, c, direction);
+        } finally {
+            keepAlive.interrupt();
+            c.close();
+        }
+    }
+
+    private Socket connect(Run r, Target t) throws IOException, GeneralSecurityException {
         if (t.scheme().equals("tls")) {
             SSLSocket ss = (SSLSocket) context(r.cfg).getSocketFactory().createSocket();
             r.socket = ss;
@@ -377,18 +406,16 @@ public final class Links {
             p.setEndpointIdentificationAlgorithm("HTTPS");
             ss.setSSLParameters(p);
             ss.startHandshake();
-            s = ss;
-        } else {
-            s = new Socket();
-            r.socket = s;
-            s.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
+            return ss;
         }
-        s.setTcpNoDelay(true);
-        s.setSoTimeout(LINK_READ_TIMEOUT_MS);
-        OutputStream out = s.getOutputStream();
-        Object writeLock = new Object();
-        String direction = Json.str(r.cfg, "direction", "both");
-        Client c = new Client("link", t.scheme() + "://" + t.host() + ":" + t.port(), identity(r.cfg), new Client.Sink() {
+        Socket s = new Socket();
+        r.socket = s;
+        s.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
+        return s;
+    }
+
+    private static Client.Sink sink(Socket s, OutputStream out, Object writeLock, String direction) {
+        return new Client.Sink() {
             @Override
             public void write(byte[] data, boolean protobuf) throws IOException {
                 if (direction.equals("in")) {
@@ -414,63 +441,49 @@ public final class Links {
                     LOG.log(Level.FINEST, "link socket close failed", e);
                 }
             }
-        }, server.config().queueLength);
-        c.uid = "link:" + Json.str(r.cfg, "name", "");
-        c.callsign = Json.str(r.cfg, "name", "");
-        c.relay = true;
-        c.flowKey = server.broker.flowKey();
-        r.client = c;
-        if (!server.broker.register(c)) {
-            throw new IOException("the server is at its client limit");
-        }
-        r.state = "connected";
-        r.error = "";
-        r.since = Instant.now();
-        LOG.info("server link " + c.callsign + " connected to " + c.remote);
-        boolean presence = !Json.bool(r.cfg, "noPresence", false);
-        Thread keepAlive = Thread.ofVirtual().start(() -> {
-            try {
-                for (long tick = 0; !c.isClosed(); tick++) {
-                    if (tick % 60 == 0 && presence) {
-                        writeRaw(out, writeLock, presence().toXmlString());
-                    }
-                    if (tick % PING_EVERY_SECONDS == PING_OFFSET_SECONDS) {
-                        CotEvent ping = CotEvent.create(c.uid + "-ping", "t-x-c-t", CotEvent.CONTROL_STALE_SECONDS);
-                        ping.how = "h-g-i-g-o";
-                        writeRaw(out, writeLock, ping.toXmlString());
-                    }
-                    Thread.sleep(1000);
-                }
-            } catch (IOException e) {
-                c.close();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
+        };
+    }
+
+    private void keepAlive(Client c, OutputStream out, Object writeLock, boolean presence) {
         try {
-            StreamReader reader = new StreamReader(s.getInputStream(), server.config().maxMessageBytes);
-            while (!c.isClosed()) {
-                StreamReader.Frame f = reader.next();
-                if (f == null) {
-                    return;
+            for (long tick = 0; !c.isClosed(); tick++) {
+                if (tick % 60 == 0 && presence) {
+                    writeRaw(out, writeLock, presence().toXmlString());
                 }
-                CotEvent e;
-                try {
-                    e = f.protobuf() ? TakProto.decode(f.data()).event() : CotEvent.parse(f.data());
-                } catch (RuntimeException ex) {
-                    // An event that does not parse is skipped and the link stays open.
-                    continue;
+                if (tick % PING_EVERY_SECONDS == PING_OFFSET_SECONDS) {
+                    CotEvent ping = CotEvent.create(c.uid + "-ping", "t-x-c-t", CotEvent.CONTROL_STALE_SECONDS);
+                    ping.how = "h-g-i-g-o";
+                    writeRaw(out, writeLock, ping.toXmlString());
                 }
-                if (e == null || direction.equals("out") || e.type.startsWith("t-x-")) {
-                    c.received.incrementAndGet();
-                    c.lastSeen = Instant.now();
-                    continue;
-                }
-                server.broker.receiveFederated(c, e, c.identity().inGroups(), 1, false);
+                Thread.sleep(1000);
             }
-        } finally {
-            keepAlive.interrupt();
+        } catch (IOException e) {
             c.close();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void readEvents(Socket s, Client c, String direction) throws IOException {
+        StreamReader reader = new StreamReader(s.getInputStream(), server.config().maxMessageBytes);
+        while (!c.isClosed()) {
+            StreamReader.Frame f = reader.next();
+            if (f == null) {
+                return;
+            }
+            CotEvent e;
+            try {
+                e = f.protobuf() ? TakProto.decode(f.data()).event() : CotEvent.parse(f.data());
+            } catch (RuntimeException ex) {
+                // An event that does not parse is skipped and the link stays open.
+                continue;
+            }
+            if (e == null || direction.equals("out") || e.type.startsWith("t-x-")) {
+                c.received.incrementAndGet();
+                c.lastSeen = Instant.now();
+                continue;
+            }
+            server.broker.receiveFederated(c, e, c.identity().inGroups(), 1, false);
         }
     }
 

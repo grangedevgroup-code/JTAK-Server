@@ -1,7 +1,7 @@
 import { btn, field, flash, h, kv, message, panel, table } from "../dom.js";
 import { commaList, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api } from "../session.js";
+import { api, requireUploaded } from "../session.js";
 import { DEFAULT_PORT, MAX_PORT, MS_PER_DAY } from "../units.js";
 import { clusterPanel } from "./cluster.js";
 import { fedHubPanel } from "./fedhub.js";
@@ -247,7 +247,7 @@ function trustedAuthoritiesPanel(cas, act) {
       headers: { "Content-Type": "application/octet-stream" },
       body,
     });
-    if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+    await requireUploaded(r);
   };
   return panel(
     "Trusted certificate authorities",

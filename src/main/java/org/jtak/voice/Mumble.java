@@ -16,7 +16,6 @@ import java.net.Socket;
 import java.net.SocketAddress;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -33,221 +32,20 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import static org.jtak.voice.MumbleProtocol.*;
+
 /** A Mumble voice server whose channels are TAK groups and whose accounts are the TAK server's. */
 public final class Mumble implements AutoCloseable {
     private static final int TLS_HANDSHAKE_TIMEOUT_MS = 15_000;
     private static final int IDLE_READ_TIMEOUT_MS = 45_000;
-    private static final long UDP_CLEAN_INTERVAL_MS = 60_000;
 
-    private static final Logger LOG = Logger.getLogger(Mumble.class.getName());
-
-    static final int VERSION = 0;
-    static final int UDP_TUNNEL = 1;
-    static final int AUTHENTICATE = 2;
-    static final int PING = 3;
-    static final int REJECT = 4;
-    static final int SERVER_SYNC = 5;
-    static final int CHANNEL_REMOVE = 6;
-    static final int CHANNEL_STATE = 7;
-    static final int USER_REMOVE = 8;
-    static final int USER_STATE = 9;
-    static final int BAN_LIST = 10;
-    static final int TEXT_MESSAGE = 11;
-    static final int PERMISSION_DENIED = 12;
-    static final int ACL = 13;
-    static final int QUERY_USERS = 14;
-    static final int CRYPT_SETUP = 15;
-    static final int CONTEXT_ACTION = 17;
-    static final int USER_LIST = 18;
-    static final int VOICE_TARGET = 19;
-    static final int PERMISSION_QUERY = 20;
-    static final int CODEC_VERSION = 21;
-    static final int USER_STATS = 22;
-    static final int REQUEST_BLOB = 23;
-    static final int SERVER_CONFIG = 24;
-
-    static final long P_WRITE = 0x1;
-    static final long P_TRAVERSE = 0x2;
-    static final long P_ENTER = 0x4;
-    static final long P_SPEAK = 0x8;
-    static final long P_MUTE_DEAFEN = 0x10;
-    static final long P_MOVE = 0x20;
-    static final long P_WHISPER = 0x100;
-    static final long P_TEXT = 0x200;
-    static final long P_LISTEN = 0x800;
-    static final long P_KICK = 0x10000;
-    static final long USER_PERMS = P_TRAVERSE | P_ENTER | P_SPEAK | P_WHISPER | P_TEXT | P_LISTEN;
-    static final long ADMIN_PERMS = USER_PERMS | P_WRITE | P_MUTE_DEAFEN | P_MOVE | P_KICK;
-
-    static final int MAX_MESSAGE_BYTES = 8 << 20;
-    static final int MAX_TEXT_CHARS = 5000;
-    static final int MAX_IMAGE_TEXT_CHARS = 131072;
-    static final int MAX_COMMENT_CHARS = 5000;
-    static final int MAX_BANDWIDTH_BPS = 558000;
-    static final int SERVER_VERSION = 1 << 16 | 4 << 8;
-
-    // Field numbers of the Mumble protocol messages, one class per message.
-    private static final class UserState {
-        static final int SESSION = 1;
-        static final int ACTOR = 2;
-        static final int NAME = 3;
-        static final int CHANNEL = 5;
-        static final int MUTE = 6;
-        static final int DEAF = 7;
-        static final int SELF_MUTE = 9;
-        static final int SELF_DEAF = 10;
-        static final int COMMENT = 14;
-        static final int LISTEN_ADD = 21;
-        static final int LISTEN_REMOVE = 22;
-    }
-
-    private static final class UserRemove {
-        static final int SESSION = 1;
-        static final int ACTOR = 2;
-        static final int REASON = 3;
-    }
-
-    private static final class ChannelRemove {
-        static final int CHANNEL = 1;
-    }
-
-    private static final class ChannelState {
-        static final int CHANNEL = 1;
-        static final int PARENT = 2;
-        static final int NAME = 3;
-        static final int DESCRIPTION = 5;
-        static final int POSITION = 9;
-        static final int ENTER_RESTRICTED = 12;
-        static final int CAN_ENTER = 13;
-    }
-
-    private static final class Version {
-        static final int V1 = 1;
-        static final int RELEASE = 2;
-        static final int OS = 3;
-        static final int OS_VERSION = 4;
-        static final int V2 = 5;
-    }
-
-    private static final class Ping {
-        static final int TIMESTAMP = 1;
-        static final int GOOD = 2;
-        static final int LATE = 3;
-        static final int LOST = 4;
-        static final int RESYNC = 5;
-    }
-
-    private static final class Authenticate {
-        static final int USERNAME = 1;
-        static final int PASSWORD = 2;
-        static final int OPUS = 5;
-    }
-
-    private static final class Reject {
-        static final int TYPE = 1;
-        static final int REASON = 2;
-    }
-
-    private static final class CryptSetup {
-        static final int KEY = 1;
-        static final int CLIENT_NONCE = 2;
-        static final int SERVER_NONCE = 3;
-    }
-
-    private static final class CodecVersion {
-        static final int ALPHA = 1;
-        static final int BETA = 2;
-        static final int PREFER_ALPHA = 3;
-        static final int OPUS = 4;
-    }
-
-    private static final class ServerSync {
-        static final int SESSION = 1;
-        static final int MAX_BANDWIDTH = 2;
-        static final int WELCOME = 3;
-        static final int PERMISSIONS = 4;
-    }
-
-    private static final class ServerConfig {
-        static final int MAX_BANDWIDTH = 1;
-        static final int WELCOME = 2;
-        static final int ALLOW_HTML = 3;
-        static final int MESSAGE_LENGTH = 4;
-        static final int IMAGE_MESSAGE_LENGTH = 5;
-        static final int MAX_USERS = 6;
-        static final int RECORDING_ALLOWED = 7;
-    }
-
-    private static final class PermissionQuery {
-        static final int CHANNEL = 1;
-        static final int PERMISSIONS = 2;
-    }
-
-    private static final class UserStats {
-        static final int SESSION = 1;
-        static final int ONLINE_SECONDS = 16;
-        static final int IDLE_SECONDS = 17;
-        static final int OPUS = 19;
-    }
-
-    private static final class RequestBlob {
-        static final int USER_COMMENT = 2;
-        static final int CHANNEL_DESCRIPTION = 3;
-    }
-
-    private static final class PermissionDenied {
-        static final int PERMISSION = 1;
-        static final int CHANNEL = 2;
-        static final int SESSION = 3;
-        static final int REASON = 4;
-        static final int TYPE = 5;
-    }
-
-    private static final class VoiceTarget {
-        static final int ID = 1;
-        static final int TARGETS = 2;
-    }
-
-    private static final class TargetField {
-        static final int SESSION = 1;
-        static final int CHANNEL = 2;
-        static final int CHILDREN = 5;
-    }
-
-    private static final class TextMessage {
-        static final int ACTOR = 1;
-        static final int SESSION = 2;
-        static final int CHANNEL = 3;
-        static final int TREE = 4;
-        static final int MESSAGE = 5;
-    }
-
-    // Why a client was refused at sign-in.
-    private static final class RejectType {
-        static final int INVALID_USERNAME = 2;
-        static final int WRONG_PASSWORD = 3;
-        static final int SERVER_FULL = 6;
-    }
-
-    // Why a request was denied.
-    private static final class DenyType {
-        static final int PERMISSION = 1;
-        static final int TEXT_TOO_LONG = 4;
-    }
-
-    // The codec id clients expect for the CELT alpha bitstream, and version 1.4.0 in the newer version format.
-    private static final long CELT_ALPHA_BITSTREAM = -2147483637L;
-    private static final long SERVER_VERSION_V2 = 1L << 48 | 4L << 32;
+    static final Logger LOG = Logger.getLogger(Mumble.class.getName());
 
     public static final int DEFAULT_MAX_USERS = 200;
     private static final int WRITE_WAIT_SECONDS = 30;
     private static final int MAX_NAME_CHARS = 128;
     // Clients pick voice targets 1 to 30, and target 31 sends their voice back to them as a test.
     private static final int LAST_VOICE_TARGET = 30;
-    private static final int SERVER_LOOPBACK_TARGET = 31;
-    private static final int UDP_PACKET_BYTES = 2048;
-    // A server list ping is four zero bytes followed by an 8-byte value to echo back.
-    private static final int UDP_PING_BYTES = 12;
 
     /** A channel, where a non-empty group limits who may enter. */
     public record Channel(String name, String description, String group, int position) {
@@ -398,14 +196,15 @@ public final class Mumble implements AutoCloseable {
 
     private final String name;
     private final Auth auth;
-    private final int maxUsers;
+    private final MumbleVoice voice;
+    final int maxUsers;
     private final String welcome;
-    private final Map<Integer, Chan> channels = new HashMap<>();
-    private final Map<Integer, User> users = new HashMap<>();
+    final Map<Integer, Chan> channels = new HashMap<>();
+    final Map<Integer, User> users = new HashMap<>();
     private int nextChannel = 1;
     private int nextSession = 1;
     private final List<ServerSocket> listeners = new ArrayList<>();
-    private volatile DatagramSocket udp;
+    volatile DatagramSocket udp;
     private volatile boolean closed;
     public final AtomicLong voicePackets = new AtomicLong();
 
@@ -415,6 +214,7 @@ public final class Mumble implements AutoCloseable {
     public Mumble(String name, Auth auth, int maxUsers, String welcome) {
         this.name = name;
         this.auth = auth;
+        this.voice = new MumbleVoice(this);
         this.maxUsers = maxUsers > 0 ? maxUsers : DEFAULT_MAX_USERS;
         this.welcome = welcome == null || welcome.isBlank() ? "Welcome to " + name + " voice." : welcome;
         channels.put(0, new Chan(0, 0, name, "", "", 0));
@@ -705,25 +505,13 @@ public final class Mumble implements AutoCloseable {
         }
         String user = m.str(Authenticate.USERNAME).strip();
         if (!validName(user)) {
-            u.sendNow(
-                    REJECT,
-                    new Pb.Buf()
-                            .uint(Reject.TYPE, RejectType.INVALID_USERNAME)
-                            .str(Reject.REASON, "invalid user name")
-                            .toBytes());
+            refuse(u, RejectType.INVALID_USERNAME, "invalid user name");
             return false;
         }
         u.opus = m.bool(Authenticate.OPUS);
         Identity id = auth.check(user, m.str(Authenticate.PASSWORD), u.remote);
         if (id == null) {
-            u.sendNow(
-                    REJECT,
-                    new Pb.Buf()
-                            .uint(Reject.TYPE, RejectType.WRONG_PASSWORD)
-                            .str(
-                                    Reject.REASON,
-                                    "wrong user name or password; use your TAK server account")
-                            .toBytes());
+            refuse(u, RejectType.WRONG_PASSWORD, "wrong user name or password; use your TAK server account");
             LOG.warning("voice sign-in failed for " + user + " from " + u.remote);
             return false;
         }
@@ -743,12 +531,7 @@ public final class Mumble implements AutoCloseable {
                 }
             }
             if (old == null && users.size() >= maxUsers) {
-                u.sendNow(
-                        REJECT,
-                        new Pb.Buf()
-                                .uint(Reject.TYPE, RejectType.SERVER_FULL)
-                                .str(Reject.REASON, "the voice server is full")
-                                .toBytes());
+                refuse(u, RejectType.SERVER_FULL, "the voice server is full");
                 return false;
             }
             u.session = nextSession++;
@@ -766,6 +549,17 @@ public final class Mumble implements AutoCloseable {
                             .toBytes());
             old.close();
         }
+        welcome(u, chans, others);
+        LOG.info("voice user " + u.name + " connected from " + u.remote);
+        return true;
+    }
+
+    private static void refuse(User u, int type, String reason) {
+        u.sendNow(REJECT, new Pb.Buf().uint(Reject.TYPE, type).str(Reject.REASON, reason).toBytes());
+    }
+
+    /** Sends a new user the keys, channels and people, and tells the others about them. */
+    private void welcome(User u, List<Chan> chans, List<User> others) {
         chans.sort(Comparator.comparingInt(Chan::id));
         OcbCrypt c = u.crypt;
         u.send(
@@ -816,8 +610,6 @@ public final class Mumble implements AutoCloseable {
                         .uint(ServerConfig.MAX_USERS, maxUsers)
                         .bool(ServerConfig.RECORDING_ALLOWED, false)
                         .toBytes());
-        LOG.info("voice user " + u.name + " connected from " + u.remote);
-        return true;
     }
 
     private void remove(User u) {
@@ -842,16 +634,8 @@ public final class Mumble implements AutoCloseable {
     private void handle(User u, int type, byte[] payload) {
         Pb.Msg m = Pb.parse(payload);
         switch (type) {
-            case PING -> {
-                Pb.Buf b = new Pb.Buf().uint(Ping.TIMESTAMP, m == null ? 0 : m.uint(Ping.TIMESTAMP));
-                OcbCrypt c = u.crypt;
-                b.uint(Ping.GOOD, c.good.get())
-                        .uint(Ping.LATE, c.late.get())
-                        .uint(Ping.LOST, c.lost.get())
-                        .uint(Ping.RESYNC, 0);
-                u.send(PING, b.toBytes());
-            }
-            case UDP_TUNNEL -> voice(u, payload);
+            case PING -> answerPing(u, m);
+            case UDP_TUNNEL -> voice.voice(u, payload);
             case USER_STATE -> {
                 if (m != null) {
                     userState(u, m);
@@ -867,101 +651,121 @@ public final class Mumble implements AutoCloseable {
                     voiceTarget(u, m);
                 }
             }
-            case PERMISSION_QUERY -> {
-                int id = m == null ? 0 : (int) m.uint(PermissionQuery.CHANNEL);
-                synchronized (this) {
-                    Chan c = channels.get(id);
-                    if (c != null) {
-                        u.send(
-                                PERMISSION_QUERY,
-                                new Pb.Buf()
-                                        .uint(PermissionQuery.CHANNEL, id)
-                                        .uint(PermissionQuery.PERMISSIONS, perms(u, c))
-                                        .toBytes());
-                    }
-                }
-            }
-            case CRYPT_SETUP -> {
-                byte[] civ = m == null ? null : m.bytes(CryptSetup.CLIENT_NONCE);
-                OcbCrypt c = u.crypt;
-                if (civ != null && civ.length == 16) {
-                    synchronized (c) {
-                        System.arraycopy(civ, 0, c.decryptIv, 0, 16);
-                    }
-                } else {
-                    byte[] iv;
-                    synchronized (c) {
-                        iv = c.encryptIv.clone();
-                    }
-                    u.send(CRYPT_SETUP, new Pb.Buf().bytes(CryptSetup.SERVER_NONCE, iv).toBytes());
-                }
-            }
-            case USER_STATS -> {
-                int sid = m == null ? 0 : (int) m.uint(UserStats.SESSION);
-                User o;
-                synchronized (this) {
-                    o = users.get(sid);
-                }
-                if (o != null) {
-                    long now = System.currentTimeMillis();
-                    u.send(
-                            USER_STATS,
-                            new Pb.Buf()
-                                    .uint(UserStats.SESSION, sid)
-                                    .uint(
-                                            UserStats.ONLINE_SECONDS,
-                                            (now - o.since.toEpochMilli()) / 1000)
-                                    .uint(UserStats.IDLE_SECONDS, (now - o.lastSeen.get()) / 1000)
-                                    .bool(UserStats.OPUS, o.opus)
-                                    .toBytes());
-                }
-            }
-            case REQUEST_BLOB -> {
-                if (m == null) {
-                    return;
-                }
-                synchronized (this) {
-                    for (long sid : m.uints(RequestBlob.USER_COMMENT)) {
-                        User o = users.get((int) sid);
-                        if (o != null) {
-                            u.send(
-                                    USER_STATE,
-                                    new Pb.Buf()
-                                            .uint(UserState.SESSION, sid)
-                                            .str(UserState.COMMENT, o.comment)
-                                            .toBytes());
-                        }
-                    }
-                    for (long cid : m.uints(RequestBlob.CHANNEL_DESCRIPTION)) {
-                        Chan c = channels.get((int) cid);
-                        if (c != null) {
-                            u.send(
-                                    CHANNEL_STATE,
-                                    new Pb.Buf()
-                                            .uint(ChannelState.CHANNEL, cid)
-                                            .str(ChannelState.DESCRIPTION, c.description)
-                                            .toBytes());
-                        }
-                    }
-                }
-            }
-            case ACL, BAN_LIST, QUERY_USERS, USER_LIST, CHANNEL_STATE, CHANNEL_REMOVE, CONTEXT_ACTION, USER_REMOVE -> {
-                if (type == USER_REMOVE && u.admin && m != null) {
-                    String reason = m.str(UserRemove.REASON);
-                    kick((int) m.uint(UserRemove.SESSION), reason.isEmpty() ? "removed by " + u.name : reason);
-                    return;
-                }
-                denied(
-                        u,
-                        new Pb.Buf()
-                                .uint(PermissionDenied.TYPE, DenyType.PERMISSION)
-                                .uint(PermissionDenied.PERMISSION, P_WRITE)
-                                .uint(PermissionDenied.SESSION, u.session)
-                                .str(PermissionDenied.REASON, "managed by the TAK server"));
-            }
+            case PERMISSION_QUERY -> answerPermissions(u, m);
+            case CRYPT_SETUP -> resyncCrypt(u, m);
+            case USER_STATS -> sendStats(u, m);
+            case REQUEST_BLOB -> sendBlobs(u, m);
+            case ACL, BAN_LIST, QUERY_USERS, USER_LIST, CHANNEL_STATE, CHANNEL_REMOVE, CONTEXT_ACTION, USER_REMOVE -> manage(u, type, m);
             default -> {
             }
         }
+    }
+
+    private void answerPing(User u, Pb.Msg m) {
+        Pb.Buf b = new Pb.Buf().uint(Ping.TIMESTAMP, m == null ? 0 : m.uint(Ping.TIMESTAMP));
+        OcbCrypt c = u.crypt;
+        b.uint(Ping.GOOD, c.good.get())
+                .uint(Ping.LATE, c.late.get())
+                .uint(Ping.LOST, c.lost.get())
+                .uint(Ping.RESYNC, 0);
+        u.send(PING, b.toBytes());
+    }
+
+    private void answerPermissions(User u, Pb.Msg m) {
+        int id = m == null ? 0 : (int) m.uint(PermissionQuery.CHANNEL);
+        synchronized (this) {
+            Chan c = channels.get(id);
+            if (c != null) {
+                u.send(
+                        PERMISSION_QUERY,
+                        new Pb.Buf()
+                                .uint(PermissionQuery.CHANNEL, id)
+                                .uint(PermissionQuery.PERMISSIONS, perms(u, c))
+                                .toBytes());
+            }
+        }
+    }
+
+    private void resyncCrypt(User u, Pb.Msg m) {
+        byte[] civ = m == null ? null : m.bytes(CryptSetup.CLIENT_NONCE);
+        OcbCrypt c = u.crypt;
+        if (civ != null && civ.length == 16) {
+            synchronized (c) {
+                System.arraycopy(civ, 0, c.decryptIv, 0, 16);
+            }
+        } else {
+            byte[] iv;
+            synchronized (c) {
+                iv = c.encryptIv.clone();
+            }
+            u.send(CRYPT_SETUP, new Pb.Buf().bytes(CryptSetup.SERVER_NONCE, iv).toBytes());
+        }
+    }
+
+    private void sendStats(User u, Pb.Msg m) {
+        int sid = m == null ? 0 : (int) m.uint(UserStats.SESSION);
+        User o;
+        synchronized (this) {
+            o = users.get(sid);
+        }
+        if (o != null) {
+            long now = System.currentTimeMillis();
+            u.send(
+                    USER_STATS,
+                    new Pb.Buf()
+                            .uint(UserStats.SESSION, sid)
+                            .uint(
+                                    UserStats.ONLINE_SECONDS,
+                                    (now - o.since.toEpochMilli()) / 1000)
+                            .uint(UserStats.IDLE_SECONDS, (now - o.lastSeen.get()) / 1000)
+                            .bool(UserStats.OPUS, o.opus)
+                            .toBytes());
+        }
+    }
+
+    private void sendBlobs(User u, Pb.Msg m) {
+        if (m == null) {
+            return;
+        }
+        synchronized (this) {
+            for (long sid : m.uints(RequestBlob.USER_COMMENT)) {
+                User o = users.get((int) sid);
+                if (o != null) {
+                    u.send(
+                            USER_STATE,
+                            new Pb.Buf()
+                                    .uint(UserState.SESSION, sid)
+                                    .str(UserState.COMMENT, o.comment)
+                                    .toBytes());
+                }
+            }
+            for (long cid : m.uints(RequestBlob.CHANNEL_DESCRIPTION)) {
+                Chan c = channels.get((int) cid);
+                if (c != null) {
+                    u.send(
+                            CHANNEL_STATE,
+                            new Pb.Buf()
+                                    .uint(ChannelState.CHANNEL, cid)
+                                    .str(ChannelState.DESCRIPTION, c.description)
+                                    .toBytes());
+                }
+            }
+        }
+    }
+
+    private void manage(User u, int type, Pb.Msg m) {
+        if (type == USER_REMOVE && u.admin && m != null) {
+            String reason = m.str(UserRemove.REASON);
+            kick((int) m.uint(UserRemove.SESSION), reason.isEmpty() ? "removed by " + u.name : reason);
+            return;
+        }
+        denied(
+                u,
+                new Pb.Buf()
+                        .uint(PermissionDenied.TYPE, DenyType.PERMISSION)
+                        .uint(PermissionDenied.PERMISSION, P_WRITE)
+                        .uint(PermissionDenied.SESSION, u.session)
+                        .str(PermissionDenied.REASON, "managed by the TAK server"));
     }
 
     private synchronized void voiceTarget(User u, Pb.Msg m) {
@@ -1086,7 +890,7 @@ public final class Mumble implements AutoCloseable {
         }
     }
 
-    private void channelTree(int id, Set<Integer> out) {
+    void channelTree(int id, Set<Integer> out) {
         out.add(id);
         for (Chan c : channels.values()) {
             if (c.id != 0 && c.parent == id && !out.contains(c.id)) {
@@ -1149,189 +953,6 @@ public final class Mumble implements AutoCloseable {
         }
     }
 
-    /** Appends a Mumble voice varint, which differs from the protobuf one. */
-    static void appendVarint(java.io.ByteArrayOutputStream b, long v) {
-        if (v < 0x80) {
-            b.write((int) v);
-        } else if (v < 0x4000) {
-            b.write((int) (v >>> 8) | 0x80);
-            b.write((int) v);
-        } else if (v < 0x200000) {
-            b.write((int) (v >>> 16) | 0xc0);
-            b.write((int) (v >>> 8));
-            b.write((int) v);
-        } else if (v < 0x10000000) {
-            b.write((int) (v >>> 24) | 0xe0);
-            b.write((int) (v >>> 16));
-            b.write((int) (v >>> 8));
-            b.write((int) v);
-        } else {
-            b.write(0xf0);
-            b.write((int) (v >>> 24));
-            b.write((int) (v >>> 16));
-            b.write((int) (v >>> 8));
-            b.write((int) v);
-        }
-    }
-
-    record Dest(User user, int flag) {
-    }
-
-    void voice(User u, byte[] data) {
-        if (data.length < 2) {
-            return;
-        }
-        int kind = (data[0] & 0xff) >>> 5;
-        int tgt = data[0] & 0x1f;
-        if (kind == 1) {
-            u.sendVoice(data);
-            return;
-        }
-        List<Dest> dests = new ArrayList<>();
-        synchronized (this) {
-            if (u.mute || u.selfMute) {
-                return;
-            }
-            Set<User> seen = new HashSet<>(Set.of(u));
-            java.util.function.BiConsumer<User, Integer> add = (o, flag) -> {
-                if (!seen.contains(o) && !o.deaf && !o.selfDeaf) {
-                    seen.add(o);
-                    dests.add(new Dest(o, flag));
-                }
-            };
-            if (tgt == SERVER_LOOPBACK_TARGET) {
-                dests.add(new Dest(u, 0));
-            } else if (tgt == 0) {
-                Chan c = channels.get(u.channel);
-                if (c != null && canEnter(u, c)) {
-                    for (User o : users.values()) {
-                        if (o.channel == u.channel || o.listening.contains(u.channel)) {
-                            add.accept(o, 0);
-                        }
-                    }
-                }
-            } else {
-                Target t = u.targets.get(tgt);
-                if (t != null) {
-                    for (int sid : t.sessions) {
-                        User o = users.get(sid);
-                        if (o != null) {
-                            add.accept(o, 2);
-                        }
-                    }
-                    Set<Integer> chans = new HashSet<>();
-                    for (int cid : t.channels) {
-                        Chan c = channels.get(cid);
-                        if (c != null && canEnter(u, c)) {
-                            if (t.children) {
-                                channelTree(cid, chans);
-                            } else {
-                                chans.add(cid);
-                            }
-                        }
-                    }
-                    for (User o : users.values()) {
-                        if (chans.contains(o.channel)) {
-                            add.accept(o, 1);
-                        }
-                    }
-                }
-            }
-        }
-        if (dests.isEmpty()) {
-            return;
-        }
-        voicePackets.incrementAndGet();
-        for (Dest d : dests) {
-            java.io.ByteArrayOutputStream pkt = new java.io.ByteArrayOutputStream(data.length + 6);
-            pkt.write(kind << 5 | d.flag);
-            appendVarint(pkt, u.session);
-            pkt.write(data, 1, data.length - 1);
-            d.user.sendVoice(pkt.toByteArray());
-        }
-    }
-
-    /** Receives encrypted voice and pings over UDP, matching each sender to a signed-in user by address and key. */
-    public void listenUdp(DatagramSocket socket) {
-        udp = socket;
-        Thread.ofVirtual().name("voice-udp").start(() -> {
-            byte[] buf = new byte[UDP_PACKET_BYTES];
-            Map<SocketAddress, User> byAddr = new HashMap<>();
-            long lastClean = System.currentTimeMillis();
-            while (!socket.isClosed()) {
-                DatagramPacket p = new DatagramPacket(buf, buf.length);
-                try {
-                    socket.receive(p);
-                } catch (IOException e) {
-                    if (socket.isClosed()) {
-                        return;
-                    }
-                    continue;
-                }
-                byte[] pkt = Arrays.copyOf(p.getData(), p.getLength());
-                SocketAddress from = p.getSocketAddress();
-                if (pkt.length == UDP_PING_BYTES && pkt[0] == 0 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0) {
-                    int count;
-                    synchronized (this) {
-                        count = users.size();
-                    }
-                    java.nio.ByteBuffer r = java.nio.ByteBuffer.allocate(24);
-                    r.putInt(SERVER_VERSION).put(pkt, 4, 8).putInt(count).putInt(maxUsers).putInt(MAX_BANDWIDTH_BPS);
-                    try {
-                        socket.send(new DatagramPacket(r.array(), 24, from));
-                    } catch (IOException e) {
-                        LOG.finest("voice ping reply failed: " + e.getMessage());
-                    }
-                    continue;
-                }
-                if (System.currentTimeMillis() - lastClean > UDP_CLEAN_INTERVAL_MS) {
-                    byAddr.values().removeIf(x -> x.closed.get());
-                    lastClean = System.currentTimeMillis();
-                }
-                User u = byAddr.get(from);
-                byte[] plain = null;
-                if (u != null) {
-                    if (u.closed.get()) {
-                        byAddr.remove(from);
-                        u = null;
-                    } else {
-                        plain = u.crypt.decrypt(pkt);
-                        if (plain == null) {
-                            continue;
-                        }
-                    }
-                }
-                if (u == null) {
-                    List<User> cands = new ArrayList<>();
-                    InetAddress ip = ((InetSocketAddress) from).getAddress();
-                    synchronized (this) {
-                        for (User o : users.values()) {
-                            if (o.remoteIp.equals(ip) && o.crypt != null) {
-                                cands.add(o);
-                            }
-                        }
-                    }
-                    for (User o : cands) {
-                        byte[] d = o.crypt.decrypt(pkt);
-                        if (d != null) {
-                            u = o;
-                            plain = d;
-                            break;
-                        }
-                    }
-                    if (u == null) {
-                        continue;
-                    }
-                    byAddr.put(from, u);
-                    u.udpAddr = from;
-                }
-                if (plain.length > 0) {
-                    voice(u, plain);
-                }
-            }
-        });
-    }
-
     /** Opens the TCP listener and, when the port is free, the UDP voice socket. */
     public static Mumble start(
             String name,
@@ -1345,7 +966,7 @@ public final class Mumble implements AutoCloseable {
         Mumble m = new Mumble(name, auth, maxUsers, welcome);
         m.guard = guard;
         try {
-            m.listenUdp(new DatagramSocket(new InetSocketAddress(bind == null || bind.isBlank() ? "0.0.0.0" : bind, port)));
+            m.voice.listenUdp(new DatagramSocket(new InetSocketAddress(bind == null || bind.isBlank() ? "0.0.0.0" : bind, port)));
         } catch (IOException e) {
             LOG.warning("voice UDP unavailable on " + port + ", clients use TCP: " + e.getMessage());
         }

@@ -5,6 +5,7 @@ import org.jtak.util.Xml;
 
 import java.io.ByteArrayOutputStream;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -161,63 +162,27 @@ public final class TakProto {
                 .dbl(CotEventField.HAE, e.hae)
                 .dbl(CotEventField.CE, e.ce)
                 .dbl(CotEventField.LE, e.le);
-        Wire.Writer d = new Wire.Writer();
+        Wire.Writer d = encodeDetail(e.detail);
+        if (d.size() > 0) {
+            ev.bytes(CotEventField.DETAIL, d.toByteArray());
+        }
+        ev.str(CotEventField.CAVEAT, e.caveat).str(CotEventField.RELEASABLE_TO, e.releasableTo);
+        return new Wire.Writer().msg(TakMessageField.COT_EVENT, ev).toByteArray();
+    }
+
+    // The first element of each structured kind gets its own message, and the rest stay as XML.
+    private static Wire.Writer encodeDetail(Xml detail) {
+        Map<String, Xml> typed = new HashMap<>();
         StringBuilder xml = new StringBuilder();
-        Xml contact = null;
-        Xml group = null;
-        Xml precision = null;
-        Xml status = null;
-        Xml takv = null;
-        Xml track = null;
-        for (Xml c : e.detail.children) {
-            boolean taken = false;
-            if (structured(c)) {
-                switch (c.name) {
-                    case "contact" -> {
-                        if (contact == null) {
-                            contact = c;
-                            taken = true;
-                        }
-                    }
-                    case "__group" -> {
-                        if (group == null) {
-                            group = c;
-                            taken = true;
-                        }
-                    }
-                    case "precisionlocation" -> {
-                        if (precision == null) {
-                            precision = c;
-                            taken = true;
-                        }
-                    }
-                    case "status" -> {
-                        if (status == null) {
-                            status = c;
-                            taken = true;
-                        }
-                    }
-                    case "takv" -> {
-                        if (takv == null) {
-                            takv = c;
-                            taken = true;
-                        }
-                    }
-                    case "track" -> {
-                        if (track == null) {
-                            track = c;
-                            taken = true;
-                        }
-                    }
-                    default -> {
-                    }
-                }
-            }
+        for (Xml child : detail.children) {
+            boolean taken = structured(child) && typed.putIfAbsent(child.name, child) == null;
             if (!taken) {
-                c.write(xml);
+                child.write(xml);
             }
         }
+        Wire.Writer d = new Wire.Writer();
         d.str(DetailField.XML, xml.toString());
+        Xml contact = typed.get("contact");
         if (contact != null) {
             d.msg(
                     DetailField.CONTACT,
@@ -225,6 +190,7 @@ public final class TakProto {
                             .str(ContactField.ENDPOINT, contact.attr("endpoint"))
                             .str(ContactField.CALLSIGN, contact.attr("callsign")));
         }
+        Xml group = typed.get("__group");
         if (group != null) {
             d.msg(
                     DetailField.GROUP,
@@ -232,6 +198,7 @@ public final class TakProto {
                             .str(GroupField.NAME, group.attr("name"))
                             .str(GroupField.ROLE, group.attr("role")));
         }
+        Xml precision = typed.get("precisionlocation");
         if (precision != null) {
             d.msg(
                     DetailField.PRECISION_LOCATION,
@@ -239,9 +206,11 @@ public final class TakProto {
                             .str(PrecisionField.GEOPOINT_SOURCE, precision.attr("geopointsrc"))
                             .str(PrecisionField.ALTITUDE_SOURCE, precision.attr("altsrc")));
         }
+        Xml status = typed.get("status");
         if (status != null) {
             d.msg(DetailField.STATUS, new Wire.Writer().uint(StatusField.BATTERY, Long.parseLong(status.attr("battery"))));
         }
+        Xml takv = typed.get("takv");
         if (takv != null) {
             d.msg(
                     DetailField.TAKV,
@@ -251,15 +220,12 @@ public final class TakProto {
                             .str(TakvField.OS, takv.attr("os"))
                             .str(TakvField.VERSION, takv.attr("version")));
         }
+        Xml track = typed.get("track");
         if (track != null) {
             d.msg(DetailField.TRACK, new Wire.Writer().dbl(TrackField.SPEED, Double.parseDouble(track.attr("speed")))
                     .dbl(TrackField.COURSE, Double.parseDouble(track.attr("course"))));
         }
-        if (d.size() > 0) {
-            ev.bytes(CotEventField.DETAIL, d.toByteArray());
-        }
-        ev.str(CotEventField.CAVEAT, e.caveat).str(CotEventField.RELEASABLE_TO, e.releasableTo);
-        return new Wire.Writer().msg(TakMessageField.COT_EVENT, ev).toByteArray();
+        return d;
     }
 
     /** Encodes a TakControl-only message. */

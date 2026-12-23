@@ -14,8 +14,6 @@ import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -27,17 +25,17 @@ import java.util.logging.Logger;
 
 /** Sends mission, file and data package changes to v2 federates as ROL programs and applies theirs. */
 final class MissionFederation implements Rol.App {
-    private static final Logger LOG = Logger.getLogger(MissionFederation.class.getName());
-    private static final DateTimeFormatter ROL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
-            .withZone(ZoneOffset.UTC);
-    private static final long MAX_PAYLOAD_BYTES = (8L << 20) - (64 << 10);
-    private static final List<String> ROLE_ORDER = List.of(Missions.OWNER, Missions.SUBSCRIBER, Missions.READONLY);
+    static final Logger LOG = Logger.getLogger(MissionFederation.class.getName());
+    static final long MAX_PAYLOAD_BYTES = (8L << 20) - (64 << 10);
+    static final List<String> ROLE_ORDER = List.of(Missions.OWNER, Missions.SUBSCRIBER, Missions.READONLY);
 
     private final Api api;
+    private final MissionPrograms programs;
     private final MissionRoutes routes;
 
     MissionFederation(Api api, MissionRoutes routes) {
         this.api = api;
+        this.programs = new MissionPrograms(api, this);
         this.routes = routes;
     }
 
@@ -49,11 +47,11 @@ final class MissionFederation implements Rol.App {
         return api.server.missions;
     }
 
-    private Files files() {
+    Files files() {
         return api.server.files;
     }
 
-    private static String tool(Map<String, Object> m) {
+    static String tool(Map<String, Object> m) {
         String t = Json.str(m, "tool", "");
         return t.isEmpty() ? "public" : t;
     }
@@ -63,180 +61,18 @@ final class MissionFederation implements Rol.App {
         return m != null && rol().missionsOn() && tool(m).equals("public");
     }
 
-    private static List<String> groups(Map<String, Object> m) {
+    static List<String> groups(Map<String, Object> m) {
         return Json.strings(m, "groups");
     }
 
-    static String rolTime(String iso) {
-        Instant t = iso == null || iso.isEmpty() ? null : CotEvent.time(iso);
-        return t == null ? "" : ROL_TIME.format(t);
-    }
-
-    private static String isoOf(String rolTime) {
+    static String isoOf(String rolTime) {
         Instant t = rolTime == null || rolTime.isEmpty() ? null : CotEvent.time(rolTime);
         return t == null ? "" : t.toString();
     }
 
-    // Programs this server sends.
-
-    private static Map<String, Object> meta(Map<String, Object> m) {
-        Map<String, Object> md = new LinkedHashMap<>();
-        md.put("type", "MissionMetadata");
-        md.put("name", MissionRoutes.name(m));
-        md.put("creatorUid", Json.str(m, "creatorUid", ""));
-        md.put("description", Json.str(m, "description", ""));
-        md.put("chatRoom", Json.str(m, "chatRoom", ""));
-        md.put("tool", tool(m));
-        md.put("boundingPolygon", "");
-        md.put("bbox", Json.str(m, "bbox", ""));
-        md.put("passwordHash", "");
-        md.put("path", Json.str(m, "path", ""));
-        md.put("classification", Json.str(m, "classification", ""));
-        md.put("baseLayer", Json.str(m, "baseLayer", ""));
-        md.put("parentMissionId", 0);
-        int role = ROLE_ORDER.indexOf(Json.str(m, "defaultRole", ""));
-        md.put("defaultRoleId", role < 0 ? 0 : role + 1);
-        md.put("expiration", Json.num(m, "expiration", -1));
-        md.put("inviteOnly", Json.bool(m, "inviteOnly", false));
-        md.put("guid", Json.str(m, "guid", ""));
-        return md;
-    }
-
-    private Rol.Program resource(Map<String, Object> res, List<String> groups, boolean withContent) {
-        Map<String, Object> rr = new LinkedHashMap<>();
-        rr.put("id", 0);
-        rr.put("filename", Json.str(res, "name", ""));
-        rr.put("keywords", Json.strings(res, "keywords"));
-        rr.put("mimeType", Json.str(res, "mimeType", ""));
-        rr.put("name", Json.str(res, "name", ""));
-        String sub = rolTime(Json.str(res, "submitted", ""));
-        if (!sub.isEmpty()) {
-            rr.put("submissionTime", sub);
-        }
-        rr.put("submitter", Json.str(res, "submitter", ""));
-        rr.put("uid", Json.str(res, "uid", ""));
-        rr.put("creatorUid", Json.str(res, "creatorUid", ""));
-        rr.put("hash", Json.str(res, "hash", ""));
-        rr.put("size", Json.num(res, "size", 0));
-        if (!Json.str(res, "tool", "").isEmpty()) {
-            rr.put("tool", Json.str(res, "tool", ""));
-        }
-        rr.put("expiration", Json.num(res, "expiration", -1));
-        if (res.containsKey("lat") && res.containsKey("lon")) {
-            rr.put("latitude", Json.dbl(res, "lat", 0));
-            rr.put("longitude", Json.dbl(res, "lon", 0));
-            rr.put("altitude", Json.dbl(res, "alt", 0));
-        }
-        Rol.Program p = new Rol.Program("create", "resource", rr, groups);
-        if (withContent) {
-            byte[] data = read(Json.str(res, "hash", ""));
-            if (data != null) {
-                p = p.withPayload(List.of(new FigProto.Blob(1, data, Json.str(res, "name", ""))));
-            }
-        }
-        return p;
-    }
-
-    private byte[] read(String hash) {
-        if (!Files.validHash(hash) || !files().exists(hash)) {
-            return null;
-        }
-        try {
-            if (java.nio.file.Files.size(files().blob(hash)) > MAX_PAYLOAD_BYTES) {
-                return null;
-            }
-            return java.nio.file.Files.readAllBytes(files().blob(hash));
-        } catch (IOException e) {
-            // A file that cannot be read is not sent to the federate.
-            return null;
-        }
-    }
-
-    private static Rol.Program contentUpdate(Map<String, Object> m, String change, String creator, List<String> hashes,
-            List<String> uids) {
-        Map<String, Object> mud = new LinkedHashMap<>();
-        mud.put("content", Json.map("hashes", hashes, "uids", uids));
-        mud.put("creatorUid", creator == null ? "" : creator);
-        mud.put("changeType", change);
-        mud.put("missionName", MissionRoutes.name(m));
-        mud.put("missionCreatorUid", Json.str(m, "creatorUid", ""));
-        mud.put("missionChatRoom", Json.str(m, "chatRoom", ""));
-        mud.put("missionTool", tool(m));
-        mud.put("missionDescription", Json.str(m, "description", ""));
-        mud.put("date", System.currentTimeMillis());
-        return new Rol.Program("update", "mission", mud, groups(m));
-    }
-
-    private static Rol.Program logProgram(Map<String, Object> m, Map<String, Object> l, String kind) {
-        Map<String, Object> le = new LinkedHashMap<>();
-        le.put("id", Json.str(l, "id", ""));
-        le.put("content", Json.str(l, "content", ""));
-        le.put("creatorUid", Json.str(l, "creatorUid", ""));
-        le.put("missionNames", List.of(MissionRoutes.name(m)));
-        for (String[] f : new String[][] {{"servertime", "servertime"}, {"dtg", "dtg"}, {"created", "created"}}) {
-            String t = rolTime(Json.str(l, f[0], ""));
-            if (!t.isEmpty()) {
-                le.put(f[1], t);
-            }
-        }
-        le.put("contentHashes", Json.strings(l, "contentHashes"));
-        le.put("keywords", Json.strings(l, "keywords"));
-        Instant created = CotEvent.time(Json.str(l, "created", ""));
-        Map<String, Object> lu = new LinkedHashMap<>();
-        lu.put("id", Json.str(l, "id", ""));
-        lu.put("logEntry", le);
-        if (created != null) {
-            lu.put("created", created.toEpochMilli());
-        }
-        lu.put("missionUpdateDetailsForLogEntryType", kind);
-        return new Rol.Program("update", "mission", lu, groups(m));
-    }
-
-    private Rol.Program feedProgram(Map<String, Object> m, Map<String, Object> mf, String op) {
-        Map<String, Object> def = api.server.inputs.find(Json.str(mf, "dataFeedUid", ""), true);
-        if (def == null) {
-            return null;
-        }
-        Map<String, Object> md = new LinkedHashMap<>();
-        md.put("type", "DataFeedMetadata");
-        md.put("missionName", MissionRoutes.name(m));
-        md.put("missionFeedUid", Json.str(mf, "uid", ""));
-        md.put("dataFeedUid", Json.str(mf, "dataFeedUid", ""));
-        md.put("filterPolygon", Json.str(mf, "filterPolygon", ""));
-        md.put("filterCotTypes", Json.strings(mf, "filterCotTypes"));
-        md.put("filterCallsign", Json.str(mf, "filterCallsign", ""));
-        md.put("archive", Json.bool(def, "archive", true));
-        md.put("sync", Json.bool(def, "sync", true));
-        md.put("enableLatestSA", true);
-        md.put("archiveOnly", Json.bool(def, "archiveOnly", false));
-        md.put("feedName", Json.str(def, "name", ""));
-        String auth = Json.str(def, "authType", Json.str(def, "auth", ""));
-        if (!auth.isEmpty()) {
-            md.put("authType", auth);
-        }
-        md.put("syncCacheRetentionSeconds", Json.num(def, "syncCacheRetentionSeconds", 3600));
-        md.put("tags", Json.strings(def, "tags"));
-        return new Rol.Program(op, "data_feed", md, groups(m));
-    }
-
-    private static Rol.Program layerProgram(Map<String, Object> m, Map<String, Object> l, String creator, String kind) {
-        Map<String, Object> mu = new LinkedHashMap<>();
-        mu.put("missionName", MissionRoutes.name(m));
-        mu.put("creatorUid", creator == null ? "" : creator);
-        mu.put("mission", Json.map("name", MissionRoutes.name(m)));
-        mu.put("mapLayer", l);
-        mu.put("type", kind);
-        return new Rol.Program("update", "mission", mu, groups(m));
-    }
-
-    private static Rol.Program parentProgram(Map<String, Object> m) {
-        return new Rol.Program("assign", "mission", Json.map("missionName", MissionRoutes.name(m),
-                "parentMissionName", Json.str(m, "parent", "")), groups(m));
-    }
-
     void created(Map<String, Object> m) {
         if (federates(m)) {
-            rol().broadcast(new Rol.Program("create", "mission", meta(m), groups(m)));
+            rol().broadcast(new Rol.Program("create", "mission", MissionPrograms.meta(m), groups(m)));
         }
     }
 
@@ -256,25 +92,25 @@ final class MissionFederation implements Rol.App {
         List<String> uids = new ArrayList<>();
         if (res != null) {
             if (type.equals("ADD_CONTENT")) {
-                rol().broadcast(resource(res, groups(m), true));
+                rol().broadcast(programs.resource(res, groups(m), true));
             }
             hashes.add(Json.str(res, "hash", ""));
         }
         if (it != null) {
             uids.add(Json.str(it, "uid", ""));
         }
-        rol().broadcast(contentUpdate(m, type, creator, hashes, uids));
+        rol().broadcast(MissionPrograms.contentUpdate(m, type, creator, hashes, uids));
     }
 
     void log(Map<String, Object> m, Map<String, Object> l, boolean deleted) {
         if (federates(m)) {
-            rol().broadcast(logProgram(m, l, deleted ? "DELETE_LOG_ENTRY" : "ADD_UPDATE_LOG_ENTRY"));
+            rol().broadcast(MissionPrograms.logProgram(m, l, deleted ? "DELETE_LOG_ENTRY" : "ADD_UPDATE_LOG_ENTRY"));
         }
     }
 
     void parent(Map<String, Object> m) {
         if (federates(m)) {
-            rol().broadcast(parentProgram(m));
+            rol().broadcast(MissionPrograms.parentProgram(m));
         }
     }
 
@@ -287,7 +123,7 @@ final class MissionFederation implements Rol.App {
 
     void feed(Map<String, Object> m, Map<String, Object> mf, String op) {
         if (federates(m) && rol().feedsOn()) {
-            Rol.Program p = feedProgram(m, mf, op);
+            Rol.Program p = programs.feedProgram(m, mf, op);
             if (p != null) {
                 rol().broadcast(p);
             }
@@ -296,7 +132,7 @@ final class MissionFederation implements Rol.App {
 
     void mapLayer(Map<String, Object> m, Map<String, Object> l, String creator, String kind) {
         if (federates(m)) {
-            rol().broadcast(layerProgram(m, l, creator, kind));
+            rol().broadcast(MissionPrograms.layerProgram(m, l, creator, kind));
         }
     }
 
@@ -307,7 +143,7 @@ final class MissionFederation implements Rol.App {
                 continue;
             }
             List<String> g = groups(m);
-            if (!t.push(new Rol.Program("create", "mission", meta(m), g))) {
+            if (!t.push(new Rol.Program("create", "mission", MissionPrograms.meta(m), g))) {
                 return;
             }
             List<String> hashes = new ArrayList<>();
@@ -315,7 +151,7 @@ final class MissionFederation implements Rol.App {
             for (Map<String, Object> c : Missions.list(m, "contents")) {
                 Map<String, Object> res = files().get(Json.str(c, "uid", ""));
                 if (res != null) {
-                    if (!t.push(resource(res, g, true))) {
+                    if (!t.push(programs.resource(res, g, true))) {
                         return;
                     }
                     hashes.add(Json.str(res, "hash", ""));
@@ -324,28 +160,28 @@ final class MissionFederation implements Rol.App {
             for (Map<String, Object> it : Missions.list(m, "items")) {
                 uids.add(Json.str(it, "uid", ""));
             }
-            if (hashes.size() + uids.size() > 0 && !t.push(contentUpdate(m, "ADD_CONTENT", Json.str(m, "creatorUid", ""), hashes, uids))) {
+            if (hashes.size() + uids.size() > 0 && !t.push(MissionPrograms.contentUpdate(m, "ADD_CONTENT", Json.str(m, "creatorUid", ""), hashes, uids))) {
                 return;
             }
             for (Map<String, Object> l : Missions.list(m, "logs")) {
-                if (!t.push(logProgram(m, l, "ADD_UPDATE_LOG_ENTRY"))) {
+                if (!t.push(MissionPrograms.logProgram(m, l, "ADD_UPDATE_LOG_ENTRY"))) {
                     return;
                 }
             }
             for (Map<String, Object> l : Missions.list(m, "mapLayers")) {
-                if (!t.push(layerProgram(m, l, Json.str(l, "creatorUid", ""), "ADD_MAPLAYER_TO_MISSION"))) {
+                if (!t.push(MissionPrograms.layerProgram(m, l, Json.str(l, "creatorUid", ""), "ADD_MAPLAYER_TO_MISSION"))) {
                     return;
                 }
             }
             if (rol().feedsOn()) {
                 for (Map<String, Object> mf : Missions.list(m, "feeds")) {
-                    Rol.Program p = feedProgram(m, mf, "create");
+                    Rol.Program p = programs.feedProgram(m, mf, "create");
                     if (p != null && !t.push(p)) {
                         return;
                     }
                 }
             }
-            if (!Json.str(m, "parent", "").isEmpty() && !t.push(parentProgram(m))) {
+            if (!Json.str(m, "parent", "").isEmpty() && !t.push(MissionPrograms.parentProgram(m))) {
                 return;
             }
         }
@@ -359,7 +195,7 @@ final class MissionFederation implements Rol.App {
         if (res == null) {
             return null;
         }
-        byte[] data = read(Json.str(res, "hash", ""));
+        byte[] data = programs.read(Json.str(res, "hash", ""));
         if (data == null) {
             return null;
         }
@@ -395,13 +231,11 @@ final class MissionFederation implements Rol.App {
         return new Rol.Program("announce", "package", rd, List.of()).withPayload(List.of(new FigProto.Blob(0, data, name)));
     }
 
-    // Programs from federates.
-
     @Override
     public boolean apply(Rol.Incoming in) {
         return switch (in.resource()) {
             case "mission" -> mission(in);
-            case "resource" -> resource(in);
+            case "resource" -> programs.resource(in);
             case "data_feed" -> rol().feedsOn() && dataFeed(in);
             case "package" -> {
                 packageAnnounce(in);
@@ -443,7 +277,7 @@ final class MissionFederation implements Rol.App {
                 }
                 ms().delete(MissionRoutes.name(m));
                 LOG.info("federated mission deleted: " + MissionRoutes.name(m) + " from " + in.from());
-                routes.notifyAll(m, "t-x-m-d", "DELETE", Json.str(p, "creatorUid", ""));
+                routes.notices.notifyAll(m, "t-x-m-d", "DELETE", Json.str(p, "creatorUid", ""));
                 return true;
             }
             case "update" -> {
@@ -501,123 +335,133 @@ final class MissionFederation implements Rol.App {
             m = ms().put(m);
         }
         LOG.info("federated mission created: " + name);
-        routes.notifyAll(m, "t-x-m-n", "CREATE", Json.str(md, "creatorUid", ""));
+        routes.notices.notifyAll(m, "t-x-m-n", "CREATE", Json.str(md, "creatorUid", ""));
         return true;
     }
 
     private boolean content(Rol.Incoming in) {
         Map<String, Object> mud = in.params();
-        String name = Json.str(mud, "missionName", "");
-        String mt = Json.str(mud, "missionTool", "");
-        if (name.isEmpty() || !mt.isEmpty() && !mt.equals("public")) {
+        String tool = Json.str(mud, "missionTool", "");
+        if (Json.str(mud, "missionName", "").isEmpty() || !tool.isEmpty() && !tool.equals("public")) {
             return false;
         }
+        return switch (Json.str(mud, "changeType", "")) {
+            case "ADD_CONTENT" -> addContent(in, mud);
+            case "REMOVE_CONTENT" -> removeContent(in, mud);
+            default -> false;
+        };
+    }
+
+    private boolean addContent(Rol.Incoming in, Map<String, Object> mud) {
+        String name = Json.str(mud, "missionName", "");
         String creator = Json.str(mud, "creatorUid", "");
         Map<String, Object> c = Json.obj(mud, "content");
         List<String> hashes = Json.strings(c, "hashes");
         List<String> uids = Json.strings(c, "uids");
-        String type = Json.str(mud, "changeType", "");
-        if (type.equals("ADD_CONTENT")) {
-            if (!ms().exists(name)) {
-                createMission(Json.map("name", name, "creatorUid", Json.str(mud, "missionCreatorUid", ""),
-                        "chatRoom", Json.str(mud, "missionChatRoom", ""), "description", Json.str(mud, "missionDescription", ""),
-                        "tool", "public"), in.groups(), in.origin());
-            }
-            Map<String, Object> m = ms().get(name);
-            if (!accepts(m, in.groups())) {
-                return false;
-            }
-            Identity who = reader(in);
-            List<Map<String, Object>> newRes = new ArrayList<>();
-            List<Map<String, Object>> newItems = new ArrayList<>();
-            m = ms().update(MissionRoutes.name(m), x -> {
-                List<Map<String, Object>> contents = Missions.list(x, "contents");
-                for (String h0 : hashes) {
-                    String h = h0.toLowerCase(Locale.ROOT);
-                    if (!Files.validHash(h) || Missions.find(contents, "hash", h) != null) {
-                        continue;
-                    }
-                    Map<String, Object> res = files().get(h);
-                    if (res == null) {
-                        res = Json.map("uid", h, "hash", h);
-                    }
-                    contents.add(Json.map("uid", Json.str(res, "uid", h), "hash", h, "creatorUid", creator,
-                            "added", Instant.now().toString()));
-                    Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, Json.str(res, "uid", h));
-                    ch.put("resource", res);
-                    Missions.addChange(x, ch);
-                    newRes.add(res);
-                }
-                for (String uid : uids) {
-                    if (uid.isEmpty() || Missions.item(x, uid) != null) {
-                        continue;
-                    }
-                    Map<String, Object> it = routes.item(uid, creator, routes.latestVisible(uid, who));
-                    Missions.list(x, "items").add(it);
-                    Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
-                    ch.put("item", it);
-                    Missions.addChange(x, ch);
-                    newItems.add(it);
-                }
-            });
-            for (Map<String, Object> it : newItems) {
-                Message cached = api.server.broker.latest(Json.str(it, "uid", ""));
-                if (cached != null && MissionRoutes.readable(cached, who)) {
-                    ms().setCot(MissionRoutes.name(m), Json.str(it, "uid", ""), cached.event.toXmlString());
-                }
-                routes.notifyChange(m, "ADD_CONTENT", creator, null, it);
-            }
-            for (Map<String, Object> res : newRes) {
-                routes.notifyChange(m, "ADD_CONTENT", creator, res, null);
-            }
-            return !newRes.isEmpty() || !newItems.isEmpty();
+        if (!ms().exists(name)) {
+            createMission(Json.map("name", name, "creatorUid", Json.str(mud, "missionCreatorUid", ""),
+                    "chatRoom", Json.str(mud, "missionChatRoom", ""), "description", Json.str(mud, "missionDescription", ""),
+                    "tool", "public"), in.groups(), in.origin());
         }
-        if (type.equals("REMOVE_CONTENT")) {
-            Map<String, Object> m = ms().get(name);
-            if (!rol().deleteAllowed() || !accepts(m, in.groups())) {
-                return false;
-            }
-            List<Map<String, Object>> gone = new ArrayList<>();
-            List<Map<String, Object>> goneItems = new ArrayList<>();
-            m = ms().update(MissionRoutes.name(m), x -> {
-                List<Map<String, Object>> contents = Missions.list(x, "contents");
-                for (String h0 : hashes) {
-                    Map<String, Object> c0 = Missions.find(contents, "hash", h0.toLowerCase(Locale.ROOT));
-                    if (c0 == null) {
-                        continue;
-                    }
-                    contents.remove(c0);
-                    Map<String, Object> res = files().get(Json.str(c0, "uid", ""));
-                    if (res == null) {
-                        res = Json.map("uid", Json.str(c0, "uid", ""), "hash", Json.str(c0, "hash", ""));
-                    }
-                    Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, Json.str(res, "uid", ""));
-                    ch.put("resource", res);
-                    Missions.addChange(x, ch);
-                    gone.add(res);
-                }
-                for (String uid : uids) {
-                    Map<String, Object> it = Missions.item(x, uid);
-                    if (it == null) {
-                        continue;
-                    }
-                    Missions.list(x, "items").remove(it);
-                    Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, uid);
-                    ch.put("item", it);
-                    Missions.addChange(x, ch);
-                    goneItems.add(it);
-                }
-            });
-            for (Map<String, Object> it : goneItems) {
-                ms().deleteCot(MissionRoutes.name(m), Json.str(it, "uid", ""));
-                routes.notifyChange(m, "REMOVE_CONTENT", creator, null, it);
-            }
-            for (Map<String, Object> res : gone) {
-                routes.notifyChange(m, "REMOVE_CONTENT", creator, res, null);
-            }
-            return !gone.isEmpty() || !goneItems.isEmpty();
+        Map<String, Object> m = ms().get(name);
+        if (!accepts(m, in.groups())) {
+            return false;
         }
-        return false;
+        Identity who = reader(in);
+        List<Map<String, Object>> newRes = new ArrayList<>();
+        List<Map<String, Object>> newItems = new ArrayList<>();
+        m = ms().update(MissionRoutes.name(m), x -> {
+            List<Map<String, Object>> contents = Missions.list(x, "contents");
+            for (String h0 : hashes) {
+                String h = h0.toLowerCase(Locale.ROOT);
+                if (!Files.validHash(h) || Missions.find(contents, "hash", h) != null) {
+                    continue;
+                }
+                Map<String, Object> res = files().get(h);
+                if (res == null) {
+                    res = Json.map("uid", h, "hash", h);
+                }
+                contents.add(Json.map("uid", Json.str(res, "uid", h), "hash", h, "creatorUid", creator,
+                        "added", Instant.now().toString()));
+                Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, Json.str(res, "uid", h));
+                ch.put("resource", res);
+                Missions.addChange(x, ch);
+                newRes.add(res);
+            }
+            for (String uid : uids) {
+                if (uid.isEmpty() || Missions.item(x, uid) != null) {
+                    continue;
+                }
+                Map<String, Object> it = routes.contents.item(uid, creator, routes.contents.latestVisible(uid, who));
+                Missions.list(x, "items").add(it);
+                Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
+                ch.put("item", it);
+                Missions.addChange(x, ch);
+                newItems.add(it);
+            }
+        });
+        for (Map<String, Object> it : newItems) {
+            Message cached = api.server.broker.latest(Json.str(it, "uid", ""));
+            if (cached != null && MissionContents.readable(cached, who)) {
+                ms().setCot(MissionRoutes.name(m), Json.str(it, "uid", ""), cached.event.toXmlString());
+            }
+            routes.notices.notifyChange(m, "ADD_CONTENT", creator, null, it);
+        }
+        for (Map<String, Object> res : newRes) {
+            routes.notices.notifyChange(m, "ADD_CONTENT", creator, res, null);
+        }
+        return !newRes.isEmpty() || !newItems.isEmpty();
+    }
+
+    private boolean removeContent(Rol.Incoming in, Map<String, Object> mud) {
+        String name = Json.str(mud, "missionName", "");
+        String creator = Json.str(mud, "creatorUid", "");
+        Map<String, Object> c = Json.obj(mud, "content");
+        List<String> hashes = Json.strings(c, "hashes");
+        List<String> uids = Json.strings(c, "uids");
+        Map<String, Object> m = ms().get(name);
+        if (!rol().deleteAllowed() || !accepts(m, in.groups())) {
+            return false;
+        }
+        List<Map<String, Object>> gone = new ArrayList<>();
+        List<Map<String, Object>> goneItems = new ArrayList<>();
+        m = ms().update(MissionRoutes.name(m), x -> {
+            List<Map<String, Object>> contents = Missions.list(x, "contents");
+            for (String h0 : hashes) {
+                Map<String, Object> c0 = Missions.find(contents, "hash", h0.toLowerCase(Locale.ROOT));
+                if (c0 == null) {
+                    continue;
+                }
+                contents.remove(c0);
+                Map<String, Object> res = files().get(Json.str(c0, "uid", ""));
+                if (res == null) {
+                    res = Json.map("uid", Json.str(c0, "uid", ""), "hash", Json.str(c0, "hash", ""));
+                }
+                Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, Json.str(res, "uid", ""));
+                ch.put("resource", res);
+                Missions.addChange(x, ch);
+                gone.add(res);
+            }
+            for (String uid : uids) {
+                Map<String, Object> it = Missions.item(x, uid);
+                if (it == null) {
+                    continue;
+                }
+                Missions.list(x, "items").remove(it);
+                Map<String, Object> ch = Missions.change("REMOVE_CONTENT", creator, uid);
+                ch.put("item", it);
+                Missions.addChange(x, ch);
+                goneItems.add(it);
+            }
+        });
+        for (Map<String, Object> it : goneItems) {
+            ms().deleteCot(MissionRoutes.name(m), Json.str(it, "uid", ""));
+            routes.notices.notifyChange(m, "REMOVE_CONTENT", creator, null, it);
+        }
+        for (Map<String, Object> res : gone) {
+            routes.notices.notifyChange(m, "REMOVE_CONTENT", creator, res, null);
+        }
+        return !gone.isEmpty() || !goneItems.isEmpty();
     }
 
     private boolean logEntry(Rol.Incoming in) {
@@ -669,7 +513,7 @@ final class MissionFederation implements Rol.App {
             });
             if (changed[0]) {
                 any = true;
-                routes.sendToSubscribers(m, routes.missionEvent(m, "t-x-m-c-l", "CHANGE", Json.str(le, "creatorUid", "")), null);
+                routes.notices.sendToSubscribers(m, routes.notices.missionEvent(m, "t-x-m-c-l", "CHANGE", Json.str(le, "creatorUid", "")), null);
             }
         }
         return any;
@@ -742,14 +586,14 @@ final class MissionFederation implements Rol.App {
             if (removed.isEmpty()) {
                 return false;
             }
-            routes.notifyMapLayerChange(m, "REMOVE_CONTENT", creator, removed.getFirst());
+            routes.notices.notifyMapLayerChange(m, "REMOVE_CONTENT", creator, removed.getFirst());
             return true;
         }
         if (!kind.equals("ADD_MAPLAYER_TO_MISSION") && !kind.equals("UPDATE_MAPLAYER")) {
             return false;
         }
         Map<String, Object> l = new LinkedHashMap<>();
-        for (String f : MissionRoutes.LAYER_FIELDS) {
+        for (String f : MissionLayers.LAYER_FIELDS) {
             if (raw.get(f) != null) {
                 l.put(f, raw.get(f));
             }
@@ -789,7 +633,7 @@ final class MissionFederation implements Rol.App {
             changed[0] = true;
         });
         if (changed[0]) {
-            routes.notifyMapLayerChange(m, "ADD_CONTENT", creator, l);
+            routes.notices.notifyMapLayerChange(m, "ADD_CONTENT", creator, l);
         }
         return changed[0];
     }
@@ -844,7 +688,7 @@ final class MissionFederation implements Rol.App {
             if (removed.isEmpty()) {
                 return false;
             }
-            routes.notifyFeedChange(m, "DELETE_DATA_FEED", "", removed.getFirst());
+            routes.notices.notifyFeedChange(m, "DELETE_DATA_FEED", "", removed.getFirst());
             return true;
         }
         Map<String, Object> mf = Json.map("uid", mfUid, "dataFeedUid", feedUid, "filterCallsign", Json.str(md, "filterCallsign", ""),
@@ -866,88 +710,9 @@ final class MissionFederation implements Rol.App {
             added[0] = true;
         });
         if (added[0]) {
-            routes.notifyFeedChange(m, "CREATE_DATA_FEED", "", mf);
+            routes.notices.notifyFeedChange(m, "CREATE_DATA_FEED", "", mf);
         }
         return added[0];
-    }
-
-    private boolean resource(Rol.Incoming in) {
-        Map<String, Object> rr = in.params();
-        String hash = Json.str(rr, "hash", "").toLowerCase(Locale.ROOT);
-        if (in.op().equals("create")) {
-            if (in.payload().isEmpty()) {
-                return false;
-            }
-            byte[] data = in.payload().getFirst().data();
-            if (data.length > (long) api.config().maxUploadMB << 20) {
-                return false;
-            }
-            String got = sha256(data);
-            if (!hash.isEmpty() && !got.equals(hash)) {
-                LOG.warning("federated file " + Json.str(rr, "name", "") + " from " + in.from() + " does not match its hash");
-                return false;
-            }
-            Map<String, Object> existing = files().get(got);
-            if (existing != null && got.equals(Json.str(existing, "hash", "")) && files().exists(got)) {
-                return false;
-            }
-            try {
-                files().put(data);
-            } catch (IOException e) {
-                LOG.warning("could not save a federated file from " + in.from() + ": " + e.getMessage());
-                return false;
-            }
-            String uid = Json.str(rr, "uid", "");
-            String name = SyncRoutes.safeName(firstOf(Json.str(rr, "name", ""), Json.str(rr, "filename", ""), got));
-            Map<String, Object> rec = Json.map("uid", uid.isEmpty() ? got : uid, "hash", got, "name", name.isEmpty() ? got : name,
-                    "mimeType", firstOf(Json.str(rr, "mimeType", ""), "application/octet-stream"), "size", (long) data.length,
-                    "keywords", Json.strings(rr, "keywords"), "creatorUid", Json.str(rr, "creatorUid", ""),
-                    "submitter", Json.str(rr, "submitter", ""), "groups", new ArrayList<>(in.groups()));
-            if (!Json.str(rr, "tool", "").isEmpty()) {
-                rec.put("tool", Json.str(rr, "tool", ""));
-            }
-            String sub = isoOf(Json.str(rr, "submissionTime", ""));
-            if (!sub.isEmpty()) {
-                rec.put("submitted", sub);
-            }
-            long exp = Json.num(rr, "expiration", 0);
-            rec.put("expiration", exp == 0 ? -1L : exp);
-            if (rr.get("latitude") != null && rr.get("longitude") != null) {
-                rec.put("lat", Json.dbl(rr, "latitude", 0));
-                rec.put("lon", Json.dbl(rr, "longitude", 0));
-                if (rr.get("altitude") != null) {
-                    rec.put("alt", Json.dbl(rr, "altitude", 0));
-                }
-            }
-            files().record(rec);
-            LOG.info("federated file received: " + name + " (" + data.length + " bytes) from " + in.from());
-            return true;
-        }
-        if (in.op().equals("update")) {
-            Map<String, Object> res = Files.validHash(hash) ? files().get(hash) : null;
-            if (res == null) {
-                return false;
-            }
-            Map<String, Object> upd = new LinkedHashMap<>(res);
-            long exp = Json.num(rr, "expiration", 0);
-            if (exp != 0) {
-                upd.put("expiration", exp);
-            }
-            if (!Json.strings(rr, "keywords").isEmpty()) {
-                upd.put("keywords", Json.strings(rr, "keywords"));
-            }
-            for (String f : List.of("name", "mimeType", "tool")) {
-                if (!Json.str(rr, f, "").isEmpty()) {
-                    upd.put(f, f.equals("name") ? SyncRoutes.safeName(Json.str(rr, f, "")) : Json.str(rr, f, ""));
-                }
-            }
-            if (upd.equals(res)) {
-                return false;
-            }
-            files().update(Json.str(res, "uid", ""), upd);
-            return true;
-        }
-        return false;
     }
 
     private void packageAnnounce(Rol.Incoming in) {
@@ -1022,7 +787,7 @@ final class MissionFederation implements Rol.App {
                 + "/Marti/sync/content?hash=" + hash;
     }
 
-    private static String firstOf(String... v) {
+    static String firstOf(String... v) {
         for (String s : v) {
             if (s != null && !s.isEmpty()) {
                 return s;

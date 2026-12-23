@@ -1,5 +1,5 @@
 import { btn, flash, h, panel } from "../dom.js";
-import { api } from "../session.js";
+import { api, requireUploaded } from "../session.js";
 
 const PEN_COLORS = [
   ["#e0e0e0", "White"],
@@ -127,7 +127,7 @@ function saveCopy(canvas, fileName, note) {
         headers: { "Content-Type": "image/png" },
         body: blob,
       });
-      if (!r.ok) throw new Error((await r.text()) || "upload failed");
+      await requireUploaded(r);
       flash(note, "ok", "Saved as " + fileName + " in data packages.");
     } catch (ex) {
       flash(note, "error", ex.message);

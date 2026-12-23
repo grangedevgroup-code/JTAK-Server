@@ -72,6 +72,13 @@ final class DashApiRoutes {
                 "history", api.server.metrics.series(), "system", api.server.system.snapshot())));
         r.add("GET", "/api/logs/stream", ADMIN, this::logStream);
         r.add("GET", "/locate", PUBLIC, q -> WebRoutes.asset("locate.html"));
+        registerStatus(r);
+        registerCluster(r);
+        registerVideo(r);
+        registerServices(r);
+    }
+
+    private void registerStatus(Router r) {
         r.add("GET", "/.well-known/acme-challenge/{token}", PUBLIC, q -> {
             String v = api.server.letsEncrypt.challenge(q.param("token"));
             return v == null ? Response.text(404, "no such challenge") : Response.text(200, v);
@@ -82,6 +89,9 @@ final class DashApiRoutes {
         r.add("GET", "/api/cluster", ADMIN, q -> Response.json(api.server.cluster.status()));
         r.add("GET", "/api/metrics/cloudwatch", ADMIN, q -> Response.json(api.server.cloudWatch.status()));
         r.add("GET", "/api/meshtastic", ADMIN, q -> Response.json(api.server.mesh.status()));
+    }
+
+    private void registerCluster(Router r) {
         r.add("POST", "/api/cluster/invite", ADMIN, q -> linkCall(() -> Json.map("code", api.server.cluster.invite())));
         r.add("POST", "/api/cluster/join", ADMIN, q -> linkCall(() -> {
             api.server.cluster.join(Json.str(Json.parseObject(q.bodyText()), "code", ""));
@@ -119,6 +129,9 @@ final class DashApiRoutes {
             java.nio.file.Path p = api.server.cluster.blob(q.param("dir"), q.param("hash"));
             return p == null ? Response.text(404, "no such file") : Response.file(p, "application/octet-stream");
         });
+    }
+
+    private void registerVideo(Router r) {
         r.add(
                 "GET",
                 "/api/video/streams",
@@ -200,6 +213,9 @@ final class DashApiRoutes {
                 : Response.json(404, Json.map("error", "that stream is not recording")));
         r.add("DELETE", "/api/video/streams/{path*}", ADMIN, q -> api.server.liveVideo.stop(q.param("path"))
                 ? Response.empty(204) : Response.json(404, Json.map("error", "no live stream at that path")));
+    }
+
+    private void registerServices(Router r) {
         r.add("POST", "/api/telegram", ADMIN, q -> {
             try {
                 api.server.telegram.test(api.config().name);

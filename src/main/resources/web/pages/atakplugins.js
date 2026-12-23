@@ -1,7 +1,7 @@
 import { btn, field, h, panel, table } from "../dom.js";
 import { fmtSize } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api } from "../session.js";
+import { api, requireUploaded } from "../session.js";
 
 export async function takPluginsPanel(act) {
   const all = ((await api("GET", "/Marti/api/plugins/info/all").catch(() => ({ data: [] }))).data || []).filter(
@@ -136,7 +136,7 @@ function addAtakPluginPanel(act) {
                 headers: { "Content-Type": "application/vnd.android.package-archive" },
                 body: f,
               });
-              if (!r.ok) throw new Error((await r.text()) || "upload failed (" + r.status + ")");
+              await requireUploaded(r);
             }, "Plugin added.");
           },
         },

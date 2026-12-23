@@ -136,40 +136,12 @@ public final class Broker implements AutoCloseable {
         try {
             c.setSoTimeout(CONNECT_WAIT_MS);
             InputStream in = new BufferedInputStream(c.getInputStream());
-            Packets.Packet p = Packets.read(in, maxPacket);
-            if (p.kind() != Packets.CONNECT) {
-                c.close();
+            Connect connect = connect(c, in);
+            if (connect == null) {
                 return;
             }
-            Packets.Reader rd = new Packets.Reader(p.body());
-            String proto = rd.string();
-            int level = rd.u8();
-            int flags = rd.u8();
-            int keepAlive = rd.u16();
-            String clientId = rd.string();
-            if ((flags & 0x04) != 0) {
-                rd.string();
-                rd.bytes();
-            }
-            String user = (flags & 0x80) != 0 ? rd.string() : "";
-            String pass = (flags & 0x40) != 0 ? new String(rd.bytes(), java.nio.charset.StandardCharsets.UTF_8) : "";
-            if (!proto.equals("MQTT") && !proto.equals("MQIsdp")) {
-                c.close();
-                return;
-            }
-            OutputStream raw = c.getOutputStream();
-            if (level != 3 && level != 4) {
-                raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 1}));
-                c.close();
-                return;
-            }
-            Auth a = auth;
-            if (a != null && !a.allow(clientId, user, pass, String.valueOf(c.getRemoteSocketAddress()))) {
-                raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 5}));
-                LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + c.getRemoteSocketAddress());
-                c.close();
-                return;
-            }
+            String clientId = connect.clientId();
+            int keepAlive = connect.keepAliveSeconds();
             s = new Session(c, clientId);
             sessions.add(s);
             Session ses = s;
@@ -182,68 +154,8 @@ public final class Broker implements AutoCloseable {
                             ? NO_KEEP_ALIVE_TIMEOUT_MS
                             : (int) (keepAlive * KEEP_ALIVE_GRACE * 1000));
             while (!s.done && !closed) {
-                p = Packets.read(in, maxPacket);
-                switch (p.kind()) {
-                    case Packets.PUBLISH -> {
-                        int qos = p.flags() >> 1 & 3;
-                        Packets.Reader r = new Packets.Reader(p.body());
-                        String topic = r.string();
-                        int id = qos > 0 ? r.u16() : 0;
-                        if (qos > 2 || !Packets.validTopic(topic)) {
-                            return;
-                        }
-                        byte[] payload = r.rest();
-                        if (qos == 1) {
-                            s.send(encode(Packets.PUBACK, 0, u16(id)));
-                        } else if (qos == 2) {
-                            s.send(encode(Packets.PUBREC, 0, u16(id)));
-                        }
-                        Packets.Message m = new Packets.Message(topic, payload, clientId);
-                        deliver(m, s);
-                        Consumer<Packets.Message> cb = onPublish;
-                        if (cb != null) {
-                            cb.accept(m);
-                        }
-                    }
-                    case Packets.PUBREL -> s.send(encode(Packets.PUBCOMP, 0, u16(new Packets.Reader(p.body()).u16())));
-                    case Packets.SUBSCRIBE -> {
-                        Packets.Reader r = new Packets.Reader(p.body());
-                        int id = r.u16();
-                        java.io.ByteArrayOutputStream codes = new java.io.ByteArrayOutputStream();
-                        while (r.more()) {
-                            String f = r.string();
-                            r.u8();
-                            if (!Packets.validFilter(f)) {
-                                codes.write(0x80);
-                                continue;
-                            }
-                            if (!s.subs.contains(f)) {
-                                s.subs.add(f);
-                            }
-                            codes.write(0);
-                        }
-                        if (codes.size() == 0) {
-                            return;
-                        }
-                        s.send(encode(Packets.SUBACK, 0, u16(id), codes.toByteArray()));
-                    }
-                    case Packets.UNSUBSCRIBE -> {
-                        Packets.Reader r = new Packets.Reader(p.body());
-                        int id = r.u16();
-                        while (r.more()) {
-                            s.subs.remove(r.string());
-                        }
-                        s.send(encode(Packets.UNSUBACK, 0, u16(id)));
-                    }
-                    case Packets.PINGREQ -> s.send(encode(Packets.PINGRESP, 0));
-                    case Packets.DISCONNECT -> {
-                        return;
-                    }
-                    case Packets.PUBACK, Packets.PUBREC, Packets.PUBCOMP -> {
-                    }
-                    default -> {
-                        return;
-                    }
+                if (!answer(s, Packets.read(in, maxPacket))) {
+                    return;
                 }
             }
         } catch (IOException e) {
@@ -260,6 +172,121 @@ public final class Broker implements AutoCloseable {
                 }
             }
         }
+    }
+
+    /** What an accepted client asked for when it connected. */
+    private record Connect(String clientId, int keepAliveSeconds) {
+    }
+
+    /** Reads the first packet, and gives null for a client that is refused. */
+    private Connect connect(Socket c, InputStream in) throws IOException {
+        Packets.Packet p = Packets.read(in, maxPacket);
+        if (p.kind() != Packets.CONNECT) {
+            return null;
+        }
+        Packets.Reader rd = new Packets.Reader(p.body());
+        String proto = rd.string();
+        int level = rd.u8();
+        int flags = rd.u8();
+        int keepAlive = rd.u16();
+        String clientId = rd.string();
+        if ((flags & 0x04) != 0) {
+            rd.string();
+            rd.bytes();
+        }
+        String user = (flags & 0x80) != 0 ? rd.string() : "";
+        String pass = (flags & 0x40) != 0 ? new String(rd.bytes(), java.nio.charset.StandardCharsets.UTF_8) : "";
+        if (!proto.equals("MQTT") && !proto.equals("MQIsdp")) {
+            return null;
+        }
+        OutputStream raw = c.getOutputStream();
+        if (level != 3 && level != 4) {
+            raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 1}));
+            return null;
+        }
+        Auth a = auth;
+        if (a != null && !a.allow(clientId, user, pass, String.valueOf(c.getRemoteSocketAddress()))) {
+            raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 5}));
+            LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + c.getRemoteSocketAddress());
+            return null;
+        }
+        return new Connect(clientId, keepAlive);
+    }
+
+    /** Handles one packet, and gives false when the connection should end. */
+    private boolean answer(Session s, Packets.Packet p) throws IOException {
+        switch (p.kind()) {
+            case Packets.PUBLISH -> {
+                return publish(s, p);
+            }
+            case Packets.SUBSCRIBE -> {
+                return subscribe(s, p);
+            }
+            case Packets.PUBREL -> s.send(encode(Packets.PUBCOMP, 0, u16(new Packets.Reader(p.body()).u16())));
+            case Packets.UNSUBSCRIBE -> unsubscribe(s, p);
+            case Packets.PINGREQ -> s.send(encode(Packets.PINGRESP, 0));
+            case Packets.PUBACK, Packets.PUBREC, Packets.PUBCOMP -> {
+            }
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean publish(Session s, Packets.Packet p) throws IOException {
+        int qos = p.flags() >> 1 & 3;
+        Packets.Reader r = new Packets.Reader(p.body());
+        String topic = r.string();
+        int id = qos > 0 ? r.u16() : 0;
+        if (qos > 2 || !Packets.validTopic(topic)) {
+            return false;
+        }
+        byte[] payload = r.rest();
+        if (qos == 1) {
+            s.send(encode(Packets.PUBACK, 0, u16(id)));
+        } else if (qos == 2) {
+            s.send(encode(Packets.PUBREC, 0, u16(id)));
+        }
+        Packets.Message m = new Packets.Message(topic, payload, s.id);
+        deliver(m, s);
+        Consumer<Packets.Message> cb = onPublish;
+        if (cb != null) {
+            cb.accept(m);
+        }
+        return true;
+    }
+
+    private static boolean subscribe(Session s, Packets.Packet p) throws IOException {
+        Packets.Reader r = new Packets.Reader(p.body());
+        int id = r.u16();
+        java.io.ByteArrayOutputStream codes = new java.io.ByteArrayOutputStream();
+        while (r.more()) {
+            String f = r.string();
+            r.u8();
+            if (!Packets.validFilter(f)) {
+                codes.write(0x80);
+                continue;
+            }
+            if (!s.subs.contains(f)) {
+                s.subs.add(f);
+            }
+            codes.write(0);
+        }
+        if (codes.size() == 0) {
+            return false;
+        }
+        s.send(encode(Packets.SUBACK, 0, u16(id), codes.toByteArray()));
+        return true;
+    }
+
+    private static void unsubscribe(Session s, Packets.Packet p) throws IOException {
+        Packets.Reader r = new Packets.Reader(p.body());
+        int id = r.u16();
+        while (r.more()) {
+            s.subs.remove(r.string());
+        }
+        s.send(encode(Packets.UNSUBACK, 0, u16(id)));
     }
 
     @Override

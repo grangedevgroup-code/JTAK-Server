@@ -322,7 +322,7 @@ final class CiTrapRoutes {
         Map<String, Object> m = api.server.missions.get(rid);
         if (m != null && TOOL.equals(Json.str(m, "tool", ""))) {
             api.server.missions.delete(rid);
-            missions.notifyAll(m, "t-x-m-d", "DELETE", q.query("clientUid", ""));
+            missions.notices.notifyAll(m, "t-x-m-d", "DELETE", q.query("clientUid", ""));
         }
         return Response.empty(200);
     }
@@ -346,7 +346,7 @@ final class CiTrapRoutes {
                 "submitter", id.anonymous() ? "anonymous" : id.name(), "creatorUid", q.query("clientUid", ""),
                 "groups", new ArrayList<>(missions.identityGroups(id)), "uid", CotEvent.newUid()));
         if (m != null) {
-            missions.putContent(MissionRoutes.name(m), rec, q.query("clientUid", ""));
+            missions.contents.putContent(MissionRoutes.name(m), rec, q.query("clientUid", ""));
         }
         return Response.json(SyncRoutes.legacy(rec));
     }

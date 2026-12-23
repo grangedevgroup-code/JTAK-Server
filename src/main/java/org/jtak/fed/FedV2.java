@@ -332,7 +332,7 @@ final class FedV2 {
                 in.generation++;
                 return in;
             }
-            Federation.Policy p = fed.policy(fed.config.snapshot(), fp, name, caFp, List.of());
+            Federation.Policy p = fed.policies.policy(fed.config.snapshot(), fp, name, caFp, List.of());
             if (p.disabled() || !Json.bool(fed.config.snapshot(), "enabled", false)
                     || fed.hub().denies(new FedHub.Peer(name, fp, FedConfig.norm(caFp), tokenGroup))) {
                 return null;
@@ -645,7 +645,7 @@ final class FedV2 {
         if (!token.isEmpty()) {
             auth.add(new Hpack.Field("authorization", "Bearer " + token));
         }
-        Federation.Policy p = fed.policy(fed.config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
+        Federation.Policy p = fed.policies.policy(fed.config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), l.name,
                 fed.caFingerprint(chain), Json.strings(o, "groups"));
         p =
                 new Federation.Policy(

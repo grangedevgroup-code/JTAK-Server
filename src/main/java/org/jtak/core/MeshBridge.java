@@ -393,108 +393,25 @@ public final class MeshBridge {
         CotEvent chatEv = null;
         synchronized (n) {
             n.lastSeen = Instant.now();
-            boolean publish = false;
-            String chat = "";
+            NodeUpdate update;
             try {
-                switch (data.portnum) {
-                    case Meshtastic.PORT_NODEINFO -> {
-                        Meshtastic.User u = Meshtastic.User.parse(data.payload);
-                        if (printable(u.longName)) {
-                            n.longName = u.longName;
-                        }
-                        if (printable(u.shortName)) {
-                            n.shortName = u.shortName;
-                        }
-                        publish = n.hasPos;
-                    }
-                    case Meshtastic.PORT_POSITION -> {
-                        Meshtastic.Position pos = Meshtastic.Position.parse(data.payload);
-                        if (pos.hasPosition && org.jtak.util.Geo.isOnGlobe(pos.lat(), pos.lon())) {
-                            n.lat = pos.lat();
-                            n.lon = pos.lon();
-                            n.hasPos = true;
-                            n.alt = pos.altitude;
-                            n.hasAlt = pos.hasAltitude;
-                            if (pos.hasTrack) {
-                                n.course = pos.course();
-                                n.hasTrack = true;
-                            }
-                            if (pos.hasSpeed) {
-                                n.speed = pos.groundSpeed;
-                                n.hasTrack = true;
-                            }
-                            publish = true;
-                        }
-                    }
-                    case Meshtastic.PORT_TELEMETRY -> {
-                        int b = Meshtastic.battery(data.payload);
-                        if (b >= 0) {
-                            n.battery = Math.min(b, 100);
-                        }
-                    }
-                    case Meshtastic.PORT_TEXT -> {
-                        String s = new String(data.payload, StandardCharsets.UTF_8);
-                        if (p.to == Meshtastic.BROADCAST && !s.contains("�")) {
-                            chat = s.strip();
-                        }
-                    }
-                    case Meshtastic.PORT_ATAK -> {
-                        Meshtastic.TakPacket t = Meshtastic.TakPacket.parse(data.payload);
-                        if (!t.compressed) {
-                            if (printable(t.callsign)) {
-                                n.callsign = t.callsign;
-                            }
-                            if (printable(t.deviceCallsign) && validUid(t.deviceCallsign)) {
-                                n.takUid = t.deviceCallsign;
-                            }
-                        }
-                        if (t.team > 0) {
-                            n.team = Meshtastic.teamName(t.team);
-                        }
-                        if (t.role > 0) {
-                            n.role = Meshtastic.roleName(t.role);
-                        }
-                        if (t.battery > 0) {
-                            n.battery = Math.min(t.battery, 100);
-                        }
-                        if (t.hasPli
-                                && !(t.latI == 0 && t.lonI == 0)
-                                && org.jtak.util.Geo.isOnGlobe(
-                                        t.latI / org.jtak.mesh.Meshtastic.DEGREE_SCALE,
-                                        t.lonI / org.jtak.mesh.Meshtastic.DEGREE_SCALE)) {
-                            n.lat = t.latI / org.jtak.mesh.Meshtastic.DEGREE_SCALE;
-                            n.lon = t.lonI / org.jtak.mesh.Meshtastic.DEGREE_SCALE;
-                            n.hasPos = true;
-                            n.alt = t.altitude;
-                            n.hasAlt = true;
-                            n.speed = t.speed;
-                            n.course = t.course;
-                            n.hasTrack = true;
-                            publish = true;
-                        }
-                        if (t.hasChat && !t.compressed && printable(t.message)) {
-                            chat = t.message;
-                        }
-                    }
-                    default -> {
-                    }
-                }
+                update = update(n, p, data);
             } catch (IllegalArgumentException e) {
                 r.bad.incrementAndGet();
                 return;
             }
-            if (publish && n.lastPub.plusSeconds(2).isBefore(Instant.now())) {
+            if (update.publish() && n.lastPub.plusSeconds(2).isBefore(Instant.now())) {
                 n.lastPub = Instant.now();
                 ev = nodeEvent(n);
             }
-            if (!chat.isEmpty()) {
+            if (!update.chat().isEmpty()) {
                 chatEv =
                         GeoChat.message(
                                 callsign(n),
                                 uid(n),
                                 GeoChat.ALL,
                                 GeoChat.ALL,
-                                chat.length() > MAX_TAK_CHAT_CHARS ? chat.substring(0, MAX_TAK_CHAT_CHARS) : chat);
+                                shortened(update.chat()));
             }
         }
         if (ev != null) {
@@ -503,6 +420,108 @@ public final class MeshBridge {
         if (chatEv != null) {
             publish(r, chatEv, true);
         }
+    }
+
+    /** What a packet calls for, which is sending the node's position again, passing on a chat message, or neither. */
+    private record NodeUpdate(boolean publish, String chat) {
+        static final NodeUpdate NONE = new NodeUpdate(false, "");
+    }
+
+    private static NodeUpdate update(Node n, Meshtastic.Packet p, Meshtastic.Data data) {
+        return switch (data.portnum) {
+            case Meshtastic.PORT_NODEINFO -> new NodeUpdate(updateNames(n, data), "");
+            case Meshtastic.PORT_POSITION -> new NodeUpdate(updatePosition(n, data), "");
+            case Meshtastic.PORT_TELEMETRY -> {
+                int battery = Meshtastic.battery(data.payload);
+                if (battery >= 0) {
+                    n.battery = Math.min(battery, 100);
+                }
+                yield NodeUpdate.NONE;
+            }
+            case Meshtastic.PORT_TEXT -> {
+                String text = new String(data.payload, StandardCharsets.UTF_8);
+                boolean isChat = p.to == Meshtastic.BROADCAST && !text.contains("\ufffd");
+                yield new NodeUpdate(false, isChat ? text.strip() : "");
+            }
+            case Meshtastic.PORT_ATAK -> {
+                Meshtastic.TakPacket t = Meshtastic.TakPacket.parse(data.payload);
+                boolean moved = updateFromTak(n, t);
+                yield new NodeUpdate(moved, t.hasChat && !t.compressed && printable(t.message) ? t.message : "");
+            }
+            default -> NodeUpdate.NONE;
+        };
+    }
+
+    private static boolean updateNames(Node n, Meshtastic.Data data) {
+        Meshtastic.User u = Meshtastic.User.parse(data.payload);
+        if (printable(u.longName)) {
+            n.longName = u.longName;
+        }
+        if (printable(u.shortName)) {
+            n.shortName = u.shortName;
+        }
+        return n.hasPos;
+    }
+
+    private static boolean updatePosition(Node n, Meshtastic.Data data) {
+        Meshtastic.Position pos = Meshtastic.Position.parse(data.payload);
+        if (pos.hasPosition && org.jtak.util.Geo.isOnGlobe(pos.lat(), pos.lon())) {
+            n.lat = pos.lat();
+            n.lon = pos.lon();
+            n.hasPos = true;
+            n.alt = pos.altitude;
+            n.hasAlt = pos.hasAltitude;
+            if (pos.hasTrack) {
+                n.course = pos.course();
+                n.hasTrack = true;
+            }
+            if (pos.hasSpeed) {
+                n.speed = pos.groundSpeed;
+                n.hasTrack = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean updateFromTak(Node n, Meshtastic.TakPacket t) {
+        if (!t.compressed) {
+            if (printable(t.callsign)) {
+                n.callsign = t.callsign;
+            }
+            if (printable(t.deviceCallsign) && validUid(t.deviceCallsign)) {
+                n.takUid = t.deviceCallsign;
+            }
+        }
+        if (t.team > 0) {
+            n.team = Meshtastic.teamName(t.team);
+        }
+        if (t.role > 0) {
+            n.role = Meshtastic.roleName(t.role);
+        }
+        if (t.battery > 0) {
+            n.battery = Math.min(t.battery, 100);
+        }
+        if (t.hasPli
+                && !(t.latI == 0 && t.lonI == 0)
+                && org.jtak.util.Geo.isOnGlobe(
+                        t.latI / org.jtak.mesh.Meshtastic.DEGREE_SCALE,
+                        t.lonI / org.jtak.mesh.Meshtastic.DEGREE_SCALE)) {
+            n.lat = t.latI / org.jtak.mesh.Meshtastic.DEGREE_SCALE;
+            n.lon = t.lonI / org.jtak.mesh.Meshtastic.DEGREE_SCALE;
+            n.hasPos = true;
+            n.alt = t.altitude;
+            n.hasAlt = true;
+            n.speed = t.speed;
+            n.course = t.course;
+            n.hasTrack = true;
+            return true;
+        }
+        return false;
+    }
+
+    private static String shortened(String chat) {
+        return chat.length() > MAX_TAK_CHAT_CHARS ? chat.substring(0, MAX_TAK_CHAT_CHARS) : chat;
     }
 
     static String uid(Node n) {

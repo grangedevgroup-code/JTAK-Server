@@ -251,7 +251,7 @@ public final class Rol {
         if (!permitted(ses.policy, r.program())) {
             return;
         }
-        Set<String> local = fed.inboundGroups(ses.policy, r.groups());
+        Set<String> local = fed.policies.inboundGroups(ses.policy, r.groups());
         List<String> groups = new ArrayList<>(local == null ? new LinkedHashSet<>(ses.policy.in()) : local);
         String origin = r.provenance().isEmpty() ? ses.node : r.provenance().getFirst().serverId();
         boolean applied;
@@ -305,7 +305,7 @@ public final class Rol {
         if (p == null) {
             return false;
         }
-        List<String> groups = Federation.outboundGroups(ses.policy, m, 1);
+        List<String> groups = FedPolicies.outboundGroups(ses.policy, m, 1);
         if (groups == null) {
             return true;
         }
