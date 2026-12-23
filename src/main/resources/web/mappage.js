@@ -10,7 +10,6 @@
   const ITEM_ZOOM = 13;
   // ATAK's scale bar keeps one length and shows the distance it spans.
   const SCALE_BAR_PX = 136;
-  const TOOLBAR_GAP_PX = 8;
   const TOOLBAR_ICON_PX = 24;
   const POSITION_DECIMALS = 5;
   const KMH_PER_METER_PER_SECOND = 3.6;
@@ -562,7 +561,7 @@
     const group = (...buttons) => h("div", { class: "map-tools" }, buttons);
     const toolbar = h(
       "div",
-      { class: "map-toolbar", role: "toolbar", "aria-label": "Map tools" },
+      { class: "map-toolbar", role: "toolbar", "aria-label": "Map tools", "aria-orientation": "vertical" },
       group(
         tools.iconButton("Zoom in", "plus", () => map.zoomAt(1)),
         tools.iconButton("Zoom out", "minus", () => map.zoomAt(-1)),
@@ -581,15 +580,10 @@
         createFullScreenButton(tools, stage, say, lifetime.signal),
       ),
     );
-    const top = h("div", { class: "map-top" }, toolbar, tools.hint, notice);
-    stage.append(canvas, top, tools.panel, ...readouts.elements, layers.credit);
-
-    // Panels open below the toolbar, which takes more rows on narrow screens.
-    const topWatch = new ResizeObserver(() => {
-      const below = top.offsetTop + toolbar.offsetHeight + TOOLBAR_GAP_PX;
-      stage.style.setProperty("--map-top", below + "px");
-    });
-    topWatch.observe(toolbar);
+    const open = h("div", { class: "map-open" }, notice, tools.hint, tools.panel);
+    const controls = h("div", { class: "map-controls" }, toolbar, open);
+    const footer = h("div", { class: "map-footer" }, readouts.elements);
+    stage.append(canvas, h("div", { class: "map-overlay" }, controls, footer), layers.credit);
 
     map.onselect = (item) => select(item ? item.uid : "");
     wideView.addEventListener("change", placeDetails, { signal: lifetime.signal });
