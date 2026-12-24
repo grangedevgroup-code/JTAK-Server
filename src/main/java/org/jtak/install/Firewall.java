@@ -201,7 +201,7 @@ public final class Firewall {
 
     private static void removeIptables(Installer in, String tool) throws IOException, InterruptedException {
         for (String line : in.output(tool, "-S", "INPUT").split("\n")) {
-            if (line.startsWith("-A INPUT") && line.contains("--comment " + TAG)) {
+            if (line.startsWith("-A INPUT") && line.contains("--comment " + TAG + " ")) {
                 List<String> args = new ArrayList<>(List.of(tool, "-D", "INPUT"));
                 args.addAll(List.of(line.substring("-A INPUT ".length()).strip().split("\\s+")));
                 in.run(args.toArray(String[]::new));
@@ -269,7 +269,7 @@ public final class Firewall {
                 String status = in.output("ufw", "status", "numbered");
                 List<String> rules = new ArrayList<>();
                 for (String line : status.split("\n")) {
-                    if (line.contains("# " + TAG) && line.startsWith("[")) {
+                    if (line.strip().endsWith("# " + TAG) && line.startsWith("[")) {
                         rules.add(line.substring(1, line.indexOf(']')).trim());
                     }
                 }

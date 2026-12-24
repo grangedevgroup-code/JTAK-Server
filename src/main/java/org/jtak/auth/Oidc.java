@@ -107,6 +107,14 @@ public final class Oidc {
         return opt("name").isEmpty() ? "your organization" : opt("name");
     }
 
+    private static Map<String, Object> providerAnswer(String body) throws IOException {
+        try {
+            return Json.parseObject(body);
+        } catch (Json.ParseException e) {
+            throw new IOException("the identity provider did not answer with JSON", e);
+        }
+    }
+
     private Map<String, Object> getJson(String url) throws IOException {
         URI u = URI.create(url);
         if (!"https".equals(u.getScheme()) && !"http".equals(u.getScheme())) {
@@ -124,7 +132,7 @@ public final class Oidc {
             if (r.statusCode() != 200) {
                 throw new IOException("the identity provider answered " + r.statusCode() + " for " + url);
             }
-            return Json.parseObject(r.body());
+            return providerAnswer(r.body());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted");
@@ -271,6 +279,14 @@ public final class Oidc {
         return t != null && t.length() < MAX_TOKEN_CHARS && t.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
     }
 
+    private static Map<String, Object> tokenPart(String encoded) throws GeneralSecurityException {
+        try {
+            return Json.parseObject(new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8));
+        } catch (Json.ParseException | IllegalArgumentException e) {
+            throw new GeneralSecurityException("malformed token", e);
+        }
+    }
+
     /** Checks a provider token's signature, times, issuer and audience, returning its claims. */
     public Map<String, Object> verify(String token) throws IOException, GeneralSecurityException {
         if (!usable()) {
@@ -280,10 +296,7 @@ public final class Oidc {
             throw new GeneralSecurityException("malformed token");
         }
         String[] parts = token.split("\\.");
-        Map<String, Object> header =
-                Json.parseObject(
-                        new String(
-                                Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8));
+        Map<String, Object> header = tokenPart(parts[0]);
         String alg = Json.str(header, "alg", "");
         String kid = Json.str(header, "kid", "");
         if (alg.isEmpty() || alg.equals("none") || alg.startsWith("HS")) {
@@ -295,10 +308,7 @@ public final class Oidc {
         if (!ok) {
             throw new GeneralSecurityException("the token signature does not match the identity provider's keys");
         }
-        Map<String, Object> claims =
-                Json.parseObject(
-                        new String(
-                                Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
+        Map<String, Object> claims = tokenPart(parts[1]);
         long now = Instant.now().getEpochSecond();
         Object exp = claims.get("exp");
         if (!(exp instanceof Number n) || now > n.longValue() + 60) {
@@ -514,7 +524,7 @@ public final class Oidc {
         if (r.statusCode() != 200) {
             throw new IOException("the identity provider refused the code (" + r.statusCode() + ")");
         }
-        Map<String, Object> tok = Json.parseObject(r.body());
+        Map<String, Object> tok = providerAnswer(r.body());
         GeneralSecurityException last = new GeneralSecurityException("the identity provider sent no usable token");
         for (String k : List.of("id_token", "access_token")) {
             String t = Json.str(tok, k, "");

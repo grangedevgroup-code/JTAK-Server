@@ -153,10 +153,11 @@ class MissionSettingsTest {
         if (!site.isEmpty()) {
             request.append("Sec-Fetch-Site: ").append(site).append("\r\n");
         }
-        try (java.net.Socket s = new java.net.Socket("127.0.0.1", live.config.httpPort)) {
+        try (java.net.Socket s = new java.net.Socket("127.0.0.1", live.config.httpPort);
+                java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(), java.nio.charset.StandardCharsets.US_ASCII))) {
             s.setSoTimeout(WAIT_MILLIS);
             s.getOutputStream().write((request + rest).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-            String status = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(), java.nio.charset.StandardCharsets.US_ASCII)).readLine();
+            String status = in.readLine();
             return Integer.parseInt(status.split(" ")[1]);
         }
     }

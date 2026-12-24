@@ -82,7 +82,15 @@ class RtspServerTest {
                 session = id.group(1);
             }
             Matcher length = LENGTH.matcher(head);
-            return head + (length.find() ? new String(in.readNBytes(Integer.parseInt(length.group(1))), StandardCharsets.UTF_8) : "");
+            return head + (length.find() ? body(length.group(1)) : "");
+        }
+
+        private String body(String length) throws IOException {
+            try {
+                return new String(in.readNBytes(Integer.parseInt(length)), StandardCharsets.UTF_8);
+            } catch (NumberFormatException e) {
+                throw new IOException("the server sent the length " + length, e);
+            }
         }
 
         void expect(int status, String method, String path, String headers, String body) throws IOException {

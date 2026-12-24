@@ -47,7 +47,8 @@ class HttpServerTest {
             case "/nothing" -> null;
             case "/broken" -> throw new IllegalStateException("broken on purpose");
             case "/refused" -> throw new HttpException(409, "refused on purpose");
-            case "/file" -> file(q);
+            case "/file" -> file(false);
+            case "/file-part" -> file(true);
             case "/stream" -> streamed();
             case "/socket" -> WebSocket.accept(q, new String[] {"tak", "cot"}, MAX_MESSAGE_BYTES, HttpServerTest::echoMessages);
             default -> Response.text(404, "no page");
@@ -62,14 +63,14 @@ class HttpServerTest {
         }
     }
 
-    private static Response file(Request q) {
+    private static Response file(boolean part) {
         try {
             Response r = new Response(200);
             r.file = Files.writeString(Files.createTempFile("jtak-http", ".txt"), "0123456789");
             r.file.toFile().deleteOnExit();
-            if (q.query("from") != null) {
-                r.fileOffset = Long.parseLong(q.query("from"));
-                r.fileLength = Long.parseLong(q.query("count"));
+            if (part) {
+                r.fileOffset = 2;
+                r.fileLength = 3;
             }
             return r;
         } catch (IOException e) {
@@ -166,7 +167,7 @@ class HttpServerTest {
         expect("GET /broken HTTP/1.1\r\n" + CLOSE, "500 Internal Server Error", "internal server error");
         expect("GET /refused HTTP/1.1\r\n" + CLOSE, "409 Conflict", "refused on purpose");
         expect("GET /file HTTP/1.1\r\n" + CLOSE, "0123456789");
-        expect("GET /file?from=2&count=3 HTTP/1.1\r\n" + CLOSE, "\r\n\r\n234");
+        expect("GET /file-part HTTP/1.1\r\n" + CLOSE, "\r\n\r\n234");
         expect("GET /stream HTTP/1.1\r\n" + CLOSE, "streamed");
         assertFalse(raw("HEAD /file HTTP/1.1\r\n" + CLOSE).contains("0123"));
         for (Map.Entry<Integer, String> e : Map.of(301, "Moved Permanently", 304, "Not Modified", 405, "Method Not Allowed", 410, "Gone",

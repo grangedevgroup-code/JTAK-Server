@@ -56,8 +56,8 @@ class DataFolderTest {
 
     // Starts the jtak command line in a separate Java process, as a person on the server computer would.
     private static Process startJtak(Path dir, String... args) throws IOException {
-        List<String> cmd = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Djtak.localAgent=false", "-cp", System.getProperty("java.class.path"), "org.jtak.Main"));
+        List<String> cmd = new ArrayList<>(ChildJava.java());
+        cmd.addAll(List.of("-Djtak.localAgent=false", "-cp", System.getProperty("java.class.path"), "org.jtak.Main"));
         cmd.addAll(List.of(args));
         cmd.addAll(List.of("--data", dir.toString()));
         Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();

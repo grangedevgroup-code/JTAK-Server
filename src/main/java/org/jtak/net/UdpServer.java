@@ -81,24 +81,37 @@ public final class UdpServer implements AutoCloseable {
     }
 
     private static MulticastSocket joined(String group, int port, String iface) throws IOException {
-        MulticastSocket s = new MulticastSocket(null);
-        s.setReuseAddress(true);
-        Ports.bind(s, new InetSocketAddress(port), "multicast " + group);
         InetAddress g = InetAddress.getByName(group);
+        if (!g.isMulticastAddress()) {
+            throw new IOException(group + " is not a multicast address");
+        }
+        MulticastSocket s = new MulticastSocket(null);
+        try {
+            s.setReuseAddress(true);
+            Ports.bind(s, new InetSocketAddress(port), "multicast " + group);
+            join(s, new InetSocketAddress(g, port), iface);
+            return s;
+        } catch (IOException e) {
+            s.close();
+            throw e;
+        }
+    }
+
+    // Joins the group on the named network interface, or on every usable one when no name is given.
+    private static void join(MulticastSocket s, InetSocketAddress group, String iface) throws IOException {
         if (iface != null && !iface.isEmpty()) {
             NetworkInterface ni = NetworkInterface.getByName(iface);
             if (ni == null) {
-                s.close();
                 throw new IOException("no network interface named " + iface);
             }
-            s.joinGroup(new InetSocketAddress(g, port), ni);
-            return s;
+            s.joinGroup(group, ni);
+            return;
         }
         int joined = 0;
         for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
             try {
                 if (ni.isUp() && ni.supportsMulticast() && !ni.isLoopback()) {
-                    s.joinGroup(new InetSocketAddress(g, port), ni);
+                    s.joinGroup(group, ni);
                     joined++;
                 }
             } catch (IOException e) {
@@ -106,9 +119,8 @@ public final class UdpServer implements AutoCloseable {
             }
         }
         if (joined == 0) {
-            s.joinGroup(new InetSocketAddress(g, port), null);
+            s.joinGroup(group, null);
         }
-        return s;
     }
 
     public int port() {

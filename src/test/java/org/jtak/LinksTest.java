@@ -6,9 +6,13 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -111,6 +115,66 @@ class LinksTest {
             Thread.sleep(500);
             assertNull(a.history.latest("LOOPED-1"), "Alpha accepted an event it had already relayed");
         }
+    }
+
+    // The link code for Alpha with one of its parts replaced.
+    private static String changed(String key, String value) {
+        Map<String, Object> body = Json.parseObject(new String(Base64.getUrlDecoder().decode(code.substring("jtak-link:".length())), StandardCharsets.UTF_8));
+        body.put(key, value);
+        return "jtak-link:" + Base64.getUrlEncoder().withoutPadding().encodeToString(Json.write(body).getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void aLinkReconnectsAfterADropAndAfterARestart() throws Exception {
+        try (ServerSocket other = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            other.setSoTimeout(15_000);
+            Server s = server("Dana", false);
+            s.start();
+            assertEquals("alpha", s.links.join(changed("url", "tcp://127.0.0.1:" + other.getLocalPort()), " ", null).get("name"));
+            try (Socket first = other.accept()) {
+                first.getOutputStream().write(("<event><broken></event>" + ServerTest.sa("DROPPED-1", "Dropped")).getBytes(StandardCharsets.UTF_8));
+                FederationTest.await(() -> s.history.latest("DROPPED-1") != null, 10_000);
+                assertEquals("connected", state(s, "joined"));
+                first.setSoLinger(true, 0);
+            }
+            other.accept().close();
+            s.close();
+            Server again = new Server(s.dataDir, "test");
+            again.start();
+            other.accept().close();
+            FederationTest.await(() -> again.links.status().getFirst().get("state").equals("retrying"), 10_000);
+            assertTrue(again.links.remove("alpha"));
+            assertTrue(again.links.status().isEmpty());
+            again.close();
+        }
+    }
+
+    @Test
+    void removingAnInvitedServerEndsItsAccess() throws Exception {
+        Server host = server("Erin", true);
+        host.start();
+        Server guest = server("Finn", false);
+        guest.start();
+        String own = Json.str(host.links.invite("Finn's team", List.of()), "code", "");
+        assertTrue(host.links.isLinkUser("link-finn-s-team"));
+        host.links.invite("Finn's team", List.of());
+        guest.links.join(own, "erin", List.of());
+        FederationTest.await(() -> "connected".equals(state(host, "invited")), 15_000);
+        assertTrue(host.links.remove("LINK-finn-s-team"));
+        assertNull(host.directory.user("link-finn-s-team"), "the account stayed");
+        FederationTest.await(() -> "retrying".equals(state(guest, "joined")), 15_000);
+        Thread.sleep(2_000);
+        assertEquals("retrying", state(guest, "joined"), "a removed server connected again");
+        guest.close();
+        host.close();
+    }
+
+    @Test
+    void unusableCodesAndAddressesAreExplained() {
+        for (String[] bad : new String[][] {{"cert", ""}, {"cert", "nonsense"}, {"url", "gopher://x:1"}, {"url", "not an address"}, {"ca", "nonsense"}}) {
+            assertThrows(IllegalArgumentException.class, () -> b.links.join(changed(bad[0], bad[1]), "", null), List.of(bad).toString());
+        }
+        assertEquals("the TLS CoT port is turned off, so no other server can connect", assertThrows(IllegalArgumentException.class, () -> b.links.invite("x", null)).getMessage());
     }
 
     @Test

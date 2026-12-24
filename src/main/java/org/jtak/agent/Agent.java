@@ -80,12 +80,7 @@ public final class Agent implements Runnable {
 
     @Override
     public void run() {
-        try {
-            files.prepare(true);
-            files.removeUnfinished(UNFINISHED_AGE);
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, "agent could not prepare its folders", e);
-        }
+        prepareFolders();
         FileTime startedFrom = modified(installedProgram());
         long lastBeat = 0;
         while (!stop) {
@@ -102,13 +97,26 @@ public final class Agent implements Runnable {
                     LOG.info("the agent is restarting into the new program");
                     return;
                 }
+            } catch (IOException | RuntimeException e) {
+                LOG.log(Level.WARNING, "agent loop error", e);
+                prepareFolders();
+            }
+            try {
                 Thread.sleep(POLL_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
-            } catch (IOException | RuntimeException e) {
-                LOG.log(Level.WARNING, "agent loop error", e);
             }
+        }
+    }
+
+    // Creates the request, staging and result folders that are missing and clears old unfinished downloads.
+    private void prepareFolders() {
+        try {
+            files.prepare(true);
+            files.removeUnfinished(UNFINISHED_AGE);
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "agent could not prepare its folders", e);
         }
     }
 
@@ -151,13 +159,19 @@ public final class Agent implements Runnable {
             for (Path p : ds) {
                 if (REQUEST_NAME.matcher(p.getFileName().toString()).matches()) {
                     out.add(p);
-                } else if (Files.isRegularFile(p)) {
+                } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && isAbandoned(p)) {
                     Files.deleteIfExists(p);
                 }
             }
         }
         out.sort(null);
         return out;
+    }
+
+    // True for a file no request writer is still working on.
+    private static boolean isAbandoned(Path p) {
+        FileTime written = modified(p);
+        return written != null && written.toInstant().isBefore(Instant.now().minus(UNFINISHED_AGE));
     }
 
     void heartbeat() throws IOException {

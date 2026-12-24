@@ -355,6 +355,9 @@ public final class Links {
                 }
                 backoff = 0;
             } catch (IOException | GeneralSecurityException | RuntimeException e) {
+                if (r.state.equals("connected")) {
+                    backoff = 0;
+                }
                 r.state = "retrying";
                 r.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 r.since = Instant.now();

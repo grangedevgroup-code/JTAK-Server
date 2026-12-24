@@ -631,7 +631,7 @@ final class AuthVideoRoutes {
         List<String> groups = Json.strings(b, "groups");
         if (groups.isEmpty()) {
             groups = new ArrayList<>(api.writeGroups(id));
-        } else if (!id.admin() && !id.outGroups().containsAll(groups) && !id.inGroups().containsAll(groups)) {
+        } else if (!groups.stream().allMatch(g -> api.mayStoreIn(id, g))) {
             return Response.json(403, Json.map("error", "you can only share video with your own groups"));
         }
         String uuid = UUID.randomUUID().toString();
