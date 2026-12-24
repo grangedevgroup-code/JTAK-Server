@@ -47,7 +47,9 @@ final class ExtraRoutes {
     private final Collection mapLayers;
     private final Collection injectors;
     private final Collection vbm;
+    private static final Duration TRANSFER_LIFE = Duration.ofDays(30);
     private final Path xmppDir;
+    private final org.jtak.store.Collection transfers;
 
     ExtraRoutes(Api api) {
         this.api = api;
@@ -59,6 +61,11 @@ final class ExtraRoutes {
             throw new UncheckedIOException(e);
         }
         xmppDir = api.server.dataDir.resolve("xmpp-transfer");
+        try {
+            transfers = api.server.store("xmpp-transfers.jsonl");
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
         api.server.broker.addPreprocessor(this::inject);
     }
 
@@ -370,22 +377,42 @@ final class ExtraRoutes {
             return Response.text(400, "the uid and file name must be 1 to 128 letters, digits, dots, dashes, underscores"
                     + " or spaces, and the file name cannot start with a dot");
         }
-        Files.createDirectories(f.getParent());
-        try (InputStream in = new ByteArrayInputStream(q.body((long) api.config().maxUploadMB << 20))) {
-            Files.copy(in, f, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        byte[] content = q.body((long) api.config().maxUploadMB << 20);
+        Identity id = Api.who(q);
+        String key = xmppDir.relativize(f).toString().replace('\\', '/');
+        synchronized (transfers) {
+            deleteOldTransfers();
+            Map<String, Object> old = transfers.get(key);
+            String owner = old == null ? "" : Json.str(old, "user", "");
+            if (!owner.isEmpty() && !owner.equalsIgnoreCase(id.name()) && !id.admin()) {
+                return Response.text(403, "another user sent a file with that name; use a different name");
+            }
+            Files.createDirectories(f.getParent());
+            Files.write(f, content);
+            transfers.put(key, Json.map("user", id.anonymous() ? "" : id.name(), "sent", Instant.now().toString()));
         }
         return Response.empty(200);
+    }
+
+    private void deleteOldTransfers() throws IOException {
+        Instant oldest = Instant.now().minus(TRANSFER_LIFE);
+        for (String key : transfers.keys()) {
+            Map<String, Object> t = transfers.get(key);
+            if (t != null && CotEvent.time(Json.str(t, "sent", "")).isBefore(oldest)) {
+                Files.deleteIfExists(xmppDir.resolve(key));
+                transfers.delete(key);
+            }
+        }
     }
 
     private Response events(Request q, Instant from, Instant to, String uid) throws IOException {
         Identity id = Api.who(q);
         List<History.Entry> list = api.server.history.search(from, to,
-                rec -> uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")), MAX_HISTORY_EVENTS);
+                rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
+                        && Api.visible(id, Json.strings(rec, "groups"), null), MAX_HISTORY_EVENTS);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (History.Entry e : list) {
-            if (Api.visible(id, List.copyOf(e.groups()), null)) {
-                b.append(e.event().toXmlString());
-            }
+            b.append(e.event().toXmlString());
         }
         return Response.xml(b.append("</events>").toString()).header("Content-Type", "application/xml; charset=utf-8");
     }

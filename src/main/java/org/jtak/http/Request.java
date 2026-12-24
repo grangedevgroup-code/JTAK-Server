@@ -53,7 +53,8 @@ public final class Request {
         this.maxBody = maxBody;
     }
 
-    private static String decodePath(String p) {
+    /** Decodes percent escapes in a path or one of its folders, where a plus sign stays a plus sign. */
+    public static String decodePath(String p) {
         try {
             return URLDecoder.decode(p.replace("+", "%2B"), StandardCharsets.UTF_8);
         } catch (IllegalArgumentException e) {

@@ -252,7 +252,11 @@ public final class Rol {
             return;
         }
         Set<String> local = fed.policies.inboundGroups(ses.policy, r.groups());
-        List<String> groups = new ArrayList<>(local == null ? new LinkedHashSet<>(ses.policy.in()) : local);
+        if (local == null) {
+            LOG.fine("dropped a ROL program from " + ses.policy.name() + " because its groups are not mapped");
+            return;
+        }
+        List<String> groups = new ArrayList<>(local);
         String origin = r.provenance().isEmpty() ? ses.node : r.provenance().getFirst().serverId();
         boolean applied;
         try {

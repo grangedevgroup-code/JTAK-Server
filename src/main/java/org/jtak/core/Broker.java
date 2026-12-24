@@ -225,8 +225,8 @@ public final class Broker {
         }
         for (String uid : gone) {
             byUid.remove(uid, c);
-            Message last = latest.remove(uid);
-            if (last != null) {
+            Message last = latest.get(uid);
+            if (last != null && last.from == c && latest.remove(uid, last)) {
                 String cs = last.event.callsign();
                 if (!cs.isEmpty()) {
                     byCallsign.remove(cs, c);
@@ -357,14 +357,19 @@ public final class Broker {
     /** Forgets a uid that a relay or federate connection said has left, and tells local clients. */
     public void removeRemote(Client c, String uid, Set<String> groups) {
         String cs = c.relayed.remove(uid);
+        Message last = latest.get(uid);
+        boolean fromHere = last != null && last.from == c;
+        if (last != null && !fromHere || last == null && cs == null) {
+            return;
+        }
         byUid.remove(uid, c);
         if (cs != null && !cs.isEmpty()) {
             byCallsign.remove(cs, c);
         }
-        Message last = latest.remove(uid);
-        if (last != null) {
+        if (fromHere) {
+            latest.remove(uid, last);
             disconnectNotice(last);
-        } else if (cs != null) {
+        } else {
             CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
             e.detail.add("link").attr("uid", uid).attr("relation", "p-p");
             Message m = new Message(e, c, groups);
@@ -433,7 +438,7 @@ public final class Broker {
         } else {
             c.relayed.put(e.uid, cs);
         }
-        byUid.put(e.uid, c);
+        byUid.compute(e.uid, (uid, owner) -> owner == null || mayTakeOver(uid, c, owner) ? c : owner);
         if (!cs.isEmpty()) {
             byCallsign.put(cs, c);
         }
@@ -442,6 +447,13 @@ public final class Broker {
                 timer.execute(() -> l.accept(c));
             }
         }
+    }
+
+    /** True when a connection may receive what is addressed to a uid another live connection reported first. */
+    private static boolean mayTakeOver(String uid, Client c, Client owner) {
+        boolean relayed = !uid.equals(owner.uid);
+        return owner.isClosed() || relayed || owner.identity().anonymous()
+                || owner.identity().name().equalsIgnoreCase(c.identity().name());
     }
 
     /** True for control types the server answers itself and never routes. */

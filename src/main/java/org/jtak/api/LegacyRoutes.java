@@ -236,11 +236,7 @@ final class LegacyRoutes {
     }
 
     private static Instant time(String s, Instant def) {
-        if (s.isBlank()) {
-            return def;
-        }
-        Instant t = CotEvent.time(s.strip());
-        return t == null ? def : t;
+        return Api.requestTime(s, def);
     }
 
     private static double num(Map<String, String> p, String k) {
@@ -441,19 +437,7 @@ final class LegacyRoutes {
                 "detail", e.detail.toString()));
     }
 
-    /** Stores logs an ATAK device uploads, unpacking a zip or base64 zip into one record per file. */
-    private Response logUpload(Request q) throws IOException {
-        byte[] body = q.body(q.maxBody());
-        Map<String, String> p = new LinkedHashMap<>();
-        Request.parseQuery(q.rawQuery).forEach((k, v) -> p.put(k, v.isEmpty() ? "" : v.getFirst()));
-        if (p.getOrDefault("uid", "").isEmpty()) {
-            return Response.text(400, "uid is required");
-        }
-        Map<String, byte[]> files = unpackLogs(body);
-        if (files.isEmpty()) {
-            return Response.text(400, "the upload contained no logs");
-        }
-        Identity id = Api.who(q);
+    private void storeLogs(Map<String, String> p, Map<String, byte[]> files, Identity id) throws IOException {
         long next = clientLogs.keys().stream().mapToLong(k -> {
             try {
                 return Long.parseLong(k);
@@ -468,6 +452,24 @@ final class LegacyRoutes {
                     "platform", p.getOrDefault("platform", ""), "majorVersion", p.getOrDefault("majorVersion", ""),
                     "minorVersion", p.getOrDefault("minorVersion", ""), "filename", safeName(f.getKey()),
                     "size", f.getValue().length, "user", id.anonymous() ? "" : id.name(), "time", Instant.now().toString()));
+        }
+    }
+
+    /** Stores logs an ATAK device uploads, unpacking a zip or base64 zip into one record per file. */
+    private Response logUpload(Request q) throws IOException {
+        byte[] body = q.body(q.maxBody());
+        Map<String, String> p = new LinkedHashMap<>();
+        Request.parseQuery(q.rawQuery).forEach((k, v) -> p.put(k, v.isEmpty() ? "" : v.getFirst()));
+        if (p.getOrDefault("uid", "").isEmpty()) {
+            return Response.text(400, "uid is required");
+        }
+        Map<String, byte[]> files = unpackLogs(body);
+        if (files.isEmpty()) {
+            return Response.text(400, "the upload contained no logs");
+        }
+        Identity id = Api.who(q);
+        synchronized (clientLogs) {
+            storeLogs(p, files, id);
         }
         List<String> keys = clientLogs.keys();
         keys.sort(Comparator.comparingLong(Long::parseLong));
@@ -601,6 +603,17 @@ final class LegacyRoutes {
         return best;
     }
 
+    // True when neither another account's keys nor its live connection hold this device uid.
+    private boolean mayPublishKeys(String uid, Identity id) {
+        String name = id.anonymous() ? "" : id.name();
+        Client device = api.server.broker.byUid(uid);
+        if (device != null && !device.identity().anonymous() && !device.identity().name().equalsIgnoreCase(name)) {
+            return false;
+        }
+        return signal.values().stream().filter(b -> uid.equals(Json.str(b, "uid", "")))
+                .map(b -> Json.str(b, "username", "")).allMatch(owner -> owner.isEmpty() || owner.equalsIgnoreCase(name));
+    }
+
     private Response signalPost(Request q) throws IOException {
         String uid = q.query("clientUid", "");
         Map<String, Object> b;
@@ -615,9 +628,7 @@ final class LegacyRoutes {
         Identity id = Api.who(q);
         String key = uid + "\u0000" + Json.num(b, "deviceId", 0);
         synchronized (signal) {
-            Map<String, Object> old = signal.get(key);
-            String owner = old == null ? "" : Json.str(old, "username", "");
-            if (!owner.isEmpty() && !owner.equals(id.name()) && !id.admin()) {
+            if (!id.admin() && !mayPublishKeys(uid, id)) {
                 return Response.empty(403);
             }
             b.put("uid", uid);
@@ -773,7 +784,7 @@ final class LegacyRoutes {
                 "lastReportMillisecondsAgo", ago, "takClient", !c.takv.isEmpty(), "username", c.identity().name(),
                 "protocol", c.kind, "xpath", "", "subscriptionUid", c.id, "team", c.team, "role", c.role,
                 "takv", c.takv, "groups", new ArrayList<>(c.identity().outGroups()), "incognito", c.incognito,
-                "handlerType", c.kind, "ipAddress", c.remote));
+                "handlerType", c.kind, "ipAddress", id.admin() ? c.remote : ""));
     }
 
     private Response filterPut(Request q) throws IOException {

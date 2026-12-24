@@ -71,7 +71,7 @@ final class AdminRoutes {
             if (denied != null) {
                 return denied;
             }
-            return repo ? api.pluginRoutes.repoFile(q.param("kind")) : connectionPackage(q);
+            return repo ? api.pluginRoutes.repoFile("", q.param("kind")) : connectionPackage(q);
         });
         r.add("POST", "/api/package/link", FULL_SIGN_IN, this::packageLink);
         r.add("GET", "/api/package", FULL_SIGN_IN, this::packageDownload);
@@ -275,11 +275,19 @@ final class AdminRoutes {
         return Response.json(out);
     }
 
+    // The groups for one direction, from its own list, the shared list or what the account already has.
+    private static List<String> groupsFrom(Map<String, Object> m, String direction, List<String> current) {
+        if (m.containsKey(direction)) {
+            return Json.strings(m, direction);
+        }
+        return m.containsKey("groups") ? Json.strings(m, "groups") : current;
+    }
+
     private Response putUser(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        List<String> groups = Json.strings(m, "groups");
-        List<String> in = m.containsKey("inGroups") ? Json.strings(m, "inGroups") : groups;
-        List<String> out = m.containsKey("outGroups") ? Json.strings(m, "outGroups") : groups;
+        Directory.User old = api.server.directory.user(Json.str(m, "name", ""));
+        List<String> in = groupsFrom(m, "inGroups", old == null ? List.of() : old.inGroups());
+        List<String> out = groupsFrom(m, "outGroups", old == null ? List.of() : old.outGroups());
         Directory.User u = api.server.directory.putUser(Json.str(m, "name", ""), Json.str(m, "password", ""),
                 Json.bool(m, "admin", false), in, out);
         return Response.json(u.toJson(false));
@@ -461,9 +469,14 @@ final class AdminRoutes {
     }
 
     private Response downloadByLink(Request q) throws Exception {
-        Link l = links.remove(q.param("token"));
+        // Link previews and download managers ask with HEAD first, which must not use the link up.
+        boolean onlyAsking = q.method.equals("HEAD");
+        Link l = onlyAsking ? links.get(q.param("token")) : links.remove(q.param("token"));
         if (l == null || l.expires.isBefore(Instant.now())) {
             return Response.text(404, "this download link has expired or was already used");
+        }
+        if (onlyAsking) {
+            return Response.empty(200);
         }
         LOG.info("connection package for " + l.user + " downloaded by link from " + q.remote);
         return buildPackage(l.kind, l.user, l.host);

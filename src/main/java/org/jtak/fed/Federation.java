@@ -186,15 +186,36 @@ public final class Federation implements AutoCloseable {
                 links.remove(l.name, l);
             }
         }
+        Set<String> trust = trustedFingerprints();
+        boolean trustChanged = appliedTrust != null && !appliedTrust.equals(trust);
+        appliedTrust = trust;
         for (Session s : sessions.values()) {
             Policy old = s.policy;
             Policy p = policies.policy(c, old.id(), old.name(), old.caFingerprint(), policies.linkGroups(s));
             s.policy = p;
             s.client.identity(FedPolicies.identity(p));
-            if (p.disabled() || !on) {
+            boolean trusted = p.caFingerprint().isEmpty() || trust.contains(p.caFingerprint());
+            if (p.disabled() || !on || trustChanged && !trusted) {
                 s.client.close();
             }
         }
+    }
+
+    // The authorities trusted when the settings were last applied.
+    private Set<String> appliedTrust;
+
+    private Set<String> trustedFingerprints() {
+        List<X509Certificate> all = new ArrayList<>(trustedCas());
+        all.add(server.ca.cert());
+        Set<String> out = new LinkedHashSet<>();
+        for (X509Certificate ca : all) {
+            try {
+                out.add(FedConfig.norm(CertAuthority.fingerprint(ca)));
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "could not read a federation CA fingerprint", e);
+            }
+        }
+        return out;
     }
 
     private List<Integer> firewallPorts = null;
@@ -409,7 +430,7 @@ public final class Federation implements AutoCloseable {
 
     /** Refuses certificates this server signed for its own users unless an administrator set one up as a federate. */
     boolean mayFederate(X509Certificate peer, Socket s) {
-        if (!signedBy(peer, server.ca.cert())) {
+        if (!CertAuthority.signed(peer, server.ca.cert())) {
             return true;
         }
         Map<String, Object> setUp =
@@ -425,18 +446,6 @@ public final class Federation implements AutoCloseable {
         return false;
     }
 
-    private static boolean signedBy(X509Certificate cert, X509Certificate ca) {
-        if (!ca.getSubjectX500Principal().equals(cert.getIssuerX500Principal())) {
-            return false;
-        }
-        try {
-            cert.verify(ca.getPublicKey());
-            return true;
-        } catch (GeneralSecurityException e) {
-            LOG.log(Level.FINEST, "another authority with the same name signed the certificate", e);
-            return false;
-        }
-    }
 
     String caFingerprint(Certificate[] chain) {
         if (chain.length > 1) {
@@ -446,7 +455,7 @@ public final class Federation implements AutoCloseable {
         List<X509Certificate> all = new ArrayList<>(trustedCas());
         all.add(server.ca.cert());
         for (X509Certificate ca : all) {
-            if (signedBy(peer, ca)) {
+            if (CertAuthority.signed(peer, ca)) {
                 return FedConfig.norm(CertAuthority.fingerprint(ca));
             }
         }

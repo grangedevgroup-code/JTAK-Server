@@ -182,12 +182,12 @@ final class AuthVideoRoutes {
             }
             case "refresh_token" -> {
                 Map<String, Object> c = api.server.oauth.check(p.getOrDefault("refresh_token", ""), "refresh");
-                Directory.User u = c == null ? null : api.server.directory.user(Json.str(c, "sub", ""));
-                if (u == null || u.disabled()) {
+                Identity id = c == null ? null : api.server.directory.signedIn(Json.str(c, "sub", ""), "oauth");
+                if (id == null) {
                     return oauthError(401, "invalid_grant", "the refresh token is not valid");
                 }
                 api.server.oauth.revoke(Json.str(c, "jti", ""));
-                return tokens(u.name());
+                return tokens(id.name());
             }
             default -> {
                 return oauthError(400, "unsupported_grant_type", "use grant_type password or refresh_token");
@@ -544,7 +544,7 @@ final class AuthVideoRoutes {
         if (n == 0) {
             return Response.text(400, "contacts are required");
         }
-        api.server.broker.route(org.jtak.core.Message.server(e));
+        api.server.broker.route(api.messageFrom(Api.who(q), e));
         return Response.empty(200);
     }
 

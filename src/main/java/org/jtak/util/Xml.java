@@ -367,7 +367,8 @@ public final class Xml {
                         } catch (NumberFormatException e) {
                             throw new XmlException("bad character reference");
                         }
-                        if (!Character.isValidCodePoint(cp)) {
+                        boolean surrogate = cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE;
+                        if (!Character.isValidCodePoint(cp) || surrogate) {
                             throw new XmlException("bad character reference");
                         }
                         b.appendCodePoint(cp);

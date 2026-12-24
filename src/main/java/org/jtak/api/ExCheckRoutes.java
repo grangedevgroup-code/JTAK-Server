@@ -775,7 +775,7 @@ final class ExCheckRoutes {
         missions.require(q, target, "MISSION_WRITE");
         boolean delete = q.method.equals("DELETE");
         String clientUid = q.query("clientUid", "");
-        Xml cl = assemble(m, true);
+        Xml cl = assemble(m, false);
         if (cl == null) {
             return Response.text(404, "checklist content missing");
         }

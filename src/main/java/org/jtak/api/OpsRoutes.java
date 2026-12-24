@@ -219,21 +219,14 @@ final class OpsRoutes {
     private List<History.Entry> find(Request q, Query s) throws IOException {
         Identity id = Api.who(q);
         Predicate<Map<String, Object>> f = rec -> (s.type.isEmpty() || Json.str(rec, "type", "").startsWith(s.type))
-                && (s.uid.isEmpty() || Json.str(rec, "uid", "").equals(s.uid));
-        List<History.Entry> out = new ArrayList<>();
-        for (History.Entry e : api.server.history.search(s.from, s.to, f, s.limit * 4)) {
-            if (!Api.visible(id, List.copyOf(e.groups()), null)) {
-                continue;
-            }
-            if (!s.callsign.isEmpty() && !e.event().callsign().toLowerCase(Locale.ROOT).contains(s.callsign)) {
-                continue;
-            }
-            out.add(e);
-            if (out.size() >= s.limit) {
-                break;
-            }
-        }
-        return out;
+                && (s.uid.isEmpty() || Json.str(rec, "uid", "").equals(s.uid))
+                && Api.visible(id, Json.strings(rec, "groups"), null)
+                && (s.callsign.isEmpty() || hasCallsign(rec, s.callsign));
+        return api.server.history.search(s.from, s.to, f, s.limit);
+    }
+
+    private static boolean hasCallsign(Map<String, Object> rec, String wanted) {
+        return CotEvent.parse(Json.str(rec, "xml", "")).callsign().toLowerCase(Locale.ROOT).contains(wanted);
     }
 
     private Response search(Request q) throws IOException {
@@ -346,6 +339,10 @@ final class OpsRoutes {
         }
         String user = Json.str(m, "username", "");
         String pass = Json.str(m, "password", "");
+        String problem = ldap.problem();
+        if (!problem.isEmpty()) {
+            return Response.json(Json.map("ok", false, "message", "Could not use the LDAP server: " + problem));
+        }
         Identity id = pass.isEmpty() ? ldap.lookup(user) : ldap.authenticate(user, pass);
         if (id == null) {
             return Response.json(Json.map("ok", false, "message",

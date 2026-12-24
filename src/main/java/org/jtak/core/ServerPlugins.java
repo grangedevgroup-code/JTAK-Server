@@ -191,12 +191,7 @@ public final class ServerPlugins implements AutoCloseable {
         }
         Files.createDirectories(file.getParent());
         Path tmp = file.resolveSibling("plugins.json.tmp");
-        Files.writeString(tmp, Json.pretty(out));
-        try {
-            Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException e) {
-            LOG.finest("no POSIX permissions for plugins.json");
-        }
+        org.jtak.util.PrivateFiles.write(tmp, Json.pretty(out));
         try {
             Files.setOwner(tmp, Files.getOwner(file.getParent()));
         } catch (IOException | UnsupportedOperationException | SecurityException e) {
@@ -700,10 +695,10 @@ public final class ServerPlugins implements AutoCloseable {
         String user = user(d.name());
         Directory dir = server.directory;
         Directory.User u = dir.user(user);
-        if (u == null || u.admin() != d.admin()) {
+        List<String> groups = d.groups().isEmpty() ? server.config().defaultGroups : d.groups();
+        if (u == null || u.admin() != d.admin() || !u.inGroups().equals(groups) || !u.outGroups().equals(groups)) {
             byte[] pw = new byte[24];
             new SecureRandom().nextBytes(pw);
-            List<String> groups = d.groups().isEmpty() ? server.config().defaultGroups : d.groups();
             dir.putUser(user, u == null ? Base64.getUrlEncoder().withoutPadding().encodeToString(pw) + "aA1!" : null,
                     d.admin(), groups, groups);
         }

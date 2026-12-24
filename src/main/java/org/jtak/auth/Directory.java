@@ -21,6 +21,7 @@ import java.util.function.Supplier;
 
 /** Users, groups and issued certificates. */
 public final class Directory implements java.io.Closeable {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Directory.class.getName());
     private static final int MAX_TRACKED_LOCKOUTS = 100_000;
 
     private static final int MAX_NAME_CHARS = 128;
@@ -143,7 +144,7 @@ public final class Directory implements java.io.Closeable {
         }
         List<String> ins = clean(in);
         List<String> outs = clean(out);
-        if (ins.isEmpty() && outs.isEmpty()) {
+        if (old == null && ins.isEmpty() && outs.isEmpty()) {
             ins = new ArrayList<>(config.get().defaultGroups);
             outs = new ArrayList<>(config.get().defaultGroups);
         }
@@ -386,9 +387,34 @@ public final class Directory implements java.io.Closeable {
                     "until", Instant.ofEpochMilli(counted.until).toString()));
         }
         if (lockouts.size() > MAX_TRACKED_LOCKOUTS) {
-            lockouts.clear();
+            lockouts.values().removeIf(l -> l.until < System.currentTimeMillis());
         }
         return null;
+    }
+
+    /** True when a local or LDAP account has this name, or when LDAP cannot be asked. */
+    public boolean isTaken(String name) {
+        try {
+            return user(name) != null || ldap.lookup(name) != null;
+        } catch (Ldap.UnavailableException e) {
+            LOG.warning("treated the name " + name + " as taken; " + e.getMessage());
+            return true;
+        }
+    }
+
+    /** The identity of a local or LDAP account that already signed in, or null when it is gone or disabled. */
+    public Identity signedIn(String name, String via) {
+        User u = user(name);
+        if (u != null) {
+            return u.disabled ? null : identity(u, via);
+        }
+        try {
+            Identity id = effective(ldap.lookup(name));
+            return id == null ? null : new Identity(id.name(), id.admin(), id.inGroups(), id.outGroups(), via);
+        } catch (Ldap.UnavailableException e) {
+            LOG.warning("refused the sign-in of " + name + " because its groups are unknown; " + e.getMessage());
+            return null;
+        }
     }
 
     /** The identity a certificate gives a user, without administrator rights when a password alone obtained it. */
@@ -408,7 +434,13 @@ public final class Directory implements java.io.Closeable {
         if (u != null) {
             return u.disabled ? null : certificateIdentity(u, cert.getSerialNumber().toString(16));
         }
-        Identity viaLdap = effective(ldap.lookup(cn));
+        Identity viaLdap;
+        try {
+            viaLdap = effective(ldap.lookup(cn));
+        } catch (Ldap.UnavailableException e) {
+            LOG.warning("refused the certificate of " + cn + " because its groups are unknown; " + e.getMessage());
+            return null;
+        }
         if (viaLdap != null) {
             return viaLdap;
         }

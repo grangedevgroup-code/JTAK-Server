@@ -22,7 +22,7 @@ export async function runAction(note, action, args, doneText) {
     if (res.pending || res.running) continue;
     note.replaceChildren(
       message(res.ok ? "ok" : "error", res.message || doneText || "Done."),
-      res.output ? h("pre", { class: "log" }, res.output) : null,
+      ...(res.output ? [h("pre", { class: "log" }, res.output)] : []),
     );
     return res;
   }

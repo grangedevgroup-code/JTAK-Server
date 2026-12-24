@@ -39,7 +39,7 @@ final class MissionFederation implements Rol.App {
         this.routes = routes;
     }
 
-    private Rol rol() {
+    Rol rol() {
         return api.server.federation.rol();
     }
 
@@ -66,7 +66,7 @@ final class MissionFederation implements Rol.App {
     }
 
     static String isoOf(String rolTime) {
-        Instant t = rolTime == null || rolTime.isEmpty() ? null : CotEvent.time(rolTime);
+        Instant t = CotEvent.timeOrNull(rolTime);
         return t == null ? "" : t.toString();
     }
 
@@ -191,7 +191,7 @@ final class MissionFederation implements Rol.App {
     public Rol.Program announce(Message msg) {
         Xml fs = msg.event.detail.child("fileshare");
         String hash = fs.attr("sha256").toLowerCase(Locale.ROOT);
-        Map<String, Object> res = files().get(hash);
+        Map<String, Object> res = msg.from == null ? files().get(hash) : api.visibleFile(msg.from.identity(), hash);
         if (res == null) {
             return null;
         }
@@ -472,6 +472,9 @@ final class MissionFederation implements Rol.App {
             return false;
         }
         boolean delete = Json.str(lu, "missionUpdateDetailsForLogEntryType", "").equals("DELETE_LOG_ENTRY");
+        if (delete && !rol().deleteAllowed()) {
+            return false;
+        }
         boolean any = false;
         for (String name : Json.strings(le, "missionNames")) {
             Map<String, Object> m = ms().get(name);
@@ -519,6 +522,11 @@ final class MissionFederation implements Rol.App {
         return any;
     }
 
+    // True when an expiration in epoch seconds comes before the current one, where zero or less means never.
+    static boolean endsSooner(long next, long current) {
+        return next > 0 && (current <= 0 || next < current);
+    }
+
     private boolean assign(Rol.Incoming in) {
         Map<String, Object> p = in.params();
         Map<String, Object> m = ms().get(Json.str(p, "missionName", ""));
@@ -527,6 +535,9 @@ final class MissionFederation implements Rol.App {
         }
         if (p.containsKey("missionExpiration")) {
             long exp = Json.num(p, "missionExpiration", -1);
+            if (!rol().deleteAllowed() && endsSooner(exp, Json.num(m, "expiration", -1))) {
+                return false;
+            }
             ms().update(MissionRoutes.name(m), x -> x.put("expiration", exp));
             return true;
         }

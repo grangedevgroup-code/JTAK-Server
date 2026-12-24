@@ -115,8 +115,10 @@ public final class Tokens implements java.io.Closeable {
             }
             String last = Json.str(rec, "lastUsed", "");
             if (last.isEmpty() || Instant.parse(last).isBefore(now.minus(Duration.ofMinutes(5)))) {
-                rec.put("lastUsed", now.toString());
-                store.put(Json.str(rec, "id", ""), rec);
+                store.updateIfPresent(Json.str(rec, "id", ""), current -> {
+                    current.put("lastUsed", now.toString());
+                    return current;
+                });
             }
             return Json.str(rec, "user", "");
         }

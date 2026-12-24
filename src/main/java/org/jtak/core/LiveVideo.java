@@ -37,11 +37,13 @@ public final class LiveVideo {
     private final Supplier<Config> config;
     private final org.jtak.net.ConnectionGuard guard;
     private final Directory directory;
+    private static final java.time.Duration RECORDING_FINISH_TIME = java.time.Duration.ofSeconds(10);
     private final Collection videos;
     private final Supplier<String> publicHost;
     private final java.nio.file.Path recordingsDir;
     private final Map<String, java.util.concurrent.atomic.AtomicBoolean> recorders =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<Thread> recording = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private RtspServer rtsp;
     private org.jtak.media.RtmpServer rtmp;
     private volatile int rtspPort;
@@ -57,6 +59,7 @@ public final class LiveVideo {
         this.videos = videos;
         registry.onPublish = this::published;
         registry.onUnpublish = this::unpublished;
+        deleteUnfinishedRecordings();
     }
 
     private Map<String, Object> cfg() {
@@ -170,12 +173,12 @@ public final class LiveVideo {
     }
 
     static String feedUid(String name) {
-        return "jtak-live-" + name.replace('/', '-');
+        return "jtak-live-" + name.replace("_", "__").replace("/", "_s");
     }
 
     private void published(Registry.Stream st) {
-        Directory.User u = directory.user(st.publisher);
-        List<String> groups = u == null ? List.of() : new ArrayList<>(u.inGroups());
+        Identity publisher = st.publisher.isEmpty() ? null : directory.signedIn(st.publisher, "video");
+        List<String> groups = publisher == null ? List.of() : new ArrayList<>(publisher.inGroups());
         st.setMeta("groups", groups);
         String host = publicHost.get();
         String url = "rtsp://" + org.jtak.util.Hosts.forUrl(host) + ":" + rtspPort + "/" + st.name;
@@ -239,13 +242,16 @@ public final class LiveVideo {
         if (recorders.putIfAbsent(st.name, stop) != null) {
             return false;
         }
-        Thread.ofVirtual().name("record-" + st.name).start(() -> {
+        Thread t = Thread.ofVirtual().name("record-" + st.name).unstarted(() -> {
             try {
                 record(st, stop);
             } finally {
                 recorders.remove(st.name, stop);
+                recording.remove(Thread.currentThread());
             }
         });
+        recording.add(t);
+        t.start();
         return true;
     }
 
@@ -297,7 +303,7 @@ public final class LiveVideo {
         long minutes = Math.max(1, Json.num(cfg(), "recordMinutes", DEFAULT_RECORD_MINUTES));
         Instant end = start.plus(java.time.Duration.ofMinutes(minutes));
         String stamp =
-                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")
                         .withZone(java.time.ZoneOffset.UTC)
                         .format(start);
         java.nio.file.Path file = recordingsDir.resolve(st.name).resolve(stamp + ".mp4").normalize();
@@ -421,7 +427,7 @@ public final class LiveVideo {
         }
         String path = Registry.cleanPath(r.substring(0, i));
         String file = r.substring(i + 1);
-        if (path == null || !file.matches("[0-9]{8}-[0-9]{6}\\.mp4")) {
+        if (path == null || !file.matches("[0-9]{8}-[0-9]{6}(-[0-9]{3})?\\.mp4")) {
             return null;
         }
         java.nio.file.Path full = recordingsDir.resolve(path).resolve(file).normalize();
@@ -497,5 +503,35 @@ public final class LiveVideo {
             rtsp = null;
         }
         registry.closeAll();
+        finishRecordings();
+    }
+
+    // Waits for the recorders to write the end of their files.
+    private void finishRecordings() {
+        Instant deadline = Instant.now().plus(RECORDING_FINISH_TIME);
+        try {
+            for (Thread t : recording) {
+                java.time.Duration left = java.time.Duration.between(Instant.now(), deadline);
+                if (left.isNegative() || !t.join(left)) {
+                    LOG.warning("a recording did not finish in time; its last file may be missing");
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // Removes the working files of recordings that a crash or power cut ended.
+    private void deleteUnfinishedRecordings() {
+        if (!java.nio.file.Files.isDirectory(recordingsDir)) {
+            return;
+        }
+        try (java.util.stream.Stream<java.nio.file.Path> all = java.nio.file.Files.walk(recordingsDir)) {
+            for (java.nio.file.Path p : all.filter(org.jtak.media.Mp4Writer::isWorkingFile).toList()) {
+                java.nio.file.Files.deleteIfExists(p);
+            }
+        } catch (IOException | java.io.UncheckedIOException e) {
+            LOG.log(Level.WARNING, "could not delete unfinished recordings in " + recordingsDir, e);
+        }
     }
 }

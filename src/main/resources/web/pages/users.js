@@ -9,29 +9,33 @@ export async function pageUsers() {
   const name = h("input", { type: "text", autocomplete: "off" });
   const passwordInput = h("input", { type: "password", autocomplete: "new-password" });
   const admin = h("input", { type: "checkbox" });
-  const grp = h("input", {
-    type: "text",
-    placeholder: groups
-      .map((g) => g.name)
-      .slice(0, 3)
-      .join(", "),
-  });
+  const groupsInput = () =>
+    h("input", {
+      type: "text",
+      placeholder: groups
+        .map((g) => g.name)
+        .slice(0, 3)
+        .join(", "),
+    });
+  const groupsIn = groupsInput();
+  const groupsOut = groupsInput();
 
   return h(
     "div",
     null,
-    accountsPanel({ list, note, name, passwordInput, admin, grp }),
-    editAccountPanel({ note, name, passwordInput, admin, grp }),
+    accountsPanel({ list, note, name, passwordInput, admin, groupsIn, groupsOut }),
+    editAccountPanel({ note, name, passwordInput, admin, groupsIn, groupsOut }),
     invitePanel(),
   );
 }
 
-function accountsPanel({ list, note, name, passwordInput, admin, grp }) {
+function accountsPanel({ list, note, name, passwordInput, admin, groupsIn, groupsOut }) {
   const edit = (u) => {
     name.value = u.name;
     passwordInput.value = "";
     admin.checked = u.admin;
-    grp.value = u.inGroups.join(", ");
+    groupsIn.value = u.inGroups.join(", ");
+    groupsOut.value = u.outGroups.join(", ");
     flash(note, "notice", "Editing " + u.name + ". Leave the password empty to keep it.");
     name.focus();
   };
@@ -119,16 +123,16 @@ function accountsPanel({ list, note, name, passwordInput, admin, grp }) {
   );
 }
 
-function editAccountPanel({ note, name, passwordInput, admin, grp }) {
+function editAccountPanel({ note, name, passwordInput, admin, groupsIn, groupsOut }) {
   const save = async (e) => {
     e.preventDefault();
     try {
-      const groupsList = commaList(grp.value);
       await api("POST", "/api/users", {
         name: name.value.trim(),
         password: passwordInput.value,
         admin: admin.checked,
-        groups: groupsList,
+        inGroups: commaList(groupsIn.value),
+        outGroups: commaList(groupsOut.value),
       });
       route();
     } catch (ex) {
@@ -146,7 +150,12 @@ function editAccountPanel({ note, name, passwordInput, admin, grp }) {
         { class: "fields", onsubmit: save },
         field("User name", name),
         field("Password", passwordInput, "At least 8 characters."),
-        field("Groups", grp, "Comma separated. Empty uses the default groups."),
+        field("Groups (in)", groupsIn, "Groups this account sends to, comma separated."),
+        field(
+          "Groups (out)",
+          groupsOut,
+          "Groups this account receives from. A new account with both empty gets the default groups.",
+        ),
         field("Administrator", admin),
         h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save account")),
       ),

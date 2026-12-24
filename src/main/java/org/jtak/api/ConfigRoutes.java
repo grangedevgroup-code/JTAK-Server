@@ -211,21 +211,15 @@ final class ConfigRoutes {
         if (api.config().ldapUrls.isEmpty()) {
             return Response.apiResult("java.lang.String", "No LDAP server is set up");
         }
-        boolean ok = api.server.directory.ldap().lookup("__jtak_probe__") != null || api.server.directory.ldap().enabled();
-        return Response.apiResult("java.lang.String", ok ? "Connected to the LDAP server" : "Could not reach the LDAP server");
+        String problem = api.server.directory.ldap().problem();
+        return Response.apiResult("java.lang.String", problem.isEmpty()
+                ? "Connected to the LDAP server" : "Could not use the LDAP server: " + problem);
     }
 
     private Map<String, Object> publicConfig() {
-        Map<String, Object> m = api.config().toJson();
-        Map<String, Object> auth = Json.obj(m, "auth");
-        Map<String, Object> ldap = Json.obj(auth, "ldap");
-        if (ldap.containsKey("bindPassword")) {
-            ldap.put("bindPassword", "********");
-        }
-        Map<String, Object> certs = Json.obj(m, "certificates");
-        if (certs.containsKey("password")) {
-            certs.put("password", "********");
-        }
+        Map<String, Object> m = api.config().publicJson();
+        Json.obj(Json.obj(m, "auth"), "ldap").put("bindPassword", "********");
+        Json.obj(m, "certificates").put("password", "********");
         return m;
     }
 
@@ -259,7 +253,7 @@ final class ConfigRoutes {
         if (!remarks.isEmpty()) {
             e.detail.add("remarks").text = remarks;
         }
-        api.server.broker.publish(org.jtak.core.Message.server(e));
+        api.server.broker.publish(api.messageFrom(Api.who(q), e));
         return Response.empty(200);
     }
 

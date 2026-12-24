@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -88,6 +89,9 @@ public final class Http2 implements AutoCloseable {
     private int nextStreamId = 1;
     private int lastPeerStream;
     private volatile boolean closed;
+    // Set after a GOAWAY, when open streams finish and no new ones start.
+    private volatile boolean draining;
+    private final AtomicInteger runningHandlers = new AtomicInteger();
     private volatile String closeReason = "the connection closed";
 
     private Http2(Socket socket, boolean server, Handler handler) throws IOException {
@@ -154,7 +158,7 @@ public final class Http2 implements AutoCloseable {
     }
 
     public boolean isClosed() {
-        return closed;
+        return closed || draining;
     }
 
     /** Completes when the connection has closed. */
@@ -167,7 +171,7 @@ public final class Http2 implements AutoCloseable {
         Stream s;
         writeLock.lock();
         try {
-            if (closed) {
+            if (isClosed()) {
                 throw new IOException(closeReason);
             }
             int id = nextStreamId;
@@ -321,12 +325,33 @@ public final class Http2 implements AutoCloseable {
             }
             case GOAWAY -> {
                 closeReason = "the peer ended the connection" + (p.length >= 8 ? " (code " + readInt(p, 4) + ")" : "");
-                closed = true;
+                draining = true;
+                int last = p.length >= 4 ? readInt(p, 0) & 0x7fffffff : 0;
+                dropUnanswered(last);
+                closeWhenDrained();
             }
             case WINDOW_UPDATE -> onWindowUpdate(sid, p);
             case CONTINUATION -> throw new ProtocolError(PROTOCOL_ERROR, "CONTINUATION without HEADERS");
             default -> {
             }
+        }
+    }
+
+    // Fails the streams this side opened that the peer said it will not answer.
+    private void dropUnanswered(int lastAnswered) {
+        if (server) {
+            return;
+        }
+        for (Stream s : streams.values()) {
+            if (s.id > lastAnswered && streams.remove(s.id, s)) {
+                s.fail(new IOException(closeReason));
+            }
+        }
+    }
+
+    private void closeWhenDrained() {
+        if (draining && streams.isEmpty()) {
+            shutdown();
         }
     }
 
@@ -443,7 +468,7 @@ public final class Http2 implements AutoCloseable {
                 throw new ProtocolError(PROTOCOL_ERROR, "bad stream id " + sid);
             }
             lastPeerStream = sid;
-            if (streams.size() >= MAX_STREAMS || closed) {
+            if (Math.max(streams.size(), runningHandlers.get()) >= MAX_STREAMS || closed) {
                 writeLock.lock();
                 try {
                     frame(RST_STREAM, 0, sid, int31(REFUSED_STREAM));
@@ -459,6 +484,7 @@ public final class Http2 implements AutoCloseable {
             if (end) {
                 ns.endRemote();
             }
+            runningHandlers.incrementAndGet();
             Thread.ofVirtual().name("http2-stream-" + sid).start(() -> runHandler(ns));
             return;
         }
@@ -484,7 +510,10 @@ public final class Http2 implements AutoCloseable {
             s.reset(INTERNAL_ERROR);
         } finally {
             streams.remove(s.id);
+            runningHandlers.decrementAndGet();
             s.ended.complete(null);
+            s.discardUnread();
+            closeWhenDrained();
         }
     }
 
@@ -520,6 +549,9 @@ public final class Http2 implements AutoCloseable {
 
     /** Returns connection flow control credit once a quarter of the window has been read or discarded. */
     private void connectionConsumed(long n) throws IOException {
+        if (closed) {
+            return;
+        }
         long total = connConsumed.addAndGet(n);
         if (total < RECV_WINDOW_BYTES / 4 || !connConsumed.compareAndSet(total, 0)) {
             return;
@@ -594,6 +626,7 @@ public final class Http2 implements AutoCloseable {
         private boolean remoteEnded;
         private IOException failure;
         private int unacked;
+        private int unread;
         private final InputStream input = new StreamInput();
 
         Stream(int id) {
@@ -719,6 +752,8 @@ public final class Http2 implements AutoCloseable {
             localEnded = true;
             streams.remove(id);
             fail(new IOException("stream reset"));
+            discardUnread();
+            closeWhenDrained();
         }
 
         private void check() throws IOException {
@@ -744,6 +779,7 @@ public final class Http2 implements AutoCloseable {
                 return;
             }
             chunks.addLast(data);
+            unread += data.length;
             unacked += flowBytes - data.length;
             notifyAll();
         }
@@ -758,6 +794,25 @@ public final class Http2 implements AutoCloseable {
             if (localEnded && !server) {
                 streams.remove(id);
                 ended.complete(null);
+                closeWhenDrained();
+            }
+        }
+
+        // Returns the connection's flow control credit for body bytes nobody will read.
+        private void discardUnread() {
+            int left;
+            synchronized (this) {
+                left = unread;
+                unread = 0;
+                chunks.clear();
+                if (failure == null) {
+                    failure = new IOException("the stream ended");
+                }
+            }
+            try {
+                connectionConsumed(left);
+            } catch (IOException e) {
+                LOG.log(Level.FINEST, "window update not sent", e);
             }
         }
 
@@ -775,11 +830,16 @@ public final class Http2 implements AutoCloseable {
 
         /** Returns flow control credit for bytes the reader has taken. */
         private void consumed(int n) throws IOException {
-            connectionConsumed(n);
+            int counted;
+            synchronized (this) {
+                counted = Math.min(n, unread);
+                unread -= counted;
+            }
+            connectionConsumed(counted);
             int ack;
             synchronized (this) {
                 unacked += n;
-                if (unacked < RECV_WINDOW_BYTES / 4 || remoteEnded) {
+                if (closed || unacked < RECV_WINDOW_BYTES / 4 || remoteEnded) {
                     return;
                 }
                 ack = unacked;

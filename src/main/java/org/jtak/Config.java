@@ -5,7 +5,6 @@ import org.jtak.util.Json;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -158,9 +157,7 @@ public final class Config {
 
     public void save(Path file) throws IOException {
         Files.createDirectories(file.getParent());
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(tmp, Json.pretty(toJson()));
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        org.jtak.util.PrivateFiles.write(file, Json.pretty(toJson()));
     }
 
     /** Applies settings from a parsed JSON object, keeping defaults for anything missing. */

@@ -34,6 +34,7 @@ import javax.net.ssl.SSLContext;
 
 /** Gets and renews a Let's Encrypt certificate that the enrollment port shows to clients asking for a public name. */
 public final class LetsEncrypt {
+    private static final String NEXT_KEY = "acme-key-next.pem";
     // Certificates are renewed once they have less than this many days left.
     private static final int RENEW_BEFORE_DAYS = 30;
     // Let's Encrypt checks the challenge over plain HTTP on this port unless settings say otherwise.
@@ -84,6 +85,26 @@ public final class LetsEncrypt {
         return token == null ? null : challenges.get(token);
     }
 
+    private void useNextKey() throws IOException {
+        Files.move(certDir.resolve(NEXT_KEY), certDir.resolve("acme-key.pem"),
+                StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static boolean belongs(PrivateKey key, X509Certificate cert) throws GeneralSecurityException {
+        byte[] sample = {1, 2, 3};
+        String algorithm = key.getAlgorithm().equals("EC") ? "SHA256withECDSA" : "SHA256withRSA";
+        if (!key.getAlgorithm().equals(cert.getPublicKey().getAlgorithm())) {
+            return false;
+        }
+        java.security.Signature s = java.security.Signature.getInstance(algorithm);
+        s.initSign(key);
+        s.update(sample);
+        byte[] signed = s.sign();
+        s.initVerify(cert.getPublicKey());
+        s.update(sample);
+        return s.verify(signed);
+    }
+
     private void load() {
         Path cert = certDir.resolve("acme.pem");
         Path key = certDir.resolve("acme-key.pem");
@@ -92,7 +113,15 @@ public final class LetsEncrypt {
         }
         try {
             List<X509Certificate> chain = Pem.readCertificates(Files.readString(cert));
+            Path next = certDir.resolve(NEXT_KEY);
+            if (Files.exists(next) && belongs(Pem.readPrivateKey(Files.readString(next)), chain.getFirst())) {
+                useNextKey();
+            }
             PrivateKey pk = Pem.readPrivateKey(Files.readString(key));
+            if (!belongs(pk, chain.getFirst())) {
+                LOG.warning("the Let's Encrypt key does not match its certificate; a new certificate will be requested");
+                return;
+            }
             current = chain.getFirst();
             keys.setPublic(pk, chain.toArray(new X509Certificate[0]));
         } catch (IOException | GeneralSecurityException | RuntimeException e) {
@@ -209,10 +238,12 @@ public final class LetsEncrypt {
                 return () -> challenges.remove(token);
             });
             List<X509Certificate> chain = Pem.readCertificates(pem);
-            writePrivate(certDir.resolve("acme-key.pem"), certKey.getPrivate());
+            // The new key waits beside the old one until its certificate is in place.
+            writePrivate(certDir.resolve(NEXT_KEY), certKey.getPrivate());
             Path tmp = certDir.resolve("acme.pem.tmp");
             Files.writeString(tmp, pem, StandardCharsets.US_ASCII);
             Files.move(tmp, certDir.resolve("acme.pem"), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            useNextKey();
             current = chain.getFirst();
             keys.setPublic(certKey.getPrivate(), chain.toArray(new X509Certificate[0]));
             lastError = "";

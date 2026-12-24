@@ -305,6 +305,16 @@ class MumbleServerTest {
     }
 
     @Test
+    void deletingAnAccountEndsItsVoiceConnection() throws Exception {
+        server.directory.putUser("temp", "Voice-pass-1", false, List.of("Blue"), List.of("Blue"));
+        try (Client temp = new Client("temp", "Voice-pass-1")) {
+            assertNull(temp.rejected);
+            server.directory.deleteUser("temp");
+            assertNotNull(temp.await(-1, 5000), "a deleted account stayed in voice");
+        }
+    }
+
+    @Test
     void adminKicksOverHttp() throws Exception {
         try (Client cat = new Client("cat", "Voice-pass-1")) {
             HttpClient h = HttpClient.newHttpClient();

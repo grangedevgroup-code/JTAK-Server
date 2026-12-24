@@ -1,7 +1,7 @@
 import { btn, field, flash, h, kv, message, panel, table } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api, session } from "../session.js";
+import { api, changeConfig, session } from "../session.js";
 import { DEFAULT_PORT, MAX_PORT } from "../units.js";
 
 const DEFAULT_VOICE_USERS = 200;
@@ -31,16 +31,16 @@ async function voiceSettingsPanel() {
           class: "fields",
           onsubmit: async (e) => {
             e.preventDefault();
-            const next = JSON.parse(JSON.stringify(cfg));
-            next.voice = Object.assign({}, voice, {
-              enabled: on.checked,
-              port: Number(port.value) || DEFAULT_PORT.voice,
-              anonymous: guests.checked,
-              maxUsers: Number(max.value) || DEFAULT_VOICE_USERS,
-              welcome: welcome.value.trim(),
-            });
             try {
-              await api("PUT", "/api/config", next);
+              await changeConfig((next) => {
+                next.voice = Object.assign({}, voice, {
+                  enabled: on.checked,
+                  port: Number(port.value) || DEFAULT_PORT.voice,
+                  anonymous: guests.checked,
+                  maxUsers: Number(max.value) || DEFAULT_VOICE_USERS,
+                  welcome: welcome.value.trim(),
+                });
+              });
               route();
             } catch (ex) {
               flash(note, "error", ex.message);

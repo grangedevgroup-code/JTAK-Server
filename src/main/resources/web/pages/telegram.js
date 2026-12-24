@@ -1,6 +1,6 @@
 import { btn, field, flash, h, kv, panel } from "../dom.js";
 import { route } from "../router.js";
-import { api } from "../session.js";
+import { api, changeConfig } from "../session.js";
 
 function telegramForm(cfg, telegram, note, st) {
   const chk = (v, d) => h("input", { type: "checkbox", checked: v === undefined ? d : !!v });
@@ -21,18 +21,18 @@ function telegramForm(cfg, telegram, note, st) {
       class: "fields",
       onsubmit: async (e) => {
         e.preventDefault();
-        const c = JSON.parse(JSON.stringify(cfg));
-        c.telegram = Object.assign({}, telegram, {
-          enabled: on.checked,
-          chatId: chatId.value.trim(),
-          group: group.value.trim(),
-          chat: chat.checked,
-          alerts: alerts.checked,
-          locations: locs.checked,
-        });
-        if (token.value.trim()) c.telegram.token = token.value.trim();
         try {
-          await api("PUT", "/api/config", c);
+          await changeConfig((c) => {
+            c.telegram = Object.assign({}, telegram, {
+              enabled: on.checked,
+              chatId: chatId.value.trim(),
+              group: group.value.trim(),
+              chat: chat.checked,
+              alerts: alerts.checked,
+              locations: locs.checked,
+            });
+            if (token.value.trim()) c.telegram.token = token.value.trim();
+          });
           route();
         } catch (ex) {
           flash(note, "error", ex.message);

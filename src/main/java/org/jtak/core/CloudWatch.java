@@ -143,10 +143,27 @@ public final class CloudWatch {
     }
 
     void push() throws IOException {
-        List<Datum> data = data(samples.get());
+        Map<String, Double> before;
+        List<Datum> data;
+        synchronized (this) {
+            before = new java.util.HashMap<>(last);
+            data = data(samples.get());
+        }
         if (data.isEmpty()) {
             return;
         }
+        try {
+            send(data);
+        } catch (IOException e) {
+            // The next send covers this period too.
+            synchronized (this) {
+                last.putAll(before);
+            }
+            throw e;
+        }
+    }
+
+    private void send(List<Datum> data) throws IOException {
         Aws.Credentials creds = credentials();
         String endpoint = Json.str(cfg(), "endpoint", "");
         if (endpoint.isEmpty()) {

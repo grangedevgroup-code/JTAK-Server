@@ -155,9 +155,7 @@ final class DataApiRoutes {
         if (ago > 0) {
             start = end.minusSeconds(ago);
         }
-        Instant s = q.query("start", "").isBlank() ? null : CotEvent.time(q.query("start").strip());
-        Instant e = q.query("end", "").isBlank() ? null : CotEvent.time(q.query("end").strip());
-        return new Instant[] {s != null ? s : start, e != null ? e : end};
+        return new Instant[] {Api.requestTime(q.query("start"), start), Api.requestTime(q.query("end"), end)};
     }
 
     private Response history(Request q) throws IOException {

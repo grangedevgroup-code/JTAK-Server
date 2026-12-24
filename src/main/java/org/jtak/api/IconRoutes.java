@@ -106,17 +106,30 @@ final class IconRoutes {
         if (icons.isEmpty()) {
             return Response.text(400, "the zip has no icons, which are png, jpg, gif, svg or bmp files");
         }
-        deleteTree(iconDir.resolve(uid));
-        for (Map.Entry<IconPath, byte[]> icon : icons.entrySet()) {
-            Path f = fileOf(icon.getKey());
-            Files.createDirectories(f.getParent());
-            Files.write(f, icon.getValue());
-        }
+        replaceIcons(uid, icons);
         String name = set.attr("name").isBlank() ? uid : set.attr("name").strip();
         iconsets.put(uid, Json.map("uid", uid, "name", name, "version", set.attr("version"),
                 "defaultGroup", set.attr("defaultGroup"), "icons", icons.size(), "types", typesOf(set),
                 "uploaded", Instant.now().toString()));
         return Response.ok(uid);
+    }
+
+    // Writes the new icons beside the old ones first, so a failed upload leaves the old set in place.
+    private void replaceIcons(String uid, Map<IconPath, byte[]> icons) throws IOException {
+        Path set = iconDir.resolve(uid);
+        Files.createDirectories(iconDir);
+        Path fresh = Files.createTempDirectory(iconDir, ".upload-");
+        try {
+            for (Map.Entry<IconPath, byte[]> icon : icons.entrySet()) {
+                Path f = fresh.resolve(set.relativize(fileOf(icon.getKey())));
+                Files.createDirectories(f.getParent());
+                Files.write(f, icon.getValue());
+            }
+            deleteTree(set);
+            Files.move(fresh, set);
+        } finally {
+            deleteTree(fresh);
+        }
     }
 
     /** The files of a zip by path, or null when they are too many or too large. */

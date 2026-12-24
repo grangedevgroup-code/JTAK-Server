@@ -739,11 +739,11 @@ final class FederationRoutes {
         if (port < 0 || port > org.jtak.net.Ports.MAX_PORT) {
             return Response.text(400, "port must be 1 to 65535");
         }
-        long ver = Json.num(b, "protocolVersion", 1);
+        Map<String, Object> existing = FedConfig.outgoing(fed().config.snapshot(), name);
+        long ver = Json.num(b, "protocolVersion", existing == null ? 1 : Json.num(existing, "protocolVersion", 1));
         if (ver != 1 && ver != 2) {
             return Response.text(400, "protocolVersion must be 1 or 2");
         }
-        Map<String, Object> existing = FedConfig.outgoing(fed().config.snapshot(), name);
         if (create && existing != null) {
             return Response.text(409, "an outgoing connection named " + name + " already exists");
         }

@@ -110,7 +110,7 @@ final class RegistrationRoutes {
             return error(429, "too many attempts; wait a few minutes");
         }
         String cid = Json.str(m, "challenge", "");
-        Accounts.Challenge ch = acct().challenge(cid);
+        Accounts.Challenge ch = acct().tryChallenge(cid);
         if (ch == null) {
             return error(401, "the sign-in expired; start again");
         }
@@ -133,7 +133,6 @@ final class RegistrationRoutes {
         }
         if (!good) {
             acct().fail(q.remote);
-            acct().wrongCode(cid);
             LOG.warning("two-step code rejected for " + u.name() + " from " + q.remote);
             return error(401, "that code is not correct");
         }

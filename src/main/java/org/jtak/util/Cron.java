@@ -7,6 +7,8 @@ import java.util.Map;
 
 /** A cron schedule with minute, hour, day, month and weekday fields, and an optional seconds field first. */
 public final class Cron {
+    private static final int LAST_WEEKDAY = 6;
+    private static final int SUNDAY_AS_SEVEN = 7;
     // Allowed values of the five cron fields, minute, hour, day of month, month and day of week.
     private static final int[] MINUTE = {0, 59};
     private static final int[] HOUR = {0, 23};
@@ -132,12 +134,16 @@ public final class Cron {
                     end = step > 1 ? hi : start;
                 }
             }
-            boolean sundaySeven = hi == 6 && end == 7;
+            boolean weekdays = hi == LAST_WEEKDAY;
+            if (weekdays && end == 0 && start > 0) {
+                end = SUNDAY_AS_SEVEN;
+            }
+            boolean sundaySeven = weekdays && end == SUNDAY_AS_SEVEN;
             if (start < lo || start > end || end > hi && !sundaySeven) {
                 throw new IllegalArgumentException(part + " is out of range " + lo + "-" + hi);
             }
             for (int v = start; v <= end; v += step) {
-                out.set(v == 7 && hi == 6 ? 0 : v);
+                out.set(v == SUNDAY_AS_SEVEN && weekdays ? 0 : v);
             }
         }
         return new Field(false, out);

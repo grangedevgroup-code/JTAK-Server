@@ -297,7 +297,7 @@ public final class Json {
                 }
                 b.append(']');
             }
-            case Object[] arr -> write(b, List.of(arr), step, level);
+            case Object[] arr -> write(b, java.util.Arrays.asList(arr), step, level);
             case JsonWritable w -> write(b, w.toJson(), step, level);
             default -> quote(b, v.toString());
         }

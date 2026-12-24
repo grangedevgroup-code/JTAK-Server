@@ -71,6 +71,9 @@ final class MissionLogs {
             if (!Missions.allows(missions.callerRole(q, m), "MISSION_WRITE")) {
                 return MissionRoutes.error(403, "your mission role does not allow MISSION_WRITE in " + n);
             }
+            if (update && Missions.find(Missions.list(m, "logs"), "id", bodyId) == null) {
+                return MissionRoutes.error(404, "log entry not found in " + n + "; it may have been deleted");
+            }
             Map<String, Object> saved = new LinkedHashMap<>(entry);
             Map<String, Object> mm = missions.ms().update(MissionRoutes.name(m), x -> {
                 if (update) {

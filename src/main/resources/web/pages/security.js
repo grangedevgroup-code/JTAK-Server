@@ -1,6 +1,6 @@
 import { btn, field, flash, h, kv, panel } from "../dom.js";
 import { fmtTime } from "../format.js";
-import { api } from "../session.js";
+import { api, changeConfig } from "../session.js";
 import { DEFAULT_PORT, MAX_PORT } from "../units.js";
 
 export async function pageSecurity() {
@@ -36,19 +36,19 @@ export async function pageSecurity() {
             class: "fields",
             onsubmit: async (e) => {
               e.preventDefault();
-              const c = JSON.parse(JSON.stringify(cfg));
-              Object.assign(c.auth.ldap, {
-                urls: f.urls.value.split(/[\s,]+/).filter(Boolean),
-                bindDn: f.bindDn.value.trim(),
-                userBase: f.userBase.value.trim(),
-                userFilter: f.userFilter.value.trim(),
-                groupPrefix: f.prefix.value.trim(),
-              });
-              if (f.bindPw.value) c.auth.ldap.bindPassword = f.bindPw.value;
-              c.auth.allowAnonymous = f.anon.checked;
-              c.auth.anonymousGroup = f.anonGroup.value.trim() || "__ANON__";
               try {
-                await api("PUT", "/api/config", c);
+                await changeConfig((c) => {
+                  Object.assign(c.auth.ldap, {
+                    urls: f.urls.value.split(/[\s,]+/).filter(Boolean),
+                    bindDn: f.bindDn.value.trim(),
+                    userBase: f.userBase.value.trim(),
+                    userFilter: f.userFilter.value.trim(),
+                    groupPrefix: f.prefix.value.trim(),
+                  });
+                  if (f.bindPw.value) c.auth.ldap.bindPassword = f.bindPw.value;
+                  c.auth.allowAnonymous = f.anon.checked;
+                  c.auth.anonymousGroup = f.anonGroup.value.trim() || "__ANON__";
+                });
                 flash(note, "ok", "Security settings saved.");
               } catch (ex) {
                 flash(note, "error", ex.message);
@@ -59,7 +59,7 @@ export async function pageSecurity() {
           field("Bind DN", f.bindDn),
           field("Bind password", f.bindPw),
           field("User search base", f.userBase),
-          field("User filter", f.userFilter, "{0} is replaced by the user name."),
+          field("User filter", f.userFilter, "{username} is replaced by the user name."),
           field("Group prefix", f.prefix, "Only directory groups starting with this become TAK groups."),
           field("Anonymous access", f.anon, "Lets plain TCP and HTTP clients in without signing in."),
           field("Anonymous group", f.anonGroup),
@@ -140,18 +140,18 @@ async function acmePanel(cfg) {
           class: "fields",
           onsubmit: async (e) => {
             e.preventDefault();
-            const c = JSON.parse(JSON.stringify(cfg));
-            c.acme = Object.assign({}, acme, {
-              enabled: on.checked,
-              email: email.value.trim(),
-              challengePort: Number(port.value) || DEFAULT_PORT.acmeChallenge,
-              domains: domains.value
-                .split(/[\s,]+/)
-                .map((d) => d.trim())
-                .filter(Boolean),
-            });
             try {
-              await api("PUT", "/api/config", c);
+              await changeConfig((c) => {
+                c.acme = Object.assign({}, acme, {
+                  enabled: on.checked,
+                  email: email.value.trim(),
+                  challengePort: Number(port.value) || DEFAULT_PORT.acmeChallenge,
+                  domains: domains.value
+                    .split(/[\s,]+/)
+                    .map((d) => d.trim())
+                    .filter(Boolean),
+                });
+              });
               flash(note, "ok", "Let's Encrypt settings saved.");
             } catch (ex) {
               flash(note, "error", ex.message);
@@ -225,24 +225,24 @@ function oidcPanel(cfg) {
           class: "fields",
           onsubmit: async (e) => {
             e.preventDefault();
-            const c = JSON.parse(JSON.stringify(cfg));
-            c.oauth = Object.assign({}, oauth, {
-              enabled: fields.enabled.checked,
-              name: fields.name.value.trim(),
-              issuer: fields.issuer.value.trim(),
-              clientId: fields.clientId.value.trim(),
-              audience: fields.audience.value.trim(),
-              scope: fields.scope.value.trim(),
-              groupsClaim: fields.groupsClaim.value.trim(),
-              usernameClaim: fields.usernameClaim.value.trim(),
-              groupPrefix: fields.groupPrefix.value.trim(),
-              adminGroup: fields.adminGroup.value.trim(),
-              addAnonymous: fields.addAnonymous.checked,
-              loginButton: fields.button.checked,
-            });
-            if (fields.secret.value) c.oauth.clientSecret = fields.secret.value;
             try {
-              await api("PUT", "/api/config", c);
+              await changeConfig((c) => {
+                c.oauth = Object.assign({}, oauth, {
+                  enabled: fields.enabled.checked,
+                  name: fields.name.value.trim(),
+                  issuer: fields.issuer.value.trim(),
+                  clientId: fields.clientId.value.trim(),
+                  audience: fields.audience.value.trim(),
+                  scope: fields.scope.value.trim(),
+                  groupsClaim: fields.groupsClaim.value.trim(),
+                  usernameClaim: fields.usernameClaim.value.trim(),
+                  groupPrefix: fields.groupPrefix.value.trim(),
+                  adminGroup: fields.adminGroup.value.trim(),
+                  addAnonymous: fields.addAnonymous.checked,
+                  loginButton: fields.button.checked,
+                });
+                if (fields.secret.value) c.oauth.clientSecret = fields.secret.value;
+              });
               flash(note, "ok", "Identity provider settings saved.");
             } catch (ex) {
               flash(note, "error", ex.message);

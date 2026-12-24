@@ -84,6 +84,10 @@ final class AdminCommands {
                     err.println("user add needs a name");
                     return 2;
                 }
+                if (d.user(rest.get(2)) != null) {
+                    err.println("user " + rest.get(2) + " already exists; change the password with user passwd");
+                    return 1;
+                }
                 List<String> groups = opts.containsKey("groups")
                         ? Arrays.stream(opts.get("groups").split(",")).map(String::trim).toList() : List.of();
                 d.putUser(rest.get(2), opts.get("password"), flags.contains("admin"), groups, groups);

@@ -19,6 +19,10 @@ public final class StreamReader {
     private byte[] buf = new byte[16 * 1024];
     private int pos;
     private int len;
+    // How far past pos the unfinished event was already searched, and what was found there.
+    private int tagScanned;
+    private int endScanned;
+    private char openQuote;
     private boolean protobuf;
 
     /** One framed message. */
@@ -115,8 +119,8 @@ public final class StreamReader {
         }
         pos = s;
         int tagEnd = -1;
-        char quote = 0;
-        for (int k = s + START.length; k < len; k++) {
+        char quote = openQuote;
+        for (int k = s + Math.max(START.length, tagScanned); k < len; k++) {
             char c = (char) (buf[k] & 0xff);
             if (quote != 0) {
                 if (c == quote) {
@@ -130,24 +134,37 @@ public final class StreamReader {
             }
         }
         if (tagEnd < 0) {
+            tagScanned = len - s;
+            openQuote = quote;
             checkSize(len - s);
             return null;
         }
+        tagScanned = tagEnd - s;
+        openQuote = 0;
         if (buf[tagEnd - 1] == '/') {
+            startOver();
             byte[] out = Arrays.copyOfRange(buf, s, tagEnd + 1);
             pos = tagEnd + 1;
             return new Frame(out, false);
         }
-        int e = indexOf(END, tagEnd);
+        int e = indexOf(END, Math.max(tagEnd, s + endScanned));
         if (e < 0) {
+            endScanned = Math.max(0, len - s - END.length);
             checkSize(len - s);
             return null;
         }
+        startOver();
         int end = e + END.length;
         checkSize(end - s);
         byte[] out = Arrays.copyOfRange(buf, s, end);
         pos = end;
         return new Frame(out, false);
+    }
+
+    private void startOver() {
+        tagScanned = 0;
+        endScanned = 0;
+        openQuote = 0;
     }
 
     private void checkSize(int pending) throws IOException {

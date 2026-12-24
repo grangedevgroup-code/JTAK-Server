@@ -311,7 +311,7 @@ public final class Oidc {
                         .equals(org.jtak.util.Trim.end(issuer, "/"))) {
             throw new GeneralSecurityException("the token issuer does not match");
         }
-        String audience = opt("audience");
+        String audience = opt("audience").isEmpty() ? opt("clientId") : opt("audience");
         if (!audience.isEmpty()
                 && !strings(claims.get("aud")).contains(audience)
                 && !audience.equals(Json.str(claims, "azp", ""))) {

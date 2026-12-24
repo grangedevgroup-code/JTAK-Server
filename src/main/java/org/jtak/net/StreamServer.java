@@ -164,6 +164,7 @@ public final class StreamServer implements AutoCloseable {
             client.certSerial = serial;
             if (input != null && input.feed()) {
                 input.stats.clients.incrementAndGet();
+                client.start();
                 try {
                     readLoop(s, client, cfg.maxMessageBytes);
                 } finally {

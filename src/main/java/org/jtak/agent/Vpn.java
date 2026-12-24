@@ -148,6 +148,13 @@ final class Vpn {
         }
     }
 
+    // The command that turns a FreeBSD service on at boot, also where sysrc is missing.
+    private static String[] startAtBoot(String service) {
+        String setting = service + "_enable";
+        String append = "grep -q '^" + setting + "=' /etc/rc.conf || echo '" + setting + "=\"YES\"' >> /etc/rc.conf";
+        return new String[] {"sh", "-c", "sysrc " + setting + "=YES || " + append};
+    }
+
     private static Agent.Run install(String os, String[] linux, String[][] freebsd, String winget, String msiUrl,
             String macPkgUrl) throws IOException, InterruptedException {
         switch (os) {
@@ -229,7 +236,7 @@ final class Vpn {
         StringBuilder log = new StringBuilder();
         if (cli == null) {
             Agent.Run r = install(a.os(), new String[] {"https://tailscale.com/install.sh", "tailscale-install.sh"},
-                    new String[][] {{"pkg", "install", "-y", "tailscale"}, {"sh", "-c", "sysrc tailscaled_enable=YES || grep -q '^tailscaled_enable=' /etc/rc.conf || echo 'tailscaled_enable=\"YES\"' >> /etc/rc.conf"},
+                    new String[][] {{"pkg", "install", "-y", "tailscale"}, startAtBoot("tailscaled"),
                             {"service", "tailscaled", "start"}},
                     "Tailscale.Tailscale", "https://pkgs.tailscale.com/stable/tailscale-setup-latest-"
                             + (System.getProperty("os.arch").contains("aarch64") ? "arm64" : "amd64") + ".msi",
@@ -276,7 +283,7 @@ final class Vpn {
                 return new Agent.Outcome(false, "ZeroTier is not installed", "");
             }
             Agent.Run r = install(a.os(), new String[] {"https://install.zerotier.com", "zerotier-install.sh"},
-                    new String[][] {{"pkg", "install", "-y", "zerotier"}, {"sh", "-c", "sysrc zerotier_enable=YES || grep -q '^zerotier_enable=' /etc/rc.conf || echo 'zerotier_enable=\"YES\"' >> /etc/rc.conf"},
+                    new String[][] {{"pkg", "install", "-y", "zerotier"}, startAtBoot("zerotier"),
                             {"service", "zerotier", "start"}},
                     "ZeroTier.ZeroTierOne", "https://download.zerotier.com/dist/ZeroTier%20One.msi",
                     "https://download.zerotier.com/dist/ZeroTier%20One.pkg");

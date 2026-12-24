@@ -184,11 +184,18 @@ final class MartiRoutes {
         return Response.json(out);
     }
 
+    // The day a group was made, which is today for a group only named in the settings.
+    private static String createdDay(Map<String, Object> group) {
+        if (group == null) {
+            return LocalDate.now(ZoneOffset.UTC).toString();
+        }
+        Instant created = CotEvent.timeOrNull(Json.str(group, "created", ""));
+        return created == null ? "" : LocalDate.ofInstant(created, ZoneOffset.UTC).toString();
+    }
+
     private Map<String, Object> groupJson(String name, String direction) {
         Map<String, Object> g = api.server.directory.group(name);
-        String created = g == null ? LocalDate.now(ZoneOffset.UTC).toString()
-                : Json.str(g, "created", "").length() >= 10 ? Json.str(g, "created", "").substring(0, 10) : "";
-        return Json.map("name", name, "direction", direction, "created", created, "type", "SYSTEM",
+        return Json.map("name", name, "direction", direction, "created", createdDay(g), "type", "SYSTEM",
                 "bitpos", Math.max(0, api.server.directory.groupNames().indexOf(name)), "active", true,
                 "description", g == null ? "" : Json.str(g, "description", ""));
     }
@@ -236,7 +243,7 @@ final class MartiRoutes {
                 continue;
             }
             out.add(Json.map("connectionId", c.id, "username", c.identity().name(), "callsign", c.callsign,
-                    "uid", c.uid, "address", c.remote, "kind", c.kind));
+                    "uid", c.uid, "address", id.admin() ? c.remote : "", "kind", c.kind));
         }
         return Response.json(out);
     }

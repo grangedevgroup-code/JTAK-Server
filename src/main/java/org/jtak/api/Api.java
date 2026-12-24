@@ -180,12 +180,11 @@ public final class Api {
         if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
             Map<String, Object> claims = server.oauth.check(auth.substring(7).strip(), "access");
             if (claims != null) {
-                org.jtak.auth.Directory.User u = server.directory.user(org.jtak.util.Json.str(claims, "sub", ""));
-                if (u == null || u.disabled()) {
+                Identity id = server.directory.signedIn(org.jtak.util.Json.str(claims, "sub", ""), "oauth");
+                if (id == null) {
                     return null;
                 }
                 r.attrs.put("via", "oauth");
-                Identity id = server.directory.identity(u, "oauth");
                 return server.accounts.usesSecondStep(id.name()) ? id.withoutAdmin() : id;
             }
             if (server.oidc.usable()) {
@@ -371,6 +370,23 @@ public final class Api {
             return List.of(config().anonymousGroup);
         }
         return List.copyOf(id.inGroups());
+    }
+
+    /** A time from a request, or the default when it is blank, refusing text that is not a time. */
+    static Instant requestTime(String text, Instant whenBlank) {
+        if (text == null || text.isBlank()) {
+            return whenBlank;
+        }
+        Instant t = org.jtak.cot.CotEvent.timeOrNull(text.strip());
+        if (t == null) {
+            throw new org.jtak.http.HttpException(400, "a time must look like 2026-01-31T12:00:00Z");
+        }
+        return t;
+    }
+
+    /** A message the server sends for a caller, which only the caller's groups can see. */
+    org.jtak.core.Message messageFrom(Identity id, org.jtak.cot.CotEvent e) {
+        return new org.jtak.core.Message(e, null, new java.util.LinkedHashSet<>(writeGroups(id)));
     }
 
     // True when the identity may store something for the members of this group to see.

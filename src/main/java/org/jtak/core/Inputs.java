@@ -290,8 +290,12 @@ public final class Inputs {
             return "port " + port + " is already used by a built-in listener";
         }
         for (Map<String, Object> other : store.values()) {
-            if (key(other).equals(replacingKey) || key(other).equals(key(def))) {
+            if (key(other).equals(replacingKey)) {
                 continue;
+            }
+            boolean sameKind = Json.str(other, "kind", "").equals(Json.str(def, "kind", ""));
+            if (key(other).equals(key(def)) || sameKind && Json.str(other, "name", "").equalsIgnoreCase(Json.str(def, "name", ""))) {
+                return "another input or data feed already uses that name or id";
             }
             String op = Json.str(other, "protocol", "");
             boolean otherUdp = op.equals("udp") || op.equals("mcast");

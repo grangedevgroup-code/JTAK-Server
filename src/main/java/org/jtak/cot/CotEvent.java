@@ -82,20 +82,27 @@ public final class CotEvent {
         return e;
     }
 
+    /** The time a text gives, or the start of 1970 when it is missing or not a time. */
     public static Instant time(String s) {
+        Instant t = timeOrNull(s);
+        return t == null ? Instant.EPOCH : t;
+    }
+
+    /** The time a text gives, read as UTC when it names no offset, or null when it is missing or not a time. */
+    public static Instant timeOrNull(String s) {
         if (s == null || s.isEmpty()) {
-            return Instant.EPOCH;
+            return null;
         }
         try {
             return Instant.parse(s);
-        } catch (DateTimeParseException ex) {
+        } catch (DateTimeParseException notAnInstant) {
             try {
                 return java.time.OffsetDateTime.parse(s).toInstant();
-            } catch (DateTimeParseException ex2) {
+            } catch (DateTimeParseException noOffset) {
                 try {
                     return java.time.LocalDateTime.parse(s).toInstant(java.time.ZoneOffset.UTC);
-                } catch (DateTimeParseException ex3) {
-                    return Instant.EPOCH;
+                } catch (DateTimeParseException notATime) {
+                    return null;
                 }
             }
         }

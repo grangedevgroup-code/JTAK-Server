@@ -290,6 +290,10 @@ public final class Links {
         if (c != null) {
             c.close();
         }
+        closeSocket(r);
+    }
+
+    private static void closeSocket(Run r) {
         Socket s = r.socket;
         if (s != null) {
             try {
@@ -352,6 +356,7 @@ public final class Links {
                 r.since = Instant.now();
                 LOG.log(Level.FINE, "server link " + name + " failed", e);
             }
+            closeSocket(r);
             backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
             try {
                 for (long waited = 0; waited < backoff * 10 && !r.stop.get() && !closed.get(); waited++) {
@@ -405,6 +410,7 @@ public final class Links {
             javax.net.ssl.SSLParameters p = ss.getSSLParameters();
             p.setEndpointIdentificationAlgorithm("HTTPS");
             ss.setSSLParameters(p);
+            ss.setSoTimeout(LINK_READ_TIMEOUT_MS);
             ss.startHandshake();
             return ss;
         }

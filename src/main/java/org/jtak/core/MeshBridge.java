@@ -231,6 +231,14 @@ public final class MeshBridge {
         run = r;
     }
 
+    /** Drops the MQTT clients of an account that was removed or disabled. */
+    public void refreshUser(String name) {
+        Run r = run;
+        if (r != null && r.broker != null && directory.signedIn(name, "mqtt") == null) {
+            r.broker.disconnect(name);
+        }
+    }
+
     private void stop(Run r) {
         r.stop = true;
         tak.removeListener(r.tap);
@@ -255,8 +263,9 @@ public final class MeshBridge {
         long delay = 1000;
         while (!r.stop) {
             r.upState = "connecting";
+            MqttClient c = null;
             try {
-                MqttClient c = MqttClient.connect(r.opt("upstream"), "jtak-" + Meshtastic.nodeId(r.nodeNum).substring(1), "", "");
+                c = MqttClient.connect(r.opt("upstream"), "jtak-" + Meshtastic.nodeId(r.nodeNum).substring(1), "", "");
                 c.subscribe(r.root + "/2/#");
                 r.up = c;
                 r.upState = "connected";
@@ -269,7 +278,6 @@ public final class MeshBridge {
                         inbound(r, m);
                     }
                 }
-                r.up = null;
                 r.upState = "waiting";
                 r.upError = "connection lost";
             } catch (IOException e) {
@@ -278,6 +286,11 @@ public final class MeshBridge {
                 LOG.fine("Meshtastic upstream broker unavailable: " + e.getMessage());
             } catch (InterruptedException e) {
                 return;
+            } finally {
+                r.up = null;
+                if (c != null) {
+                    c.close();
+                }
             }
             try {
                 Thread.sleep(delay);

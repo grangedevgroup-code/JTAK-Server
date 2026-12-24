@@ -2,15 +2,21 @@ package org.jtak.auth;
 
 import org.jtak.Config;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Hashtable;
 import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.naming.Context;
 import javax.naming.NamingEnumeration;
 import javax.naming.NamingException;
+import javax.naming.PartialResultException;
 import javax.naming.directory.Attribute;
 import javax.naming.directory.DirContext;
 import javax.naming.directory.InitialDirContext;
@@ -22,7 +28,23 @@ import javax.naming.ldap.Rdn;
 /** LDAP and Active Directory sign-in through the JDK directory client. */
 public final class Ldap {
     private static final Logger LOG = Logger.getLogger(Ldap.class.getName());
+    private static final Duration LOOKUP_LIFE = Duration.ofMinutes(1);
+    private static final int MAX_REMEMBERED = 10_000;
     private final Supplier<Config> config;
+    private final Map<String, Remembered> remembered = new ConcurrentHashMap<>();
+
+    /** The last answer the directory gave for a user, where identity is null when it knows no such user. */
+    private record Remembered(Identity identity, Instant at) {
+    }
+
+    /** Thrown when the directory cannot be asked and has not answered for this user before. */
+    public static final class UnavailableException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        UnavailableException(Throwable cause) {
+            super("the LDAP server did not answer: " + cause.getMessage(), cause);
+        }
+    }
 
     public Ldap(Supplier<Config> config) {
         this.config = config;
@@ -76,11 +98,11 @@ public final class Ldap {
             sc.setCountLimit(2);
             String filter = c.ldapUserFilter.replace("{username}", filterEscape(username));
             NamingEnumeration<SearchResult> res = ctx.search(c.ldapUserBase, filter, sc);
-            if (!res.hasMore()) {
+            if (!hasMore(res)) {
                 return null;
             }
             SearchResult r = res.next();
-            if (res.hasMore()) {
+            if (hasMore(res)) {
                 return null;
             }
             Set<String> groups = new LinkedHashSet<>();
@@ -97,6 +119,16 @@ public final class Ldap {
             return new Found(r.getNameInNamespace(), groups);
         } finally {
             ctx.close();
+        }
+    }
+
+    // Active Directory ends a search of the domain root with referrals, which arrive as this exception.
+    private static boolean hasMore(NamingEnumeration<?> results) throws NamingException {
+        try {
+            return results.hasMore();
+        } catch (PartialResultException e) {
+            LOG.log(Level.FINEST, "the directory pointed to other servers, which are not searched", e);
+            return false;
         }
     }
 
@@ -146,17 +178,46 @@ public final class Ldap {
         }
     }
 
-    /** Looks up group memberships for a certificate user without a password. */
+    /** Looks up group memberships without a password, using the last known answer while the directory is down. */
     public Identity lookup(String username) {
         if (!enabled() || username.isEmpty()) {
             return null;
         }
+        String key = username.toLowerCase(Locale.ROOT);
+        Remembered last = remembered.get(key);
+        if (last != null && last.at.plus(LOOKUP_LIFE).isAfter(Instant.now())) {
+            return last.identity;
+        }
         try {
             Found f = find(username);
-            return f == null ? null : toIdentity(username, f, "certificate");
+            Identity id = f == null ? null : toIdentity(username, f, "certificate");
+            if (remembered.size() >= MAX_REMEMBERED) {
+                remembered.clear();
+            }
+            remembered.put(key, new Remembered(id, Instant.now()));
+            return id;
         } catch (NamingException e) {
             LOG.log(Level.WARNING, "LDAP lookup failed", e);
-            return null;
+            if (last == null) {
+                throw new UnavailableException(e);
+            }
+            return last.identity;
         }
+    }
+
+    /** Signs in with the service account and searches once, returning what went wrong or an empty text. */
+    public String problem() {
+        try {
+            find("jtak-connection-test");
+            return "";
+        } catch (NamingException e) {
+            LOG.log(Level.FINE, "LDAP connection test failed", e);
+            return e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        }
+    }
+
+    /** Drops remembered answers after the settings change. */
+    public void forget() {
+        remembered.clear();
     }
 }

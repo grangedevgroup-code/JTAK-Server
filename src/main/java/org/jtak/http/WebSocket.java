@@ -10,7 +10,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** A server side WebSocket connection (RFC 6455) over an upgraded HTTP connection. */
 public final class WebSocket implements AutoCloseable {
@@ -52,6 +54,7 @@ public final class WebSocket implements AutoCloseable {
     private final InputStream in;
     private final OutputStream out;
     private final int maxMessage;
+    private final ReentrantLock sendLock = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile long lastHeard = System.currentTimeMillis();
     /** Subprotocol the server picked, or empty. */
@@ -125,12 +128,22 @@ public final class WebSocket implements AutoCloseable {
         try {
             while (!closed.get()) {
                 Thread.sleep(PING_INTERVAL_MS);
-                if (System.currentTimeMillis() - lastHeard > SILENCE_LIMIT_MS) {
-                    close(CLOSE_GOING_AWAY);
+                // A send that holds the lock this long is stuck on a peer that stopped reading.
+                if (!sendLock.tryLock(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
+                    closed.set(true);
                     sin.close();
                     return;
                 }
-                ping();
+                try {
+                    if (System.currentTimeMillis() - lastHeard > SILENCE_LIMIT_MS) {
+                        close(CLOSE_GOING_AWAY);
+                        sin.close();
+                        return;
+                    }
+                    ping();
+                } finally {
+                    sendLock.unlock();
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -263,7 +276,16 @@ public final class WebSocket implements AutoCloseable {
         send(PING, new byte[0]);
     }
 
-    private synchronized void send(int op, byte[] data) throws IOException {
+    private void send(int op, byte[] data) throws IOException {
+        sendLock.lock();
+        try {
+            write(op, data);
+        } finally {
+            sendLock.unlock();
+        }
+    }
+
+    private void write(int op, byte[] data) throws IOException {
         if (closed.get() && op != CLOSE) {
             throw new IOException("the WebSocket is closed");
         }

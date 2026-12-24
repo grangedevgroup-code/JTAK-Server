@@ -57,12 +57,11 @@ final class MissionSubscriptions {
                 subs.add(Json.map("clientUid", uid, "username", id.name(), "role", role,
                         "created", Instant.now().toString()));
             }
-            Missions.list(x, "invites").removeIf(inv -> missions.invites.inviteMatches(inv, uid, id));
+            Missions.list(x, "invites").removeIf(inv -> !isShared(inv) && missions.invites.inviteMatches(inv, uid, id));
         });
         Map<String, Object> sub = missions.callerSub(q, m, uid);
         Instant[] w = MissionRoutes.window(q);
-        Map<String, Object> data = Json.map("token", missions.ms().signToken(uid, Json.str(sub, "username", ""), MissionRoutes.name(m),
-                Json.str(m, "guid", "")),
+        Map<String, Object> data = Json.map("token", missions.ms().signToken(uid, Json.str(sub, "username", ""), m),
                 "clientUid", uid, "username", Json.str(sub, "username", ""),
                 "createTime", Missions.isoOf(Json.str(sub, "created", "")),
                 "role", Missions.roleJson(Json.str(sub, "role", "")),
@@ -80,7 +79,7 @@ final class MissionSubscriptions {
         }
         String user = Json.str(sub, "username", "");
         String token = missions.mayRead(q, m)
-                ? missions.ms().signToken(uid, user, MissionRoutes.name(m), Json.str(m, "guid", "")) : "";
+                ? missions.ms().signToken(uid, user, m) : "";
         return Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", Json.map(
                 "token", token, "clientUid", uid,
                 "username", Json.str(sub, "username", ""), "createTime", Missions.isoOf(Json.str(sub, "created", "")),
@@ -96,8 +95,14 @@ final class MissionSubscriptions {
         }
         String user = Json.str(sub, "username", "");
         if (!MissionRoutes.bool(q, "disconnectOnly")) {
-            missions.ms().update(MissionRoutes.name(m), x -> Missions.list(x, "subs").removeIf(s -> uid.equals(Json.str(s, "clientUid", ""))
-                    && user.equalsIgnoreCase(Json.str(s, "username", ""))));
+            boolean byOther = !user.equalsIgnoreCase(Api.who(q).name());
+            missions.ms().update(MissionRoutes.name(m), x -> {
+                Missions.list(x, "subs").removeIf(s -> uid.equals(Json.str(s, "clientUid", ""))
+                        && user.equalsIgnoreCase(Json.str(s, "username", "")));
+                if (byOther) {
+                    Missions.endTokens(x);
+                }
+            });
         }
         return Response.empty(200);
     }
@@ -204,24 +209,32 @@ final class MissionSubscriptions {
             }
             changes.add(new String[] {uid, user, role});
         }
+        List<String[]> told = new ArrayList<>();
         m = missions.ms().update(MissionRoutes.name(m), x -> {
+            told.clear();
             for (String[] c : changes) {
                 for (Map<String, Object> s : Missions.list(x, "subs")) {
                     boolean match = !c[0].isEmpty() ? c[0].equals(Json.str(s, "clientUid", ""))
                             : !c[1].isEmpty() && c[1].equalsIgnoreCase(Json.str(s, "username", ""));
                     if (match) {
                         s.put("role", c[2]);
-                        c[0] = Json.str(s, "clientUid", "");
+                        told.add(new String[] {Json.str(s, "clientUid", ""), c[2]});
                     }
                 }
             }
         });
-        for (String[] c : changes) {
+        for (String[] c : told) {
             CotEvent e = missions.notices.missionEvent(m, "t-x-m-r", "INVITE", MissionRoutes.first(q.query("creatorUid"), missions.callerUid(q)));
-            addRoleXml(e.detail.child("mission"), c[2]);
+            addRoleXml(e.detail.child("mission"), c[1]);
             missions.notices.sendToUid(c[0], e);
         }
         return Response.empty(200);
+    }
+
+    // An invitation to a group or team stays for its other members after one of them joins.
+    private static boolean isShared(Map<String, Object> invitation) {
+        String type = Json.str(invitation, "type", "");
+        return type.equalsIgnoreCase("group") || type.equalsIgnoreCase("team");
     }
 
     static void addRoleXml(Xml mission, String role) {
@@ -302,7 +315,7 @@ final class MissionSubscriptions {
             return refusal;
         }
         return MissionRoutes.created(Response.apiResult("java.lang.String",
-                missions.ms().signToken(CotEvent.newUid(), "", MissionRoutes.name(m), Json.str(m, "guid", ""))));
+                missions.ms().signToken(CotEvent.newUid(), "", m)));
     }
 
     // A subscription that an older server version gave a device before anyone subscribed it, or null.

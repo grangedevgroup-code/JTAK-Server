@@ -9,14 +9,18 @@ import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /** Builds TAK data packages: connection packages, enrollment packages and device profiles. */
 public final class Packages {
+    private static final int LAST_ASCII = 0x7f;
+
     private Packages() {
     }
 
@@ -39,11 +43,24 @@ public final class Packages {
         }
     }
 
+    // The name itself, or with a number before its extension when the package already has that name.
+    static String freeName(String name, Set<String> used) {
+        int slash = name.lastIndexOf('/');
+        int dot = name.lastIndexOf('.');
+        int cut = dot > slash + 1 ? dot : name.length();
+        String free = name;
+        for (int n = 2; !used.add(free); n++) {
+            free = name.substring(0, cut) + "-" + n + name.substring(cut);
+        }
+        return free;
+    }
+
     public static byte[] zip(List<Entry> entries) throws IOException {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         try (ZipOutputStream z = new ZipOutputStream(o)) {
+            Set<String> used = new HashSet<>();
             for (Entry e : entries) {
-                z.putNextEntry(new ZipEntry(e.name));
+                z.putNextEntry(new ZipEntry(freeName(e.name, used)));
                 z.write(e.data);
                 z.closeEntry();
             }
@@ -78,6 +95,19 @@ public final class Packages {
             b.append("</preference>\n");
         }
         return b.append("</preferences>\n").toString();
+    }
+
+    // The preference files declare ASCII, so other characters are written as references.
+    private static byte[] asciiXml(String xml) {
+        StringBuilder b = new StringBuilder(xml.length());
+        xml.codePoints().forEach(c -> {
+            if (c <= LAST_ASCII) {
+                b.append((char) c);
+            } else {
+                b.append("&#").append(c).append(';');
+            }
+        });
+        return b.toString().getBytes(StandardCharsets.US_ASCII);
     }
 
     /** What a connection package should contain. */
@@ -123,7 +153,7 @@ public final class Packages {
         sections.put("cot_streams", streams);
         sections.put("com.atakmap.app_preferences", app);
         List<Entry> entries = new ArrayList<>();
-        entries.add(new Entry("certs/jtak-" + sid + ".pref", prefs(sections).getBytes(StandardCharsets.US_ASCII)));
+        entries.add(new Entry("certs/jtak-" + sid + ".pref", asciiXml(prefs(sections))));
         entries.addAll(files);
         List<String> names = entries.stream().map(Entry::name).toList();
         String title = user == null || user.isEmpty() ? cfg.name : cfg.name + " - " + user;
@@ -153,7 +183,7 @@ public final class Packages {
         Map<String, List<Pref>> sections = new LinkedHashMap<>();
         sections.put("com.atakmap.app_preferences", app);
         List<Entry> entries = new ArrayList<>(List.of(
-                new Entry(folder + "/preference.pref", prefs(sections).getBytes(StandardCharsets.US_ASCII)),
+                new Entry(folder + "/preference.pref", asciiXml(prefs(sections))),
                 new Entry(trustPath, trustStore)));
         for (Entry f : files) {
             if (entries.stream().noneMatch(e -> e.name().equals(f.name()))) {

@@ -51,9 +51,12 @@ final class MissionSettings {
 
     Response keywords(Request q, MissionRoutes.Target t, String single) throws IOException {
         Map<String, Object> m = missions.load(q, t);
+        if (q.method.equals("GET") || q.method.equals("HEAD")) {
+            return Response.apiResult("java.lang.String", Json.strings(m, "keywords"));
+        }
         missions.require(q, m, "MISSION_WRITE");
         List<String> kws = null;
-        if (q.method.equals("PUT")) {
+        if (!q.method.equals("DELETE")) {
             kws = readKeywords(q);
             if (kws == null) {
                 return MissionRoutes.error(400, "expected a JSON list of keywords");
@@ -85,8 +88,11 @@ final class MissionSettings {
         if (q.method.equals("PUT") && pw.isEmpty()) {
             return MissionRoutes.error(400, "password is required");
         }
-        boolean clear = q.method.equals("DELETE");
-        missions.ms().update(MissionRoutes.name(m), x -> x.put("passwordHash", clear ? "" : Bcrypt.hash(pw)));
+        String hash = q.method.equals("DELETE") ? "" : Bcrypt.hash(pw);
+        missions.ms().update(MissionRoutes.name(m), x -> {
+            x.put("passwordHash", hash);
+            Missions.endTokens(x);
+        });
         return Response.empty(200);
     }
 
@@ -107,7 +113,7 @@ final class MissionSettings {
         Map<String, Object> m = missions.load(q, t);
         missions.require(q, m, "MISSION_WRITE");
         String parent = "";
-        if (parentName != null && q.method.equals("PUT")) {
+        if (parentName != null && !q.method.equals("DELETE")) {
             Map<String, Object> p = missions.ms().get(parentName);
             if (p == null || !MissionRoutes.visible(Api.who(q), p)) {
                 return MissionRoutes.error(404, "parent mission not found");
@@ -280,6 +286,9 @@ final class MissionSettings {
             return MissionRoutes.error(400, "copyName is required");
         }
         Identity id = Api.who(q);
+        if (!missions.mayCreate(id)) {
+            return MissionRoutes.error(403, "you are not in a group allowed to create missions");
+        }
         String creator = missions.callerUid(q);
         Map<String, Object> m;
         synchronized (missions.ms()) {
@@ -292,7 +301,7 @@ final class MissionSettings {
             c.put("created", Instant.now().toString());
             c.put("creatorUid", creator);
             c.put("creatorUser", id.anonymous() ? "" : id.name());
-            for (String k : List.of("parent", "subs", "invites", "logs", "changes", "properties", "passwordHash")) {
+            for (String k : List.of("parent", "subs", "invites", "logs", "changes", "properties", "passwordHash", "accessVersion")) {
                 c.remove(k);
             }
             c.put("nextSeq", 0L);
@@ -323,7 +332,7 @@ final class MissionSettings {
         missions.fed.created(m);
         Map<String, Object> out = missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE);
         if (!creator.isEmpty()) {
-            out.put("token", missions.ms().signToken(creator, id.name(), MissionRoutes.name(m), Json.str(m, "guid", "")));
+            out.put("token", missions.ms().signToken(creator, id.name(), m));
             out.put("ownerRole", Missions.roleJson(Missions.OWNER));
         }
         return Response.apiResult("Mission", List.of(out));

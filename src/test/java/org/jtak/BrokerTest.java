@@ -135,4 +135,86 @@ class BrokerTest {
             b.shutdown();
         }
     }
+
+    private static Client named(String user) {
+        Identity id = new Identity(user, false, Set.of("Blue"), Set.of("Blue"), "tls");
+        return new Client("tls", "test", id, SILENT, 100);
+    }
+
+    private static CotEvent position(String uid, String callsign) {
+        CotEvent sa = CotEvent.create(uid, "a-f-G-U-C", 60);
+        sa.detail.add("contact").attr("callsign", callsign).attr("endpoint", "*:-1:stcp");
+        return sa;
+    }
+
+    @Test
+    void anotherUserCannotTakeOverAConnectedDevice() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client owner = named("anna");
+            Client thief = named("mallory");
+            Client again = named("anna");
+            b.register(owner);
+            b.register(thief);
+            b.register(again);
+            b.receive(owner, position("PHONE-1", "Anna"));
+            b.receive(thief, position("PHONE-1", "Anna"));
+            assertSame(owner, b.byUid("PHONE-1"));
+            b.receive(again, position("PHONE-1", "Anna"));
+            assertSame(again, b.byUid("PHONE-1"), "the same user reconnects before the old connection ends");
+        } finally {
+            b.shutdown();
+        }
+    }
+
+    @Test
+    void anOldConnectionEndingKeepsTheDeviceThatReconnected() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client old = named("anna");
+            Client fresh = named("anna");
+            b.register(old);
+            b.receive(old, position("PHONE-1", "Anna"));
+            b.register(fresh);
+            b.receive(fresh, position("PHONE-1", "Anna"));
+            old.close();
+            assertNotNull(b.latest("PHONE-1"));
+            assertSame(fresh, b.byUid("PHONE-1"));
+        } finally {
+            b.shutdown();
+        }
+    }
+
+    @Test
+    void aFederateCannotRemoveAContactItNeverSent() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client local = named("anna");
+            Client fed = client("federate");
+            b.register(local);
+            b.register(fed);
+            b.receive(local, position("PHONE-1", "Anna"));
+            b.removeRemote(fed, "PHONE-1", Set.of("Blue"));
+            assertNotNull(b.latest("PHONE-1"));
+        } finally {
+            b.shutdown();
+        }
+    }
+
+    private static final Client.Sink SILENT = new Client.Sink() {
+        @Override
+        public void write(byte[] data, boolean protobuf) {
+            // Test sink drops writes.
+        }
+
+        @Override
+        public void flush() {
+            // Test sink has nothing to flush.
+        }
+
+        @Override
+        public void close() {
+            // Test sink has nothing to close.
+        }
+    };
 }

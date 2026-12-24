@@ -106,6 +106,7 @@ public final class Voice implements AutoCloseable {
             LOG.info("voice server listening on " + port);
         } catch (IOException e) {
             LOG.warning("voice server not started: " + e.getMessage());
+            key = "";
         }
     }
 
@@ -144,7 +145,7 @@ public final class Voice implements AutoCloseable {
 
     private Mumble.Identity check(String user, String password, String remote) {
         if (password == null || password.isEmpty()) {
-            if (!Json.bool(cfg(), "anonymous", false) || directory.user(user) != null) {
+            if (!Json.bool(cfg(), "anonymous", false) || directory.isTaken(user)) {
                 return null;
             }
             return new Mumble.Identity(user, Set.of(config.get().anonymousGroup), false);
@@ -153,7 +154,23 @@ public final class Voice implements AutoCloseable {
         if (id == null) {
             return null;
         }
+        return voiceIdentity(id);
+    }
+
+    private static Mumble.Identity voiceIdentity(Identity id) {
         return new Mumble.Identity(id.name(), new LinkedHashSet<>(id.allGroups()), id.admin());
+    }
+
+    /** Disconnects a voice user whose account was removed or changed. */
+    public void refreshUser(String name) {
+        Identity id = directory.signedIn(name, "voice");
+        Mumble current;
+        synchronized (this) {
+            current = server;
+        }
+        if (current != null) {
+            current.recheck(name, id == null ? null : voiceIdentity(id));
+        }
     }
 
     /** What the dashboard shows about voice, using the host the browser reached. */

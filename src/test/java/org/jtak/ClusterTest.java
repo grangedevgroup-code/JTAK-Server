@@ -57,6 +57,7 @@ class ClusterTest {
             a.missions.put(Json.map("name", "Op Early", "guid", "g-early", "groups", List.of("Blue"), "created", "2026-12-09T00:00:00Z"));
             var stored = a.files.put("cluster file body".getBytes(StandardCharsets.UTF_8));
             a.files.record(Json.map("uid", "file-1", "name", "orders.txt", "hash", stored.hash(), "size", stored.size(), "groups", List.of()));
+            b.directory.putUser("alice", "otherpass1", false, List.of("Red"), List.of("Red"));
             String code = a.cluster.invite();
             assertTrue(code.startsWith("jtak-cluster:"));
             assertThrows(IllegalArgumentException.class, () -> a.cluster.join(code), "a node joined its own cluster");
@@ -70,6 +71,7 @@ class ClusterTest {
             assertEquals(a.ca.cert(), bb.ca.cert(), "the joined node kept its own CA");
             assertArrayEquals(Files.readAllBytes(aDir.resolve("certs/oauth-token.key")), Files.readAllBytes(bDir.resolve("certs/oauth-token.key")));
             assertNotNull(bb.directory.user("alice"), "a user made before joining did not arrive");
+            assertEquals(List.of("Blue"), bb.directory.user("alice").inGroups(), "the joining node's own copy won over the cluster's");
             assertNotNull(bb.missions.get("Op Early"), "a mission made before joining did not arrive");
             FederationTest.await(() -> bb.files.get("file-1") != null && bb.files.exists(stored.hash()), 15_000);
             assertEquals("cluster file body", Files.readString(bb.files.blob(stored.hash())));

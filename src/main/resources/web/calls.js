@@ -1,6 +1,6 @@
 import { field, flash, h, panel } from "./dom.js";
 import { route } from "./router.js";
-import { api, session } from "./session.js";
+import { api, changeConfig, session } from "./session.js";
 import { DEFAULT_PORT, MAX_PORT } from "./units.js";
 
 // Calls reconnect with growing delays up to this, ring for this long, and beep on this beat.
@@ -456,21 +456,23 @@ function addPersonButton() {
           ...(others.length
             ? others.map((u) => h("label", { class: "check" }, h("input", { type: "checkbox", value: u }), " ", u))
             : [h("span", null, "No one else is online.")]),
-          others.length
-            ? h(
-                "button",
-                {
-                  type: "button",
-                  class: "primary",
-                  onclick: () => {
-                    const to = [...pick.querySelectorAll("input:checked")].map((x) => x.value);
-                    if (to.length) callSend({ t: "ring", room: CALL.room, to, video: CALL.video });
-                    pick.hidden = true;
+          ...(others.length
+            ? [
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary",
+                    onclick: () => {
+                      const to = [...pick.querySelectorAll("input:checked")].map((x) => x.value);
+                      if (to.length) callSend({ t: "ring", room: CALL.room, to, video: CALL.video });
+                      pick.hidden = true;
+                    },
                   },
-                },
-                "Ring",
-              )
-            : null,
+                  "Ring",
+                ),
+              ]
+            : []),
         );
         pick.hidden = !pick.hidden;
       },
@@ -528,15 +530,15 @@ export async function callSettingsPanel() {
           class: "fields",
           onsubmit: async (e) => {
             e.preventDefault();
-            const next = JSON.parse(JSON.stringify(cfg));
-            next.calls = Object.assign({}, calls, {
-              disabled: !on.checked,
-              turnPort: Number(port.value) || 0,
-              relayPorts: ports.value.trim(),
-              relayAddress: addr.value.trim(),
-            });
             try {
-              await api("PUT", "/api/config", next);
+              await changeConfig((next) => {
+                next.calls = Object.assign({}, calls, {
+                  disabled: !on.checked,
+                  turnPort: Number(port.value) || 0,
+                  relayPorts: ports.value.trim(),
+                  relayAddress: addr.value.trim(),
+                });
+              });
               route();
             } catch (ex) {
               flash(note, "error", ex.message);

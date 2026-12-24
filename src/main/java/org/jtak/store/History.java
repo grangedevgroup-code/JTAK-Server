@@ -7,8 +7,8 @@ import org.jtak.util.Xml;
 import org.jtak.util.Json;
 
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
@@ -34,7 +34,7 @@ public final class History implements java.io.Closeable {
     private final Supplier<Config> config;
     private LocalDate day;
     private final Set<String> chatPurged = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private BufferedWriter out;
+    private OutputStream out;
 
     public History(Path dir, Supplier<Config> config) throws IOException {
         this.latest = new Collection(dir.resolve("latest-events.jsonl"));
@@ -72,12 +72,10 @@ public final class History implements java.io.Closeable {
                         out.close();
                     }
                     day = today;
-                    out = java.nio.file.Files.newBufferedWriter(logDir.resolve(today + ".jsonl"),
-                            StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    out = java.nio.file.Files.newOutputStream(logDir.resolve(today + ".jsonl"),
+                            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
                 }
-                out.write(Json.write(rec));
-                out.write('\n');
-                out.flush();
+                out.write((Json.write(rec) + "\n").getBytes(StandardCharsets.UTF_8));
             } catch (IOException ex) {
                 LOG.log(Level.WARNING, "could not write history", ex);
             }
@@ -124,23 +122,19 @@ public final class History implements java.io.Closeable {
         return out;
     }
 
-    /** Scans the daily logs between two times for matching events, newest last. */
+    /** The newest matching events between two times, up to the limit and in the order they arrived. */
     public List<Entry> search(Instant from, Instant to, Predicate<Map<String, Object>> filter, int limit)
             throws IOException {
         List<Entry> out = new ArrayList<>();
         LocalDate first = LocalDate.ofInstant(from, ZoneOffset.UTC);
         LocalDate last = LocalDate.ofInstant(to, ZoneOffset.UTC);
-        synchronized (this) {
-            if (this.out != null) {
-                this.out.flush();
-            }
-        }
-        for (LocalDate d = first; !d.isAfter(last); d = d.plusDays(1)) {
+        for (LocalDate d = last; !d.isBefore(first) && out.size() < limit; d = d.minusDays(1)) {
             Path f = logDir.resolve(d + ".jsonl");
             if (!java.nio.file.Files.exists(f)) {
                 continue;
             }
-            try (BufferedReader r = java.nio.file.Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            java.util.ArrayDeque<Entry> newest = new java.util.ArrayDeque<>();
+            try (BufferedReader r = reader(f)) {
                 String line;
                 while ((line = r.readLine()) != null) {
                     try {
@@ -149,21 +143,28 @@ public final class History implements java.io.Closeable {
                         if (t.isBefore(from) || t.isAfter(to) || !filter.test(rec)) {
                             continue;
                         }
-                        out.add(entry(rec));
-                        if (out.size() >= limit) {
-                            return out;
+                        newest.add(entry(rec));
+                        if (out.size() + newest.size() > limit) {
+                            newest.removeFirst();
                         }
                     } catch (RuntimeException e) {
                         LOG.log(Level.FINE, "skipped bad history line", e);
                     }
                 }
             }
+            out.addAll(0, newest);
         }
         return out;
     }
 
+    // Replaces characters it cannot decode, so one damaged line does not end the search.
+    private static BufferedReader reader(Path file) throws IOException {
+        return new BufferedReader(new java.io.InputStreamReader(java.nio.file.Files.newInputStream(file), StandardCharsets.UTF_8));
+    }
+
     /** Deletes daily logs older than the retention period. */
     public void prune() throws IOException {
+        expireLatest();
         int days = config.get().historyDays;
         LocalDate cut = LocalDate.now(ZoneOffset.UTC).minusDays(Math.max(days, 0));
         try (DirectoryStream<Path> ds = java.nio.file.Files.newDirectoryStream(logDir, "*.jsonl")) {
@@ -178,6 +179,23 @@ public final class History implements java.io.Closeable {
                 }
             }
         }
+    }
+
+    /** Drops the newest event of each uid once it is stale and past the retention period for its kind. */
+    private int expireLatest() {
+        int days = config.get().historyDays;
+        int chatDays = config.get().geochatDays;
+        int removed = 0;
+        for (Entry e : latestAll()) {
+            boolean chat = e.event().type.startsWith("b-t-f");
+            int keep = chat && chatDays > 0 ? chatDays : days;
+            Instant now = Instant.now();
+            boolean old = keep > 0 && e.received().isBefore(now.minus(java.time.Duration.ofDays(keep)));
+            if (old && (chat || e.event().isStale(now)) && latest.delete(e.event().uid)) {
+                removed++;
+            }
+        }
+        return removed;
     }
 
     /** Removes GeoChat lines from daily logs older than the given days and returns how many went. */
@@ -201,7 +219,7 @@ public final class History implements java.io.Closeable {
                 }
                 List<String> keep = new ArrayList<>();
                 int n = 0;
-                for (String line : java.nio.file.Files.readAllLines(p, StandardCharsets.UTF_8)) {
+                for (String line : new String(java.nio.file.Files.readAllBytes(p), StandardCharsets.UTF_8).split("\n")) {
                     if (line.contains("\"type\":\"b-t-f")) {
                         n++;
                     } else {

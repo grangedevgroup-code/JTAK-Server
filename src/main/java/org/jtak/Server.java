@@ -166,6 +166,10 @@ public final class Server implements AutoCloseable {
             this.mesh = new org.jtak.core.MeshBridge(broker, directory, this::config, guard);
             this.calls = new org.jtak.core.Calls(this::config, this::publicHost);
             this.voice = new org.jtak.core.Voice(this::config, directory, this::sslContext, guard);
+            directory.onUserChanged(name -> Thread.ofVirtual().name("refresh-" + name).start(() -> {
+                voice.refreshUser(name);
+                mesh.refreshUser(name);
+            }));
             this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
             this.videoConnections = store("video-connections.jsonl");
             this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
@@ -230,6 +234,7 @@ public final class Server implements AutoCloseable {
         c.save(dataDir.resolve("config.json"));
         audit.record("settings.changed", org.jtak.util.Json.map("sections", changed));
         config = c;
+        directory.ldap().forget();
         broker.setRepeaterSeconds(c.repeaterSeconds);
         telegram.apply();
         mesh.apply();
@@ -247,10 +252,12 @@ public final class Server implements AutoCloseable {
         if (recordings > 0) {
             LOG.info("retention removed " + recordings + " old video recordings");
         }
-        java.util.Set<String> archivedHashes = new java.util.HashSet<>();
-        for (java.util.Map<String, Object> a : missions.archived()) {
-            for (java.util.Map<String, Object> ct : org.jtak.core.Missions.list(org.jtak.util.Json.obj(a, "mission"), "contents")) {
-                archivedHashes.add(org.jtak.util.Json.str(ct, "hash", ""));
+        java.util.Set<String> missionHashes = new java.util.HashSet<>();
+        java.util.List<java.util.Map<String, Object>> kept = new java.util.ArrayList<>(missions.all());
+        missions.archived().forEach(a -> kept.add(org.jtak.util.Json.obj(a, "mission")));
+        for (java.util.Map<String, Object> m : kept) {
+            for (java.util.Map<String, Object> ct : org.jtak.core.Missions.list(m, "contents")) {
+                missionHashes.add(org.jtak.util.Json.str(ct, "hash", ""));
             }
         }
         Instant now = Instant.now();
@@ -259,7 +266,7 @@ public final class Server implements AutoCloseable {
         if (c.packageDays > 0) {
             packageCutoff = now.minus(java.time.Duration.ofDays(c.packageDays));
         }
-        int old = files.expireOlderThan(fileCutoff, packageCutoff, c.exemptKeywords, archivedHashes::contains);
+        int old = files.expireOlderThan(fileCutoff, packageCutoff, c.exemptKeywords, missionHashes::contains);
         if (expired + old > 0) {
             LOG.info("retention removed " + (expired + old) + " file(s)");
         }
@@ -281,9 +288,8 @@ public final class Server implements AutoCloseable {
             boolean contentOnly = c.archiveByContent && !c.archiveBySubscription;
             boolean subsOnly = c.archiveBySubscription && !c.archiveByContent;
             for (java.util.Map<String, Object> m : missions.all()) {
-                String tool = org.jtak.util.Json.str(m, "tool", "");
                 String name = org.jtak.util.Json.str(m, "name", "");
-                if (tool.equalsIgnoreCase("citrap") || name.equalsIgnoreCase("exchecktemplates")) {
+                if (org.jtak.core.Missions.isBuiltIn(m)) {
                     continue;
                 }
                 if (org.jtak.core.Missions.lastActivity(m, contentOnly, subsOnly).isBefore(cut)) {
@@ -472,7 +478,7 @@ public final class Server implements AutoCloseable {
                     c.getNotAfter()
                             .toInstant()
                             .isAfter(Instant.now().plus(Duration.ofDays(CERT_RENEW_BEFORE_DAYS)));
-            boolean sameCa = c.getIssuerX500Principal().equals(ca.cert().getSubjectX500Principal());
+            boolean sameCa = CertAuthority.signed(c, ca.cert());
             boolean covers = certCovers(c);
             if (fresh && sameCa && covers) {
                 serverCert = c;
@@ -628,17 +634,11 @@ public final class Server implements AutoCloseable {
             } else {
                 Thread.ofVirtual()
                         .start(() -> {
-                            Identity fresh = directory.effective(directory.ldap().lookup(name));
+                            Identity fresh = directory.signedIn(name, id.via());
                             if (fresh == null) {
                                 c.close();
                             } else {
-                                c.identity(
-                                        new Identity(
-                                                fresh.name(),
-                                                fresh.admin(),
-                                                fresh.inGroups(),
-                                                fresh.outGroups(),
-                                                id.via()));
+                                c.identity(fresh);
                             }
                         });
             }

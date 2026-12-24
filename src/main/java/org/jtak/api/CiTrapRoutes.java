@@ -37,6 +37,7 @@ final class CiTrapRoutes {
     private static final Logger LOG = Logger.getLogger("jtak.citrap");
     static final String TOOL = "citrap";
     private static final int MAX_BYTES = 64 << 20;
+    private static final int COPY_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_REPORT_XML_BYTES = 4 << 20;
     private static final List<String> FIELDS = List.of("type", "title", "userCallsign", "userDescription",
             "dateTimeDescription", "location", "locationDescription", "eventScale", "importance", "status", "tags");
@@ -146,20 +147,40 @@ final class CiTrapRoutes {
     }
 
     private Response post(Request q) throws IOException, InterruptedException {
-        if (!slots.tryAcquire(SLOT_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)) {
-            return error(503, "the server is busy with other reports");
-        }
+        java.nio.file.Path upload = java.nio.file.Files.createTempFile("jtak-report-", ".zip");
         try {
-            return store(q);
+            receive(q, upload);
+            if (!slots.tryAcquire(SLOT_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)) {
+                return error(503, "the server is busy with other reports");
+            }
+            try {
+                return store(q, java.nio.file.Files.readAllBytes(upload));
+            } finally {
+                slots.release();
+            }
         } finally {
-            slots.release();
+            java.nio.file.Files.deleteIfExists(upload);
         }
     }
 
-    private Response store(Request q) throws IOException {
+    // Copies the request body to a file, so slow uploads hold neither memory nor a slot.
+    private static void receive(Request q, java.nio.file.Path to) throws IOException {
+        try (java.io.InputStream in = q.bodyStream(); java.io.OutputStream out = java.nio.file.Files.newOutputStream(to)) {
+            byte[] buffer = new byte[COPY_BUFFER_BYTES];
+            long total = 0;
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                total += n;
+                if (total > MAX_BYTES) {
+                    throw new HttpException(413, "the report is larger than the limit");
+                }
+                out.write(buffer, 0, n);
+            }
+        }
+    }
+
+    private Response store(Request q, byte[] body) throws IOException {
         Identity id = Api.who(q);
         String clientUid = q.query("clientUid", "");
-        byte[] body = q.body(MAX_BYTES);
         Xml report = reportXml(body);
         if (report == null) {
             return error(400, "report.xml not found in the zip");

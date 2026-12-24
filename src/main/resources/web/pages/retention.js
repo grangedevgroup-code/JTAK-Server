@@ -1,5 +1,5 @@
 import { btn, field, flash, h, panel } from "../dom.js";
-import { api } from "../session.js";
+import { api, changeConfig } from "../session.js";
 
 export async function pageRetention() {
   const cfg = await api("GET", "/api/config");
@@ -21,11 +21,11 @@ export async function pageRetention() {
             class: "fields",
             onsubmit: async (e) => {
               e.preventDefault();
-              const c = JSON.parse(JSON.stringify(cfg));
-              c.retention.historyDays = Number(hd.value);
-              c.retention.fileDays = Number(fd.value);
               try {
-                await api("PUT", "/api/config", c);
+                await changeConfig((c) => {
+                  c.retention.historyDays = Number(hd.value);
+                  c.retention.fileDays = Number(fd.value);
+                });
                 flash(note, "ok", "Retention policy saved. It runs every hour.");
               } catch (ex) {
                 flash(note, "error", ex.message);

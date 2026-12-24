@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,9 +56,12 @@ public final class Calls implements AutoCloseable {
         }
     }
 
+    private static final Duration UNANSWERED_LIFE = Duration.ofMinutes(5);
+
     static final class Room {
         final Set<Conn> members = new LinkedHashSet<>();
         final Set<String> invited = new HashSet<>();
+        final Instant created = Instant.now();
     }
 
     private final Supplier<Config> config;
@@ -84,7 +88,12 @@ public final class Calls implements AutoCloseable {
 
     /** The relay's UDP port, where a negative value turns the relay off and an unset value means 3478. */
     int turnPort() {
-        long p = Json.num(cfg(), "turnPort", 0);
+        return turnPort(cfg());
+    }
+
+    /** The relay's UDP port from the call settings, or 0 when the relay is off. */
+    public static int turnPort(Map<String, Object> settings) {
+        long p = Json.num(settings, "turnPort", 0);
         if (p < 0) {
             return 0;
         }
@@ -95,7 +104,7 @@ public final class Calls implements AutoCloseable {
     }
 
     /** The relayed port range from a "low-high" setting, or 49160 to 49200 when it is unset or invalid. */
-    static int[] relayRange(String s) {
+    public static int[] relayRange(String s) {
         String[] parts = (s == null ? "" : s).trim().split("-", 2);
         try {
             int a = Integer.parseInt(parts[0].trim());
@@ -324,6 +333,8 @@ public final class Calls implements AutoCloseable {
         if (!ROOM_ID.matcher(roomId).matches()) {
             return;
         }
+        Instant oldest = Instant.now().minus(UNANSWERED_LIFE);
+        rooms.values().removeIf(r -> r.members.isEmpty() && r.created.isBefore(oldest));
         Room room = rooms.get(roomId);
         if (room == null) {
             room = new Room();

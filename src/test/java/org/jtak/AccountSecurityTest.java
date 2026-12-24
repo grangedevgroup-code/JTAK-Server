@@ -263,4 +263,71 @@ class AccountSecurityTest {
     private static HttpResponse<String> send(HttpRequest.Builder b) throws Exception {
         return HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
     }
+
+    @Test
+    void aLinkWorksForOnlyOneOfManyCallers() throws Exception {
+        String token = server.accounts.issue("reset", "anna", Duration.ofMinutes(5));
+        assertEquals(1, winners(() -> server.accounts.redeem("reset", token) != null));
+    }
+
+    @Test
+    void aRecoveryCodeWorksForOnlyOneOfManyCallers() throws Exception {
+        String[] code = Accounts.recoveryCodes().getFirst();
+        server.accounts.update("anna", a -> {
+            a.put("recovery", List.of(code[1]));
+            return a;
+        });
+        assertEquals(1, winners(() -> server.accounts.useRecoveryCode("anna", code[0])));
+    }
+
+    private static final int CALLERS = 32;
+
+    private static long winners(java.util.concurrent.Callable<Boolean> attempt) throws Exception {
+        java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(CALLERS)) {
+            List<java.util.concurrent.Future<Boolean>> all = new java.util.ArrayList<>();
+            for (int i = 0; i < CALLERS; i++) {
+                all.add(pool.submit(() -> {
+                    go.await();
+                    return attempt.call();
+                }));
+            }
+            go.countDown();
+            long won = 0;
+            for (java.util.concurrent.Future<Boolean> f : all) {
+                won += f.get() ? 1 : 0;
+            }
+            return won;
+        }
+    }
+
+    @Test
+    void settingsRoutesNeverShowSecrets() throws Exception {
+        server.directory.putUser("root", "rootspass1", true, GROUPS, GROUPS);
+        server.config().telegram.put("token", "telegram-secret-value");
+        try {
+            for (String path : List.of("/Marti/api/config", "/Marti/api/cachedConfig")) {
+                HttpResponse<String> r = call("GET", path, ServerTest.basic("root", "rootspass1"), null);
+                assertEquals(200, r.statusCode(), path);
+                assertFalse(r.body().contains("telegram-secret-value"), path);
+            }
+        } finally {
+            server.config().telegram.remove("token");
+        }
+    }
+
+    @Test
+    void clearingBothGroupListsLeavesAnExistingUserWithNone() {
+        server.directory.putUser("gwen", "gwenspass1", false, GROUPS, GROUPS);
+        assertTrue(server.directory.putUser("gwen", "", false, List.of(), List.of()).inGroups().isEmpty());
+    }
+
+    @Test
+    void theSettingsFileIsReadableOnlyByItsOwner() throws Exception {
+        Path file = server.dataDir.resolve("config.json");
+        server.config().save(file);
+        if (Files.getFileStore(file).supportsFileAttributeView("posix")) {
+            assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
+        }
+    }
 }

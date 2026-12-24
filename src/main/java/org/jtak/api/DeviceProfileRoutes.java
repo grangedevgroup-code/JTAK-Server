@@ -229,9 +229,9 @@ final class DeviceProfileRoutes {
     }
 
     private Response delete(Request q) throws IOException {
-        Map<String, Object> p = profiles().get(q.param("name"));
+        Map<String, Object> p = byName(q.param("name"));
         if (p == null) {
-            p = byName(q.param("name"));
+            p = profiles().get(q.param("name"));
         }
         if (p == null) {
             return Response.json(404, Json.map("error", "no such profile"));
@@ -445,7 +445,10 @@ final class DeviceProfileRoutes {
     /** The groups a device sees, from its live connection or else from the signed-in account. */
     Set<String> clientGroups(Request q, String clientUid) {
         Client c = clientUid == null || clientUid.isEmpty() ? null : api.server.broker.byUid(clientUid);
-        Identity id = c != null && c.identity() != null ? c.identity() : Api.who(q);
+        Identity caller = Api.who(q);
+        boolean ownDevice = c != null && c.identity() != null && caller != null
+                && (caller.admin() || c.identity().name().equalsIgnoreCase(caller.name()));
+        Identity id = ownDevice ? c.identity() : caller;
         return id == null ? Set.of() : new LinkedHashSet<>(id.outGroups());
     }
 

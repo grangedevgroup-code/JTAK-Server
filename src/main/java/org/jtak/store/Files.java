@@ -20,7 +20,11 @@ import java.util.function.Predicate;
 
 /** Enterprise sync files: content stored once by SHA-256 with metadata records keyed by uid. */
 public final class Files implements java.io.Closeable {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Files.class.getName());
+    private static final java.time.Duration RECORD_TIME = java.time.Duration.ofHours(1);
     private final Path blobs;
+    // Content stored so recently that its record may not be written yet.
+    private final Map<String, Instant> unrecorded = new java.util.concurrent.ConcurrentHashMap<>();
     private final Collection meta;
     private final AtomicLong nextKey = new AtomicLong();
 
@@ -89,10 +93,15 @@ public final class Files implements java.io.Closeable {
             String hash = HexFormat.of().formatHex(md.digest());
             Path dest = blob(hash);
             java.nio.file.Files.createDirectories(dest.getParent());
-            if (java.nio.file.Files.exists(dest)) {
-                java.nio.file.Files.delete(tmp);
-            } else {
-                java.nio.file.Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
+            synchronized (blobs) {
+                Instant now = Instant.now();
+                unrecorded.values().removeIf(since -> since.isBefore(now.minus(RECORD_TIME)));
+                unrecorded.put(hash, now);
+                if (java.nio.file.Files.exists(dest)) {
+                    java.nio.file.Files.delete(tmp);
+                } else {
+                    java.nio.file.Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
+                }
             }
             return new Stored(hash, size);
         } finally {
@@ -120,6 +129,15 @@ public final class Files implements java.io.Closeable {
             m.put("expiration", -1L);
         }
         meta.put(uid, m);
+        unrecorded.remove(Json.str(m, "hash", ""));
+        String oldHash = old == null ? "" : Json.str(old, "hash", "");
+        if (!oldHash.isEmpty() && !oldHash.equals(Json.str(m, "hash", ""))) {
+            try {
+                dropIfUnused(oldHash);
+            } catch (IOException e) {
+                LOG.log(java.util.logging.Level.WARNING, "could not delete the replaced content " + oldHash, e);
+            }
+        }
         return meta.get(uid);
     }
 
@@ -182,16 +200,7 @@ public final class Files implements java.io.Closeable {
             return false;
         }
         String hash = Json.str(m, "hash", "");
-        boolean used = false;
-        for (Map<String, Object> v : meta.values()) {
-            if (hash.equals(Json.str(v, "hash", ""))) {
-                used = true;
-                break;
-            }
-        }
-        if (!used && validHash(hash)) {
-            java.nio.file.Files.deleteIfExists(blob(hash));
-        }
+        dropIfUnused(hash);
         return true;
     }
 
@@ -200,12 +209,12 @@ public final class Files implements java.io.Closeable {
         if (!validHash(hash)) {
             return;
         }
-        for (Map<String, Object> v : meta.values()) {
-            if (hash.equals(Json.str(v, "hash", ""))) {
+        synchronized (blobs) {
+            if (unrecorded.containsKey(hash) || meta.values().stream().anyMatch(v -> hash.equals(Json.str(v, "hash", "")))) {
                 return;
             }
+            java.nio.file.Files.deleteIfExists(blob(hash));
         }
-        java.nio.file.Files.deleteIfExists(blob(hash));
     }
 
     /** Removes records whose expiration time has passed and returns how many went. */

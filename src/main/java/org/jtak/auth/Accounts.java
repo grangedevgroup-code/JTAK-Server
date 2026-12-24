@@ -61,7 +61,7 @@ public final class Accounts {
         public final String method;
         public final String code;
         final long expires;
-        int tries;
+        private int tries;
 
         Challenge(String user, String method, String code) {
             this.user = user;
@@ -70,6 +70,8 @@ public final class Accounts {
             this.expires = System.currentTimeMillis() + 5 * 60_000L;
         }
     }
+
+    private static final int MAX_CODE_TRIES = 5;
 
     public Accounts(Collection extras, Collection links) {
         this.extras = extras;
@@ -85,7 +87,7 @@ public final class Accounts {
         return !get(user).twoFactor().isEmpty();
     }
 
-    public void update(String user, UnaryOperator<Map<String, Object>> change) {
+    public synchronized void update(String user, UnaryOperator<Map<String, Object>> change) {
         Map<String, Object> m = extras.get(Directory.key(user));
         Map<String, Object> next = change.apply(m == null ? new LinkedHashMap<>() : new LinkedHashMap<>(m));
         if (next.values().stream()
@@ -139,8 +141,7 @@ public final class Accounts {
         if (l == null || !kind.equals(Json.str(l, "kind", "")) || Json.num(l, "expires", 0) < System.currentTimeMillis()) {
             return null;
         }
-        links.delete(id);
-        return Json.str(l, "data", "");
+        return links.delete(id) ? Json.str(l, "data", "") : null;
     }
 
     public String startChallenge(String user, String method, String code) {
@@ -165,11 +166,18 @@ public final class Accounts {
         challenges.remove(id);
     }
 
-    /** Counts a wrong code and drops the challenge after five. */
-    public void wrongCode(String id) {
-        Challenge c = challenges.get(id);
-        if (c != null && ++c.tries >= 5) {
-            challenges.remove(id);
+    /** Counts a try at a code before it is checked, returning null when the challenge is gone or out of tries. */
+    public Challenge tryChallenge(String id) {
+        Challenge c = challenge(id);
+        if (c == null) {
+            return null;
+        }
+        synchronized (c) {
+            c.tries++;
+            if (c.tries >= MAX_CODE_TRIES) {
+                challenges.remove(id);
+            }
+            return c.tries > MAX_CODE_TRIES ? null : c;
         }
     }
 

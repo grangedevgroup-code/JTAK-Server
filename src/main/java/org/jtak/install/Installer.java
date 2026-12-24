@@ -182,6 +182,7 @@ public final class Installer {
                 udp.add((int) rtp + 1);
             }
         }
+        addVoiceAndCallPorts(c, tcp, udp);
         if (org.jtak.util.Json.bool(c.acme, "enabled", false)) {
             long acme = org.jtak.util.Json.num(c.acme, "challengePort", org.jtak.core.LetsEncrypt.DEFAULT_CHALLENGE_PORT);
             if (acme > 0 && acme <= org.jtak.net.Ports.MAX_PORT && !tcp.contains((int) acme)) {
@@ -189,9 +190,33 @@ public final class Installer {
             }
         }
         return new int[][] {
-            tcp.stream().mapToInt(Integer::intValue).toArray(),
+            tcp.stream().distinct().mapToInt(Integer::intValue).toArray(),
             udp.stream().distinct().mapToInt(Integer::intValue).toArray()
         };
+    }
+
+    private static void addVoiceAndCallPorts(org.jtak.Config c, List<Integer> tcp, List<Integer> udp) {
+        if (org.jtak.util.Json.bool(c.voice, "enabled", true)) {
+            long voice = org.jtak.util.Json.num(c.voice, "port", org.jtak.core.Voice.DEFAULT_PORT);
+            if (voice > 0 && voice <= org.jtak.net.Ports.MAX_PORT) {
+                tcp.add((int) voice);
+                udp.add((int) voice);
+            }
+        }
+        int turn = org.jtak.core.Calls.turnPort(c.calls);
+        if (!org.jtak.util.Json.bool(c.calls, "disabled", false) && turn > 0) {
+            udp.add(turn);
+            int[] range = org.jtak.core.Calls.relayRange(org.jtak.util.Json.str(c.calls, "relayPorts", ""));
+            for (int p = range[0]; p <= range[1]; p++) {
+                udp.add(p);
+            }
+        }
+        if (org.jtak.util.Json.bool(c.meshtastic, "enabled", false)) {
+            long mqtt = org.jtak.util.Json.num(c.meshtastic, "brokerPort", org.jtak.Config.DEFAULT_MQTT_PORT);
+            if (mqtt > 0 && mqtt <= org.jtak.net.Ports.MAX_PORT) {
+                tcp.add((int) mqtt);
+            }
+        }
     }
 
     /** The federation ports that are turned on in federation.json, read without writing anything. */
@@ -507,13 +532,15 @@ public final class Installer {
     /** Start, stop and status functions for plain init scripts, which run as root. */
     static String plainInitFunctions(Layout l, String command, String su) {
         String sup = quote(u(supervisePath(l, command)));
-        String pid = quote(u(l.data.resolve(command.equals("run") ? "jtak.pid" : "jtak-agent.pid")));
+        String pid = command.equals("run") ? "jtak.pid" : "jtak-agent.pid";
         String launch = command.equals("run")
                 ? "\t%s firewall --data %s >/dev/null 2>&1 || true\n\t%s \"nohup /bin/sh %s >/dev/null 2>&1 & echo \\$!\" >\"$PIDFILE\""
                         .formatted(quote(u(l.launcher)), quote(u(l.data)), su, sup)
                 : "\tnohup /bin/sh %s >/dev/null 2>&1 &\n\techo $! >\"$PIDFILE\"".formatted(sup);
         return """
-                PIDFILE=%s
+                # Only root can write to this folder, so the server cannot choose what the script stops.
+                if [ -d /run ]; then RUN_DIR=/run; else RUN_DIR=/var/run; fi
+                PIDFILE=$RUN_DIR/%s
                 do_start() {
                 	if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
                 		return 0
@@ -746,6 +773,7 @@ public final class Installer {
                 for (String cmd : List.of("agent", "run")) {
                     String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
                     write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+                    stopWithOldScript(Path.of("/etc/rc.d/" + svc), cmd);
                     write(Path.of("/etc/rc.d/" + svc), openbsdRcScript(layout, cmd), "rwxr-xr-x");
                     run("rcctl", "enable", svc);
                     run("rcctl", "restart", svc);
@@ -804,10 +832,19 @@ public final class Installer {
         }
     }
 
+    // Older scripts kept the process id in the data folder, where the new script does not look for it.
+    private void stopWithOldScript(Path script, String command) throws IOException, InterruptedException {
+        Path oldPid = layout.data.resolve(command.equals("run") ? "jtak.pid" : "jtak-agent.pid");
+        if (Files.isRegularFile(script) && Files.readString(script).contains("PIDFILE=" + quote(u(oldPid)))) {
+            run(script.toString(), "stop");
+        }
+    }
+
     private void installSysvinit() throws IOException, InterruptedException {
         for (String cmd : List.of("agent", "run")) {
             String svc = cmd.equals("run") ? "jtak" : "jtak-agent";
             write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+            stopWithOldScript(Path.of("/etc/init.d/" + svc), cmd);
             write(Path.of("/etc/init.d/" + svc), sysvinitScript(layout, cmd), "rwxr-xr-x");
             if (have("update-rc.d")) {
                 run("update-rc.d", svc, "defaults");

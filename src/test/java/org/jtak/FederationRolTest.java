@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -158,40 +159,81 @@ class FederationRolTest {
         assertNotNull(mission(f, "Op Live"), "a federated delete went through although deletes are off");
     }
 
+    private static HttpResponse<String> uploadPackage(byte[] data, String hash, String auth) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + eHttp + "/Marti/sync/missionupload?hash=" + hash + "&filename=pkg.zip"))
+                .header("Content-Type", "application/zip").POST(HttpRequest.BodyPublishers.ofByteArray(data));
+        if (auth != null) {
+            b.header("Authorization", auth);
+        }
+        return HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static org.jtak.cot.CotEvent share(String hash, String sender, String receiver) {
+        org.jtak.cot.CotEvent share = org.jtak.cot.CotEvent.create("share-" + sender, "b-f-t-r", 300);
+        share.detail.add("fileshare").attr("filename", "pkg.zip").attr("name", "pkg.zip").attr("sha256", hash)
+                .attr("senderUrl", "http://127.0.0.1:" + eHttp + "/Marti/sync/content?hash=" + hash)
+                .attr("sizeInBytes", "5000").attr("senderCallsign", sender).attr("senderUid", sender);
+        share.detail.add("marti").add("dest").attr("callsign", receiver);
+        return share;
+    }
+
+    private static org.jtak.cot.CotEvent nextShare(FederationTest.Tak device) throws InterruptedException {
+        long end = System.currentTimeMillis() + 8000;
+        while (System.currentTimeMillis() < end) {
+            org.jtak.cot.CotEvent ev = device.events.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (ev != null && ev.type.equals("b-f-t-r")) {
+                return ev;
+            }
+        }
+        return null;
+    }
+
+    private static byte[] packageData(int seed) {
+        byte[] data = new byte[5000];
+        new java.util.Random(seed).nextBytes(data);
+        return data;
+    }
+
+    private static String sha256(byte[] data) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+    }
+
     @Test
     void aDataPackageSentToAFederatedCallsignArrivesWithALocalLink() throws Exception {
-        byte[] data = new byte[5000];
-        new java.util.Random(7).nextBytes(data);
-        String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
-        HttpResponse<String> up = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
-                URI.create("http://127.0.0.1:" + eHttp + "/Marti/sync/missionupload?hash=" + hash + "&filename=pkg.zip"))
-                .header("Authorization", ALICE).header("Content-Type", "application/zip")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(data)).build(), HttpResponse.BodyHandlers.ofString());
+        byte[] data = packageData(7);
+        String hash = sha256(data);
+        HttpResponse<String> up = uploadPackage(data, hash, null);
         assertEquals(200, up.statusCode(), up.body());
         try (FederationTest.Tak te = new FederationTest.Tak(TCP.get("Echo"));
                 FederationTest.Tak tf = new FederationTest.Tak(TCP.get("Foxtrot"))) {
             te.sa("PKG-SENDER", "PkgSender");
             tf.sa("PKG-RECEIVER", "PkgReceiver");
             FederationTest.await(() -> e.broker.byCallsign("PkgReceiver") != null, 5000);
-            org.jtak.cot.CotEvent share = org.jtak.cot.CotEvent.create("share-1", "b-f-t-r", 300);
-            share.detail.add("fileshare").attr("filename", "pkg.zip").attr("name", "pkg.zip").attr("sha256", hash)
-                    .attr("senderUrl", "http://127.0.0.1:" + eHttp + "/Marti/sync/content?hash=" + hash)
-                    .attr("sizeInBytes", "5000").attr("senderCallsign", "PkgSender").attr("senderUid", "PKG-SENDER");
-            share.detail.add("marti").add("dest").attr("callsign", "PkgReceiver");
-            te.out.write(share.toXmlString().getBytes(StandardCharsets.UTF_8));
+            te.out.write(share(hash, "PkgSender", "PkgReceiver").toXmlString().getBytes(StandardCharsets.UTF_8));
             te.out.flush();
-            org.jtak.cot.CotEvent got = null;
-            long end = System.currentTimeMillis() + 8000;
-            while (got == null && System.currentTimeMillis() < end) {
-                org.jtak.cot.CotEvent ev = tf.events.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
-                if (ev != null && ev.type.equals("b-f-t-r")) {
-                    got = ev;
-                }
-            }
+            org.jtak.cot.CotEvent got = nextShare(tf);
             assertNotNull(got, "the receiver never got the data package");
             String url = got.detail.child("fileshare").attr("senderUrl");
             assertTrue(url.startsWith("http://127.0.0.1:" + fHttp + "/"), url);
             assertTrue(f.files.exists(hash));
+        }
+    }
+
+    @Test
+    void aDeviceCannotSendAFederateAPackageItMayNotSee() throws Exception {
+        byte[] data = packageData(8);
+        String hash = sha256(data);
+        assertEquals(200, uploadPackage(data, hash, ALICE).statusCode());
+        try (FederationTest.Tak te = new FederationTest.Tak(TCP.get("Echo"));
+                FederationTest.Tak tf = new FederationTest.Tak(TCP.get("Foxtrot"))) {
+            te.sa("LEAK-SENDER", "LeakSender");
+            tf.sa("LEAK-RECEIVER", "LeakReceiver");
+            FederationTest.await(() -> e.broker.byCallsign("LeakReceiver") != null, 5000);
+            te.out.write(share(hash, "LeakSender", "LeakReceiver").toXmlString().getBytes(StandardCharsets.UTF_8));
+            te.out.flush();
+            assertNotNull(nextShare(tf), "the share itself still arrives");
+            assertFalse(f.files.exists(hash), "the federate got a file its sender may not see");
         }
     }
 }

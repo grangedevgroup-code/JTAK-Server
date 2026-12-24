@@ -397,4 +397,18 @@ public final class CertAuthority {
         return "-----BEGIN CERTIFICATE-----\n" + java.util.Base64.getMimeEncoder(64, new byte[] {'\n'})
                 .encodeToString(cert.getEncoded()) + "\n-----END CERTIFICATE-----\n";
     }
+
+    /** True when the authority's key signed this certificate, not only an authority of the same name. */
+    public static boolean signed(X509Certificate cert, X509Certificate authority) {
+        if (!authority.getSubjectX500Principal().equals(cert.getIssuerX500Principal())) {
+            return false;
+        }
+        try {
+            cert.verify(authority.getPublicKey());
+            return true;
+        } catch (GeneralSecurityException e) {
+            // Another authority with the same name signed the certificate.
+            return false;
+        }
+    }
 }

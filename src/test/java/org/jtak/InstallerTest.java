@@ -1,5 +1,6 @@
 package org.jtak;
 
+import org.jtak.core.Voice;
 import org.jtak.install.Installer;
 import org.junit.jupiter.api.Test;
 
@@ -107,15 +108,17 @@ class InstallerTest {
     @Test
     void firewallPortsFollowTheConfiguration() throws Exception {
         Config c = new Config();
+        c.calls.put("disabled", true);
         Path data = Files.createTempDirectory("jtak-fw");
         int[][] p = Installer.ports(c, data);
-        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 8554, 1935}, p[0]);
-        assertArrayEquals(new int[] {c.udpPort, 8000, 8001}, p[1]);
+        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 8554, 1935, Voice.DEFAULT_PORT}, p[0]);
+        assertArrayEquals(new int[] {c.udpPort, 8000, 8001, Voice.DEFAULT_PORT}, p[1]);
         c.video.put("enabled", false);
         c.acme.put("enabled", true);
         p = Installer.ports(c, data);
-        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 80}, p[0]);
-        assertArrayEquals(new int[] {c.udpPort}, p[1]);
+        assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, Voice.DEFAULT_PORT, 80}, p[0]);
+        assertArrayEquals(new int[] {c.udpPort, Voice.DEFAULT_PORT}, p[1]);
+        c.voice.put("enabled", false);
         c.acme.put("enabled", false);
         Files.writeString(data.resolve("federation.json"), "{\"enabled\":false,\"v1Port\":9000,\"v2Port\":9001}");
         assertEquals(5, Installer.ports(c, data)[0].length);
@@ -125,6 +128,21 @@ class InstallerTest {
         p = Installer.ports(c, data);
         assertArrayEquals(new int[] {c.tcpPort, c.tlsPort, c.httpPort, c.httpsPort, c.enrollPort, 9101, 9102}, p[0]);
         assertEquals(0, p[1].length);
+    }
+
+    @Test
+    void firewallOpensTheCallRelayUnlessCallsAreOff() throws Exception {
+        Config c = new Config();
+        Path data = Files.createTempDirectory("jtak-fw-calls");
+        c.calls.put("turnPort", 3478);
+        c.calls.put("relayPorts", "50000-50002");
+        assertTrue(udpPorts(c, data).containsAll(List.of(3478, 50000, 50001, 50002)));
+        c.calls.put("disabled", true);
+        assertFalse(udpPorts(c, data).contains(3478));
+    }
+
+    private static List<Integer> udpPorts(Config c, Path data) {
+        return java.util.Arrays.stream(Installer.ports(c, data)[1]).boxed().toList();
     }
 
     @Test

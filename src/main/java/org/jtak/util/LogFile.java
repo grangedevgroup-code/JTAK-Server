@@ -37,6 +37,14 @@ public final class LogFile extends Handler {
 
     private void rotate() throws IOException {
         out.close();
+        try {
+            shift();
+        } finally {
+            open();
+        }
+    }
+
+    private void shift() throws IOException {
         for (int k = keep; k >= 1; k--) {
             Path from = k == 1 ? file : file.resolveSibling(file.getFileName() + "." + (k - 1));
             Path to = file.resolveSibling(file.getFileName() + "." + k);
@@ -47,7 +55,6 @@ public final class LogFile extends Handler {
         if (keep == 0) {
             Files.deleteIfExists(file);
         }
-        open();
     }
 
     @Override

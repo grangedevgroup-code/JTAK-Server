@@ -224,6 +224,19 @@ class OidcTest {
     }
 
     @Test
+    void aTokenForAnotherAppIsRefusedWhenNoAudienceIsSet() throws Exception {
+        Object audience = server.config().oauth.remove("audience");
+        try {
+            Map<String, Object> other = claims("olivia", List.of("Blue"));
+            other.put("aud", "someone-else");
+            assertEquals(401, me(jwt("RS256", "k1", rsa.getPrivate(), other)));
+            assertEquals(200, me(jwt("RS256", "k1", rsa.getPrivate(), claims("olivia", List.of("Blue")))));
+        } finally {
+            server.config().oauth.put("audience", audience);
+        }
+    }
+
+    @Test
     void dashboardSignInRunsThroughTheProvider() throws Exception {
         assertTrue(get("/api/auth/options", null, null).body().contains("\"external\":\"Test IdP\""));
         assertTrue(get("/.well-known/openid-configuration", null, null).body().contains(issuer + "/token"));

@@ -434,7 +434,8 @@ final class SyncRoutes {
         }
         String sort = q.query("sort", "submitted");
         boolean asc = Boolean.parseBoolean(q.query("ascending", "false"));
-        Comparator<Map<String, Object>> cmp = Comparator.comparing(r -> Json.str(r, sort, ""));
+        Comparator<Map<String, Object>> cmp = all.stream().allMatch(r -> r.get(sort) instanceof Number)
+                ? Comparator.comparingDouble(r -> Json.dbl(r, sort, 0)) : Comparator.comparing(r -> Json.str(r, sort, ""));
         all.sort(asc ? cmp : cmp.reversed());
         int limit = (int) Math.min(1000, Math.max(1, MartiRoutes.parseLong(q.query("limit"), 100)));
         long page = Math.clamp(MartiRoutes.parseLong(q.query("page"), 0), 0, all.size());

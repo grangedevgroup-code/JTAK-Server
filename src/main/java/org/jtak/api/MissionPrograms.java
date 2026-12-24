@@ -236,18 +236,20 @@ final class MissionPrograms {
                     rec.put("alt", Json.dbl(rr, "altitude", 0));
                 }
             }
-            federation.files().record(rec);
+            federation.files().recordUnlessTaken(rec, old -> Json.str(old, "hash", "").equals(got) && sharesGroup(old, in.groups()));
             MissionFederation.LOG.info("federated file received: " + name + " (" + data.length + " bytes) from " + in.from());
             return true;
         }
         if (in.op().equals("update")) {
-            Map<String, Object> res = Files.validHash(hash) ? federation.files().get(hash) : null;
+            Map<String, Object> res = Files.validHash(hash)
+                    ? federation.files().get(hash, old -> sharesGroup(old, in.groups())) : null;
             if (res == null) {
                 return false;
             }
             Map<String, Object> upd = new LinkedHashMap<>(res);
             long exp = Json.num(rr, "expiration", 0);
-            if (exp != 0) {
+            boolean sooner = MissionFederation.endsSooner(exp, Json.num(res, "expiration", -1));
+            if (exp != 0 && (!sooner || federation.rol().deleteAllowed())) {
                 upd.put("expiration", exp);
             }
             if (!Json.strings(rr, "keywords").isEmpty()) {
@@ -265,5 +267,9 @@ final class MissionPrograms {
             return true;
         }
         return false;
+    }
+
+    private static boolean sharesGroup(Map<String, Object> file, List<String> groups) {
+        return Json.strings(file, "groups").stream().anyMatch(groups::contains);
     }
 }

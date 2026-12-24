@@ -49,13 +49,15 @@ public final class Broker implements AutoCloseable {
     static final class Session {
         final Socket socket;
         final String id;
+        final String user;
         final List<String> subs = new CopyOnWriteArrayList<>();
         final BlockingQueue<byte[]> out = new ArrayBlockingQueue<>(OUTBOX_PACKETS);
         volatile boolean done;
 
-        Session(Socket socket, String id) {
+        Session(Socket socket, String id, String user) {
             this.socket = socket;
             this.id = id;
+            this.user = user;
         }
 
         boolean subscribed(String topic) {
@@ -141,7 +143,7 @@ public final class Broker implements AutoCloseable {
             }
             String clientId = connect.clientId();
             int keepAlive = connect.keepAliveSeconds();
-            s = new Session(c, clientId);
+            s = new Session(c, clientId, connect.user());
             sessions.add(s);
             Session ses = s;
             Thread.ofPlatform().daemon().name("mqtt-out").start(ses::writer);
@@ -168,7 +170,7 @@ public final class Broker implements AutoCloseable {
     }
 
     /** What an accepted client asked for when it connected. */
-    private record Connect(String clientId, int keepAliveSeconds) {
+    private record Connect(String clientId, String user, int keepAliveSeconds) {
     }
 
     /** Reads the first packet, and gives null for a client that is refused. */
@@ -203,7 +205,7 @@ public final class Broker implements AutoCloseable {
             LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + c.getRemoteSocketAddress());
             return null;
         }
-        return new Connect(clientId, keepAlive);
+        return new Connect(clientId, user, keepAlive);
     }
 
     /** Handles one packet, and gives false when the connection should end. */
@@ -280,6 +282,15 @@ public final class Broker implements AutoCloseable {
             s.subs.remove(r.string());
         }
         s.send(encode(Packets.UNSUBACK, 0, u16(id)));
+    }
+
+    /** Drops every client signed in with this user name. */
+    public void disconnect(String user) {
+        for (Session s : sessions) {
+            if (s.user.equalsIgnoreCase(user)) {
+                s.close();
+            }
+        }
     }
 
     @Override

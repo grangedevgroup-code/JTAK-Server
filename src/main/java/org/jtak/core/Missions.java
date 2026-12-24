@@ -25,6 +25,7 @@ import java.util.Map;
 
 /** Data sync missions, their stored CoT and signed mission tokens. */
 public final class Missions implements java.io.Closeable {
+    private static final String ACCESS_VERSION = "accessVersion";
     public static final String OWNER = "MISSION_OWNER";
     public static final String SUBSCRIBER = "MISSION_SUBSCRIBER";
     public static final String READONLY = "MISSION_READONLY_SUBSCRIBER";
@@ -380,16 +381,28 @@ public final class Missions implements java.io.Closeable {
         return c;
     }
 
-    /** Signs a mission token for a client uid and mission. */
-    public String signToken(String sub, String user, String mission, String guid) {
+    /** Signs a mission token for a client uid, which stops working when the mission's access changes. */
+    public String signToken(String sub, String user, Map<String, Object> m) {
         byte[] jti = new byte[9];
         RANDOM.nextBytes(jti);
         Map<String, Object> claims = Json.map("jti", Base64.getUrlEncoder().withoutPadding().encodeToString(jti),
                 "iat", Instant.now().getEpochSecond(), "sub", sub == null ? "" : sub, "iss", "JTAK-Server",
-                "SUB_USER", user == null ? "" : user, "MISSION_NAME", mission, "MISSION_GUID", guid);
+                "SUB_USER", user == null ? "" : user, "MISSION_NAME", Json.str(m, "name", ""), "MISSION_GUID", Json.str(m, "guid", ""),
+                ACCESS_VERSION, Json.num(m, ACCESS_VERSION, 0));
         String body = JWT_HEADER + "." + Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(Json.write(claims).getBytes(StandardCharsets.UTF_8));
         return body + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(body));
+    }
+
+    /** Ends every token issued for a mission so far. */
+    public static void endTokens(Map<String, Object> m) {
+        m.put(ACCESS_VERSION, Json.num(m, ACCESS_VERSION, 0) + 1);
+    }
+
+    /** True when the token's claims still open this mission. */
+    public static boolean opens(Map<String, Object> claims, Map<String, Object> m) {
+        return claims != null && Json.str(claims, "MISSION_GUID", "").equals(Json.str(m, "guid", ""))
+                && Json.num(claims, ACCESS_VERSION, 0) == Json.num(m, ACCESS_VERSION, 0);
     }
 
     /** Returns the claims of a valid mission token, or null. */
@@ -422,6 +435,12 @@ public final class Missions implements java.io.Closeable {
         }
     }
 
+    /** True for reports and for the checklist template container, which stay however long nobody edits them. */
+    public static boolean isBuiltIn(Map<String, Object> m) {
+        return Json.str(m, "tool", "").equalsIgnoreCase("citrap")
+                || Json.str(m, "name", "").equalsIgnoreCase("exchecktemplates");
+    }
+
     /** Deletes missions past their expiration time or idle longer than the given days. */
     public synchronized List<String> expire(int idleDays) {
         List<String> gone = new ArrayList<>();
@@ -429,7 +448,7 @@ public final class Missions implements java.io.Closeable {
         for (Map<String, Object> m : db.values()) {
             long exp = Json.num(m, "expiration", -1);
             boolean expired = exp > 0 && exp < now;
-            if (!expired && idleDays > 0) {
+            if (!expired && idleDays > 0 && !isBuiltIn(m)) {
                 String last = Json.str(m, "created", Instant.now().toString());
                 List<Map<String, Object>> ch = list(m, "changes");
                 if (!ch.isEmpty()) {

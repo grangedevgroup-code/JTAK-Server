@@ -19,6 +19,8 @@ import static org.jtak.media.Fmp4.u64;
 
 /** Writes live fragments into an ordinary MP4 file with its index at the front, so any player can open and seek it. */
 public final class Mp4Writer implements AutoCloseable {
+    private static final String WORKING_PREFIX = ".recording-";
+    private static final String WORKING_SUFFIX = ".tmp";
     // The iso5 brand version and the reserved bytes of a handler box, as the MP4 format writes them.
     private static final int FTYP_MINOR_VERSION = 512;
     private static final int HDLR_RESERVED_BYTES = 12;
@@ -36,7 +38,7 @@ public final class Mp4Writer implements AutoCloseable {
     public Mp4Writer(Path path, byte[] sps, byte[] pps, H264.SpsInfo info) throws IOException {
         Files.createDirectories(path.getParent());
         this.path = path;
-        this.data = Files.createTempFile(path.getParent(), ".recording-", ".tmp");
+        this.data = Files.createTempFile(path.getParent(), WORKING_PREFIX, WORKING_SUFFIX);
         this.out = new java.io.BufferedOutputStream(Files.newOutputStream(data), 1 << 16);
         this.sps = sps;
         this.pps = pps;
@@ -239,5 +241,11 @@ public final class Mp4Writer implements AutoCloseable {
         } finally {
             Files.deleteIfExists(data);
         }
+    }
+
+    /** True for the file that holds a recording's data until the recording ends. */
+    public static boolean isWorkingFile(Path p) {
+        String name = p.getFileName().toString();
+        return name.startsWith(WORKING_PREFIX) && name.endsWith(WORKING_SUFFIX);
     }
 }

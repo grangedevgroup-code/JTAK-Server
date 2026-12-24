@@ -109,6 +109,9 @@ final class MissionInvites {
             if (!INVITE_TYPES.contains(Json.str(inv, "type", "").toLowerCase(Locale.ROOT))) {
                 return MissionRoutes.error(400, "invalid invitation type " + Json.str(inv, "type", ""));
             }
+            if (!mayGrant(q, m, Json.str(inv, "role", ""))) {
+                return MissionRoutes.error(403, "your mission role does not allow inviting someone as " + Json.str(inv, "role", ""));
+            }
         }
         m = missions.ms().update(MissionRoutes.name(m), x -> {
             List<Map<String, Object>> cur = Missions.list(x, "invites");
@@ -122,6 +125,13 @@ final class MissionInvites {
             deliverInvite(m, inv);
         }
         return Response.empty(200);
+    }
+
+    // An invitation may carry a role above the sender's own only when the sender sets roles in this mission.
+    private boolean mayGrant(Request q, Map<String, Object> m, String role) {
+        String own = missions.callerRole(q, m);
+        return role.isEmpty() || Missions.allows(own, "MISSION_SET_ROLE")
+                || Missions.permissions(own).containsAll(Missions.permissions(role));
     }
 
     private void deliverInvite(Map<String, Object> m, Map<String, Object> inv) {
@@ -144,7 +154,7 @@ final class MissionInvites {
             if (match) {
                 CotEvent e = missions.notices.missionEvent(m, "t-x-m-i", "INVITE", Json.str(inv, "creatorUid", ""));
                 Xml mn = e.detail.child("mission");
-                mn.attr("token", missions.ms().signToken(uid, "", MissionRoutes.name(m), Json.str(m, "guid", "")));
+                mn.attr("token", missions.ms().signToken(uid, "", m));
                 MissionSubscriptions.addRoleXml(mn, role);
                 c.send(Message.server(e));
             }
@@ -185,7 +195,7 @@ final class MissionInvites {
                         "creatorUid", Json.str(inv, "creatorUid", ""),
                         "createTime", Missions.isoOf(Json.str(inv, "created", "")),
                         "token", invited
-                                ? missions.ms().signToken(uid, "", MissionRoutes.name(m), Json.str(m, "guid", "")) : ""));
+                                ? missions.ms().signToken(uid, "", m) : ""));
             }
         }
         return Response.apiResult("MissionInvitation", data);

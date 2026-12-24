@@ -320,6 +320,18 @@ public final class Mumble implements AutoCloseable {
         return true;
     }
 
+    /** Disconnects a user whose account is gone or whose groups or rights changed since they signed in. */
+    public void recheck(String name, Identity current) {
+        List<User> changed;
+        synchronized (this) {
+            changed = users.values().stream().filter(u -> u.name.equalsIgnoreCase(name))
+                    .filter(u -> current == null || u.admin != current.admin() || !u.groups.equals(current.groups())).toList();
+        }
+        for (User u : changed) {
+            kick(u.session, "your account changed; connect again");
+        }
+    }
+
     /** Accepts TLS connections on the listener until it closes. */
     public void serve(ServerSocket ln) {
         synchronized (this) {
@@ -635,7 +647,11 @@ public final class Mumble implements AutoCloseable {
         Pb.Msg m = Pb.parse(payload);
         switch (type) {
             case PING -> answerPing(u, m);
-            case UDP_TUNNEL -> voice.voice(u, payload);
+            case UDP_TUNNEL -> {
+                // Voice inside the TCP connection means the client's UDP path stopped working.
+                u.udpAddr = null;
+                voice.voice(u, payload);
+            }
             case USER_STATE -> {
                 if (m != null) {
                     userState(u, m);

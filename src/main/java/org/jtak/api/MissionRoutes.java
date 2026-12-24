@@ -28,6 +28,7 @@ import static org.jtak.api.Api.USER;
 
 /** The Marti mission API: data sync missions, subscriptions, roles, contents, logs, layers and invitations. */
 final class MissionRoutes {
+    private static final String MISSIONS_PATH = "/Marti/api/missions/";
     // Mission, keyword and layer names may be up to 255 characters, the limit TAK clients use.
     static final String PROTECTED = "this mission is protected; give its password or ask its owner for an invitation";
     private static final List<String> CONTENT_FIELDS = List.of("items", "contents", "feeds", "mapLayers", "externalData",
@@ -84,9 +85,20 @@ final class MissionRoutes {
     record Target(String name, String guid) {
     }
 
+    // The folders after the missions address, decoded one by one so a name may hold an escaped slash.
+    private static List<String> segments(Request q) {
+        int end = q.target.indexOf('?');
+        String raw = end < 0 ? q.target : q.target.substring(0, end);
+        String decoded = q.param("path");
+        if (!raw.startsWith(MISSIONS_PATH)) {
+            return decoded == null || decoded.isEmpty() ? List.of() : Arrays.asList(decoded.split("/"));
+        }
+        String rest = raw.substring(MISSIONS_PATH.length());
+        return rest.isEmpty() ? List.of() : Arrays.stream(rest.split("/")).map(Request::decodePath).toList();
+    }
+
     private Response dispatch(Request q) throws Exception {
-        String path = q.param("path");
-        List<String> seg = path == null || path.isEmpty() ? List.of() : Arrays.asList(path.split("/"));
+        List<String> seg = segments(q);
         try {
             return route(q, seg);
         } catch (MissionException e) {
@@ -189,7 +201,7 @@ final class MissionRoutes {
             case "kml" -> contents.kml(q, t);
             case "archive" -> contents.archive(q, t);
             case "keywords" -> settings.keywords(q, t, c.argument());
-            case "password" -> settings.password(q, t);
+            case "password" -> c.reads() ? unknown() : settings.password(q, t);
             case "expiration" -> settings.expiration(q, t);
             case "invite" -> inviteRoute(c);
             case "invitations" -> invites.invitations(q, t);
@@ -261,7 +273,7 @@ final class MissionRoutes {
             Map<String, Object> p = ms().byGuid(path.get(2));
             return settings.setParent(c.q(), c.t(), p == null ? path.get(2) : Json.str(p, "name", ""));
         }
-        if (path.size() == 2 || c.deletes()) {
+        if (!c.reads() && path.size() == 2 || c.deletes()) {
             return settings.setParent(c.q(), c.t(), c.argument());
         }
         return settings.parent(c.q(), c.t());
@@ -393,7 +405,7 @@ final class MissionRoutes {
         boolean tokenFits = tok != null && !user.isEmpty()
                 && Json.str(tok, "sub", "").equals(Json.str(sub, "clientUid", ""))
                 && Json.str(tok, "SUB_USER", "").equalsIgnoreCase(user)
-                && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
+                && Missions.opens(tok, m);
         return tokenFits || !id.anonymous() && !user.isEmpty() && id.name().equalsIgnoreCase(user);
     }
 
@@ -448,7 +460,7 @@ final class MissionRoutes {
             }
         }
         Map<String, Object> tok = missionToken(q);
-        if (tok != null && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""))) {
+        if (Missions.opens(tok, m)) {
             return Missions.normalizeRole(Json.str(m, "defaultRole", ""));
         }
         if (Json.bool(m, "inviteOnly", false) || !Json.str(m, "passwordHash", "").isEmpty()) {
@@ -486,7 +498,7 @@ final class MissionRoutes {
 
     boolean hasTokenFor(Request q, Map<String, Object> m) {
         Map<String, Object> token = missionToken(q);
-        return token != null && Json.str(token, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
+        return Missions.opens(token, m);
     }
 
     /** True when the caller belongs to the mission, was invited to it or sent its password. */
@@ -822,7 +834,11 @@ final class MissionRoutes {
                 "nodeId", api.config().nodeId, "total", found.size()));
     }
 
-    private boolean mayCreate(Identity id) {
+    /** True when the server's group rule lets this identity create missions. */
+    boolean mayCreate(Identity id) {
+        if (id.admin()) {
+            return true;
+        }
         String re = policy().createGroupsRegex();
         if (re == null || re.isEmpty()) {
             return true;
@@ -867,7 +883,7 @@ final class MissionRoutes {
         synchronized (ms()) {
             m = ms().get(nm);
             isNew = m == null;
-            if (isNew && !id.admin() && !mayCreate(id)) {
+            if (isNew && !mayCreate(id)) {
                 return error(403, "you are not in a group allowed to create missions");
             }
             if (!isNew) {
@@ -929,7 +945,7 @@ final class MissionRoutes {
         }
         Map<String, Object> out = missionJson(Api.who(q), m, Opts.NONE);
         if (!creator.isEmpty()) {
-            out.put("token", ms().signToken(creator, id.name(), nm, Json.str(m, "guid", "")));
+            out.put("token", ms().signToken(creator, id.name(), m));
         }
         if (isNew) {
             out.put("ownerRole", Missions.roleJson(Missions.OWNER));

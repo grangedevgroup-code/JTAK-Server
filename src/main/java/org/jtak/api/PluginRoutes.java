@@ -131,7 +131,7 @@ final class PluginRoutes {
         r.add("GET", "/api/packages/repositories.inf", USER, q -> repositories());
         r.add("GET", "/api/packages/{atak}/product.infz", USER, q -> productInfz(q.param("atak")));
         r.add("GET", "/api/packages/{atak}/product.inf", USER, q -> productInf(q.param("atak")));
-        r.add("GET", "/api/packages/{atak}/{file}", USER, q -> repoFile(q.param("file")));
+        r.add("GET", "/api/packages/{atak}/{file}", USER, q -> repoFile(q.param("atak"), q.param("file")));
     }
 
     /** The path after /plugins/name/, as the client sent it, with its trailing slash kept. */
@@ -284,6 +284,19 @@ final class PluginRoutes {
         return Response.apiResult("java.lang.Boolean", true);
     }
 
+    // True when a path has a dot folder, also when its dots or slashes are percent encoded any number of times.
+    static boolean leavesFolder(String path) {
+        String p = path;
+        for (int i = 0; i <= path.length() && p.contains("%"); i++) {
+            String next = p.replaceAll("(?i)%25", "%").replaceAll("(?i)%2e", ".").replaceAll("(?i)%2f", "/").replaceAll("(?i)%5c", "/");
+            if (next.equals(p)) {
+                break;
+            }
+            p = next;
+        }
+        return List.of(p.replace('\\', '/').split("/")).stream().anyMatch(s -> s.equals(".") || s.equals(".."));
+    }
+
     /** Passes a request to a plugin's own web server with the caller's identity in headers. */
     private Response proxy(Request q, String name, String rest) throws Exception {
         ServerPlugins.Def def = plugins().def(name);
@@ -293,6 +306,9 @@ final class PluginRoutes {
         Map<String, Object> man = plugins().manifest(def);
         if (!Json.bool(man, "http", false)) {
             return Response.json(404, Json.map("error", "the plugin has no web interface"));
+        }
+        if (leavesFolder(rest)) {
+            return Response.json(400, Json.map("error", "the address may not contain . or .. as a folder"));
         }
         boolean open = Json.bool(man, "public", false) && (rest.equals("public") || rest.startsWith("public/"));
         if (!open) {
@@ -471,7 +487,7 @@ final class PluginRoutes {
                     List<String> groups =
                             from == null || from.identity() == null
                                     ? List.of()
-                                    : new ArrayList<>(from.identity().outGroups());
+                                    : new ArrayList<>(from.identity().inGroups());
                     i.ws.sendText(Json.write(Json.map("id", id, "xml", cur.toXmlString(), "type", cur.type,
                             "uid", cur.uid, "source", from == null || from.uid == null ? "" : from.uid, "groups", groups)));
                     Map<String, Object> v = f.get(i.timeout, TimeUnit.MILLISECONDS);
@@ -708,8 +724,8 @@ final class PluginRoutes {
     }
 
     /** Serves an APK by its file name, or null when the repository has no such file. */
-    Response repoFile(String name) throws IOException {
-        for (Map<String, Object> m : repoList()) {
+    Response repoFile(String atak, String name) throws IOException {
+        for (Map<String, Object> m : forAtak(atak)) {
             if (Json.str(m, "file", "").equals(name)) {
                 Path p = repoDir().resolve(Json.str(m, "hash", "") + ".apk");
                 if (Files.exists(p)) {

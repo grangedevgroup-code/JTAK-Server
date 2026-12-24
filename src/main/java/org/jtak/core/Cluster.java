@@ -65,6 +65,10 @@ public final class Cluster {
         }
     }
 
+    private static final long NANOS_PER_MILLISECOND = 1_000_000L;
+    private static final Duration DELETION_MEMORY = Duration.ofDays(90);
+    private static final Duration FILE_CHECK_INTERVAL = Duration.ofMinutes(5);
+
     static final List<Store> STORES = List.of(
             new Store("db", "users.jsonl", false), new Store("db", "groups.jsonl", false),
             new Store("db", "inactive-groups.jsonl", false), new Store("db", "certificates.jsonl", false),
@@ -85,6 +89,7 @@ public final class Cluster {
     private final Map<String, String> dialState = new ConcurrentHashMap<>();
     private final HttpClient http;
     private volatile boolean closed;
+    private final AtomicBoolean fetchingMissing = new AtomicBoolean();
 
     /** One connected node. */
     static final class Link {
@@ -132,6 +137,20 @@ public final class Cluster {
                 return false;
             }
             return true;
+        }
+
+        /** Queues a message, waiting while the queue is full, or returns false when the link ended. */
+        boolean sendWaiting(String msg) {
+            try {
+                while (!done.get()) {
+                    if (out.offer(msg, QUEUE_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                        return true;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return false;
         }
     }
 
@@ -182,7 +201,7 @@ public final class Cluster {
 
     private long tick() {
         while (true) {
-            long now = System.currentTimeMillis() * 1_000_000L;
+            long now = System.currentTimeMillis() * NANOS_PER_MILLISECOND;
             long cur = clock.get();
             long next = Math.max(now, cur + 1);
             if (clock.compareAndSet(cur, next)) {
@@ -210,6 +229,7 @@ public final class Cluster {
         server.broker.onIdentified(c -> presence(c, true));
         server.broker.onLeave(c -> presence(c, false));
         if (enabled()) {
+            forgetOldDeletions();
             stamp();
             dialAll();
         }
@@ -224,17 +244,32 @@ public final class Cluster {
         broadcast(Json.write(Json.map("t", "kv", "c", id, "k", key, "v", deleted ? null : value, "d", deleted, "ts", ts)), null);
     }
 
+    // Drops deletion marks older than any node is expected to stay away.
+    private void forgetOldDeletions() {
+        long oldest = (System.currentTimeMillis() - DELETION_MEMORY.toMillis()) * NANOS_PER_MILLISECOND;
+        for (String k : versions.keys()) {
+            Map<String, Object> v = versions.get(k);
+            if (v != null && Json.bool(v, "d", false) && Json.num(v, "t", 0) < oldest) {
+                versions.delete(k);
+            }
+        }
+    }
+
     /** Gives every existing record a version the first time the cluster is turned on. */
     private void stamp() {
         if (versions.size() > 0) {
             return;
         }
+        stampAll(tick());
+    }
+
+    /** Gives every record this version, where zero lets any other node's copy win. */
+    private void stampAll(long ts) {
         for (Store s : STORES) {
             Collection c = Collection.find(dir(s), s.name());
             if (c == null) {
                 continue;
             }
-            long ts = tick();
             for (String k : c.keys()) {
                 versions.put(vkey(s.id(), k), Json.map("t", ts, "d", false));
             }
@@ -313,6 +348,29 @@ public final class Cluster {
 
     static Path blobPath(Path storeDir, String hash) {
         return storeDir.resolve("blobs").resolve(hash.substring(0, 2)).resolve(hash);
+    }
+
+    // Copies every file a record names that is not on this node, such as one an earlier transfer lost.
+    private void fetchMissingBlobs() {
+        if (!fetchingMissing.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            for (Store s : STORES) {
+                Collection c = s.blobs() ? Collection.find(dir(s), s.name()) : null;
+                if (c == null) {
+                    continue;
+                }
+                for (Map<String, Object> v : c.values()) {
+                    String hash = Json.str(v, "hash", "");
+                    if (org.jtak.store.Files.validHash(hash) && !Files.exists(blobPath(dir(s), hash))) {
+                        fetchBlob(s, hash);
+                    }
+                }
+            }
+        } finally {
+            fetchingMissing.set(false);
+        }
     }
 
     private void fetchBlob(Store s, String hash) {
@@ -455,8 +513,13 @@ public final class Cluster {
                 l.send(Json.write(Json.map("t", "members", "urls", others)));
             }
             Thread.ofVirtual().name("cluster-snap-" + l.name).start(() -> snapshot(l));
+            Instant nextFileCheck = Instant.now().plus(FILE_CHECK_INTERVAL);
             while (!l.done.get() && !closed) {
                 Map<String, Object> m = incoming.poll(1, TimeUnit.SECONDS);
+                if (l.synced && Instant.now().isAfter(nextFileCheck)) {
+                    nextFileCheck = Instant.now().plus(FILE_CHECK_INTERVAL);
+                    Thread.ofVirtual().name("cluster-missing-files").start(this::fetchMissingBlobs);
+                }
                 if (m == null) {
                     continue;
                 }
@@ -490,24 +553,24 @@ public final class Cluster {
                 for (String k : c.keys()) {
                     Map<String, Object> v = c.get(k);
                     Map<String, Object> ver = versions.get(vkey(s.id(), k));
-                    if (v != null && !l.send(Json.write(Json.map("t", "kv", "c", s.id(), "k", k, "v", v, "d", false,
+                    if (v != null && !l.sendWaiting(Json.write(Json.map("t", "kv", "c", s.id(), "k", k, "v", v, "d", false,
                             "ts", ver == null ? 0 : Json.num(ver, "t", 0))))) {
                         return;
                     }
                 }
             }
             for (Map.Entry<String, Long> e : tombs.getOrDefault(s.id(), Map.of()).entrySet()) {
-                if (!l.send(Json.write(Json.map("t", "kv", "c", s.id(), "k", e.getKey(), "d", true, "ts", e.getValue())))) {
+                if (!l.sendWaiting(Json.write(Json.map("t", "kv", "c", s.id(), "k", e.getKey(), "d", true, "ts", e.getValue())))) {
                     return;
                 }
             }
         }
         for (Client c : server.broker.clients()) {
             if (!c.relay && !c.kind.equals("cluster") && !c.uid.isEmpty()) {
-                l.send(Json.write(Json.map("t", "here", "uid", c.uid, "name", c.callsign, "on", true)));
+                l.sendWaiting(Json.write(Json.map("t", "here", "uid", c.uid, "name", c.callsign, "on", true)));
             }
         }
-        l.send("{\"t\":\"synced\"}");
+        l.sendWaiting("{\"t\":\"synced\"}");
     }
 
     private void receive(Link l, Map<String, Object> m) {
@@ -515,6 +578,7 @@ public final class Cluster {
             case "kv" -> apply(m);
             case "synced" -> {
                 l.synced = true;
+                Thread.ofVirtual().name("cluster-missing-files").start(this::fetchMissingBlobs);
                 LOG.info("cluster node in sync: " + l.name);
             }
             case "members" -> {
@@ -893,6 +957,7 @@ public final class Cluster {
         for (String k : versions.keys()) {
             versions.delete(k);
         }
+        stampAll(0);
         editCluster(c -> {
             c.clear();
             c.put("enabled", true);

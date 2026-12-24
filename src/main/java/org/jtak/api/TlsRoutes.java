@@ -111,12 +111,12 @@ final class TlsRoutes {
             return Response.text(404, "no such user");
         }
         Config c = api.config();
-        CertAuthority.Issued is = api.server.ca.issueClient(cn, Duration.ofDays(c.clientDays));
-        api.server.directory.recordCert(is.cert(), cn, q.queryAny("clientUid"), "keystore");
         String pw = q.query("password", c.certPassword);
         if (pw.length() < 6) {
             return Response.text(400, "the key store password needs at least 6 characters");
         }
+        CertAuthority.Issued is = api.server.ca.issueClient(cn, Duration.ofDays(c.clientDays));
+        api.server.directory.recordCert(is.cert(), cn, q.queryAny("clientUid"), "keystore");
         byte[] p12 = CertAuthority.keyStore(cn, is.key(), pw.toCharArray(), is.cert(), api.server.ca.cert());
         return Response.bytes(200, "application/x-pkcs12", p12).attachment(cn + ".p12");
     }

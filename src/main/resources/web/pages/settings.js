@@ -1,6 +1,6 @@
 import { field, flash, h, panel } from "../dom.js";
 import { commaList } from "../format.js";
-import { api } from "../session.js";
+import { api, changeConfig } from "../session.js";
 import { MAX_PORT } from "../units.js";
 
 export async function pageSettings() {
@@ -9,9 +9,9 @@ export async function pageSettings() {
 
   const raw = h("textarea", { rows: 18 });
   raw.value = JSON.stringify(cfg, null, 2);
-  const submit = async (body) => {
+  const submit = async (change) => {
     try {
-      await api("PUT", "/api/config", body);
+      await changeConfig(change);
       flash(note, "ok", "Settings saved. Restart the service for port changes to take effect.");
     } catch (ex) {
       flash(note, "error", ex.message);
@@ -57,17 +57,17 @@ function generalSettingsPanel(cfg, submit) {
           class: "fields",
           onsubmit: (e) => {
             e.preventDefault();
-            const c = JSON.parse(JSON.stringify(cfg));
-            c.name = fields.name.value.trim();
-            c.address = fields.address.value.trim();
-            for (const k of ["tls", "tcp", "udp", "https", "enroll", "http"]) c.ports[k] = Number(fields[k].value);
-            c.auth.allowAnonymous = fields.anon.checked;
-            c.auth.defaultGroups = commaList(fields.groups.value);
-            c.protobuf = fields.protobuf.checked;
-            c.sendLatestSa = fields.latest.checked;
-            c.retention.historyDays = Number(fields.historyDays.value);
-            c.retention.fileDays = Number(fields.fileDays.value);
-            submit(c);
+            submit((c) => {
+              c.name = fields.name.value.trim();
+              c.address = fields.address.value.trim();
+              for (const k of ["tls", "tcp", "udp", "https", "enroll", "http"]) c.ports[k] = Number(fields[k].value);
+              c.auth.allowAnonymous = fields.anon.checked;
+              c.auth.defaultGroups = commaList(fields.groups.value);
+              c.protobuf = fields.protobuf.checked;
+              c.sendLatestSa = fields.latest.checked;
+              c.retention.historyDays = Number(fields.historyDays.value);
+              c.retention.fileDays = Number(fields.fileDays.value);
+            });
           },
         },
         field("Server name", fields.name),
@@ -116,7 +116,7 @@ function rawSettingsPanel(note, raw, submit) {
                 flash(note, "error", "The settings are not valid JSON: " + ex.message);
                 return;
               }
-              submit(c);
+              submit((config) => Object.assign(config, c));
             },
           },
           "Save all settings",
@@ -185,7 +185,9 @@ function emailSettingsForm(submit, input, cfg) {
           registrationGroups: commaList(fields.groups.value),
         };
         if (fields.password.value) email.password = fields.password.value;
-        submit({ email });
+        submit((c) => {
+          c.email = Object.assign({}, c.email, email);
+        });
       },
     },
     field("Send email", fields.enabled),

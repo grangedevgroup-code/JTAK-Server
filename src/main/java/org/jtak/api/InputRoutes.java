@@ -26,6 +26,7 @@ import static org.jtak.api.Api.USER;
 
 /** Streaming inputs, data feeds, predicate feeds and the messaging settings that go with them. */
 final class InputRoutes {
+    private static final int DEFAULT_HISTORY_DAYS = 7;
     private final Api api;
 
     InputRoutes(Api api) {
@@ -258,7 +259,8 @@ final class InputRoutes {
                 c.sendLatestSa = v;
             }
             if (b.get("archive") instanceof Boolean v) {
-                c.historyDays = v ? Math.max(c.historyDays, 7) : 0;
+                int days = c.historyDays == 0 ? DEFAULT_HISTORY_DAYS : c.historyDays;
+                c.historyDays = v ? days : 0;
             }
             api.server.updateConfig(c);
         }

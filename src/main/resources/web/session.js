@@ -42,6 +42,13 @@ export async function api(method, path, body) {
   return data;
 }
 
+// Changes the server settings as they are now, so settings saved elsewhere since the page loaded stay.
+export async function changeConfig(change) {
+  const config = await api("GET", "/api/config");
+  change(config);
+  await api("PUT", "/api/config", config);
+}
+
 // Throws the server's reason when it turned an upload down.
 export async function requireUploaded(response) {
   if (response.ok) return;

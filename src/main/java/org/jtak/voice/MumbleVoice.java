@@ -203,8 +203,8 @@ final class MumbleVoice {
                         continue;
                     }
                     byAddr.put(from, u);
-                    u.udpAddr = from;
                 }
+                u.udpAddr = from;
                 if (plain.length > 0) {
                     voice(u, plain);
                 }

@@ -311,8 +311,8 @@ public final class HttpServer implements AutoCloseable {
         if (r.status != 101) {
             if (chunked) {
                 h.append("Transfer-Encoding: chunked\r\n");
-            } else if (!(r.status == 204 || r.status == 304 || r.status < 200)) {
-                h.append("Content-Length: ").append(Math.max(len, 0)).append("\r\n");
+            } else if (len >= 0 && !(r.status == 204 || r.status == 304 || r.status < 200)) {
+                h.append("Content-Length: ").append(len).append("\r\n");
             }
             h.append(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
         }

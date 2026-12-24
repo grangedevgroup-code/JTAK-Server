@@ -60,10 +60,9 @@ public final class ChatStore implements java.io.Closeable {
                     new LinkedHashSet<>(Json.strings(rec, "groups")));
             m.everyone = Json.bool(rec, "everyone", false);
             m.noCache = true;
-            if (m.readableBy(c.identity())) {
-                c.send(m);
+            if ((m.everyone || m.readableBy(c.identity())) && c.send(m)) {
+                pending.delete(k);
             }
-            pending.delete(k);
         }
     }
 

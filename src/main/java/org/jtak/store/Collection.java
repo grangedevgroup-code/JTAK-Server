@@ -2,8 +2,9 @@ package org.jtak.store;
 
 import org.jtak.util.Json;
 
-import java.io.BufferedWriter;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -36,7 +37,9 @@ public final class Collection {
     private static final java.util.Set<Path> OWNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final ThreadLocal<Boolean> REMOTE = ThreadLocal.withInitial(() -> false);
 
-    private BufferedWriter out;
+    private OutputStream out;
+    // Set when a write failed partway, so the next record starts on a line of its own.
+    private boolean brokenLine;
     private boolean closed;
     private int writes;
     private int skipped;
@@ -64,7 +67,8 @@ public final class Collection {
     private void load() throws IOException {
         Files.createDirectories(path.getParent());
         if (Files.exists(path)) {
-            for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+            // Decoding this way replaces a character that a power cut left half written.
+            for (String line : new String(Files.readAllBytes(path), StandardCharsets.UTF_8).split("\n")) {
                 if (line.isBlank()) {
                     continue;
                 }
@@ -189,6 +193,15 @@ public final class Collection {
         put(key, change.apply(cur == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(cur)));
     }
 
+    /** Changes one record in a single step, or returns false when it is gone. */
+    public synchronized boolean updateIfPresent(String key, java.util.function.UnaryOperator<Map<String, Object>> change) {
+        if (!has(key)) {
+            return false;
+        }
+        update(key, change);
+        return true;
+    }
+
     public synchronized boolean delete(String key) {
         if (data.remove(key) == null) {
             return false;
@@ -204,33 +217,52 @@ public final class Collection {
 
     private void append(Map<String, Object> rec) {
         try {
-            out.write(Json.write(rec));
-            out.write('\n');
-            out.flush();
-            writes++;
-            if (writes > 1000 && writes > data.size() * 4) {
-                compact();
+            if (out == null && !closed) {
+                out = openForAppend();
             }
+            if (brokenLine) {
+                out.write('\n');
+            }
+            out.write(line(rec));
+            brokenLine = false;
+            writes++;
         } catch (IOException e) {
+            brokenLine = true;
             throw new UncheckedIOException(e);
         }
+        if (writes > 1000 && writes > data.size() * 4) {
+            try {
+                compact();
+            } catch (IOException e) {
+                LOG.log(java.util.logging.Level.WARNING, "could not compact " + path + "; free some disk space", e);
+            }
+        }
+    }
+
+    private static byte[] line(Map<String, Object> rec) {
+        return (Json.write(rec) + "\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    private OutputStream openForAppend() throws IOException {
+        return Files.newOutputStream(path, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     }
 
     /** Rewrites the log with only the live records. */
     public synchronized void compact() throws IOException {
+        Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+        try (OutputStream w = new BufferedOutputStream(Files.newOutputStream(tmp))) {
+            for (Map.Entry<String, Map<String, Object>> e : data.entrySet()) {
+                w.write(line(Json.map("k", e.getKey(), "v", e.getValue())));
+            }
+        }
         if (out != null) {
             out.close();
-        }
-        Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
-        try (BufferedWriter w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
-            for (Map.Entry<String, Map<String, Object>> e : data.entrySet()) {
-                w.write(Json.write(Json.map("k", e.getKey(), "v", e.getValue())));
-                w.write('\n');
-            }
+            out = null;
         }
         Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         writes = data.size();
-        out = Files.newBufferedWriter(path, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+        brokenLine = false;
+        out = openForAppend();
     }
 
     public synchronized void close() throws IOException {

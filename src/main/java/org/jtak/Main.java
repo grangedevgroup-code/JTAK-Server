@@ -28,6 +28,8 @@ import java.util.logging.Logger;
 
 /** Command line entry point. */
 public final class Main {
+    // The options that take no value.
+    private static final java.util.Set<String> SWITCHES = java.util.Set.of("admin", "disabled", "dry-run", "help");
     private static final PrintStream OUT = System.out;
     private static final int ADMIN_ATTEMPTS = 3;
     private static final Duration RUN_LOCK_WAIT = Duration.ofSeconds(60);
@@ -98,7 +100,7 @@ public final class Main {
                 int eq = name.indexOf('=');
                 if (eq > 0) {
                     opts.put(name.substring(0, eq), name.substring(eq + 1));
-                } else if (k + 1 < rest.size() && !rest.get(k + 1).startsWith("--") && !name.equals("admin")) {
+                } else if (k + 1 < rest.size() && !rest.get(k + 1).startsWith("--") && !SWITCHES.contains(name)) {
                     opts.put(name, rest.get(k + 1));
                     rest.remove(k + 1);
                 } else {
