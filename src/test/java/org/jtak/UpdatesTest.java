@@ -2,6 +2,7 @@ package org.jtak;
 
 import com.sun.net.httpserver.HttpServer;
 import org.jtak.agent.AgentFiles;
+import org.jtak.agent.ReleaseSignature;
 import org.jtak.core.Updates;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.Test;
@@ -11,8 +12,12 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.Signature;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +50,33 @@ public class UpdatesTest {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(b));
     }
 
+    public static KeyPair newKey() throws Exception {
+        return KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+    }
+
+    // Signs a release program the way the release workflow does.
+    public static String sign(KeyPair key, String version, byte[] program) throws Exception {
+        Signature s = Signature.getInstance("Ed25519");
+        s.initSign(key.getPrivate());
+        s.update(ReleaseSignature.signedLine(version, sha(program)));
+        return Base64.getEncoder().encodeToString(s.sign());
+    }
+
+    @Test
+    void aSignatureCoversOneVersionOfOneProgram() throws Exception {
+        KeyPair key = newKey();
+        byte[] program = jar("0.9.1");
+        String signature = sign(key, "0.9.1", program);
+        assertTrue(ReleaseSignature.valid(key.getPublic(), "0.9.1", sha(program), signature + "\n"));
+        assertTrue(!ReleaseSignature.valid(key.getPublic(), "0.9.2", sha(program), signature), "accepted for another version");
+        assertTrue(!ReleaseSignature.valid(key.getPublic(), "0.9.1", sha(jar("0.9.3")), signature), "accepted for another program");
+        assertTrue(!ReleaseSignature.valid(newKey().getPublic(), "0.9.1", sha(program), signature), "accepted from another key");
+        for (String bad : List.of("", "not base64!", "AAAA")) {
+            assertTrue(!ReleaseSignature.valid(key.getPublic(), "0.9.1", sha(program), bad), bad);
+        }
+        assertEquals("EdDSA", ReleaseSignature.releaseKey().getAlgorithm());
+    }
+
     @Test
     void versionsCompareNumerically() {
         assertTrue(Updates.newer("0.1.10", "0.1.9"));
@@ -61,18 +93,22 @@ public class UpdatesTest {
         byte[] wrongVersion = jar("0.9.5");
         String[] sums = {sha(good) + "  jtak-server-0.9.1.jar\n" + sha(wrongVersion) + "  jtak-server-0.9.5.jar\n"};
         String[] list = {""};
+        KeyPair key = newKey();
+        String[] signature = {sign(key, "0.9.1", good)};
         HttpServer rs = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         String base = "http://127.0.0.1:" + rs.getAddress().getPort();
         rs.createContext("/releases", x -> reply(x, list[0].getBytes(StandardCharsets.UTF_8)));
         rs.createContext("/dl/SHA256SUMS", x -> reply(x, sums[0].getBytes(StandardCharsets.UTF_8)));
         rs.createContext("/dl/jtak-server-0.9.1.jar", x -> reply(x, good));
+        rs.createContext("/dl/jtak-server-0.9.1.jar.sig", x -> reply(x, signature[0].getBytes(StandardCharsets.UTF_8)));
         rs.createContext("/dl/jtak-server-0.9.5.jar", x -> reply(x, wrongVersion));
+        rs.createContext("/dl/jtak-server-0.9.5.jar.sig", x -> reply(x, signature[0].getBytes(StandardCharsets.UTF_8)));
         rs.start();
         try {
             AgentFiles agent = aliveAgent(Files.createTempDirectory("jtak-update"));
             Config cfg = new Config();
             cfg.updates = new java.util.LinkedHashMap<>(Json.map("url", base + "/releases"));
-            Updates u = new Updates(() -> cfg, agent, "0.9.0");
+            Updates u = new Updates(() -> cfg, agent, "0.9.0", key.getPublic());
             list[0] = Json.write(List.of(
                     release("v0.9.1", false, false, base),
                     release("v0.9.9", false, true, base),
@@ -88,8 +124,19 @@ public class UpdatesTest {
             Map<String, Object> req = Json.parseObject(Files.readString(requests.getFirst()));
             assertTrue(Json.write(req).contains(sha(good)), Json.write(req));
             assertTrue(Files.exists(agent.staged().resolve(sha(good) + ".jar")));
+            assertEquals(signature[0], Json.str(Json.obj(req, "args"), "signature", ""));
+
+            Updates realKey = new Updates(() -> cfg, agent, "0.9.0");
+            assertTrue(assertThrows(java.io.IOException.class, () -> realKey.install("tester")).getMessage().contains("release key"));
+            Map<String, Object> unsigned = release("v0.9.1", false, false, base);
+            unsigned.put("assets", Json.objects(unsigned, "assets").stream().filter(a -> !Json.str(a, "name", "").endsWith(".sig")).toList());
+            list[0] = Json.write(List.of(unsigned));
+            assertTrue(assertThrows(java.io.IOException.class, () -> u.install("tester")).getMessage().contains("not signed"));
+            list[0] = Json.write(List.of(release("v0.9.1", false, false, base)));
 
             sums[0] = sha(wrongVersion).replace('a', 'b').replace('0', '1') + "  jtak-server-0.9.1.jar\n";
+            assertTrue(assertThrows(java.io.IOException.class, () -> u.install("tester")).getMessage().contains("release key"));
+            sums[0] = "0  jtak-server-0.9.1.jar\n";
             assertTrue(assertThrows(java.io.IOException.class, () -> u.install("tester")).getMessage().contains("checksum"));
             assertTrue(Files.exists(agent.staged().resolve(sha(good) + ".jar")), "a failed check removed the staged program of an earlier request");
 
@@ -99,6 +146,7 @@ public class UpdatesTest {
             rs.removeContext("/dl/jtak-server-0.9.5.jar");
             rs.createContext("/dl/jtak-server-0.9.5.jar", x -> reply(x, lying));
             sums[0] = sha(lying) + "  jtak-server-0.9.5.jar\n";
+            signature[0] = sign(key, "0.9.5", lying);
             assertTrue(assertThrows(java.io.IOException.class, () -> u.install("tester")).getMessage().contains("reports version"));
 
             Updates current = new Updates(() -> cfg, agent, "0.9.5");
@@ -113,6 +161,8 @@ public class UpdatesTest {
     @Test
     void automaticUpdatesInstallAtTheNextHourlyCheckUnlessTurnedOff() throws Exception {
         byte[] good = jar("0.9.1");
+        KeyPair key = newKey();
+        byte[] signature = sign(key, "0.9.1", good).getBytes(StandardCharsets.UTF_8);
         HttpServer rs = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         String base = "http://127.0.0.1:" + rs.getAddress().getPort();
         byte[] list = Json.write(List.of(release("v0.9.1", false, false, base))).getBytes(StandardCharsets.UTF_8);
@@ -120,6 +170,7 @@ public class UpdatesTest {
         byte[] sums = (sha(good) + "  jtak-server-0.9.1.jar\n").getBytes(StandardCharsets.UTF_8);
         rs.createContext("/dl/SHA256SUMS", x -> reply(x, sums));
         rs.createContext("/dl/jtak-server-0.9.1.jar", x -> reply(x, good));
+        rs.createContext("/dl/jtak-server-0.9.1.jar.sig", x -> reply(x, signature));
         rs.start();
         try {
             int otherHour = (java.time.LocalTime.now().getHour() + 12) % 24;
@@ -130,7 +181,7 @@ public class UpdatesTest {
                 Config cfg = new Config();
                 cfg.updates = new java.util.LinkedHashMap<>(settings);
                 cfg.updates.put("url", base + "/releases");
-                Updates u = new Updates(() -> cfg, agent, "0.9.0");
+                Updates u = new Updates(() -> cfg, agent, "0.9.0", key.getPublic());
                 if (settings.isEmpty()) {
                     assertEquals(Json.map("auto", true, "hour", Updates.ANY_HOUR), u.status().get("settings"));
                 }
@@ -167,6 +218,7 @@ public class UpdatesTest {
         return Json.map("tag_name", tag, "draft", draft, "prerelease", pre, "html_url", base + "/r/" + tag,
                 "published_at", "2026-12-01T00:00:00Z", "assets", List.of(
                         Json.map("name", "jtak-server-" + v + ".jar", "browser_download_url", base + "/dl/jtak-server-" + v + ".jar"),
+                        Json.map("name", "jtak-server-" + v + ".jar.sig", "browser_download_url", base + "/dl/jtak-server-" + v + ".jar.sig"),
                         Json.map("name", "SHA256SUMS", "browser_download_url", base + "/dl/SHA256SUMS")));
     }
 

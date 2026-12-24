@@ -1,5 +1,7 @@
 package org.jtak.agent;
 
+import org.jtak.Main;
+import org.jtak.core.Updates;
 import org.jtak.install.Installer;
 import org.jtak.util.Json;
 import org.jtak.util.Proc;
@@ -9,10 +11,13 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -39,6 +44,10 @@ public final class Agent implements Runnable {
     private static final Pattern REQUEST_NAME = Pattern.compile("[0-9a-f-]{36}\\.json");
     private static final int KEEP_RESULTS = 200;
     private static final String WINDOWS_SERVER_TASK = "JTAK Server";
+    // The Windows launcher sets this when it starts the agent again after RELAUNCH_EXIT_CODE.
+    private static final String RELAUNCH_VARIABLE = "JTAK_RELAUNCH";
+    /** The exit code that asks the launcher or service manager to start the updated agent. */
+    public static final int RELAUNCH_EXIT_CODE = 75;
     // How long the Windows swap waits for the stopped server to let go of its program file.
     private static final long SWAP_WAIT_MILLIS = 60_000;
     private static final long SWAP_RETRY_MILLIS = 1000;
@@ -49,9 +58,16 @@ public final class Agent implements Runnable {
     private final Path home;
     private final Path dataDir;
     private final Installer.Layout layout;
+    private final PublicKey releaseKey;
     private volatile boolean stop;
+    private volatile boolean programReplaced;
 
     public Agent(Path dataDir, Path home) {
+        this(dataDir, home, ReleaseSignature.releaseKey());
+    }
+
+    Agent(Path dataDir, Path home, PublicKey releaseKey) {
+        this.releaseKey = releaseKey;
         this.files = new AgentFiles(dataDir);
         this.dataDir = dataDir;
         this.home = home;
@@ -70,6 +86,7 @@ public final class Agent implements Runnable {
         } catch (IOException e) {
             LOG.log(Level.WARNING, "agent could not prepare its folders", e);
         }
+        FileTime startedFrom = modified(installedProgram());
         long lastBeat = 0;
         while (!stop) {
             try {
@@ -80,6 +97,11 @@ public final class Agent implements Runnable {
                 for (Path p : pending()) {
                     handle(p);
                 }
+                if (isNewProgram(installedProgram(), startedFrom) && startsAgain()) {
+                    programReplaced = true;
+                    LOG.info("the agent is restarting into the new program");
+                    return;
+                }
                 Thread.sleep(POLL_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -88,6 +110,39 @@ public final class Agent implements Runnable {
                 LOG.log(Level.WARNING, "agent loop error", e);
             }
         }
+    }
+
+    /** True when the agent stopped so that it can be started from the new program. */
+    public boolean programReplaced() {
+        return programReplaced;
+    }
+
+    private Path installedProgram() {
+        return home.resolve("lib").resolve("jtak-server.jar");
+    }
+
+    private static FileTime modified(Path program) {
+        try {
+            return Files.getLastModifiedTime(program);
+        } catch (IOException e) {
+            // A program that is missing or being replaced has no time yet.
+            return null;
+        }
+    }
+
+    // True once a whole program with another time stands where the agent's own program was.
+    static boolean isNewProgram(Path program, FileTime startedFrom) {
+        FileTime now = modified(program);
+        return startedFrom != null && now != null && !now.equals(startedFrom) && !jarVersion(program).isEmpty();
+    }
+
+    // Every service manager starts a stopped agent again except Windows, where the launcher does it.
+    private boolean startsAgain() {
+        return switch (manager()) {
+            case NONE -> false;
+            case WINDOWS -> System.getenv(RELAUNCH_VARIABLE) != null;
+            default -> true;
+        };
     }
 
     private List<Path> pending() throws IOException {
@@ -106,7 +161,7 @@ public final class Agent implements Runnable {
     }
 
     void heartbeat() throws IOException {
-        files.writeResult("agent", Json.map("alive", Instant.now().toString(), "os", layout.os(),
+        files.writeResult("agent", Json.map("alive", Instant.now().toString(), "version", Main.version(), "os", layout.os(),
                 "serviceManager", new Installer(layout, true).detect().name().toLowerCase(java.util.Locale.ROOT),
                 "home", home.toString(), "vpn", vpnStatus()));
     }
@@ -137,7 +192,7 @@ public final class Agent implements Runnable {
         files.writeResult(id, Json.map("id", id, "action", action, "running", true));
         Outcome o;
         try {
-            o = perform(action, args);
+            o = perform(action, args, true);
         } catch (IllegalArgumentException e) {
             o = new Outcome(false, e.getMessage(), "");
         } catch (IOException e) {
@@ -191,7 +246,7 @@ public final class Agent implements Runnable {
 
     /** Runs an action straight away, for the command line, and returns whether it worked and what it said. */
     public String[] runNow(String action, Map<String, Object> args) throws IOException, InterruptedException {
-        Outcome o = perform(action, args);
+        Outcome o = perform(action, args, false);
         return new String[] {o.ok() ? "ok" : "failed", o.message(), o.output()};
     }
 
@@ -223,7 +278,8 @@ public final class Agent implements Runnable {
         }
     }
 
-    Outcome perform(String action, Map<String, Object> args) throws IOException, InterruptedException {
+    // Runs an action, holding one asked for by the server account to signed releases only.
+    Outcome perform(String action, Map<String, Object> args, boolean fromServer) throws IOException, InterruptedException {
         validate(action, args);
         if (!action.equals("vpn-status") && !privileged()) {
             return new Outcome(false, action + " needs the control service to run with administrator rights", "");
@@ -231,7 +287,7 @@ public final class Agent implements Runnable {
         return switch (action) {
             case "restart" -> restart();
             case "reboot" -> reboot();
-            case "update" -> update(Json.str(args, "file", ""), Json.str(args, "sha256", ""));
+            case "update" -> update(args, fromServer);
             case "tailscale-up" -> Vpn.tailscaleUp(this, Json.str(args, "authKey", ""), Json.str(args, "hostname", ""));
             case "tailscale-down" -> Vpn.tailscaleDown();
             case "zerotier-join" -> Vpn.zerotier(this, "join", Json.str(args, "network", "").toLowerCase(java.util.Locale.ROOT));
@@ -366,23 +422,13 @@ public final class Agent implements Runnable {
         }
     }
 
-    private Outcome update(String file, String expectSha) throws IOException, InterruptedException {
+    private Outcome update(Map<String, Object> args, boolean fromServer) throws IOException, InterruptedException {
         files.removeUnfinished(UNFINISHED_AGE);
-        Path staged = files.staged().resolve(file);
-        if (!Files.isRegularFile(staged)) {
+        Path staged = files.staged().resolve(Json.str(args, "file", ""));
+        if (!Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)) {
             return new Outcome(false, "the staged update is missing", "");
         }
-        String sha = sha256(staged);
-        if (!file.equals(sha + ".jar") || !expectSha.isEmpty() && !expectSha.equalsIgnoreCase(sha)) {
-            Files.deleteIfExists(staged);
-            return new Outcome(false, "the staged update does not match its checksum", "");
-        }
-        String version = jarVersion(staged);
-        if (version.isEmpty()) {
-            Files.deleteIfExists(staged);
-            return new Outcome(false, "the file is not a JTAK Server program", "");
-        }
-        Path jar = home.resolve("lib").resolve("jtak-server.jar");
+        Path jar = installedProgram();
         if (!Files.isRegularFile(jar)) {
             return new Outcome(false, "the installed program was not found at " + jar, "");
         }
@@ -393,6 +439,13 @@ public final class Agent implements Runnable {
                     + " to turn on updates", "");
         }
         Path next = prepareProgram(staged, jar);
+        String problem = problemWith(next, jar, args, fromServer);
+        if (!problem.isEmpty()) {
+            Files.deleteIfExists(next);
+            return new Outcome(false, problem, "");
+        }
+        String version = jarVersion(next);
+        keepPrevious(jar);
         if (windows) {
             return replaceOnWindows(next, jar, version);
         }
@@ -402,14 +455,43 @@ public final class Agent implements Runnable {
                 : "updated to " + version + " but the restart failed; restart the service by hand", restarted.output());
     }
 
-    // Keeps the running program as the previous one and writes the new one beside it, flushed to disk.
+    /** Why a prepared program may not be installed, or empty when it may. */
+    String problemWith(Path next, Path installed, Map<String, Object> args, boolean fromServer) throws IOException {
+        String sha = sha256(next);
+        String expected = Json.str(args, "sha256", "");
+        if (!Json.str(args, "file", "").equals(sha + ".jar") || !expected.isEmpty() && !expected.equalsIgnoreCase(sha)) {
+            return "the staged update does not match its checksum";
+        }
+        String signedVersion = Json.str(args, "version", "");
+        if (fromServer && !ReleaseSignature.valid(releaseKey, signedVersion, sha, Json.str(args, "signature", ""))) {
+            return "the update is not signed with the JTAK release key; to install your own build, run jtak update FILE.jar as an administrator";
+        }
+        String version = jarVersion(next);
+        if (version.isEmpty()) {
+            return "the file is not a JTAK Server program";
+        }
+        if (fromServer && !version.equals(signedVersion)) {
+            return "the update reports version " + version + ", not " + signedVersion;
+        }
+        String current = jarVersion(installed);
+        if (fromServer && Updates.newer(current, version)) {
+            return "version " + version + " is older than the installed " + current
+                    + "; to go back, run jtak update FILE.jar as an administrator";
+        }
+        return "";
+    }
+
+    // Moves the staged program out of reach of the server account, to a copy beside the running one.
     Path prepareProgram(Path staged, Path jar) throws IOException {
-        Files.copy(jar, jar.resolveSibling("jtak-server.jar.prev"), StandardCopyOption.REPLACE_EXISTING);
         Path next = jar.resolveSibling("jtak-server.jar.new");
         copyDurably(staged, next);
         matchAccess(jar, next);
         Files.deleteIfExists(staged);
         return next;
+    }
+
+    static void keepPrevious(Path jar) throws IOException {
+        Files.copy(jar, jar.resolveSibling("jtak-server.jar.prev"), StandardCopyOption.REPLACE_EXISTING);
     }
 
     // Gives the new program the running program's owner, group and permissions, so the service user can read it.

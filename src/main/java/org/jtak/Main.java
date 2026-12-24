@@ -424,7 +424,7 @@ public final class Main {
         Runtime.getRuntime().addShutdownHook(new Thread(a::stop));
         Logger.getLogger("jtak.agent").info("server control agent started for " + data);
         a.run();
-        return 0;
+        return a.programReplaced() ? org.jtak.agent.Agent.RELAUNCH_EXIT_CODE : 0;
     }
 
     static int control(Path data, List<String> rest, Map<String, String> opts) throws Exception {

@@ -10,6 +10,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
@@ -22,6 +23,9 @@ jobs:
           java-version: '25'
       - run: ./gradlew test --console=plain
       - run: sh scripts/package.sh "${GITHUB_REF_NAME#v}"
+      - env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: sh scripts/sign-release.sh "${GITHUB_REF_NAME#v}"
       - run: cp scripts/install.sh scripts/install.ps1 dist/
       - env:
           GH_TOKEN: ${{ github.token }}

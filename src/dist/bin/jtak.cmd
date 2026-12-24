@@ -8,8 +8,13 @@ if not exist "%JAVA%" (
 )
 if not defined JTAK_JAVA_OPTS set "JTAK_JAVA_OPTS=-XX:MaxRAMPercentage=50"
 set "JAR=%HOME_DIR%\lib\jtak-server.jar"
+if /i "%~1"=="agent" set "JTAK_RELAUNCH=1"
+:start
 rem Server control runs from its own copy so that it can replace the server program during an update.
 if /i "%~1"=="agent" (
   copy /y "%HOME_DIR%\lib\jtak-server.jar" "%HOME_DIR%\lib\jtak-agent.jar" >nul 2>&1 && set "JAR=%HOME_DIR%\lib\jtak-agent.jar"
 )
 "%JAVA%" %JTAK_JAVA_OPTS% -Djtak.home="%HOME_DIR%" -jar "%JAR%" %*
+rem Server control exits with 75 after an update so that it starts again from the new program.
+if /i "%~1"=="agent" if %ERRORLEVEL% equ 75 goto start
+exit /b %ERRORLEVEL%

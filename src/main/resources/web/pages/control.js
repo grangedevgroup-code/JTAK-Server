@@ -145,6 +145,12 @@ export async function controlPanel() {
       c.certNeedsRestart
         ? message("notice", "New addresses were added for this server. Restart it so its certificate includes them.")
         : null,
+      c.agentOutdated
+        ? message(
+            "notice",
+            "The control service still runs an older version. Restart this computer or run the install command again to update it.",
+          )
+        : null,
       kv([
         ["Version", c.version],
         ["Control service", h("span", { class: "status-on" }, "Running")],
@@ -185,22 +191,27 @@ function serviceButtons(note, wrap) {
 }
 
 function installBuildForm(note, wrap) {
-  const pick = h("input", { type: "file", accept: ".jar" });
+  const pick = h("input", { type: "file", accept: ".jar,.sig", multiple: true });
   return h(
     "form",
     {
       class: "inline",
       onsubmit: (e) => {
         e.preventDefault();
-        const f = pick.files[0];
-        if (!f) return;
+        const files = [...pick.files];
+        const f = files.find((file) => file.name.endsWith(".jar"));
+        const signatureFile = files.find((file) => file.name.endsWith(".sig"));
         wrap(async () => {
+          if (!f || !signatureFile) throw new Error("Choose both the release program (.jar) and its signature (.sig).");
           if (!confirm("Install " + f.name + " and restart the server?")) return;
           flash(note, "notice", "Uploading...");
           const r = await fetch("/api/control/update", {
             method: "POST",
             credentials: "same-origin",
-            headers: { "Content-Type": "application/java-archive" },
+            headers: {
+              "Content-Type": "application/java-archive",
+              "X-JTAK-Signature": (await signatureFile.text()).trim(),
+            },
             body: f,
           });
           const j = await r.json().catch(() => ({}));
@@ -209,7 +220,7 @@ function installBuildForm(note, wrap) {
         })();
       },
     },
-    h("label", null, "Update from file "),
+    h("label", null, "Update from a release's .jar and .sig files "),
     pick,
     " ",
     h("button", { type: "submit" }, "Install update"),

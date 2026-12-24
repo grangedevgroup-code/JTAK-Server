@@ -53,6 +53,28 @@ case "$fw" in
 	nft) [ "$(nft list chain inet filter input | grep -c '"jtak"')" = 2 ] || fail "nftables rules duplicated after restart" ;;
 	iptables) [ "$(iptables -S INPUT | grep -c 'comment jtak')" = 2 ] || fail "iptables rules duplicated after restart" ;;
 esac
+program=$(tr '\0' '\n' <"/proc/$(pids agent)/cmdline" | grep 'jtak-server.jar$')
+sum=$(sha256sum "$program" | cut -d' ' -f1)
+control=$(dirname "$(find / -xdev -type d -name staged -path '*-agent/staged' 2>/dev/null)")
+request=11111111-2222-3333-4444-555555555555
+cp "$program" /tmp/unsigned.jar
+chmod 644 /tmp/unsigned.jar
+printf '{"id":"%s","action":"update","args":{"file":"%s.jar","sha256":"%s"},"by":"ci"}' "$request" "$sum" "$sum" >/tmp/request.json
+chmod 644 /tmp/request.json
+su -s /bin/sh jtak -c "cp /tmp/unsigned.jar $control/staged/$sum.jar && cp /tmp/request.json $control/requests/$request.json"
+i=0
+until grep -q '"finished"' "$control/results/$request.json" 2>/dev/null; do
+	i=$((i + 1)); [ $i -lt 30 ] || fail "the agent did not answer an update request"; sleep 1
+done
+grep -q 'not signed' "$control/results/$request.json" || { cat "$control/results/$request.json"; fail "an unsigned update was not refused"; }
+
+old_agent="$(pids agent)"
+old="$(pids run)"
+jtak update /tmp/unsigned.jar >/tmp/update.log 2>&1 || { cat /tmp/update.log; fail "an administrator could not install a program file"; }
+i=0
+until [ -n "$(pids run)" ] && [ "$(pids run)" != "$old" ] && [ -n "$(pids agent)" ] && [ "$(pids agent)" != "$old_agent" ]; do
+	i=$((i + 1)); [ $i -lt 60 ] || fail "the server and agent did not both restart after an update"; sleep 1
+done
 jtak uninstall >/tmp/uninstall.log 2>&1 || { cat /tmp/uninstall.log; fail "uninstall"; }
 sleep 8
 [ -z "$(pids run)" ] || fail "the server still runs after uninstall"

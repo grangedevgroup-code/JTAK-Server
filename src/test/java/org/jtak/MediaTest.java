@@ -176,8 +176,7 @@ class MediaTest {
         c.enrollPort = 0;
         c.multicastEnabled = false;
         int rtspPort = FederationTest.freePort();
-        c.video = new java.util.LinkedHashMap<>(org.jtak.util.Json.map("enabled", true, "rtspPort", rtspPort, "rtpPort", 0,
-                "anonymousRead", false));
+        c.video = new java.util.LinkedHashMap<>(org.jtak.util.Json.map("enabled", true, "rtspPort", rtspPort, "rtpPort", 0));
         c.handshakeTimeoutSec = 1;
         c.save(dir.resolve("config.json"));
         Server s = new Server(dir, "test");
@@ -208,6 +207,9 @@ class MediaTest {
                 assertTrue(!get.apply("/api/video/streams", ServerTest.basic("redguy", "redpass123")).contains("uav1"), "another group saw the stream");
                 assertTrue(get.apply("/Marti/api/video", pilot).contains("rtsp://"), "the stream is not listed as a video feed");
                 assertTrue(probeFrames("rtsp://pilot:pilotpass1@127.0.0.1:" + rtspPort + "/live/uav1", "tcp") > 5);
+                AssertionError refused = org.junit.jupiter.api.Assertions.assertThrows(AssertionError.class,
+                        () -> probeFrames("rtsp://127.0.0.1:" + rtspPort + "/live/uav1", "tcp"), "video played without signing in");
+                assertTrue(refused.getMessage().contains("401"), refused.getMessage());
                 String base = "http://127.0.0.1:" + c.httpPort + "/api/video/live/live/uav1/";
                 Process hls = new ProcessBuilder("ffprobe", "-hide_banner", "-loglevel", "error", "-headers", "Authorization: " + pilot + "\r\n",
                         "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", base + "index.m3u8")

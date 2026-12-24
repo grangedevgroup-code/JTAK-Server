@@ -93,7 +93,7 @@ Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it go
 
 ### Updates
 
-An installed server checks the [releases of this repository](https://github.com/grangedevgroup-code/JTAK-Server/releases) every hour and installs a newer release on its own. It downloads the release program, checks it against the release's `SHA256SUMS` and its own version number, and hands it to the control service, which swaps it in and restarts the server. The swap replaces the program in one step after writing it to disk, so a crash or reboot during an update leaves the old or the new version, and an update that did not finish is tried again at the next check. The Updates panel on the Server status page turns this off, limits installs to one hour of the day, or installs a release by hand; in `config.json` the settings are `updates.auto` (true or false) and `updates.hour` (0 to 23, or -1 for any hour). Docker containers do not update themselves: pull the new image and recreate the container. Servers on 0.1.66 or older must move to a newer release once with the install command, not the Install button: their control service leaves the new program unreadable to the server.
+An installed server checks the [releases of this repository](https://github.com/grangedevgroup-code/JTAK-Server/releases) every hour and installs a newer release on its own. It downloads the release program, checks it against the release's `SHA256SUMS` and its own version number, and hands it to the control service. The control service installs a program only when it is signed with the JTAK release key and is not older than the installed one, then swaps it in and restarts the server and itself. The swap replaces the program in one step after writing it to disk, so a crash or reboot during an update leaves the old or the new version, and an update that did not finish is tried again at the next check. The Updates panel on the Server status page turns this off, limits installs to one hour of the day, or installs a release by hand; the Server control panel installs a downloaded `jtak-server-VERSION.jar` with its `.sig` file. To install your own build or go back to an older release, run `sudo jtak update FILE.jar` on the server. In `config.json` the settings are `updates.auto` (true or false) and `updates.hour` (0 to 23, or -1 for any hour). Docker containers do not update themselves: pull the new image and recreate the container. Servers on 0.1.66 or older must move to a newer release once with the install command, not the Install button: their control service leaves the new program unreadable to the server.
 
 ## Ports
 
@@ -107,7 +107,7 @@ An installed server checks the [releases of this repository](https://github.com/
 | 9000 | Federation v1 with other TAK servers, once federation is turned on |
 | 9001 | Federation v2 (gRPC), once federation is turned on |
 | 9002 | Federation sign-in with a token instead of a certificate, off unless turned on |
-| 8554, 1935 | Live video in over RTSP and RTMP |
+| 8554, 1935 | Live video over RTSP and RTMP; watching and publishing need a JTAK user name and password, as in `rtsp://USER:PASSWORD@HOST:8554/PATH`, unless `video.anonymousRead` or `video.anonymousPublish` is true in `config.json` |
 | 64738 | Voice (Mumble clients), TCP and UDP |
 | 3478 UDP, 49160-49200 UDP | TURN relay for calls |
 

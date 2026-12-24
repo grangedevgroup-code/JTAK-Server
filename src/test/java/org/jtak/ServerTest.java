@@ -1413,6 +1413,12 @@ class ServerTest {
                     .header("Content-Type", "application/octet-stream")
                     .POST(HttpRequest.BodyPublishers.ofString("not a program")).build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(400, bad.statusCode(), bad.body());
+            HttpResponse<String> unsigned = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:" + http + "/api/control/update")).header("Authorization", root)
+                    .header("Content-Type", "application/java-archive").header("X-JTAK-Signature", "AAAA")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(UpdatesTest.jar("9.9.9"))).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, unsigned.statusCode(), unsigned.body());
+            assertTrue(unsigned.body().contains("not signed"), unsigned.body());
         } finally {
             agent.stop();
             t.join(5000);

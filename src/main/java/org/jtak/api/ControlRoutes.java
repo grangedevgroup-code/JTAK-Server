@@ -1,6 +1,7 @@
 package org.jtak.api;
 
 import org.jtak.agent.Agent;
+import org.jtak.agent.ReleaseSignature;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
@@ -18,6 +19,7 @@ import static org.jtak.api.Api.ADMIN;
 final class ControlRoutes {
     private static final Logger LOG = Logger.getLogger("jtak.control");
     private static final long MAX_UPDATE_BYTES = 512L << 20;
+    private static final String SIGNATURE_HEADER = "X-JTAK-Signature";
     private final Api api;
 
     ControlRoutes(Api api) {
@@ -38,6 +40,7 @@ final class ControlRoutes {
     private Response status() {
         Map<String, Object> agent = api.server.agentFiles.agentStatus();
         return Response.json(Json.map("agent", agent, "version", api.server.version,
+                "agentOutdated", agent != null && !api.server.version.equals(agent.get("version")),
                 "certNeedsRestart", api.server.certNeedsRestart(), "extraHostNames", api.config().extraHostNames,
                 "actions", Agent.ACTIONS));
     }
@@ -96,7 +99,14 @@ final class ControlRoutes {
             Files.deleteIfExists(staged);
             return error(400, "that file is not a JTAK Server program (lib/jtak-server.jar from a release)");
         }
-        Response r = enqueue("update", Json.map("file", name, "sha256", name.replace(".jar", "")), Api.who(q).name());
+        String sha = name.replace(".jar", "");
+        String signature = q.header(SIGNATURE_HEADER);
+        if (signature == null || !ReleaseSignature.valid(ReleaseSignature.releaseKey(), version, sha, signature)) {
+            Files.deleteIfExists(staged);
+            return error(400, "that program is not signed with the JTAK release key. Choose " + ReleaseSignature.programName(version)
+                    + " and its .sig file from the release, or run jtak update FILE.jar as an administrator for your own build");
+        }
+        Response r = enqueue("update", Json.map("file", name, "sha256", sha, "version", version, "signature", signature), Api.who(q).name());
         if (r.status == 202) {
             LOG.info("update to " + version + " staged");
         }

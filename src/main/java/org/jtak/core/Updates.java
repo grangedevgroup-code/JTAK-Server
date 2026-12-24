@@ -3,6 +3,7 @@ package org.jtak.core;
 import org.jtak.Config;
 import org.jtak.agent.Agent;
 import org.jtak.agent.AgentFiles;
+import org.jtak.agent.ReleaseSignature;
 import org.jtak.util.Json;
 
 import java.io.IOException;
@@ -13,6 +14,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.PublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalTime;
@@ -36,6 +38,7 @@ public final class Updates {
     private final Supplier<Config> config;
     private final AgentFiles agent;
     private final String version;
+    private final PublicKey releaseKey;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
             .followRedirects(HttpClient.Redirect.NORMAL).build();
     private volatile Release latest;
@@ -43,11 +46,17 @@ public final class Updates {
     private volatile String error = "";
     private volatile boolean busy;
 
-    /** A published release and the download addresses of its program and checksums. */
-    public record Release(String version, String url, String published, String jarUrl, String sumsUrl) {
+    /** A published release and the download addresses of its program, checksums and signature. */
+    public record Release(String version, String url, String published, String jarUrl, String sumsUrl, String signatureUrl) {
     }
 
     public Updates(Supplier<Config> config, AgentFiles agent, String version) {
+        this(config, agent, version, ReleaseSignature.releaseKey());
+    }
+
+    /** Accepts releases signed with the given key. */
+    public Updates(Supplier<Config> config, AgentFiles agent, String version, PublicKey releaseKey) {
+        this.releaseKey = releaseKey;
         this.config = config;
         this.agent = agent;
         this.version = version;
@@ -148,16 +157,20 @@ public final class Updates {
                 String v = tag.replaceFirst("^v", "");
                 String jar = "";
                 String sums = "";
+                String signature = "";
+                String program = ReleaseSignature.programName(v);
                 for (Map<String, Object> a : Json.objects(rel, "assets")) {
                     String n = Json.str(a, "name", "");
-                    if (n.equals("jtak-server-" + v + ".jar")) {
+                    if (n.equals(program)) {
                         jar = Json.str(a, "browser_download_url", "");
                     } else if (n.equals("SHA256SUMS")) {
                         sums = Json.str(a, "browser_download_url", "");
+                    } else if (n.equals(program + ReleaseSignature.FILE_SUFFIX)) {
+                        signature = Json.str(a, "browser_download_url", "");
                     }
                 }
                 if (!jar.isEmpty() && !sums.isEmpty() && (best == null || newer(v, best.version()))) {
-                    best = new Release(v, Json.str(rel, "html_url", ""), Json.str(rel, "published_at", ""), jar, sums);
+                    best = new Release(v, Json.str(rel, "html_url", ""), Json.str(rel, "published_at", ""), jar, sums, signature);
                 }
             }
             if (best == null) {
@@ -198,13 +211,23 @@ public final class Updates {
                         new String(in.readNBytes(1 << 20), java.nio.charset.StandardCharsets.UTF_8)
                                 .split("\n")) {
                     String[] p = line.strip().split("\\s+");
-                    if (p.length == 2 && p[1].replaceFirst("^\\*", "").equals("jtak-server-" + r.version() + ".jar")) {
+                    if (p.length == 2 && p[1].replaceFirst("^\\*", "").equals(ReleaseSignature.programName(r.version()))) {
                         want = p[0].toLowerCase(java.util.Locale.ROOT);
                     }
                 }
             }
             if (!want.matches("[0-9a-f]{64}")) {
                 throw new IOException("the release has no checksum for its program file");
+            }
+            if (r.signatureUrl().isEmpty()) {
+                throw new IOException("release " + r.version() + " is not signed, so it was not installed");
+            }
+            String signature;
+            try (InputStream in = get(r.signatureUrl(), "application/octet-stream").body()) {
+                signature = new String(in.readNBytes(ReleaseSignature.MAX_FILE_BYTES), java.nio.charset.StandardCharsets.UTF_8).strip();
+            }
+            if (!ReleaseSignature.valid(releaseKey, r.version(), want, signature)) {
+                throw new IOException("the signature of release " + r.version() + " is not from the JTAK release key, so it was not installed");
             }
             Files.createDirectories(agent.staged());
             Path tmp = Files.createTempFile(agent.staged(), ".download-", ".jar");
@@ -235,7 +258,7 @@ public final class Updates {
             } finally {
                 Files.deleteIfExists(tmp);
             }
-            agent.request("update", Json.map("file", name, "sha256", want), by);
+            agent.request("update", Json.map("file", name, "sha256", want, "version", r.version(), "signature", signature), by);
             LOG.info("update to " + r.version() + " downloaded, checked and handed to server control by " + by);
             return r.version();
         } catch (IOException e) {

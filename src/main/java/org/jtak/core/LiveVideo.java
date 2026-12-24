@@ -132,7 +132,7 @@ public final class LiveVideo {
     String check(String user, String pass, boolean publish, String path, String remote)
             throws RtspServer.Unauthorized, RtspServer.Forbidden {
         if (user == null || user.isEmpty()) {
-            if (publish ? Json.bool(cfg(), "anonymousPublish", false) : Json.bool(cfg(), "anonymousRead", true)) {
+            if (publish ? Json.bool(cfg(), "anonymousPublish", false) : Json.bool(cfg(), "anonymousRead", false)) {
                 return "";
             }
             throw new RtspServer.Unauthorized();
