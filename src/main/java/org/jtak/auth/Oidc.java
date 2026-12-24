@@ -156,18 +156,20 @@ public final class Oidc {
 
     private Keys keys(boolean force) throws IOException, GeneralSecurityException {
         String url = endpoint("jwksUrl", "jwks_uri");
+        List<String> pinned = Json.strings(cfg(), "publicKeys");
+        String source = url + "\n" + String.join("\n", pinned);
         Keys k = keys;
-        boolean fresh = k != null && k.source.equals(url) && k.fetched.plus(CACHE).isAfter(Instant.now());
+        boolean fresh = k != null && k.source.equals(source) && k.fetched.plus(CACHE).isAfter(Instant.now());
         boolean recent =
                 k != null
-                        && k.source.equals(url)
+                        && k.source.equals(source)
                         && k.fetched.plusSeconds(KEY_REFRESH_SECONDS).isAfter(Instant.now());
         if (fresh && !(force && !recent)) {
             return k;
         }
         Map<String, PublicKey> byKid = new LinkedHashMap<>();
         List<PublicKey> unnamed = new ArrayList<>();
-        for (String pem : Json.strings(cfg(), "publicKeys")) {
+        for (String pem : pinned) {
             unnamed.add(pemKey(pem));
         }
         if (!url.isEmpty()) {
@@ -188,7 +190,7 @@ public final class Oidc {
                 }
             }
         }
-        k = new Keys(url, byKid, unnamed, Instant.now());
+        k = new Keys(source, byKid, unnamed, Instant.now());
         keys = k;
         return k;
     }
@@ -385,7 +387,7 @@ public final class Oidc {
             try {
                 re = Pattern.compile(opt("groupNameRegex"));
             } catch (java.util.regex.PatternSyntaxException e) {
-                LOG.warning("ignored the bad groupNameRegex in the oauth settings");
+                throw new IllegalArgumentException("the groupNameRegex in the oauth settings is not a valid pattern", e);
             }
         }
         Set<String> groups = new LinkedHashSet<>();

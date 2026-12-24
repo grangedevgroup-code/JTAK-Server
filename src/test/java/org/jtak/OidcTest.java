@@ -236,6 +236,34 @@ class OidcTest {
         }
     }
 
+    private static org.jtak.auth.Oidc withPinnedKey(Config c, KeyPair key) {
+        c.oauth.put("enabled", true);
+        c.oauth.put("publicKeys", List.of(pem(key)));
+        return new org.jtak.auth.Oidc(() -> c, null);
+    }
+
+    private static String pem(KeyPair key) {
+        return "-----BEGIN PUBLIC KEY-----\n" + Base64.getEncoder().encodeToString(key.getPublic().getEncoded()) + "\n-----END PUBLIC KEY-----";
+    }
+
+    @Test
+    void aRemovedKeyStopsWorkingAtOnce() throws Exception {
+        Config c = new Config();
+        org.jtak.auth.Oidc oidc = withPinnedKey(c, rsa);
+        String token = jwt("RS256", "", rsa.getPrivate(), claims("pat", List.of()));
+        assertEquals("pat", oidc.verify(token).get("preferred_username"));
+        c.oauth.put("publicKeys", List.of(pem(stranger)));
+        org.junit.jupiter.api.Assertions.assertThrows(java.security.GeneralSecurityException.class, () -> oidc.verify(token));
+    }
+
+    @Test
+    void aBrokenGroupPatternLetsNobodyIn() {
+        Config c = new Config();
+        org.jtak.auth.Oidc oidc = withPinnedKey(c, rsa);
+        c.oauth.put("groupNameRegex", "tak_(");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> oidc.claims(claims("pat", List.of("Payroll"))));
+    }
+
     @Test
     void dashboardSignInRunsThroughTheProvider() throws Exception {
         assertTrue(get("/api/auth/options", null, null).body().contains("\"external\":\"Test IdP\""));
