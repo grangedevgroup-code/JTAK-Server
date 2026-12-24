@@ -149,6 +149,43 @@ class MissionProtectionTest {
         assertEquals(null, server.files.get("TASK-1"), "the checklist's own task went with it");
     }
 
+    @Test
+    void listingAnotherChecklistsTaskGivesNoControlOverIt() throws Exception {
+        ok(call("POST", "/Marti/api/excheck/checklist?clientUid=OLGA-DEVICE", OWNER, checklist("CL-OWNED", "TASK-OWNED")));
+        String hash = Json.str(server.files.get("TASK-OWNED"), "hash", "");
+        ok(call("POST", "/Marti/api/excheck/checklist?clientUid=MILO-DEVICE", MATE, checklist("CL-TRAP", "TASK-TRAP")));
+        ok(call("PUT", "/Marti/api/missions/CL-TRAP/contents", MATE, "{\"hashes\":[\"" + hash + "\"]}"));
+        String listed = "/Marti/api/excheck/checklist/CL-TRAP/task/TASK-OWNED";
+        assertEquals(409, call("PUT", listed, MATE, "<checklistTask><uid>TASK-OWNED</uid></checklistTask>").statusCode());
+        ok(call("DELETE", listed, MATE, null));
+        assertFileKept("TASK-OWNED", hash);
+        ok(call("PUT", "/Marti/api/excheck/checklist/CL-OWNED/task/TASK-OWNED", MATE,
+                "<checklistTask><uid>TASK-OWNED</uid><status>Complete</status></checklistTask>"));
+    }
+
+    @Test
+    void aChecklistCannotBeOverwrittenThroughItsTasks() throws Exception {
+        ok(call("POST", "/Marti/api/excheck/checklist?clientUid=OLGA-DEVICE", OWNER, checklist("CL-SELF", "TASK-SELF")));
+        String path = "/Marti/api/excheck/checklist/CL-SELF/task/CL-SELF";
+        assertEquals(404, call("PUT", path, OWNER, "<checklistTask><uid>CL-SELF</uid></checklistTask>").statusCode());
+        assertEquals(404, call("DELETE", path, OWNER, null).statusCode());
+        assertTrue(ok(call("GET", "/Marti/api/excheck/checklist/CL-SELF", OWNER, null)).contains("TASK-SELF"));
+    }
+
+    @Test
+    void aChecklistKeepsItsPassword() throws Exception {
+        ok(call("POST", "/Marti/api/excheck/checklist?clientUid=OLGA-DEVICE", OWNER, checklist("CL-LOCKED", "TASK-LOCKED")));
+        ok(call("PUT", "/Marti/api/missions/CL-LOCKED/password?password=Locked-2026&creatorUid=OLGA-DEVICE", OWNER, null));
+        String base = "/Marti/api/excheck/checklist/";
+        for (String path : List.of("CL-LOCKED", "CL-LOCKED/status", "CL-LOCKED/task/TASK-LOCKED")) {
+            assertEquals(403, call("GET", base + path, MATE, null).statusCode(), path);
+            ok(call("GET", base + path, OWNER, null));
+        }
+        assertEquals(403, call("POST", base.substring(0, base.length() - 1), MATE, checklist("CL-LOCKED", "TASK-LOCKED")).statusCode());
+        assertFalse(ok(call("GET", base + "active", MATE, null)).contains("CL-LOCKED"));
+        assertTrue(ok(call("GET", base + "active", OWNER, null)).contains("CL-LOCKED"));
+    }
+
     private static String checklist(String uid, String task) {
         return "<checklist><checklistDetails><uid>" + uid + "</uid><name>" + uid + "</name></checklistDetails>"
                 + "<checklistTasks><checklistTask><uid>" + task + "</uid></checklistTask></checklistTasks></checklist>";

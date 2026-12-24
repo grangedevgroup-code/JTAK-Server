@@ -10,6 +10,9 @@ pids() {
 	done
 }
 owner() { stat -c %U "/proc/$1"; }
+as_jtak() {
+	if command -v su >/dev/null 2>&1; then su -s /bin/sh jtak -c "$1"; else chpst -u jtak sh -c "$1"; fi
+}
 fw=none
 case "$kind" in
 	openrc)
@@ -61,7 +64,7 @@ cp "$program" /tmp/unsigned.jar
 chmod 644 /tmp/unsigned.jar
 printf '{"id":"%s","action":"update","args":{"file":"%s.jar","sha256":"%s"},"by":"ci"}' "$request" "$sum" "$sum" >/tmp/request.json
 chmod 644 /tmp/request.json
-su -s /bin/sh jtak -c "cp /tmp/unsigned.jar $control/staged/$sum.jar && cp /tmp/request.json $control/requests/$request.json"
+as_jtak "cp /tmp/unsigned.jar $control/staged/$sum.jar && cp /tmp/request.json $control/requests/$request.json"
 i=0
 until grep -q '"finished"' "$control/results/$request.json" 2>/dev/null; do
 	i=$((i + 1)); [ $i -lt 30 ] || fail "the agent did not answer an update request"; sleep 1

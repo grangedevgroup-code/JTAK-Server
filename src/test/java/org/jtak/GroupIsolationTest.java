@@ -318,6 +318,8 @@ class GroupIsolationTest {
             s.connect(new InetSocketAddress("127.0.0.1", http), (int) READ_MILLIS);
             s.setTcpNoDelay(true);
             s.setSoTimeout(100);
+            // Closing with a reset frees the port at once, since Windows runs out of ports during thousands of requests.
+            s.setSoLinger(true, 0);
             byte[] payload = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
             StringBuilder head = new StringBuilder(method + " " + target + " HTTP/1.1\r\nHost: 127.0.0.1:" + http
                     + "\r\nConnection: close\r\n");
