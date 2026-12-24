@@ -294,6 +294,43 @@ class MissionProtectionTest {
     }
 
     @Test
+    void readingNeverInvitesOrUnlinks() throws Exception {
+        makeMission("READER", "");
+        ok(call("PUT", "/Marti/api/missions/READER/parent/OPEN", OWNER, null));
+        ok(call("POST", "/Marti/api/missions/READER/externaldata", OWNER, "{\"id\":\"x\"}"));
+        String before = Json.write(server.missions.get("READER"));
+        for (String page : List.of("/invite/group/Blue", "/parent/OPEN", "/externaldata", "/externaldata/x", "/expiration?expiration=5",
+                "/keywords/x", "/password?password=x", "/role?clientUid=X", "/contents")) {
+            call("GET", "/Marti/api/missions/READER" + page, OWNER, null);
+        }
+        assertEquals(before, Json.write(server.missions.get("READER")));
+    }
+
+    @Test
+    void aLogEntryIsSavedInEveryMissionOrInNone() throws Exception {
+        makeMission("LOGGED", "");
+        String entries = "/Marti/api/missions/logs/entries";
+        int saved = org.jtak.core.Missions.list(server.missions.get("LOGGED"), "logs").size();
+        assertEquals(404, call("POST", entries, OWNER, "{\"missionNames\":[\"LOGGED\",\"NOWHERE\"],\"content\":\"half\"}").statusCode());
+        assertEquals(saved, org.jtak.core.Missions.list(server.missions.get("LOGGED"), "logs").size());
+        ok(call("POST", entries, OWNER, "{\"id\":\"timed\",\"missionNames\":[\"LOGGED\"],\"content\":\"new\"}"));
+        assertTrue(ok(call("PUT", entries, OWNER, "{\"id\":\"timed\",\"missionNames\":[\"LOGGED\"],\"content\":\"new\","
+                + "\"dtg\":\"2026-01-02T03:04:05Z\"}")).contains("2026-01-02T03:04:05"));
+    }
+
+    @Test
+    void someoneElsesCopyOfALogIdDoesNotBlockDeletingIt() throws Exception {
+        ok(call("PUT", "/Marti/api/missions/A-READONLY?creatorUid=OLGA-DEVICE&defaultRole=MISSION_READONLY_SUBSCRIBER", OWNER, null));
+        ok(call("PUT", "/Marti/api/missions/MILO-OWN?creatorUid=MILO-DEVICE", MATE, null));
+        String entries = "/Marti/api/missions/logs/entries";
+        ok(call("POST", entries, OWNER, "{\"id\":\"twin\",\"missionNames\":[\"A-READONLY\"],\"content\":\"hers\"}"));
+        ok(call("POST", entries, MATE, "{\"id\":\"twin\",\"missionNames\":[\"MILO-OWN\"],\"content\":\"his\"}"));
+        ok(call("DELETE", entries + "/twin", MATE, null));
+        assertEquals(403, call("DELETE", entries + "/twin", MATE, null).statusCode());
+        assertEquals(1, org.jtak.core.Missions.list(server.missions.get("A-READONLY"), "logs").size());
+    }
+
+    @Test
     void aMissionNameMayHoldASlash() throws Exception {
         ok(call("PUT", "/Marti/api/missions/North%2FSouth?creatorUid=OLGA-DEVICE", OWNER, null));
         assertTrue(ok(call("GET", "/Marti/api/missions/North%2FSouth", OWNER, null)).contains("North/South"));

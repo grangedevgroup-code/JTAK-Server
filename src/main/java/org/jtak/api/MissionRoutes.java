@@ -202,8 +202,8 @@ final class MissionRoutes {
             case "archive" -> contents.archive(q, t);
             case "keywords" -> settings.keywords(q, t, c.argument());
             case "password" -> c.reads() ? unknown() : settings.password(q, t);
-            case "expiration" -> settings.expiration(q, t);
-            case "invite" -> inviteRoute(c);
+            case "expiration" -> c.reads() ? unknown() : settings.expiration(q, t);
+            case "invite" -> c.reads() ? unknown() : inviteRoute(c);
             case "invitations" -> invites.invitations(q, t);
             case "contacts" -> subscriptions.contacts(q, t);
             case "parent" -> parentRoute(c);
@@ -971,6 +971,9 @@ final class MissionRoutes {
             return error(403, "only the mission owner can delete this mission");
         }
         ms().delete(name(m));
+        LOG.info("mission deleted: " + name(m) + " by " + Api.who(q).name());
+        notices.notifyAll(m, "t-x-m-d", "DELETE", callerUid(q));
+        fed.deleted(m, callerUid(q));
         if (bool(q, "deepDelete")) {
             Identity id = Api.who(q);
             for (Map<String, Object> c : Missions.list(m, "contents")) {
@@ -983,9 +986,6 @@ final class MissionRoutes {
                 }
             }
         }
-        LOG.info("mission deleted: " + name(m) + " by " + Api.who(q).name());
-        notices.notifyAll(m, "t-x-m-d", "DELETE", callerUid(q));
-        fed.deleted(m, callerUid(q));
         return Response.apiResult("Mission", List.of(missionJson(Api.who(q), m, Opts.NONE)));
     }
 

@@ -58,7 +58,9 @@ case "$fw" in
 esac
 program=$(tr '\0' '\n' <"/proc/$(pids agent)/cmdline" | grep 'jtak-server.jar$')
 sum=$(sha256sum "$program" | cut -d' ' -f1)
-control=$(dirname "$(find / -xdev -type d -name staged -path '*-agent/staged' 2>/dev/null)")
+data=$(tr '\0' '\n' <"/proc/$(pids run)/cmdline" | sed -n '/^--data$/{n;p;}')
+control="$data-agent"
+[ -d "$control/staged" ] || fail "the agent has no folder for staged programs at $control"
 request=11111111-2222-3333-4444-555555555555
 cp "$program" /tmp/unsigned.jar
 chmod 644 /tmp/unsigned.jar

@@ -61,6 +61,7 @@ final class MissionLogs {
                 "creatorUid", creator, "servertime", now.toString(), "dtg", (dtg == null ? now : dtg).toString(),
                 "created", now.toString(), "contentHashes", Json.strings(body, "contentHashes"),
                 "keywords", Json.strings(body, "keywords"));
+        boolean timed = !Json.str(body, "dtg", "").isEmpty();
         boolean update = q.method.equals("PUT") && !bodyId.isEmpty();
         Map<String, Object> out = null;
         for (String n : names) {
@@ -74,14 +75,19 @@ final class MissionLogs {
             if (update && Missions.find(Missions.list(m, "logs"), "id", bodyId) == null) {
                 return MissionRoutes.error(404, "log entry not found in " + n + "; it may have been deleted");
             }
+        }
+        for (String n : names) {
             Map<String, Object> saved = new LinkedHashMap<>(entry);
-            Map<String, Object> mm = missions.ms().update(MissionRoutes.name(m), x -> {
+            Map<String, Object> mm = missions.ms().update(n, x -> {
                 if (update) {
                     Map<String, Object> l = Missions.find(Missions.list(x, "logs"), "id", bodyId);
                     if (l != null) {
                         l.put("content", entry.get("content"));
                         l.put("keywords", entry.get("keywords"));
                         l.put("contentHashes", entry.get("contentHashes"));
+                        if (timed) {
+                            l.put("dtg", entry.get("dtg"));
+                        }
                         saved.clear();
                         saved.putAll(l);
                     }
@@ -103,19 +109,25 @@ final class MissionLogs {
 
     Response logDelete(Request q, String logId) {
         boolean found = false;
+        boolean refused = false;
         for (Map<String, Object> m : missions.ms().all()) {
             if (!MissionRoutes.visible(Api.who(q), m) || Missions.find(Missions.list(m, "logs"), "id", logId) == null) {
                 continue;
             }
             if (!Missions.allows(missions.callerRole(q, m), "MISSION_WRITE")) {
-                return MissionRoutes.error(403, "your mission role does not allow MISSION_WRITE");
+                refused = true;
+                continue;
             }
             Map<String, Object> gone = Missions.find(Missions.list(m, "logs"), "id", logId);
             missions.ms().update(MissionRoutes.name(m), x -> Missions.list(x, "logs").removeIf(l -> logId.equals(Json.str(l, "id", ""))));
             missions.fed.log(m, gone, true);
             found = true;
         }
-        return found ? Response.empty(200) : MissionRoutes.error(404, "log entry not found");
+        if (found) {
+            return Response.empty(200);
+        }
+        return refused ? MissionRoutes.error(403, "your mission role does not allow MISSION_WRITE")
+                : MissionRoutes.error(404, "log entry not found");
     }
 
     Response logGet(Request q, String logId) {
