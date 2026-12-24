@@ -990,12 +990,7 @@ final class MissionRoutes {
     }
 
     boolean missionUsesHash(String hash) {
-        for (Map<String, Object> m : ms().all()) {
-            if (Missions.find(Missions.list(m, "contents"), "hash", hash) != null) {
-                return true;
-            }
-        }
-        return false;
+        return ms().listsContent(hash);
     }
 
     private Response deleteByQuery(Request q) throws IOException {

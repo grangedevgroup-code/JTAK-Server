@@ -217,24 +217,33 @@ public final class History implements java.io.Closeable {
                 if (!d.isBefore(cut) || d.equals(today) || chatPurged.contains(p.getFileName().toString())) {
                     continue;
                 }
-                List<String> keep = new ArrayList<>();
-                int n = 0;
-                for (String line : new String(java.nio.file.Files.readAllBytes(p), StandardCharsets.UTF_8).split("\n")) {
-                    if (line.contains("\"type\":\"b-t-f")) {
-                        n++;
-                    } else {
-                        keep.add(line);
-                    }
-                }
-                if (n > 0) {
-                    Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
-                    java.nio.file.Files.write(tmp, keep, StandardCharsets.UTF_8);
-                    java.nio.file.Files.move(tmp, p, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                }
+                removed += removeChat(p);
                 chatPurged.add(p.getFileName().toString());
-                removed += n;
             }
+        }
+        return removed;
+    }
+
+    // Copies a daily log without its chat, line by line because a busy day does not fit in memory.
+    private static int removeChat(Path log) throws IOException {
+        Path tmp = log.resolveSibling(log.getFileName() + ".tmp");
+        int removed = 0;
+        try (BufferedReader r = reader(log);
+                java.io.BufferedWriter w = java.nio.file.Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+            for (String line = r.readLine(); line != null; line = r.readLine()) {
+                if (line.contains("\"type\":\"b-t-f")) {
+                    removed++;
+                } else {
+                    w.write(line);
+                    w.write('\n');
+                }
+            }
+        }
+        if (removed > 0) {
+            java.nio.file.Files.move(tmp, log, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } else {
+            java.nio.file.Files.delete(tmp);
         }
         return removed;
     }

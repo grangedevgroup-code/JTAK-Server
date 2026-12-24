@@ -25,6 +25,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
 
@@ -118,6 +120,54 @@ class DurableStorageTest {
             assertNull(h.latest("old"));
             assertNotNull(h.latest("new"));
         }
+    }
+
+    @Test
+    void removingOldChatKeepsTheOtherEventsOfThatDay() throws Exception {
+        Path folder = dir.resolve("history");
+        try (History h = new History(folder, Config::new)) {
+            h.record(new Message(CotEvent.create("chat", "b-t-f", 60), null, Set.of("Blue")));
+            h.record(new Message(CotEvent.create("unit", "a-f-G", 60), null, Set.of("Blue")));
+        }
+        Path today = dailyLog(folder);
+        Path old = today.resolveSibling(today.getFileName().toString()
+                .replace(LocalDate.now(ZoneOffset.UTC).toString(), LocalDate.now(ZoneOffset.UTC).minusDays(3).toString()));
+        Files.move(today, old);
+        try (History h = new History(folder, Config::new)) {
+            assertEquals(1, h.purgeChat(1));
+            List<String> left = Files.readAllLines(old);
+            assertEquals(1, left.size());
+            assertTrue(left.getFirst().contains("a-f-G"), left.getFirst());
+        }
+    }
+
+    private static Path dailyLog(Path folder) throws Exception {
+        String day = LocalDate.now(ZoneOffset.UTC).toString();
+        try (var files = Files.walk(folder)) {
+            return files.filter(p -> p.getFileName().toString().contains(day)).findFirst().orElseThrow();
+        }
+    }
+
+    @Test
+    void replacingAnUploadKeepsTheContentAMissionLists() throws Exception {
+        org.jtak.store.Files files = new org.jtak.store.Files(dir.resolve("files"));
+        try {
+            String first = upload(files, "first");
+            files.stillListed = first::equals;
+            String second = upload(files, "second");
+            upload(files, "third");
+            assertTrue(files.exists(first));
+            assertNotNull(files.get(first));
+            assertTrue(!files.exists(second), "content nothing lists is still removed");
+        } finally {
+            files.close();
+        }
+    }
+
+    private static String upload(org.jtak.store.Files files, String text) throws Exception {
+        String hash = files.put(new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)), Long.MAX_VALUE).hash();
+        files.record(Json.map("uid", "report", "hash", hash));
+        return hash;
     }
 
     private static Path latestFile(Path folder) throws Exception {

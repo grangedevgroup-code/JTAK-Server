@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.jtak.auth.Accounts;
 import org.jtak.auth.Bcrypt;
+import org.jtak.core.Client;
 import org.jtak.pki.CertAuthority;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
@@ -127,6 +128,19 @@ class AccountSecurityTest {
         String token = server.tokens.createEnrollment(ADMIN, Duration.ofHours(1)).token();
         assertTrue(server.directory.identityFor(enroll(ServerTest.basic(ADMIN, token))).admin(),
                 "an enrollment code comes from a full sign-in");
+    }
+
+    @Test
+    void anAccountChangeDoesNotGiveAPasswordOnlyConnectionAdministratorRights() {
+        Client c = new Client("tcp", "test", server.directory.authenticate(ADMIN, PASSWORD), BrokerTest.SILENT, 100);
+        server.broker.register(c);
+        try {
+            assertFalse(c.identity().admin());
+            server.refreshUser(ADMIN);
+            assertFalse(c.identity().admin());
+        } finally {
+            c.close();
+        }
     }
 
     @Test

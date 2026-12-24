@@ -128,6 +128,18 @@ class FederationRolTest {
     }
 
     @Test
+    void aMissionPasswordStillAppliesOnTheOtherServer() throws Exception {
+        String path = "/Marti/api/missions/Op%20Locked";
+        assertEquals(201, call(eHttp, "PUT", path + "?creatorUid=e-1&password=open-sesame", null).statusCode());
+        FederationTest.await(() -> mission(f, "Op Locked") != null, 10_000);
+        String hash = Json.str(mission(e, "Op Locked"), "passwordHash", "");
+        assertFalse(hash.isEmpty());
+        assertEquals(hash, Json.str(mission(f, "Op Locked"), "passwordHash", ""));
+        assertEquals(401, call(fHttp, "GET", path, null).statusCode());
+        assertEquals(200, call(fHttp, "GET", path + "?password=open-sesame", null).statusCode());
+    }
+
+    @Test
     void liveMissionFilesAndLogsCrossBothWays() throws Exception {
         assertEquals(201, call(eHttp, "PUT", "/Marti/api/missions/Op%20Live?creatorUid=e-1", null).statusCode());
         FederationTest.await(() -> mission(f, "Op Live") != null, 10_000);

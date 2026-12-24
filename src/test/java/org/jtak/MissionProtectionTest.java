@@ -206,6 +206,19 @@ class MissionProtectionTest {
     }
 
     @Test
+    void removingASubscriberEndsItsMissionToken() throws Exception {
+        List<String> everyone = List.of(server.config().anonymousGroup);
+        server.directory.putUser("rory", "rorypass12", false, everyone, everyone);
+        String rory = ServerTest.basic("rory", "rorypass12");
+        String mission = "/Marti/api/missions/REMOVE";
+        ok(call("PUT", mission + "?creatorUid=RORY-DEVICE&password=First-2026", rory, null));
+        String joined = ok(call("PUT", mission + "/subscription?uid=GUEST-DEVICE&password=First-2026", null, null));
+        String token = "Bearer " + Json.str(Json.obj(Json.parseObject(joined), "data"), "token", "");
+        ok(call("PUT", mission + "/role?clientUid=GUEST-DEVICE&creatorUid=RORY-DEVICE", rory, null));
+        assertEquals(401, call("GET", mission, token, null).statusCode(), "a removed device still opens the mission");
+    }
+
+    @Test
     void readingASettingLeavesItAlone() throws Exception {
         makeMission("SETTINGS", "&password=Keep-2026");
         ok(call("PUT", "/Marti/api/missions/SETTINGS/keywords", OWNER, "[\"alpha\"]"));

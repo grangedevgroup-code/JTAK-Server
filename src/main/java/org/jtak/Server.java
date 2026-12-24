@@ -156,6 +156,7 @@ public final class Server implements AutoCloseable {
             this.system = new org.jtak.core.SystemMonitor(dataDir);
             this.agentFiles = new org.jtak.agent.AgentFiles(dataDir);
             this.missions = new org.jtak.core.Missions(dataDir.resolve("db"), dataDir.resolve("certs"));
+            files.stillListed = missions::listsContent;
             this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
                     this::sslContext, version, guard);
             this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
@@ -626,7 +627,7 @@ public final class Server implements AutoCloseable {
                 continue;
             }
             if (u != null && !u.disabled()) {
-                c.identity(c.certSerial.isEmpty() ? directory.identity(u, id.via())
+                c.identity(c.certSerial.isEmpty() ? directory.refreshed(id)
                         : directory.certificateIdentity(u, c.certSerial));
             } else if (u != null || !directory.ldap().enabled()) {
                 LOG.info("closing connections of " + name + " because the account was removed or disabled");
@@ -634,7 +635,7 @@ public final class Server implements AutoCloseable {
             } else {
                 Thread.ofVirtual()
                         .start(() -> {
-                            Identity fresh = directory.signedIn(name, id.via());
+                            Identity fresh = directory.refreshed(id);
                             if (fresh == null) {
                                 c.close();
                             } else {

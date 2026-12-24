@@ -438,9 +438,9 @@ public final class Broker {
         } else {
             c.relayed.put(e.uid, cs);
         }
-        byUid.compute(e.uid, (uid, owner) -> owner == null || mayTakeOver(uid, c, owner) ? c : owner);
+        byUid.compute(e.uid, (uid, owner) -> owner == null || mayTakeOver(c, owner, uid.equals(owner.uid)) ? c : owner);
         if (!cs.isEmpty()) {
-            byCallsign.put(cs, c);
+            byCallsign.compute(cs, (name, owner) -> owner == null || mayTakeOver(c, owner, name.equals(owner.callsign)) ? c : owner);
         }
         if (first) {
             for (Consumer<Client> l : identified) {
@@ -449,10 +449,9 @@ public final class Broker {
         }
     }
 
-    /** True when a connection may receive what is addressed to a uid another live connection reported first. */
-    private static boolean mayTakeOver(String uid, Client c, Client owner) {
-        boolean relayed = !uid.equals(owner.uid);
-        return owner.isClosed() || relayed || owner.identity().anonymous()
+    /** True when a connection may receive what is addressed to a uid or callsign another live connection reported first. */
+    private static boolean mayTakeOver(Client c, Client owner, boolean ownersOwn) {
+        return owner.isClosed() || !ownersOwn || owner.identity().anonymous()
                 || owner.identity().name().equalsIgnoreCase(c.identity().name());
     }
 

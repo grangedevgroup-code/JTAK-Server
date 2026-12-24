@@ -441,6 +441,11 @@ public final class Missions implements java.io.Closeable {
                 || Json.str(m, "name", "").equalsIgnoreCase("exchecktemplates");
     }
 
+    /** True when a mission lists content with this hash. */
+    public boolean listsContent(String hash) {
+        return db.values().stream().anyMatch(m -> find(list(m, "contents"), "hash", hash) != null);
+    }
+
     /** Deletes missions past their expiration time or idle longer than the given days. */
     public synchronized List<String> expire(int idleDays) {
         List<String> gone = new ArrayList<>();

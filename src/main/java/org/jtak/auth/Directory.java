@@ -422,6 +422,13 @@ public final class Directory implements java.io.Closeable {
         }
     }
 
+    /** What someone who signed in earlier may do now, or null when the account is gone or disabled. */
+    public Identity refreshed(Identity before) {
+        Identity now = signedIn(before.name(), before.via());
+        boolean passwordOnly = !before.admin() && usesSecondStep.test(before.name());
+        return now != null && passwordOnly ? now.withoutAdmin() : now;
+    }
+
     /** The identity a certificate gives a user, without administrator rights when a password alone obtained it. */
     public Identity certificateIdentity(User u, String serial) {
         Identity id = identity(u, "certificate");

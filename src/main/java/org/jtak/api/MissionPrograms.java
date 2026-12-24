@@ -43,7 +43,7 @@ final class MissionPrograms {
         md.put("tool", MissionFederation.tool(m));
         md.put("boundingPolygon", "");
         md.put("bbox", Json.str(m, "bbox", ""));
-        md.put("passwordHash", "");
+        md.put("passwordHash", Json.str(m, "passwordHash", ""));
         md.put("path", Json.str(m, "path", ""));
         md.put("classification", Json.str(m, "classification", ""));
         md.put("baseLayer", Json.str(m, "baseLayer", ""));

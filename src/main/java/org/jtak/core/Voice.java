@@ -164,12 +164,16 @@ public final class Voice implements AutoCloseable {
     /** Disconnects a voice user whose account was removed or changed. */
     public void refreshUser(String name) {
         Identity id = directory.signedIn(name, "voice");
+        if (id != null && directory.usesSecondStep.test(name)) {
+            id = id.withoutAdmin();
+        }
         Mumble current;
         synchronized (this) {
             current = server;
         }
         if (current != null) {
-            current.recheck(name, id == null ? null : voiceIdentity(id));
+            Mumble.Identity rights = id == null ? null : voiceIdentity(id);
+            current.recheck(name, rights);
         }
     }
 

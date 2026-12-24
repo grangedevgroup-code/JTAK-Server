@@ -160,7 +160,9 @@ final class MissionSubscriptions {
             invites.removeIf(inv -> "clientuid".equalsIgnoreCase(Json.str(inv, "type", ""))
                     && target.equals(Json.str(inv, "invitee", "")));
             if (raw.isEmpty()) {
-                subs.removeIf(s -> target.equals(Json.str(s, "clientUid", "")));
+                if (subs.removeIf(s -> target.equals(Json.str(s, "clientUid", "")))) {
+                    Missions.endTokens(x);
+                }
                 return;
             }
             boolean found = false;

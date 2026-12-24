@@ -168,6 +168,25 @@ class BrokerTest {
     }
 
     @Test
+    void anotherUserCannotTakeOverACallsign() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client owner = named("anna");
+            Client thief = named("mallory");
+            b.register(owner);
+            b.register(thief);
+            b.receive(owner, position("PHONE-1", "Anna"));
+            b.receive(thief, position("PHONE-2", "Anna"));
+            assertSame(owner, b.byCallsign("Anna"));
+            owner.close();
+            b.receive(thief, position("PHONE-2", "Anna"));
+            assertSame(thief, b.byCallsign("Anna"), "a free callsign goes to whoever reports it next");
+        } finally {
+            b.shutdown();
+        }
+    }
+
+    @Test
     void anOldConnectionEndingKeepsTheDeviceThatReconnected() {
         Broker b = new Broker(Config::new);
         try {
@@ -201,7 +220,7 @@ class BrokerTest {
         }
     }
 
-    private static final Client.Sink SILENT = new Client.Sink() {
+    static final Client.Sink SILENT = new Client.Sink() {
         @Override
         public void write(byte[] data, boolean protobuf) {
             // Test sink drops writes.

@@ -26,6 +26,8 @@ public final class Files implements java.io.Closeable {
     // Content stored so recently that its record may not be written yet.
     private final Map<String, Instant> unrecorded = new java.util.concurrent.ConcurrentHashMap<>();
     private final Collection meta;
+    // Tells whether a mission still lists content, which then outlives the upload that replaced it.
+    public volatile Predicate<String> stillListed = hash -> false;
     private final AtomicLong nextKey = new AtomicLong();
 
     public Files(Path dir) throws IOException {
@@ -132,13 +134,26 @@ public final class Files implements java.io.Closeable {
         unrecorded.remove(Json.str(m, "hash", ""));
         String oldHash = old == null ? "" : Json.str(old, "hash", "");
         if (!oldHash.isEmpty() && !oldHash.equals(Json.str(m, "hash", ""))) {
-            try {
-                dropIfUnused(oldHash);
-            } catch (IOException e) {
-                LOG.log(java.util.logging.Level.WARNING, "could not delete the replaced content " + oldHash, e);
-            }
+            retire(old, oldHash);
         }
         return meta.get(uid);
+    }
+
+    // Deletes replaced content, or keeps its record under the hash while a mission lists it.
+    private void retire(Map<String, Object> old, String oldHash) {
+        if (stillListed.test(oldHash)) {
+            if (meta.get(oldHash) == null) {
+                old.put("uid", oldHash);
+                old.put("primaryKey", nextKey.incrementAndGet());
+                meta.put(oldHash, old);
+            }
+            return;
+        }
+        try {
+            dropIfUnused(oldHash);
+        } catch (IOException e) {
+            LOG.log(java.util.logging.Level.WARNING, "could not delete the replaced content " + oldHash, e);
+        }
     }
 
     // Saves metadata like record, under a new uid when the record already holding its uid may not be replaced.
