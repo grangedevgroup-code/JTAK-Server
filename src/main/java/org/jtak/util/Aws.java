@@ -161,10 +161,18 @@ public final class Aws {
     public static final class Provider {
         private final Credentials fixed;
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        private final Map<String, String> environment;
+        private final String instanceMetadata;
         private Credentials current;
 
         public Provider(Credentials fixed) {
+            this(fixed, System.getenv(), IMDS);
+        }
+
+        Provider(Credentials fixed, Map<String, String> environment, String instanceMetadata) {
             this.fixed = fixed;
+            this.environment = environment;
+            this.instanceMetadata = instanceMetadata;
         }
 
         public synchronized Credentials get() throws IOException {
@@ -195,9 +203,9 @@ public final class Aws {
                     + "or run with an instance or task role" + (why.isEmpty() ? "" : " (" + String.join("; ", why) + ")"));
         }
 
-        static String env(String... keys) {
+        String env(String... keys) {
             for (String k : keys) {
-                String v = System.getenv(k);
+                String v = environment.get(k);
                 if (v != null && !v.isBlank()) {
                     return v.strip();
                 }
@@ -322,7 +330,7 @@ public final class Aws {
         }
 
         private String imdsToken() throws IOException {
-            return send(HttpRequest.newBuilder(URI.create(IMDS + "/latest/api/token")).timeout(Duration.ofSeconds(3))
+            return send(HttpRequest.newBuilder(URI.create(instanceMetadata + "/latest/api/token")).timeout(Duration.ofSeconds(3))
                     .header("X-aws-ec2-metadata-token-ttl-seconds", "21600").PUT(HttpRequest.BodyPublishers.noBody()).build()).strip();
         }
 
@@ -331,12 +339,12 @@ public final class Aws {
                 return null;
             }
             String tok = imdsToken();
-            String roles = get(IMDS + "/latest/meta-data/iam/security-credentials/", Map.of("X-aws-ec2-metadata-token", tok));
+            String roles = get(instanceMetadata + "/latest/meta-data/iam/security-credentials/", Map.of("X-aws-ec2-metadata-token", tok));
             String role = roles.strip().split("\n", 2)[0].strip();
             if (role.isEmpty()) {
                 return null;
             }
-            return role(get(IMDS + "/latest/meta-data/iam/security-credentials/" + URLEncoder.encode(role, StandardCharsets.UTF_8),
+            return role(get(instanceMetadata + "/latest/meta-data/iam/security-credentials/" + URLEncoder.encode(role, StandardCharsets.UTF_8),
                     Map.of("X-aws-ec2-metadata-token", tok)));
         }
 
@@ -347,7 +355,7 @@ public final class Aws {
                 return r;
             }
             try {
-                return get(IMDS + "/latest/meta-data/placement/region", Map.of("X-aws-ec2-metadata-token", imdsToken())).strip();
+                return get(instanceMetadata + "/latest/meta-data/placement/region", Map.of("X-aws-ec2-metadata-token", imdsToken())).strip();
             } catch (IOException | RuntimeException e) {
                 // Outside AWS there is no instance region to read.
                 return "";

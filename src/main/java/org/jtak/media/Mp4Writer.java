@@ -3,10 +3,12 @@ package org.jtak.media;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -39,7 +41,7 @@ public final class Mp4Writer implements AutoCloseable {
         Files.createDirectories(path.getParent());
         this.path = path;
         this.data = Files.createTempFile(path.getParent(), WORKING_PREFIX, WORKING_SUFFIX);
-        this.out = new java.io.BufferedOutputStream(Files.newOutputStream(data), 1 << 16);
+        this.out = Files.newOutputStream(data);
         this.sps = sps;
         this.pps = pps;
         this.info = info;
@@ -169,7 +171,7 @@ public final class Mp4Writer implements AutoCloseable {
                         Fmp4.UNITY,
                         u32((long) info.width() << 16),
                         u32((long) info.height() << 16));
-        byte[] mdhd = fullBox("mdhd", 0, 0, u32(0), u32(0), u32(ts), u32(total), u16(0x55c4), u16(0));
+        byte[] mdhd = fullBox("mdhd", 1, 0, u64(0), u64(0), u32(ts), u64(total), u16(0x55c4), u16(0));
         byte[] hdlr = fullBox("hdlr", 0, 0, u32(0), "vide".getBytes(StandardCharsets.US_ASCII), new byte[HDLR_RESERVED_BYTES],
                 "VideoHandler\0".getBytes(StandardCharsets.US_ASCII));
         byte[] vmhd = fullBox("vmhd", 0, 1, new byte[8]);
@@ -214,11 +216,12 @@ public final class Mp4Writer implements AutoCloseable {
             return;
         }
         closed = true;
-        out.close();
         try {
+            out.close();
             if (samples.isEmpty()) {
-                throw new IOException("nothing was recorded");
+                throw new NothingRecordedException();
             }
+            dropPartialFrame();
             byte[] ftyp =
                     box(
                             "ftyp",
@@ -240,6 +243,22 @@ public final class Mp4Writer implements AutoCloseable {
             }
         } finally {
             Files.deleteIfExists(data);
+        }
+    }
+
+    /** Cuts off what a failed write left after the last whole frame. */
+    private void dropPartialFrame() throws IOException {
+        try (FileChannel file = FileChannel.open(data, StandardOpenOption.WRITE)) {
+            file.truncate(bytes);
+        }
+    }
+
+    /** Thrown when a recording ends before its first frame. */
+    public static final class NothingRecordedException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        NothingRecordedException() {
+            super("nothing was recorded");
         }
     }
 

@@ -171,7 +171,12 @@ final class MissionNotices {
     }
 
     /** A mission's link to a data feed with its filters ready to test. */
-    private record FeedRef(String mission, List<String> types, String callsign, double[][] polygon) {
+    record FeedRef(String mission, List<String> types, String callsign, String area, double[][] polygon) {
+        FeedRef(String mission, Map<String, Object> feed) {
+            this(mission, Json.strings(feed, "filterCotTypes"), Json.str(feed, "filterCallsign", ""), Json.str(feed, "filterPolygon", ""),
+                    InputRoutes.parsePolygon(Json.str(feed, "filterPolygon", "")));
+        }
+
         boolean matches(CotEvent e) {
             if (!types.isEmpty() && types.stream().noneMatch(e.type::startsWith)) {
                 return false;
@@ -179,7 +184,7 @@ final class MissionNotices {
             if (!callsign.isEmpty() && !callsign.equalsIgnoreCase(e.callsign())) {
                 return false;
             }
-            return polygon == null || InputRoutes.inside(e.lat, e.lon, polygon);
+            return area.isEmpty() || polygon != null && InputRoutes.inside(e.lat, e.lon, polygon);
         }
     }
 
@@ -192,9 +197,7 @@ final class MissionNotices {
             Map<String, List<FeedRef>> idx = new java.util.HashMap<>();
             for (Map<String, Object> m : missions.ms().all()) {
                 for (Map<String, Object> f : Missions.list(m, "feeds")) {
-                    idx.computeIfAbsent(Json.str(f, "dataFeedUid", ""), k -> new ArrayList<>()).add(new FeedRef(MissionRoutes.name(m),
-                            Json.strings(f, "filterCotTypes"), Json.str(f, "filterCallsign", ""),
-                            InputRoutes.parsePolygon(Json.str(f, "filterPolygon", ""))));
+                    idx.computeIfAbsent(Json.str(f, "dataFeedUid", ""), k -> new ArrayList<>()).add(new FeedRef(MissionRoutes.name(m), f));
                 }
             }
             feedIndex = idx;

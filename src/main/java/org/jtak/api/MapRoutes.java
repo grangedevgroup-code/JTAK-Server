@@ -275,7 +275,7 @@ final class MapRoutes {
             return Response.text(404, "no such base map");
         }
         String template = layer.url();
-        Path dir = api.server.dataDir.resolve("tiles").resolve(layer.id() + "-" + Integer.toHexString(template.hashCode()));
+        Path dir = api.server.dataDir.resolve("tiles").resolve(layer.id().replaceAll("[^\\w.-]", "_") + "-" + Integer.toHexString(template.hashCode()));
         Path file = dir.resolve(z + "/" + x + "/" + y);
         if (Files.exists(file)
                 && Files.getLastModifiedTime(file).toInstant().isAfter(Instant.now().minus(TILE_MAX_AGE))) {

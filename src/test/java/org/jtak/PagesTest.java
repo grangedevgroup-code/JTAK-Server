@@ -7,7 +7,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.io.ByteArrayOutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -21,8 +20,6 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 import static org.jtak.LiveServer.ADMIN;
 import static org.jtak.LiveServer.BLUE;
@@ -54,18 +51,6 @@ class PagesTest {
 
     private static String enc(String s) {
         return URLEncoder.encode(s, StandardCharsets.UTF_8);
-    }
-
-    private static byte[] zip(String... namesAndTexts) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (ZipOutputStream z = new ZipOutputStream(out)) {
-            for (int i = 0; i < namesAndTexts.length; i += 2) {
-                z.putNextEntry(new ZipEntry(namesAndTexts[i]));
-                z.write(namesAndTexts[i + 1].getBytes(StandardCharsets.UTF_8));
-                z.closeEntry();
-            }
-        }
-        return out.toByteArray();
     }
 
     @Test
@@ -392,7 +377,7 @@ class PagesTest {
         live.expect(400, BLUE, "POST", logs, "text");
         live.expect(400, BLUE, "POST", logs + "?uid=X", "");
         live.expect(200, BLUE, "POST", logs + sent, "plain text, with punctuation!");
-        byte[] zip = zip("MANIFEST/m.xml", "skip", "../../a/crash report.txt", "crashed");
+        byte[] zip = MapPointsTest.zip(Map.of("MANIFEST/m.xml", "skip", "../../a/crash report.txt", "crashed"));
         assertEquals(200, live.send(BLUE, "POST", logs + sent, zip).statusCode());
         live.expect(200, BLUE, "POST", logs + sent, Base64.getEncoder().encodeToString(zip));
         live.expect(200, BLUE, "POST", logs + sent, "=abc=");
@@ -640,7 +625,10 @@ class PagesTest {
         String shape = "&filterPolygon=0,0&filterPolygon=1,0&filterPolygon=1,1&filterCallsign=Bravo";
         live.expect(200, BLUE, "POST", mission + "/feed?uid=MF-1&dataFeedUid=ML-OPEN&filterCotTypes=" + enc("[\"a-f\",\"a-h\"]") + shape, null,
                 "0 0,1 0,1 1,0 0", "Bravo", "a-h", "\"name\":\"Open\"");
-        live.expect(200, BLUE, "POST", mission + "/feed?uid=MF-2&dataFeedUid=ML-OPEN&filterCotTypes=a-f,a-n&filterPolygon=1,2;x,y;3,4", null, "a-n", "!filterPolygon");
+        live.expect(200, BLUE, "POST", mission + "/feed?uid=MF-2&dataFeedUid=ML-OPEN&filterCotTypes=a-f,a-n", null, "a-n", "!filterPolygon");
+        for (String area : List.of("1,2;x,y;3,4", "1,2;3,4", "1,2;3;4,5")) {
+            live.expect(400, BLUE, "POST", mission + "/feed?dataFeedUid=ML-OPEN&filterPolygon=" + area, null, "at least three points");
+        }
         live.expect(200, BLUE, "DELETE", mission + "/feed/MF-1", null);
         live.expect(404, BLUE, "DELETE", mission + "/feed/MF-1", null);
 

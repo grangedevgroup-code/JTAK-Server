@@ -17,6 +17,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -809,7 +810,8 @@ public final class MeshBridge {
             nodes.add(Json.map("id", Meshtastic.nodeId(n.num), "name", n.longName, "short", n.shortName, "callsign", n.callsign,
                     "lat", n.lat, "lon", n.lon, "battery", n.battery, "lastSeen", n.lastSeen.toString()));
         }
-        nodes.sort((a, b) -> Json.str(b, "lastSeen", "").compareTo(Json.str(a, "lastSeen", "")));
+        nodes.sort(Comparator.comparing((Map<String, Object> n) -> Json.str(n, "lastSeen", "")).reversed()
+                .thenComparing(n -> Json.str(n, "id", "")));
         return Json.map("enabled", true, "gatewayId", Meshtastic.nodeId(r.nodeNum), "brokerPort", r.brokerPort,
                 "brokerClients", r.broker == null ? 0 : r.broker.clients(), "brokerError", r.brokerError,
                 "upstream", r.opt("upstream").replaceAll("//[^@/]*@", "//"), "upstreamState", r.upState, "upstreamError", r.upError,

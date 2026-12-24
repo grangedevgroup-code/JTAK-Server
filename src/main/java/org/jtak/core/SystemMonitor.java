@@ -36,6 +36,9 @@ public final class SystemMonitor {
     private static final long GPU_CACHE_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     private final Path dataDir;
+    // The folder that holds proc, sys and etc.
+    private final Path root;
+    private final String nvidiaTool;
     private final com.sun.management.OperatingSystemMXBean os;
     private final Map<String, long[]> lastNet = new HashMap<>();
     private long lastNetNanos;
@@ -46,7 +49,13 @@ public final class SystemMonitor {
     private boolean nvidiaMissing;
 
     public SystemMonitor(Path dataDir) {
+        this(dataDir, Path.of("/"), "nvidia-smi");
+    }
+
+    SystemMonitor(Path dataDir, Path root, String nvidiaTool) {
         this.dataDir = dataDir;
+        this.root = root;
+        this.nvidiaTool = nvidiaTool;
         this.os = (com.sun.management.OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
     }
 
@@ -80,8 +89,8 @@ public final class SystemMonitor {
         }
     }
 
-    private static String hostname() {
-        String h = read(Path.of("/etc/hostname"));
+    private String hostname() {
+        String h = read(root.resolve("etc/hostname"));
         if (!h.isEmpty()) {
             return h;
         }
@@ -95,14 +104,14 @@ public final class SystemMonitor {
 
     private Map<String, Object> cpu() {
         String model = "";
-        for (String line : read(Path.of("/proc/cpuinfo")).split("\n")) {
+        for (String line : read(root.resolve("proc/cpuinfo")).split("\n")) {
             if (line.startsWith("model name")) {
                 model = line.substring(line.indexOf(':') + 1).strip();
                 break;
             }
         }
         List<Double> load = new ArrayList<>();
-        String[] la = read(Path.of("/proc/loadavg")).split("\\s+");
+        String[] la = read(root.resolve("proc/loadavg")).split("\\s+");
         if (la.length >= 3) {
             for (int i = 0; i < 3; i++) {
                 try {
@@ -125,12 +134,12 @@ public final class SystemMonitor {
         MemoryUsage nonHeap = ManagementFactory.getMemoryMXBean().getNonHeapMemoryUsage();
         long total = os.getTotalMemorySize();
         long available = os.getFreeMemorySize();
-        long memAvail = meminfoKb(read(Path.of("/proc/meminfo")), "MemAvailable");
+        long memAvail = meminfoKb(read(root.resolve("proc/meminfo")), "MemAvailable");
         if (memAvail >= 0) {
             available = memAvail * 1024;
         }
         long rss = -1;
-        for (String line : read(Path.of("/proc/self/status")).split("\n")) {
+        for (String line : read(root.resolve("proc/self/status")).split("\n")) {
             if (line.startsWith("VmRSS:")) {
                 rss = parseKb(line) * 1024;
             }
@@ -178,7 +187,7 @@ public final class SystemMonitor {
             return out;
         }
         try {
-            Process p = new ProcessBuilder("nvidia-smi",
+            Process p = new ProcessBuilder(nvidiaTool,
                     "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
                     "--format=csv,noheader,nounits").redirectErrorStream(true).start();
             p.getOutputStream().close();
@@ -220,9 +229,9 @@ public final class SystemMonitor {
         return v < 0 ? -1 : (long) (v * BYTES_PER_MIB);
     }
 
-    private static List<Map<String, Object>> drmGpus(boolean skipNvidia) {
+    private List<Map<String, Object>> drmGpus(boolean skipNvidia) {
         List<Map<String, Object>> out = new ArrayList<>();
-        Path drm = Path.of("/sys/class/drm");
+        Path drm = root.resolve("sys/class/drm");
         if (!Files.isDirectory(drm)) {
             return out;
         }
@@ -271,7 +280,7 @@ public final class SystemMonitor {
         long now = System.nanoTime();
         double secs = lastNetNanos == 0 ? 0 : (now - lastNetNanos) / 1e9;
         Map<String, long[]> seen = new HashMap<>();
-        for (String line : read(Path.of("/proc/net/dev")).split("\n")) {
+        for (String line : read(root.resolve("proc/net/dev")).split("\n")) {
             int colon = line.indexOf(':');
             if (colon < 0) {
                 continue;
@@ -293,8 +302,8 @@ public final class SystemMonitor {
             long rxRate = prev == null || secs <= 0 ? -1 : Math.round(Math.max(0, rx - prev[0]) / secs);
             long txRate = prev == null || secs <= 0 ? -1 : Math.round(Math.max(0, tx - prev[1]) / secs);
             seen.put(name, new long[] {rx, tx});
-            out.add(Json.map("name", name, "state", read(Path.of("/sys/class/net", name, "operstate")),
-                    "speedMbps", readLong(Path.of("/sys/class/net", name, "speed")), "rxBytes", rx, "txBytes", tx,
+            out.add(Json.map("name", name, "state", read(root.resolve("sys/class/net").resolve(name).resolve("operstate")),
+                    "speedMbps", readLong(root.resolve("sys/class/net").resolve(name).resolve("speed")), "rxBytes", rx, "txBytes", tx,
                     "rxBytesPerSecond", rxRate, "txBytesPerSecond", txRate));
         }
         lastNet.clear();
@@ -319,7 +328,7 @@ public final class SystemMonitor {
         }
         long read = -1;
         long written = -1;
-        for (String line : read(Path.of("/proc/self/io")).split("\n")) {
+        for (String line : read(root.resolve("proc/self/io")).split("\n")) {
             try {
                 if (line.startsWith(READ_BYTES)) {
                     read = Long.parseLong(line.substring(READ_BYTES.length()).strip());
@@ -347,9 +356,9 @@ public final class SystemMonitor {
                 "writeBytesPerSecond", writeRate);
     }
 
-    private static List<Map<String, Object>> temperatures() {
+    private List<Map<String, Object>> temperatures() {
         List<Map<String, Object>> out = new ArrayList<>();
-        Path hwmon = Path.of("/sys/class/hwmon");
+        Path hwmon = root.resolve("sys/class/hwmon");
         if (!Files.isDirectory(hwmon)) {
             return out;
         }
@@ -381,7 +390,7 @@ public final class SystemMonitor {
         return out.size() > 24 ? new ArrayList<>(out.subList(0, 24)) : out;
     }
 
-    private static Map<String, Object> process() {
+    private Map<String, Object> process() {
         ThreadMXBean threads = ManagementFactory.getThreadMXBean();
         long gcCount = 0;
         long gcMillis = 0;
@@ -391,14 +400,14 @@ public final class SystemMonitor {
         }
         long fds = -1;
         long maxFds = -1;
-        Path fdDir = Path.of("/proc/self/fd");
+        Path fdDir = root.resolve("proc/self/fd");
         if (Files.isDirectory(fdDir)) {
             try (var s = Files.list(fdDir)) {
                 fds = s.count();
             } catch (IOException e) {
                 fds = -1;
             }
-            for (String line : read(Path.of("/proc/self/limits")).split("\n")) {
+            for (String line : read(root.resolve("proc/self/limits")).split("\n")) {
                 if (line.startsWith(MAX_OPEN_FILES)) {
                     try {
                         maxFds = Long.parseLong(line.substring(MAX_OPEN_FILES.length()).strip().split("\\s+")[0]);

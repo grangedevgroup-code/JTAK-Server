@@ -69,6 +69,8 @@ public final class RtspServer implements AutoCloseable {
             Map.entry(SERVER_ERROR, "Internal Server Error"),
             Map.entry(UNAVAILABLE, "Service Unavailable"));
     private static final int UDP_PACKET_BYTES = 65536;
+    // An interleaved packet names its channel in one byte.
+    private static final int MAX_CHANNEL = 255;
     private static final int LINE_START_BYTES = 128;
 
     /** Thrown by an authorizer when the client must sign in. */
@@ -684,7 +686,7 @@ public final class RtspServer implements AutoCloseable {
             String reply;
             if (t.tcp) {
                 int[] ch = (int[]) tr[1];
-                if (ch[0] < 0 || ch[0] > 254) {
+                if (ch[0] < 0 || ch[0] > MAX_CHANNEL || ch[1] > MAX_CHANNEL) {
                     ch = new int[] {idx * 2, idx * 2 + 1};
                 }
                 t.channels = ch;

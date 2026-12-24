@@ -53,6 +53,20 @@ public final class Request {
         this.maxBody = maxBody;
     }
 
+    /** True when a browser says a website other than this server made the request. */
+    public boolean fromAnotherSite() {
+        String site = header("sec-fetch-site");
+        if (site != null) {
+            return !site.equals("same-origin") && !site.equals("none");
+        }
+        String origin = header("origin");
+        if (origin == null || origin.isEmpty()) {
+            return false;
+        }
+        String host = header("host");
+        return host == null || !origin.replaceFirst("^[a-zA-Z][a-zA-Z0-9+.-]*://", "").equalsIgnoreCase(host.strip());
+    }
+
     /** Decodes percent escapes in a path or one of its folders, where a plus sign stays a plus sign. */
     public static String decodePath(String p) {
         try {

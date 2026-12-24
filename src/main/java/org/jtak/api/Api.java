@@ -8,6 +8,7 @@ import org.jtak.http.HttpException;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.http.WebSocket;
 import org.jtak.store.History;
 import org.jtak.util.Json;
 
@@ -40,6 +41,8 @@ public final class Api {
     final Server server;
     final Router router = new Router();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+
+    private static final Set<String> BROWSER_SIGN_INS = Set.of("certificate", "basic", "session");
 
     record Session(Identity identity, Instant expires) {
     }
@@ -318,12 +321,21 @@ public final class Api {
             server.audit.record("access.denied", org.jtak.util.Json.map("method", r.method, "path", r.path));
             return Response.text(403, "administrator access is required");
         }
-        if (!r.method.equals("GET") && !r.method.equals("HEAD") && "session".equals(r.attrs.get("via"))
-                && !sameOrigin(r)) {
+        if (refusedAsCrossSite(r, id)) {
             return Response.text(403, "cross-site request refused");
         }
         r.attrs.put("identity", id);
         return null;
+    }
+
+    // A browser adds a certificate, a saved password or a session to any website's requests, but never a token.
+    private static boolean refusedAsCrossSite(Request r, Identity id) {
+        String via = String.valueOf(r.attrs.get("via"));
+        boolean changesData = !r.method.equals("GET") && !r.method.equals("HEAD");
+        if (id.anonymous() || !BROWSER_SIGN_INS.contains(via) || !changesData && !WebSocket.isUpgrade(r)) {
+            return false;
+        }
+        return r.fromAnotherSite() || changesData && via.equals("session") && !sameOrigin(r);
     }
 
     static Identity who(Request r) {

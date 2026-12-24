@@ -423,6 +423,9 @@ public final class Http2 implements AutoCloseable {
         int off = 0;
         int len = p.length;
         if ((flags & PADDED) != 0) {
+            if (p.length == 0) {
+                throw new ProtocolError(PROTOCOL_ERROR, "bad HEADERS padding");
+            }
             int pad = p[0] & 0xff;
             off = 1;
             len -= 1 + pad;

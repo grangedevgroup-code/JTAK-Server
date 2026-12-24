@@ -204,15 +204,18 @@ public final class Turn implements AutoCloseable {
             } catch (InterruptedException e) {
                 return;
             }
-            Instant now = Instant.now();
-            allocs.values().removeIf(a -> {
-                if (now.isAfter(a.expires)) {
-                    a.relay.close();
-                    return true;
-                }
-                return false;
-            });
+            dropExpired(Instant.now());
         }
+    }
+
+    void dropExpired(Instant now) {
+        allocs.values().removeIf(a -> {
+            if (now.isAfter(a.expires)) {
+                a.relay.close();
+                return true;
+            }
+            return false;
+        });
     }
 
     private void serve() {

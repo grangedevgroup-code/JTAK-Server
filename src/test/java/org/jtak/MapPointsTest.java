@@ -290,7 +290,7 @@ class MapPointsTest {
         assertEquals("rgba(255,0,0,0.30)", sensor.get("fill"));
     }
 
-    private static byte[] zip(Map<String, String> textByName) throws IOException {
+    static byte[] zip(Map<String, String> textByName) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream z = new ZipOutputStream(out)) {
             for (Map.Entry<String, String> file : textByName.entrySet()) {

@@ -2,7 +2,6 @@ package org.jtak.api;
 
 import org.jtak.auth.Bcrypt;
 import org.jtak.auth.Identity;
-import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.core.Missions;
 import org.jtak.core.Missions.MissionException;
@@ -16,6 +15,7 @@ import org.jtak.util.Xml;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -365,12 +365,15 @@ final class MissionSettings {
                 .attr("senderUid", MissionRoutes.first(missions.callerUid(q), "JTAK-Server")).attr("senderCallsign", MissionRoutes.first(id.name(), "JTAK Server"))
                 .attr("name", MissionRoutes.name(m));
         e.detail.add("ackrequest").attr("uid", CotEvent.newUid()).attr("ackrequested", "true").attr("tag", fileName);
+        Xml marti = e.detail.add("marti");
         for (String c : contacts) {
-            Client target = api.server.broker.byUid(c);
-            if (target != null) {
-                target.send(Message.server(e));
-            }
+            marti.add("dest").attr("uid", c);
         }
+        Message offer = new Message(e, null, new LinkedHashSet<>(id.inGroups()));
+        offer.author = id;
+        offer.everyone = id.admin();
+        offer.noCache = true;
+        api.server.broker.publish(offer);
         return Response.apiResult("Mission", List.of(missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE)));
     }
 }

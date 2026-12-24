@@ -85,10 +85,7 @@ public final class WebSocket implements AutoCloseable {
             return Response.text(400, "a WebSocket handshake needs Sec-WebSocket-Key and version 13")
                     .header("Sec-WebSocket-Version", "13");
         }
-        String origin = q.header("origin");
-        String host = q.header("host");
-        if (origin != null && !origin.isEmpty() && !origin.equals("null") && host != null
-                && !originMatches(origin, host)) {
+        if (q.fromAnotherSite() && !"null".equals(q.header("origin"))) {
             return Response.text(403, "cross-site WebSocket connections are not allowed");
         }
         String picked = "";
@@ -150,19 +147,6 @@ public final class WebSocket implements AutoCloseable {
         } catch (IOException e) {
             closed.set(true);
         }
-    }
-
-    static boolean originMatches(String origin, String host) {
-        String o = origin.toLowerCase(Locale.ROOT);
-        int scheme = o.indexOf("://");
-        if (scheme >= 0) {
-            o = o.substring(scheme + 3);
-        }
-        int slash = o.indexOf('/');
-        if (slash >= 0) {
-            o = o.substring(0, slash);
-        }
-        return o.equals(host.toLowerCase(Locale.ROOT).strip());
     }
 
     static String acceptKey(String key) {

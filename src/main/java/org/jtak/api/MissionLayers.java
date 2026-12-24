@@ -81,7 +81,11 @@ final class MissionLayers {
         }
         List<String> pts = q.query.get("filterPolygon");
         if (pts != null && !pts.isEmpty()) {
-            mf.put("filterPolygon", polygonParam(pts));
+            String polygon = polygonParam(pts);
+            if (polygon.isEmpty()) {
+                return MissionRoutes.error(400, "filterPolygon needs at least three points written as longitude,latitude");
+            }
+            mf.put("filterPolygon", polygon);
         }
         String creator = MissionRoutes.first(q.query("creatorUid"), missions.callerUid(q));
         boolean[] added = {false};

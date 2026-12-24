@@ -185,11 +185,11 @@ public final class HttpServer implements AutoCloseable {
                 return false;
             }
             int c = h.indexOf(':');
-            if (c <= 0) {
+            if (c <= 0 || hasSpace(h.substring(0, c))) {
                 writeSimple(out, 400, "bad header");
                 return false;
             }
-            String k = h.substring(0, c).trim().toLowerCase(Locale.ROOT);
+            String k = h.substring(0, c).toLowerCase(Locale.ROOT);
             String v = h.substring(c + 1).trim();
             headers.merge(k, v, (a, b) -> k.equals("cookie") ? a + "; " + b : a + ", " + b);
         }
@@ -210,12 +210,7 @@ public final class HttpServer implements AutoCloseable {
             body = new ChunkedInputStream(in);
             length = -1;
         } else if (cl != null) {
-            try {
-                length = Long.parseLong(cl);
-            } catch (NumberFormatException e) {
-                writeSimple(out, 400, "bad content length");
-                return false;
-            }
+            length = contentLength(cl);
             if (length < 0) {
                 writeSimple(out, 400, "bad content length");
                 return false;
@@ -267,6 +262,22 @@ public final class HttpServer implements AutoCloseable {
             return false;
         }
         return keepAlive && req != null;
+    }
+
+    private static boolean hasSpace(String headerName) {
+        return headerName.chars().anyMatch(ch -> ch <= ' ');
+    }
+
+    /** The number of bytes a Content-Length header gives, or -1 when it is not a plain number. */
+    private static long contentLength(String header) {
+        if (header.isEmpty() || !header.chars().allMatch(ch -> ch >= '0' && ch <= '9')) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(header);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private static boolean drain(InputStream body) {

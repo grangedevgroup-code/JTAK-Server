@@ -334,7 +334,10 @@ public final class LiveVideo {
                     try {
                         w.writeFragment(frag);
                     } catch (IOException e) {
-                        LOG.fine("skipped a recording fragment for " + st.name + ": " + e.getMessage());
+                        LOG.severe("recording " + st.name + " stopped because it could not be written; free some disk space and start it again: "
+                                + e.getMessage());
+                        ended = true;
+                        break;
                     }
                 }
             }
@@ -347,8 +350,10 @@ public final class LiveVideo {
         double dur = w.duration();
         try {
             w.close();
+        } catch (org.jtak.media.Mp4Writer.NothingRecordedException e) {
+            return ended;
         } catch (IOException e) {
-            LOG.fine("recording file for " + st.name + " was not kept: " + e.getMessage());
+            LOG.severe("a recording of " + st.name + " could not be saved: " + e.getMessage());
             return ended;
         }
         try {
