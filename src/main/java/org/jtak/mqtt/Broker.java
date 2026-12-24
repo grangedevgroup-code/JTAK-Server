@@ -133,9 +133,8 @@ public final class Broker implements AutoCloseable {
     private void handle(Socket c) {
         Session s = null;
         org.jtak.core.Audit.context("", c.getInetAddress().getHostAddress());
-        try {
+        try (c; InputStream in = new BufferedInputStream(c.getInputStream())) {
             c.setSoTimeout(CONNECT_WAIT_MS);
-            InputStream in = new BufferedInputStream(c.getInputStream());
             Connect connect = connect(c, in);
             if (connect == null) {
                 return;
@@ -164,12 +163,6 @@ public final class Broker implements AutoCloseable {
             if (s != null) {
                 sessions.remove(s);
                 s.close();
-            } else {
-                try {
-                    c.close();
-                } catch (IOException e) {
-                    LOG.finest("mqtt close failed");
-                }
             }
         }
     }

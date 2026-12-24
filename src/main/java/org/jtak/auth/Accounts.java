@@ -80,6 +80,11 @@ public final class Accounts {
         return Account.from(extras.get(Directory.key(user)));
     }
 
+    /** True when signing in to this account takes a code after the password. */
+    public boolean usesSecondStep(String user) {
+        return !get(user).twoFactor().isEmpty();
+    }
+
     public void update(String user, UnaryOperator<Map<String, Object>> change) {
         Map<String, Object> m = extras.get(Directory.key(user));
         Map<String, Object> next = change.apply(m == null ? new LinkedHashMap<>() : new LinkedHashMap<>(m));

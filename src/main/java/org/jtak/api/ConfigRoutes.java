@@ -56,7 +56,7 @@ final class ConfigRoutes {
         r.add("GET", "/Marti/api/groupprefix", USER, q -> Response.apiResult("java.lang.String", api.config().ldapGroupPrefix));
         r.add("GET", "/Marti/api/sync/sequence/{key}", USER, q -> Response.ok(Long.toString(
                 sequences.computeIfAbsent(q.param("key"), k -> new AtomicLong()).incrementAndGet())));
-        r.add("GET", "/Marti/api/repeater/remove/{uid}", USER, q -> Response.json(api.server.broker.cancelRepeat(q.param("uid"))));
+        r.add("GET", "/Marti/api/repeater/remove/{uid}", USER, q -> Response.json(api.server.broker.cancelRepeat(q.param("uid"), Api.who(q))));
         r.add("POST", "/locate/api", USER, this::locate);
         r.add("GET", "/Marti/api/cot", USER, this::cotByUids);
     }

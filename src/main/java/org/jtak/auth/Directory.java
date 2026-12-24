@@ -38,6 +38,10 @@ public final class Directory implements java.io.Closeable {
             new java.util.concurrent.CopyOnWriteArrayList<>();
     private final Collection inactive;
     private final Supplier<Config> config;
+    private final List<java.util.function.Consumer<String>> passwordListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    // Tells whether an account uses two-step sign-in, so its password alone gives no administrator rights.
+    public volatile java.util.function.Predicate<String> usesSecondStep = name -> false;
     // The security event log, or null when this directory keeps none.
     public volatile org.jtak.core.Audit audit;
     private final Ldap ldap;
@@ -153,6 +157,9 @@ public final class Directory implements java.io.Closeable {
                 old != null ? old.created : Instant.now().toString());
         users.put(key(name), u.toJson(true));
         changed(u.name);
+        if (old != null && !hash.equals(old.hash)) {
+            passwordListeners.forEach(l -> l.accept(u.name));
+        }
         audit(old == null ? "user.created" : "user.changed", Json.map("user", u.name, "admin", admin, "inGroups", ins,
                 "outGroups", outs, "passwordChanged", old == null || !hash.equals(old.hash)));
         return u;
@@ -173,6 +180,7 @@ public final class Directory implements java.io.Closeable {
         inactive.delete(key(name));
         boolean had = users.delete(key(name));
         if (had) {
+            revokeAll(name);
             changed(name);
             audit("user.deleted", Json.map("user", name));
         }
@@ -184,13 +192,22 @@ public final class Directory implements java.io.Closeable {
         userListeners.add(l);
     }
 
+    /** Adds a callback that runs with the user name after an existing user gets a new password. */
+    public void onPasswordChanged(java.util.function.Consumer<String> l) {
+        passwordListeners.add(l);
+    }
+
     private void changed(String name) {
         for (java.util.function.Consumer<String> l : userListeners) {
             l.accept(name);
         }
     }
 
+    /** Refuses a text that may not be chosen as a password, a password hash included. */
     public static void checkPassword(String password) {
+        if (Bcrypt.isHash(password)) {
+            throw new IllegalArgumentException("choose a password, not a password hash");
+        }
         if (password.length() < 8) {
             throw new IllegalArgumentException("passwords need at least 8 characters");
         }
@@ -312,7 +329,10 @@ public final class Directory implements java.io.Closeable {
         changed(user);
     }
 
-    /** Checks a user name and password against local users and then LDAP, returning null on failure. */
+    /**
+     * Checks a user name and password against local users and then LDAP, returning null on failure.
+     * An account with two-step sign-in comes back without administrator rights.
+     */
     public Identity authenticate(String name, String password) {
         if (name == null
                 || password == null
@@ -332,6 +352,9 @@ public final class Directory implements java.io.Closeable {
         if (u != null) {
             if (Bcrypt.verify(password, u.hash) && !u.disabled) {
                 id = identity(u, "password");
+                if (usesSecondStep.test(u.name)) {
+                    id = id.withoutAdmin();
+                }
             }
         } else {
             id = effective(ldap.authenticate(name, password));
@@ -368,6 +391,13 @@ public final class Directory implements java.io.Closeable {
         return null;
     }
 
+    /** The identity a certificate gives a user, without administrator rights when a password alone obtained it. */
+    public Identity certificateIdentity(User u, String serial) {
+        Identity id = identity(u, "certificate");
+        Map<String, Object> rec = certs.get(serial);
+        return rec != null && Json.bool(rec, "passwordOnly", false) ? id.withoutAdmin() : id;
+    }
+
     /** Resolves the identity of a client certificate by its common name. */
     public Identity identityFor(X509Certificate cert) {
         if (isRevoked(cert)) {
@@ -376,7 +406,7 @@ public final class Directory implements java.io.Closeable {
         String cn = org.jtak.pki.CertAuthority.commonName(cert);
         User u = user(cn);
         if (u != null) {
-            return u.disabled ? null : identity(u, "certificate");
+            return u.disabled ? null : certificateIdentity(u, cert.getSerialNumber().toString(16));
         }
         Identity viaLdap = effective(ldap.lookup(cn));
         if (viaLdap != null) {
@@ -415,6 +445,14 @@ public final class Directory implements java.io.Closeable {
                 "expires", cert.getNotAfter().toInstant().toString()));
     }
 
+    /** Marks a certificate that was issued to a password without the account's second sign-in step. */
+    public void markPasswordOnly(X509Certificate cert) {
+        certs.update(cert.getSerialNumber().toString(16), rec -> {
+            rec.put("passwordOnly", true);
+            return rec;
+        });
+    }
+
     public List<Map<String, Object>> certificates() {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> rec : certs.values()) {
@@ -423,6 +461,18 @@ public final class Directory implements java.io.Closeable {
             }
         }
         return out;
+    }
+
+    /** Revokes every certificate issued to a user and returns how many were still valid. */
+    public int revokeAll(String user) {
+        int revoked = 0;
+        for (Map<String, Object> rec : certs.values()) {
+            if (user.equalsIgnoreCase(Json.str(rec, "user", "")) && !Json.bool(rec, "revoked", false)
+                    && revoke(Json.str(rec, "serial", ""))) {
+                revoked++;
+            }
+        }
+        return revoked;
     }
 
     public boolean revoke(String serial) {

@@ -51,7 +51,7 @@ final class DashApiRoutes {
             return Response.json(Json.map("ok", true));
         });
         r.add("GET", "/api/qr", SIGNED_IN, this::qr);
-        r.add("POST", "/api/connect/enroll", SIGNED_IN, this::enroll);
+        r.add("POST", "/api/connect/enroll", Api.FULL_SIGN_IN, this::enroll);
         r.add("GET", "/api/datafeeds", ADMIN, q -> Response.json(api.server.inputs.feeds()));
         r.add("GET", "/api/federation", ADMIN, q -> Response.json(Json.map("connections", api.server.federation.connections(),
                 "seen", api.server.federation.seenFederates())));

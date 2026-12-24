@@ -123,7 +123,7 @@ final class MumbleVoice {
         }
         server.voicePackets.incrementAndGet();
         for (Dest d : dests) {
-            java.io.ByteArrayOutputStream pkt = new java.io.ByteArrayOutputStream(data.length + 6);
+            java.io.ByteArrayOutputStream pkt = new java.io.ByteArrayOutputStream(UDP_PACKET_BYTES);
             pkt.write(kind << 5 | d.flag);
             appendVarint(pkt, u.session);
             pkt.write(data, 1, data.length - 1);

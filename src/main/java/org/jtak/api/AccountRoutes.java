@@ -368,7 +368,6 @@ final class AccountRoutes {
         }
         try {
             api.server.directory.putUser(u.name(), Json.str(m, "password", ""), u.admin(), u.inGroups(), u.outGroups());
-            api.server.oauth.revokeUser(u.name());
         } catch (IllegalArgumentException e) {
             return Response.text(400, e.getMessage());
         }
@@ -383,7 +382,6 @@ final class AccountRoutes {
         if (!api.server.directory.deleteUser(name)) {
             return Response.text(404, "user not found");
         }
-        api.server.oauth.revokeUser(name);
         kickUser(name);
         return Response.empty(200);
     }

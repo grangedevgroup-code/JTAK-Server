@@ -7,6 +7,7 @@ import org.jtak.util.Xml;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -133,6 +134,26 @@ public final class Broker {
 
     public boolean cancelRepeat(String uid) {
         return repeating.remove(uid) != null;
+    }
+
+    /** Stops repeating an alert when the reader is an administrator or can see it. */
+    public boolean cancelRepeat(String uid, org.jtak.auth.Identity reader) {
+        Message alert = repeating.get(uid);
+        return alert != null && (reader.admin() || alert.readableBy(reader)) && repeating.remove(uid, alert);
+    }
+
+    private void cancelRepeat(String uid, Message cancel) {
+        Message alert = repeating.get(uid);
+        if (alert != null && mayCancel(cancel, alert)) {
+            repeating.remove(uid, alert);
+        }
+    }
+
+    private static boolean mayCancel(Message cancel, Message alert) {
+        boolean sameSender = cancel.from != null && alert.from != null
+                && cancel.from.identity().name().equals(alert.from.identity().name());
+        return sameSender || cancel.everyone || alert.everyone || !Collections.disjoint(cancel.groups, alert.groups)
+                || cancel.from != null && cancel.from.identity().admin();
     }
 
     public void setRepeaterSeconds(int s) {
@@ -461,13 +482,13 @@ public final class Broker {
         }
         if (isEmergency(e) || e.type.equals("b-a-o-can")) {
             if (isEmergencyCancel(e)) {
-                repeating.remove(e.uid);
+                cancelRepeat(e.uid, m);
                 Xml link = e.detail.child("link");
                 if (link != null) {
-                    repeating.remove(link.attr("uid"));
+                    cancelRepeat(link.attr("uid"), m);
                 }
             } else {
-                repeating.put(e.uid, m);
+                repeating.compute(e.uid, (uid, alert) -> alert == null || mayCancel(m, alert) ? m : alert);
             }
         }
         route(m);

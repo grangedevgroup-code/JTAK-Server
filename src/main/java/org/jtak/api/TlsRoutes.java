@@ -32,7 +32,7 @@ final class TlsRoutes {
         r.add("GET", "/Marti/api/tls/config", SIGNED_IN, this::config);
         r.add("POST", "/Marti/api/tls/signClient/v2", SIGNED_IN, this::signV2);
         r.add("POST", "/Marti/api/tls/signClient", SIGNED_IN, this::signV1);
-        r.add("GET", "/Marti/api/tls/makeClientKeyStore", SIGNED_IN, this::makeKeyStore);
+        r.add("GET", "/Marti/api/tls/makeClientKeyStore", Api.FULL_SIGN_IN, this::makeKeyStore);
         r.add("GET", "/Marti/api/tls/profile/enrollment", SIGNED_IN, q -> profile(q, true));
         r.add("GET", "/Marti/api/device/profile/connection", SIGNED_IN, q -> profile(q, false));
         r.add("GET", "/api/connection", SIGNED_IN, q -> profile(q, false));
@@ -66,6 +66,9 @@ final class TlsRoutes {
         X509Certificate cert = api.server.ca.signClient(id.name(), csr.publicKey(), Duration.ofDays(c.clientDays));
         String clientUid = q.queryAny("clientUid");
         api.server.directory.recordCert(cert, id.name(), clientUid, "enroll");
+        if (api.skippedSecondStep(q, id)) {
+            api.server.directory.markPasswordOnly(cert);
+        }
         LOG.info("certificate enrolled for " + id.name() + " client " + clientUid);
         return cert;
     }

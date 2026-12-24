@@ -39,6 +39,8 @@ final class ExtraRoutes {
     // Searches over history may cover at most a month.
     private static final java.time.Duration MAX_HISTORY_RANGE = java.time.Duration.ofDays(31);
 
+    private static final int MAX_COP_PAGE = 1000;
+
     private static final Pattern SAFE = Pattern.compile("(?!\\.)[A-Za-z0-9._ -]{1,128}");
 
     private final Api api;
@@ -299,8 +301,8 @@ final class ExtraRoutes {
 
     private Response cops(Request q) {
         String path = q.query("path", "");
-        int offset = (int) Math.max(0, parse(q.query("offset", "0")));
-        int size = (int) Math.max(1, Math.min(1000, parse(q.query("size", "100"))));
+        long offset = Math.max(0, parse(q.query("offset", "0")));
+        long size = Math.clamp(parse(q.query("size", "100")), 1, MAX_COP_PAGE);
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> m : copMissions(Api.who(q))) {
             if (path.isEmpty() || Json.str(m, "path", "").startsWith(path)) {
@@ -309,8 +311,7 @@ final class ExtraRoutes {
                         "createTime", Json.str(m, "created", "")));
             }
         }
-        List<Map<String, Object>> page = out.subList(Math.min(offset, out.size()), Math.min(out.size(), offset + size));
-        return Response.apiResult("Mission", new ArrayList<>(page));
+        return Response.apiResult("Mission", new ArrayList<>(out.stream().skip(offset).limit(size).toList()));
     }
 
     private Response copHierarchy(Request q) {

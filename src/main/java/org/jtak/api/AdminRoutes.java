@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.jtak.api.Api.ADMIN;
+import static org.jtak.api.Api.FULL_SIGN_IN;
 import static org.jtak.api.Api.PUBLIC;
 import static org.jtak.api.Api.SIGNED_IN;
 import static org.jtak.api.Api.USER;
@@ -46,8 +47,8 @@ final class AdminRoutes {
         r.add("POST", "/api/users", ADMIN, this::putUser);
         r.add("DELETE", "/api/users/{name}", ADMIN, this::deleteUser);
         r.add("POST", "/api/users/{name}/disabled", ADMIN, this::disableUser);
-        r.add("POST", "/api/me/password", SIGNED_IN, this::changePassword);
-        r.add("PUT", "/api/me/password", SIGNED_IN, this::changePassword);
+        r.add("POST", "/api/me/password", FULL_SIGN_IN, this::changePassword);
+        r.add("PUT", "/api/me/password", FULL_SIGN_IN, this::changePassword);
         r.add("GET", "/api/users/export", ADMIN, q -> Response.xml(api.server.directory.exportUserFile())
                 .attachment("UserAuthenticationFile.xml"));
         r.add("POST", "/api/users/import", ADMIN, q -> Response.json(Json.map("imported",
@@ -66,14 +67,14 @@ final class AdminRoutes {
                 Pem.certificate(api.server.ca.cert()).getBytes(StandardCharsets.US_ASCII)).attachment("ca.pem"));
         r.add("GET", "/api/packages/{kind}", PUBLIC, q -> {
             boolean repo = !List.of("tcp", "enroll", "cert").contains(q.param("kind"));
-            Response denied = api.guard(q, repo ? USER : SIGNED_IN);
+            Response denied = api.guard(q, repo ? USER : FULL_SIGN_IN);
             if (denied != null) {
                 return denied;
             }
             return repo ? api.pluginRoutes.repoFile(q.param("kind")) : connectionPackage(q);
         });
-        r.add("POST", "/api/package/link", SIGNED_IN, this::packageLink);
-        r.add("GET", "/api/package", SIGNED_IN, this::packageDownload);
+        r.add("POST", "/api/package/link", FULL_SIGN_IN, this::packageLink);
+        r.add("GET", "/api/package", FULL_SIGN_IN, this::packageDownload);
         r.add("GET", "/dl/{token}", PUBLIC, this::downloadByLink);
         r.add("GET", "/api/truststore.p12", PUBLIC, q -> Response.bytes(200, "application/x-pkcs12",
                 CertAuthority.trustStore(api.config().certPassword.toCharArray(), api.server.ca.cert()))
@@ -89,7 +90,7 @@ final class AdminRoutes {
         r.add("DELETE", "/api/emergencies/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
                 ? Response.empty(204) : Response.text(404, "not active"));
         r.add("GET", "/api/connect", SIGNED_IN, this::connectInfo);
-        r.add("POST", "/api/connect/qr", SIGNED_IN, this::connectQr);
+        r.add("POST", "/api/connect/qr", FULL_SIGN_IN, this::connectQr);
         r.add("GET", "/api/files", ADMIN, q -> {
             List<Map<String, Object>> out = new ArrayList<>();
             for (Map<String, Object> f : api.server.files.all()) {
@@ -308,8 +309,14 @@ final class AdminRoutes {
         if (u == null) {
             return Response.text(400, "this account is not stored on this server");
         }
-        api.server.directory.putUser(u.name(), Json.str(m, "password", ""), u.admin(), u.inGroups(), u.outGroups());
-        return Response.empty(204);
+        String password = Json.str(m, "password", "");
+        Directory.checkPassword(password);
+        api.server.directory.putUser(u.name(), password, u.admin(), u.inGroups(), u.outGroups());
+        if (!"session".equals(q.attrs.get("via"))) {
+            return Response.empty(204);
+        }
+        String sid = api.newSession(id);
+        return Response.empty(204).cookie(api.sessionCookie(q, sid, Api.SESSION_SECONDS));
     }
 
     private Response groups(Request q) {

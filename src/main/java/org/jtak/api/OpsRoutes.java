@@ -64,7 +64,7 @@ final class OpsRoutes {
             boolean all = id.admin() && "1".equals(q.query("all"));
             return Response.json(api.server.tokens.list(all ? null : id.name()));
         });
-        r.add("POST", "/api/tokens", SIGNED_IN, this::createToken);
+        r.add("POST", "/api/tokens", Api.FULL_SIGN_IN, this::createToken);
         r.add("DELETE", "/api/tokens/{id}", SIGNED_IN, this::deleteToken);
         r.add("GET", "/metrics", PUBLIC, this::prometheus);
         r.add("GET", "/api/jobs", ADMIN, q -> Response.json(api.server.backgroundJobs.views()));

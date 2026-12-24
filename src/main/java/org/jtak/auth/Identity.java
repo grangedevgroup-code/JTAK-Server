@@ -15,6 +15,11 @@ public record Identity(String name, boolean admin, Set<String> inGroups, Set<Str
         return new Identity("anonymous", false, Set.of(group), Set.of(group), "anonymous");
     }
 
+    /** The same person and groups without administrator rights. */
+    public Identity withoutAdmin() {
+        return admin ? new Identity(name, false, inGroups, outGroups, via) : this;
+    }
+
     public boolean anonymous() {
         return via.equals("anonymous");
     }

@@ -109,7 +109,7 @@ final class MissionSettings {
         String parent = "";
         if (parentName != null && q.method.equals("PUT")) {
             Map<String, Object> p = missions.ms().get(parentName);
-            if (p == null) {
+            if (p == null || !MissionRoutes.visible(Api.who(q), p)) {
                 return MissionRoutes.error(404, "parent mission not found");
             }
             if (MissionRoutes.name(p).equalsIgnoreCase(MissionRoutes.name(m))) {
@@ -135,10 +135,10 @@ final class MissionSettings {
     Response parent(Request q, MissionRoutes.Target t) {
         Map<String, Object> m = missions.load(q, t);
         Map<String, Object> p = missions.ms().get(Json.str(m, "parent", ""));
-        if (p == null) {
+        if (p == null || !MissionRoutes.visible(Api.who(q), p)) {
             return MissionRoutes.error(404, "no parent mission");
         }
-        return Response.apiResult("Mission", missions.missionJson(Api.who(q), p, MissionRoutes.Opts.NONE));
+        return Response.apiResult("Mission", missions.listedJson(q, p));
     }
 
     Response children(Request q, MissionRoutes.Target t) {
@@ -146,7 +146,7 @@ final class MissionSettings {
         List<Map<String, Object>> data = new ArrayList<>();
         for (Map<String, Object> c : missions.ms().all()) {
             if (Json.str(c, "parent", "").equalsIgnoreCase(MissionRoutes.name(m)) && MissionRoutes.visible(Api.who(q), c)) {
-                data.add(missions.missionJson(Api.who(q), c, MissionRoutes.Opts.NONE));
+                data.add(missions.listedJson(q, c));
             }
         }
         return Response.apiResult("Mission", data);

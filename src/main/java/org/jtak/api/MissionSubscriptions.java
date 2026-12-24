@@ -1,6 +1,5 @@
 package org.jtak.api;
 
-import org.jtak.auth.Bcrypt;
 import org.jtak.auth.Identity;
 import org.jtak.core.Missions;
 import org.jtak.cot.CotEvent;
@@ -30,21 +29,15 @@ final class MissionSubscriptions {
 
     Response subscribe(Request q, MissionRoutes.Target t) {
         Identity id = Api.who(q);
-        Map<String, Object> m = missions.load(q, t);
+        Map<String, Object> m = missions.loadListed(q, t);
         String uid = MissionRoutes.first(q.query("uid"), q.query("clientUid"), missions.callerUid(q));
         if (uid.isEmpty()) {
             return MissionRoutes.error(400, "uid is required");
         }
-        Map<String, Object> tok = missions.missionToken(q);
-        boolean hasToken = tok != null && Json.str(tok, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
-        boolean invited = missions.invites.isInvited(m, uid, id);
-        if (!hasToken && missions.ownSub(q, m, uid) == null && !id.admin()) {
-            String hash = Json.str(m, "passwordHash", "");
-            if (!hash.isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
-                return MissionRoutes.error(401, "invalid mission password");
-            }
-            if (Json.bool(m, "inviteOnly", false) && !invited) {
-                return MissionRoutes.error(403, "this mission is invite only");
+        if (!missions.hasTokenFor(q, m) && missions.ownSub(q, m, uid) == null && !id.admin()) {
+            Response refusal = missions.refusal(q, m, uid);
+            if (refusal != null) {
+                return refusal;
             }
         }
         m = missions.ms().update(MissionRoutes.name(m), x -> {
@@ -79,21 +72,23 @@ final class MissionSubscriptions {
     }
 
     Response subscription(Request q, MissionRoutes.Target t) {
-        Map<String, Object> m = missions.load(q, t);
+        Map<String, Object> m = missions.loadListed(q, t);
         String uid = MissionRoutes.first(q.query("uid"), missions.callerUid(q));
         Map<String, Object> sub = missions.callerSub(q, m, uid);
         if (sub == null) {
             return MissionRoutes.error(404, "not subscribed");
         }
         String user = Json.str(sub, "username", "");
+        String token = missions.mayRead(q, m)
+                ? missions.ms().signToken(uid, user, MissionRoutes.name(m), Json.str(m, "guid", "")) : "";
         return Response.apiResult("com.bbn.marti.sync.model.MissionSubscription", Json.map(
-                "token", missions.ms().signToken(uid, user, MissionRoutes.name(m), Json.str(m, "guid", "")), "clientUid", uid,
+                "token", token, "clientUid", uid,
                 "username", Json.str(sub, "username", ""), "createTime", Missions.isoOf(Json.str(sub, "created", "")),
                 "role", Missions.roleJson(Json.str(sub, "role", ""))));
     }
 
     Response unsubscribe(Request q, MissionRoutes.Target t) {
-        Map<String, Object> m = missions.load(q, t);
+        Map<String, Object> m = missions.loadListed(q, t);
         String uid = MissionRoutes.first(q.query("uid"), missions.callerUid(q));
         Map<String, Object> sub = missions.callerSub(q, m, uid);
         if (sub == null) {
@@ -136,7 +131,7 @@ final class MissionSubscriptions {
     }
 
     Response myRole(Request q, MissionRoutes.Target t) {
-        String role = missions.callerRole(q, missions.load(q, t));
+        String role = missions.callerRole(q, missions.loadListed(q, t));
         return Response.apiResult("com.bbn.marti.sync.model.MissionRole",
                 Missions.roleJson(role.isEmpty() ? Missions.READONLY : role));
     }
@@ -240,7 +235,7 @@ final class MissionSubscriptions {
     Response allSubscriptions(Request q) {
         List<Map<String, Object>> data = new ArrayList<>();
         for (Map<String, Object> m : missions.ms().all()) {
-            if (!MissionRoutes.visible(Api.who(q), m)) {
+            if (!MissionRoutes.visible(Api.who(q), m) || !missions.mayRead(q, m)) {
                 continue;
             }
             for (Map<String, Object> s : Missions.list(m, "subs")) {
@@ -301,10 +296,10 @@ final class MissionSubscriptions {
     }
 
     Response token(Request q, MissionRoutes.Target t) {
-        Map<String, Object> m = missions.load(q, t);
-        String hash = Json.str(m, "passwordHash", "");
-        if (!hash.isEmpty() && missions.callerRole(q, m).isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
-            return MissionRoutes.error(403, "wrong mission password");
+        Map<String, Object> m = missions.loadListed(q, t);
+        Response refusal = missions.hasJoined(q, m) ? null : missions.refusal(q, m, missions.callerUid(q));
+        if (refusal != null) {
+            return refusal;
         }
         return MissionRoutes.created(Response.apiResult("java.lang.String",
                 missions.ms().signToken(CotEvent.newUid(), "", MissionRoutes.name(m), Json.str(m, "guid", ""))));

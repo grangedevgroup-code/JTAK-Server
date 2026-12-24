@@ -117,7 +117,7 @@ final class MissionLogs {
 
     Response logGet(Request q, String logId) {
         for (Map<String, Object> m : missions.ms().all()) {
-            if (!MissionRoutes.visible(Api.who(q), m)) {
+            if (!MissionRoutes.visible(Api.who(q), m) || !missions.mayRead(q, m)) {
                 continue;
             }
             Map<String, Object> l = Missions.find(Missions.list(m, "logs"), "id", logId);
@@ -131,7 +131,7 @@ final class MissionLogs {
     Response allLogs(Request q) {
         List<Map<String, Object>> data = new ArrayList<>();
         for (Map<String, Object> m : missions.ms().all()) {
-            if (MissionRoutes.visible(Api.who(q), m)) {
+            if (MissionRoutes.visible(Api.who(q), m) && missions.mayRead(q, m)) {
                 for (Map<String, Object> l : Missions.list(m, "logs")) {
                     data.add(logJson(m, l));
                 }

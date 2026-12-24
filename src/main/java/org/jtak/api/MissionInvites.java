@@ -37,6 +37,10 @@ final class MissionInvites {
 
     boolean inviteMatches(Map<String, Object> inv, String uid, Identity id) {
         String invitee = Json.str(inv, "invitee", "");
+        String owner = deviceUser(uid);
+        if (!owner.isEmpty() && id != null && !id.name().equalsIgnoreCase(owner)) {
+            return false;
+        }
         switch (Json.str(inv, "type", "").toLowerCase(Locale.ROOT)) {
             case "clientuid" -> {
                 String bound = Json.str(inv, "username", "");
@@ -166,11 +170,13 @@ final class MissionInvites {
             if (only != null && only.guid() != null && !only.guid().equals(Json.str(m, "guid", ""))) {
                 continue;
             }
-            if (!MissionRoutes.visible(id, m) && uid.isEmpty()) {
+            boolean listsOthers = uid.isEmpty() && MissionRoutes.visible(id, m) && missions.mayRead(q, m);
+            if (uid.isEmpty() && !MissionRoutes.visible(id, m)) {
                 continue;
             }
             for (Map<String, Object> inv : Missions.list(m, "invites")) {
-                if (!uid.isEmpty() && !inviteMatches(inv, uid, id)) {
+                boolean invited = inviteMatches(inv, uid, id);
+                if (!invited && !listsOthers) {
                     continue;
                 }
                 data.add(Json.map("missionName", MissionRoutes.name(m), "missionGuid", Json.str(m, "guid", ""),
@@ -178,7 +184,8 @@ final class MissionInvites {
                         "role", Missions.roleJson(MissionRoutes.first(Json.str(inv, "role", ""), Json.str(m, "defaultRole", ""))),
                         "creatorUid", Json.str(inv, "creatorUid", ""),
                         "createTime", Missions.isoOf(Json.str(inv, "created", "")),
-                        "token", missions.ms().signToken(uid, "", MissionRoutes.name(m), Json.str(m, "guid", ""))));
+                        "token", invited
+                                ? missions.ms().signToken(uid, "", MissionRoutes.name(m), Json.str(m, "guid", "")) : ""));
             }
         }
         return Response.apiResult("MissionInvitation", data);

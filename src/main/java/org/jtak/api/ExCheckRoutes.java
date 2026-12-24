@@ -197,6 +197,27 @@ final class ExCheckRoutes {
         return id == null || id.anonymous() ? "anonymous" : id.name();
     }
 
+    /** True when a checklist may replace or delete the file, which others can only have placed there by reference. */
+    private boolean ownedByChecklist(Identity id, Map<String, Object> m, String uid) {
+        Map<String, Object> rec = files().get(uid);
+        if (rec == null || !uid.equals(Json.str(rec, "uid", "")) || canEdit(id, rec)) {
+            return true;
+        }
+        boolean listed = m != null && Missions.find(Missions.list(m, "contents"), "uid", uid) != null;
+        Map<String, Object> templates = ms().get(TEMPLATES);
+        boolean template = templates != null && Missions.find(Missions.list(templates, "contents"), "uid", uid) != null;
+        return listed && !template && TOOL.equals(Json.str(rec, "tool", ""));
+    }
+
+    /** Stops a checklist whose uids name files that belong to someone else. */
+    private void refuseForeignFiles(Identity id, Map<String, Object> m, String checklist, List<Xml> tasks) {
+        boolean foreign = !ownedByChecklist(id, m, checklist)
+                || tasks.stream().anyMatch(task -> !ownedByChecklist(id, m, childText(task, "uid")));
+        if (foreign) {
+            throw new HttpException(409, "a uid in this checklist belongs to another file");
+        }
+    }
+
     // Templates.
 
     private Response templatePost(Request q) throws IOException {
@@ -442,6 +463,7 @@ final class ExCheckRoutes {
             role = Missions.SUBSCRIBER;
         }
         ensureTemplates();
+        refuseForeignFiles(id, null, uid, taskNodes);
         synchronized (ms()) {
             if (!ms().exists(uid)) {
                 Map<String, Object> m = Json.map("name", uid, "guid", CotEvent.newUid(),
@@ -567,6 +589,7 @@ final class ExCheckRoutes {
             List<String> groups = Json.strings(existing, "groups");
             Xml ts = cl.child("checklistTasks");
             if (ts != null) {
+                refuseForeignFiles(Api.who(q), existing, uid, ts.all("checklistTask"));
                 for (Xml t : ts.all("checklistTask")) {
                     if (childText(t, "uid").isEmpty()) {
                         setChildText(t, "uid", CotEvent.newUid());
@@ -627,7 +650,8 @@ final class ExCheckRoutes {
         missions.require(q, m, "MISSION_DELETE");
         ms().delete(MissionRoutes.name(m));
         for (Map<String, Object> c : Missions.list(m, "contents")) {
-            if (!missions.missionUsesHash(Json.str(c, "hash", ""))) {
+            boolean unused = !missions.missionUsesHash(Json.str(c, "hash", ""));
+            if (unused && ownedByChecklist(Api.who(q), m, Json.str(c, "uid", ""))) {
                 files().delete(Json.str(c, "uid", ""));
             }
         }
@@ -645,11 +669,14 @@ final class ExCheckRoutes {
             return n == null ? Response.text(404, "task not found") : xml(doc(n));
         }
         missions.require(q, m, "MISSION_WRITE");
+        boolean mayReplace = ownedByChecklist(Api.who(q), m, taskUid);
         if (q.method.equals("DELETE")) {
             if (!missions.contents.dropContent(MissionRoutes.name(m), taskUid, clientUid)) {
                 return Response.text(404, "task not found");
             }
-            files().delete(taskUid);
+            if (mayReplace) {
+                files().delete(taskUid);
+            }
             return Response.empty(200);
         }
         Xml task = parseXml(q.body(1 << 20));
@@ -657,7 +684,8 @@ final class ExCheckRoutes {
             return Response.text(400, "body must be a <checklistTask> with a matching uid");
         }
         Map<String, Object> rec = files().get(taskUid);
-        if (!inMission && rec != null && taskUid.equals(Json.str(rec, "uid", ""))) {
+        boolean taken = !inMission && rec != null && taskUid.equals(Json.str(rec, "uid", ""));
+        if (taken || !mayReplace) {
             return Response.text(409, "that uid belongs to another file");
         }
         Xml previous = inMission ? loadXml(taskUid) : null;
@@ -698,7 +726,8 @@ final class ExCheckRoutes {
         String checklist = MissionRoutes.name(m);
         for (Xml mn : refs.all("mission")) {
             String target = mn.text.strip();
-            if (!ms().exists(target)) {
+            Map<String, Object> linked = ms().get(target);
+            if (linked == null || Missions.find(Missions.list(linked, "externalData"), "id", checklist) == null) {
                 continue;
             }
             String text = notes;

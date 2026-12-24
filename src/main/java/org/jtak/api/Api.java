@@ -26,6 +26,8 @@ public final class Api {
     public static final String PUBLIC = "public";
     public static final String USER = "user";
     public static final String SIGNED_IN = "signed-in";
+    /** Signed in with every step the account asks for, as making credentials or changing sign-in settings needs. */
+    public static final String FULL_SIGN_IN = "full-sign-in";
     public static final String ADMIN = "admin";
     static final String SESSION_COOKIE = "JTAKSESSION";
     private static final SecureRandom RNG = new SecureRandom();
@@ -43,6 +45,7 @@ public final class Api {
 
     public Api(Server server) {
         this.server = server;
+        server.directory.onPasswordChanged(this::endSessions);
         new MartiRoutes(this).register(router);
         new SyncRoutes(this).register(router);
         new MissionRoutes(this).register(router);
@@ -182,7 +185,8 @@ public final class Api {
                     return null;
                 }
                 r.attrs.put("via", "oauth");
-                return passwordOnly(server.directory.identity(u, "oauth"));
+                Identity id = server.directory.identity(u, "oauth");
+                return server.accounts.usesSecondStep(id.name()) ? id.withoutAdmin() : id;
             }
             if (server.oidc.usable()) {
                 try {
@@ -210,10 +214,7 @@ public final class Api {
                     }
                 }
                 if (c > 0) {
-                    Identity id =
-                            passwordOnly(
-                                    server.directory.authenticate(
-                                            dec.substring(0, c), dec.substring(c + 1)));
+                    Identity id = server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1));
                     if (id != null) {
                         r.attrs.put("via", "basic");
                         return id;
@@ -251,12 +252,10 @@ public final class Api {
         return u.disabled() ? null : server.directory.identity(u, id.via());
     }
 
-    /** Drops administrator rights from a password-only sign-in to an account that uses two-step sign-in. */
-    Identity passwordOnly(Identity id) {
-        if (id == null || !id.admin() || server.accounts.get(id.name()).twoFactor().isEmpty()) {
-            return id;
-        }
-        return new Identity(id.name(), false, id.inGroups(), id.outGroups(), id.via());
+    /** True when a request signed in with a password or its OAuth token and skipped the account's second step. */
+    boolean skippedSecondStep(Request r, Identity id) {
+        Object via = r.attrs.get("via");
+        return ("basic".equals(via) || "oauth".equals(via)) && server.accounts.usesSecondStep(id.name());
     }
 
     /** Ends every dashboard session of a user. */
@@ -307,6 +306,10 @@ public final class Api {
         if (!access.equals(USER) && id.anonymous()) {
             return challenge(r);
         }
+        if (access.equals(FULL_SIGN_IN) && skippedSecondStep(r, id)) {
+            server.audit.record("access.denied", org.jtak.util.Json.map("method", r.method, "path", r.path));
+            return Response.text(403, "this account uses two-step sign-in; sign in on the dashboard with the second step");
+        }
         if (access.equals(ADMIN) && !id.admin()) {
             server.audit.record("access.denied", org.jtak.util.Json.map("method", r.method, "path", r.path));
             return Response.text(403, "administrator access is required");
@@ -336,6 +339,15 @@ public final class Api {
         int colon = h.lastIndexOf(':');
         String host = colon > 0 ? h.substring(0, colon) : h;
         return host.matches("[A-Za-z0-9.\\-]{1,253}") ? host : server.publicHost();
+    }
+
+    /** The start of links sent to people who did not ask for them, which never repeats an unknown host name. */
+    String trustedBaseUrl(Request r) {
+        String host = hostOf(r);
+        if (server.hostNames().stream().anyMatch(host::equalsIgnoreCase)) {
+            return baseUrl(r);
+        }
+        return (r.secure ? "https://" : "http://") + org.jtak.util.Hosts.forUrl(server.publicHost()) + ":" + r.localPort;
     }
 
     String baseUrl(Request r) {

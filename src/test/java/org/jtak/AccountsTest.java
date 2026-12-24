@@ -212,9 +212,19 @@ class AccountsTest {
         String again = digits(smtp.next("ivy@example.org").body);
         assertEquals(200, call("POST", "/api/account/2fa/enable", auth,
                 "{\"method\":\"email\",\"code\":\"" + again + "\"}").statusCode());
-        assertEquals(403, call("DELETE", "/api/account/2fa", auth, "{\"password\":\"wrong-pass\"}").statusCode());
-        assertEquals(200, call("DELETE", "/api/account/2fa", auth, "{\"password\":\"ivypass12\"}").statusCode());
+        String last = Json.str(Json.parseObject(login("ivy", "ivypass12").body()), "challenge", "");
+        HttpResponse<String> in = verify(last, digits(smtp.next("ivy@example.org").body));
+        String cookie = in.headers().firstValue("set-cookie").orElseThrow().split(";")[0];
+        assertEquals(403, turnOffSecondStep(cookie, "wrong-pass").statusCode());
+        assertEquals(200, turnOffSecondStep(cookie, "ivypass12").statusCode());
         assertEquals("", server.accounts.get("ivy").twoFactor(), "users turn two-step sign-in off themselves");
+    }
+
+    private static HttpResponse<String> turnOffSecondStep(String cookie, String password) throws Exception {
+        return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/api/account/2fa"))
+                .header("Cookie", cookie).header("X-Requested-With", "test")
+                .method("DELETE", HttpRequest.BodyPublishers.ofString("{\"password\":\"" + password + "\"}"))
+                .build(), HttpResponse.BodyHandlers.ofString());
     }
 
     static String digits(String body) {

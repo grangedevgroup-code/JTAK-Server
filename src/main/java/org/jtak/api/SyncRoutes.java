@@ -437,11 +437,9 @@ final class SyncRoutes {
         Comparator<Map<String, Object>> cmp = Comparator.comparing(r -> Json.str(r, sort, ""));
         all.sort(asc ? cmp : cmp.reversed());
         int limit = (int) Math.min(1000, Math.max(1, MartiRoutes.parseLong(q.query("limit"), 100)));
-        int page = (int) Math.max(0, MartiRoutes.parseLong(q.query("page"), 0));
+        long page = Math.clamp(MartiRoutes.parseLong(q.query("page"), 0), 0, all.size());
         List<Map<String, Object>> out = new ArrayList<>();
-        for (int k = page * limit; k < Math.min(all.size(), (page + 1) * limit); k++) {
-            out.add(resource(all.get(k)));
-        }
+        all.stream().skip(page * limit).limit(limit).forEach(r -> out.add(resource(r)));
         return Response.apiResult("Resource", out);
     }
 

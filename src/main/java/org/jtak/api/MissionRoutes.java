@@ -29,6 +29,9 @@ import static org.jtak.api.Api.USER;
 /** The Marti mission API: data sync missions, subscriptions, roles, contents, logs, layers and invitations. */
 final class MissionRoutes {
     // Mission, keyword and layer names may be up to 255 characters, the limit TAK clients use.
+    static final String PROTECTED = "this mission is protected; give its password or ask its owner for an invitation";
+    private static final List<String> CONTENT_FIELDS = List.of("items", "contents", "feeds", "mapLayers", "externalData",
+            "changes", "logs");
     static final int MAX_NAME_CHARS = 255;
     private static final int DEFAULT_PAGE_SIZE = 10;
     private static final int MAX_PAGE_SIZE = 500;
@@ -464,7 +467,64 @@ final class MissionRoutes {
         return Api.visible(id, Json.strings(m, "groups"), Json.str(m, "creatorUser", ""));
     }
 
+    /** The named mission when the caller may read it, or an error that says what is missing. */
     Map<String, Object> load(Request q, Target t) {
+        Map<String, Object> m = loadListed(q, t);
+        if (!mayRead(q, m)) {
+            throw new HttpException(hasPassword(m) ? 401 : 403, PROTECTED);
+        }
+        return m;
+    }
+
+    static boolean hasPassword(Map<String, Object> m) {
+        return !Json.str(m, "passwordHash", "").isEmpty();
+    }
+
+    private static boolean isProtected(Map<String, Object> m) {
+        return hasPassword(m) || Json.bool(m, "inviteOnly", false);
+    }
+
+    boolean hasTokenFor(Request q, Map<String, Object> m) {
+        Map<String, Object> token = missionToken(q);
+        return token != null && Json.str(token, "MISSION_GUID", "").equals(Json.str(m, "guid", ""));
+    }
+
+    /** True when the caller belongs to the mission, was invited to it or sent its password. */
+    boolean hasJoined(Request q, Map<String, Object> m) {
+        return Api.who(q).admin() || hasTokenFor(q, m) || !callerRole(q, m).isEmpty()
+                || Missions.list(m, "subs").stream().anyMatch(sub -> ownSubscription(q, m, sub));
+    }
+
+    /** True when the caller may read what is inside a mission its groups can see. */
+    boolean mayRead(Request q, Map<String, Object> m) {
+        return !isProtected(m) || hasJoined(q, m) || refusal(q, m, callerUid(q)) == null;
+    }
+
+    /** Why a newcomer may not enter a protected mission, or null when the password and invitation are in order. */
+    Response refusal(Request q, Map<String, Object> m, String uid) {
+        String password = q.query("password", "");
+        boolean opens = hasPassword(m) && !password.isEmpty() && Bcrypt.verify(password, Json.str(m, "passwordHash", ""));
+        if (hasPassword(m) && !opens) {
+            return error(401, "invalid mission password");
+        }
+        if (Json.bool(m, "inviteOnly", false) && !invites.isInvited(m, uid, Api.who(q))) {
+            return error(403, "this mission is invite only");
+        }
+        return null;
+    }
+
+    /** The mission as a list shows it, without its content when the caller may not read it. */
+    Map<String, Object> listedJson(Request q, Map<String, Object> m) {
+        if (mayRead(q, m)) {
+            return missionJson(Api.who(q), m, Opts.NONE);
+        }
+        Map<String, Object> outline = new LinkedHashMap<>(m);
+        CONTENT_FIELDS.forEach(outline::remove);
+        return missionJson(Api.who(q), outline, Opts.NONE);
+    }
+
+    /** The named mission when the caller's groups can see that it exists. */
+    Map<String, Object> loadListed(Request q, Target t) {
         if (t.guid() == null && CiTrapRoutes.TOOL.equalsIgnoreCase(t.name())) {
             ensureReportContainer();
         }
@@ -703,7 +763,7 @@ final class MissionRoutes {
             if (!tool.isEmpty() && !first(Json.str(m, "tool", ""), "public").equalsIgnoreCase(tool)) {
                 continue;
             }
-            data.add(missionJson(Api.who(q), m, Opts.NONE));
+            data.add(listedJson(q, m));
         }
         return Response.apiResult("Mission", data);
     }
@@ -756,7 +816,7 @@ final class MissionRoutes {
         int end = Math.min(start + size, found.size());
         List<Map<String, Object>> data = new ArrayList<>();
         for (Map<String, Object> m : found.subList(start, end)) {
-            data.add(missionJson(Api.who(q), m, Opts.NONE));
+            data.add(listedJson(q, m));
         }
         return Response.json(Json.map("version", "3", "type", "Mission", "data", data,
                 "nodeId", api.config().nodeId, "total", found.size()));
@@ -883,10 +943,6 @@ final class MissionRoutes {
 
     private Response get(Request q, Target t) {
         Map<String, Object> m = load(q, t);
-        String hash = Json.str(m, "passwordHash", "");
-        if (!hash.isEmpty() && callerRole(q, m).isEmpty() && !Bcrypt.verify(q.query("password", ""), hash)) {
-            return error(401, "this mission is password protected");
-        }
         Instant[] w = window(q);
         return Response.apiResult("Mission", List.of(missionJson(Api.who(q), m,
                 new Opts(bool(q, "changes"), bool(q, "logs"), w[0], w[1]))));

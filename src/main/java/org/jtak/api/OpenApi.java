@@ -16,6 +16,7 @@ final class OpenApi {
             Api.PUBLIC, "No sign-in needed.",
             Api.USER, "Needs a device certificate, a token or a sign-in.",
             Api.SIGNED_IN, "Needs a named account, by certificate, token or sign-in.",
+            Api.FULL_SIGN_IN, "Needs a named account signed in with every step it uses, the second one included.",
             Api.ADMIN, "Needs an administrator account.");
 
     private final Router router;

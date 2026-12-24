@@ -5,6 +5,7 @@ import org.jtak.auth.Identity;
 import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
+import org.jtak.http.HttpException;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
@@ -60,6 +61,7 @@ final class LegacyRoutes {
     private static final Logger LOG = Logger.getLogger(LegacyRoutes.class.getName());
     private static final String KML = "application/vnd.google-earth.kml+xml";
     private static final int MAX_CLIENT_LOGS = 5000;
+    private static final int MAX_UNPACKED_LOG_BYTES = 64 << 20;
 
     private final Api api;
     private final Collection clientLogs;
@@ -494,6 +496,7 @@ final class LegacyRoutes {
             }
         }
         Map<String, byte[]> out = new LinkedHashMap<>();
+        long unpacked = 0;
         if (data.length > 4 && data[0] == 'P' && data[1] == 'K') {
             try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(data))) {
                 ZipEntry ze;
@@ -505,8 +508,9 @@ final class LegacyRoutes {
                     byte[] buf = new byte[COPY_BUFFER_BYTES];
                     int n;
                     while ((n = z.read(buf)) > 0) {
-                        if (b.size() + n > 64 << 20) {
-                            throw new IOException("a log file is larger than 64 MB");
+                        unpacked += n;
+                        if (unpacked > MAX_UNPACKED_LOG_BYTES) {
+                            throw new HttpException(413, "the logs are larger than 64 MB when unpacked");
                         }
                         b.write(buf, 0, n);
                     }

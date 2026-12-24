@@ -131,11 +131,6 @@ public final class Server implements AutoCloseable {
             this.broker = new Broker(this::config);
             directory.onUserChanged(this::refreshUser);
             this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));
-            directory.onUserChanged(name -> {
-                if (directory.user(name) == null) {
-                    accounts.delete(name);
-                }
-            });
             this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
             this.broker.qos(qos);
             broker.setRepeaterSeconds(config.repeaterSeconds);
@@ -143,6 +138,15 @@ public final class Server implements AutoCloseable {
             this.history = new History(dataDir.resolve("db"), this::config);
             this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
             this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
+            directory.onUserChanged(name -> {
+                if (directory.user(name) == null) {
+                    accounts.delete(name);
+                    tokens.deleteAll(name);
+                    oauth.revokeUser(name);
+                }
+            });
+            directory.onPasswordChanged(oauth::revokeUser);
+            directory.usesSecondStep = accounts::usesSecondStep;
             this.federation = new org.jtak.fed.Federation(this);
             broker.setDeliveryFilter(federation.hub()::allows);
             this.subscriptions = new org.jtak.core.Subscriptions(this);
@@ -616,7 +620,8 @@ public final class Server implements AutoCloseable {
                 continue;
             }
             if (u != null && !u.disabled()) {
-                c.identity(directory.identity(u, id.via()));
+                c.identity(c.certSerial.isEmpty() ? directory.identity(u, id.via())
+                        : directory.certificateIdentity(u, c.certSerial));
             } else if (u != null || !directory.ldap().enabled()) {
                 LOG.info("closing connections of " + name + " because the account was removed or disabled");
                 c.close();

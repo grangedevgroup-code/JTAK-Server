@@ -376,6 +376,10 @@ public final class Federation implements AutoCloseable {
             fresh.setSoTimeout(0);
             Certificate[] chain = fresh.getSession().getPeerCertificates();
             X509Certificate peer = (X509Certificate) chain[0];
+            if (!mayFederate(peer, s)) {
+                fresh.close();
+                return;
+            }
             String name = CertAuthority.commonName(peer);
             String issuer = CertAuthority.attribute(peer.getIssuerX500Principal(), "CN");
             if (!issuer.isEmpty()) {
@@ -403,6 +407,37 @@ public final class Federation implements AutoCloseable {
         }
     }
 
+    /** Refuses certificates this server signed for its own users unless an administrator set one up as a federate. */
+    boolean mayFederate(X509Certificate peer, Socket s) {
+        if (!signedBy(peer, server.ca.cert())) {
+            return true;
+        }
+        Map<String, Object> setUp =
+                FedConfig.federate(config.snapshot(), FedConfig.norm(CertAuthority.fingerprint(peer)), "");
+        if (setUp != null && !server.directory.isRevoked(peer)) {
+            return true;
+        }
+        String name = CertAuthority.commonName(peer);
+        LOG.info("refused the user certificate of " + name + " on a federation port from " + s.getRemoteSocketAddress());
+        org.jtak.core.Audit.context("", s.getInetAddress().getHostAddress());
+        server.audit.record("federation.refused", Json.map("federate", name, "reason", "a user certificate of this server"));
+        org.jtak.core.Audit.clearContext();
+        return false;
+    }
+
+    private static boolean signedBy(X509Certificate cert, X509Certificate ca) {
+        if (!ca.getSubjectX500Principal().equals(cert.getIssuerX500Principal())) {
+            return false;
+        }
+        try {
+            cert.verify(ca.getPublicKey());
+            return true;
+        } catch (GeneralSecurityException e) {
+            LOG.log(Level.FINEST, "another authority with the same name signed the certificate", e);
+            return false;
+        }
+    }
+
     String caFingerprint(Certificate[] chain) {
         if (chain.length > 1) {
             return FedConfig.norm(CertAuthority.fingerprint((X509Certificate) chain[chain.length - 1]));
@@ -411,7 +446,7 @@ public final class Federation implements AutoCloseable {
         List<X509Certificate> all = new ArrayList<>(trustedCas());
         all.add(server.ca.cert());
         for (X509Certificate ca : all) {
-            if (ca.getSubjectX500Principal().equals(peer.getIssuerX500Principal())) {
+            if (signedBy(peer, ca)) {
                 return FedConfig.norm(CertAuthority.fingerprint(ca));
             }
         }

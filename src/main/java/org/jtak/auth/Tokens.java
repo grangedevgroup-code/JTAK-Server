@@ -79,6 +79,15 @@ public final class Tokens implements java.io.Closeable {
         return store.delete(id);
     }
 
+    /** Deletes every token of a user. */
+    public void deleteAll(String user) {
+        for (Map<String, Object> rec : store.values()) {
+            if (user.equalsIgnoreCase(Json.str(rec, "user", ""))) {
+                store.delete(Json.str(rec, "id", ""));
+            }
+        }
+    }
+
     /** Returns the user an API token belongs to, or null if it is unknown, expired or for enrollment only. */
     public String userFor(String token) {
         return userFor(token, "api");

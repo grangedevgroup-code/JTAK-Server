@@ -1,6 +1,7 @@
 package org.jtak.api;
 
 import static org.jtak.api.Api.ADMIN;
+import static org.jtak.api.Api.FULL_SIGN_IN;
 import static org.jtak.api.Api.PUBLIC;
 import static org.jtak.api.Api.SIGNED_IN;
 
@@ -51,10 +52,10 @@ final class RegistrationRoutes {
         r.add("POST", "/api/register", PUBLIC, this::signUp);
         r.add("POST", "/api/register/verify", PUBLIC, this::verify);
         r.add("GET", "/api/account", SIGNED_IN, this::account);
-        r.add("PUT", "/api/account/email", SIGNED_IN, this::setEmail);
-        r.add("POST", "/api/account/2fa/totp", SIGNED_IN, this::totpSetup);
-        r.add("POST", "/api/account/2fa/enable", SIGNED_IN, this::enable);
-        r.add("DELETE", "/api/account/2fa", SIGNED_IN, this::disable);
+        r.add("PUT", "/api/account/email", FULL_SIGN_IN, this::setEmail);
+        r.add("POST", "/api/account/2fa/totp", FULL_SIGN_IN, this::totpSetup);
+        r.add("POST", "/api/account/2fa/enable", FULL_SIGN_IN, this::enable);
+        r.add("DELETE", "/api/account/2fa", FULL_SIGN_IN, this::disable);
         r.add("DELETE", "/api/users/{name}/2fa", ADMIN, this::resetTwoFactor);
         r.add("POST", "/api/users/{name}/approve", ADMIN, this::approve);
         r.add("POST", "/api/settings/email/test", ADMIN, this::testEmail);
@@ -79,7 +80,7 @@ final class RegistrationRoutes {
     /** The address links in emails point at. */
     private String publicBase(Request q) {
         String u = org.jtak.util.Trim.end(cfg().emailPublicUrl, "/");
-        return u.isEmpty() ? api.baseUrl(q) : u;
+        return u.isEmpty() ? api.trustedBaseUrl(q) : u;
     }
 
     /** Starts the second sign-in step for an account that has one, or returns null. */
@@ -332,7 +333,6 @@ final class RegistrationRoutes {
             return error(400, "this link has expired or was already used");
         }
         api.server.directory.putUser(u.name(), password, u.admin(), u.inGroups(), u.outGroups());
-        api.endSessions(u.name());
         LOG.info("password of " + u.name() + " reset by email link from " + q.remote);
         return Response.json(Json.map("ok", true));
     }

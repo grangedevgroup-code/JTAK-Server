@@ -289,6 +289,10 @@ final class FedV2 {
             server.guard.ready(s);
             tls.setSoTimeout(0);
             Certificate[] chain = peerChain(tls);
+            if (chain != null && !fed.mayFederate((X509Certificate) chain[0], s)) {
+                Federation.closeQuietly(tls);
+                return;
+            }
             Http2.serve(tls, st -> call(new Grpc.ServerCall(st, MAX_MESSAGE_BYTES), chain, remote, token));
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.INFO, "federation v2 connection from " + remote + " failed: " + e.getMessage());

@@ -1,0 +1,202 @@
+package org.jtak;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.jtak.core.Message;
+import org.jtak.cot.CotEvent;
+import org.jtak.util.Json;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.Timeout;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Stream;
+
+/** Tries to read and change protected missions, other people's files and other groups' alerts. */
+@Timeout(120)
+class MissionProtectionTest {
+    private static final String OWNER = ServerTest.basic("olga", "olgapass12");
+    private static final String MATE = ServerTest.basic("milo", "milopass12");
+    private static final String SECRET = "SECRETMARK";
+    private static final List<String> READS = List.of("", "/changes", "/contents", "/cot", "/kml", "/log", "/archive",
+            "/contacts", "/subscriptions", "/subscriptions/roles", "/feeds", "/maplayers", "/layers", "/properties");
+
+    private static Server server;
+    private static int http;
+
+    @BeforeAll
+    static void start() throws Exception {
+        System.setProperty("jtak.localAgent", "false");
+        Path dir = Files.createTempDirectory("jtak-mission-protection");
+        Config c = new Config();
+        c.bind = "127.0.0.1";
+        c.address = "127.0.0.1";
+        c.tcpPort = ServerTest.freePort();
+        c.udpPort = TestPorts.freeTcpAndUdpPort();
+        c.tlsPort = ServerTest.freePort();
+        http = ServerTest.freePort();
+        c.httpPort = http;
+        c.httpsPort = ServerTest.freePort();
+        c.enrollPort = ServerTest.freePort();
+        c.save(dir.resolve("config.json"));
+        server = new Server(dir, "test");
+        List<String> blue = List.of("Blue");
+        server.directory.putUser("olga", "olgapass12", false, blue, blue);
+        server.directory.putUser("milo", "milopass12", false, blue, blue);
+        server.start();
+        makeMission("LOCKED", "&password=Locked-2026");
+        makeMission("INVITED", "&inviteOnly=true");
+        makeMission("OPEN", "");
+    }
+
+    @AfterAll
+    static void stop() throws Exception {
+        server.close();
+    }
+
+    private static void makeMission(String name, String options) throws Exception {
+        ok(call("PUT", "/Marti/api/missions/" + name + "?creatorUid=OLGA-DEVICE" + options, OWNER, null));
+        ok(call("POST", "/Marti/api/missions/logs/entries", OWNER,
+                "{\"missionNames\":[\"" + name + "\"],\"content\":\"" + SECRET + "-" + name + "\"}"));
+        ok(call("PUT", "/Marti/api/missions/" + name + "/contents", OWNER, "{\"uids\":[\"" + SECRET + "-" + name + "\"]}"));
+    }
+
+    @TestFactory
+    Stream<DynamicTest> aProtectedMissionHidesItsContentFromOthers() {
+        return Stream.of("LOCKED", "INVITED").flatMap(mission -> READS.stream()
+                .map(part -> DynamicTest.dynamicTest(mission + part, () -> {
+                    HttpResponse<String> r = call("GET", "/Marti/api/missions/" + mission + part, MATE, null);
+                    assertTrue(r.statusCode() == 401 || r.statusCode() == 403, r.statusCode() + " " + r.body());
+                    ok(call("GET", "/Marti/api/missions/" + mission + part, OWNER, null));
+                    ok(call("GET", "/Marti/api/missions/OPEN" + part, MATE, null));
+                })));
+    }
+
+    @TestFactory
+    Stream<DynamicTest> listsShowProtectedMissionsWithoutTheirContent() {
+        return Stream.of("/Marti/api/missions?passwordProtected=true", "/Marti/api/pagedmissions", "/api/missions",
+                "/Marti/api/missions/all/logs").map(path -> DynamicTest.dynamicTest(path, () -> {
+                    String seen = call("GET", path, MATE, null).body();
+                    assertFalse(seen.contains(SECRET + "-LOCKED") || seen.contains(SECRET + "-INVITED"), seen);
+                    assertTrue(call("GET", path, OWNER, null).body().contains(SECRET), "the owner sees the content");
+                }));
+    }
+
+    @Test
+    void theDashboardAsksForAnInvitation() throws Exception {
+        assertEquals(403, call("GET", "/api/missions/LOCKED", MATE, null).statusCode());
+        ok(call("GET", "/api/missions/LOCKED", OWNER, null));
+    }
+
+    @Test
+    void thePasswordStillOpensAMission() throws Exception {
+        ok(call("GET", "/Marti/api/missions/LOCKED?password=Locked-2026", MATE, null));
+        makeMission("JOINED", "&password=Joined-2026");
+        assertEquals(401, call("PUT", "/Marti/api/missions/JOINED/subscription?uid=MILO-DEVICE&password=no", MATE, null)
+                .statusCode());
+        ok(call("PUT", "/Marti/api/missions/JOINED/subscription?uid=MILO-DEVICE&password=Joined-2026", MATE, null));
+        assertTrue(ok(call("GET", "/Marti/api/missions/JOINED/log", MATE, null)).contains(SECRET),
+                "a member reads the mission");
+    }
+
+    @Test
+    void anInvitationOnlyLetsInTheInvitedUser() throws Exception {
+        makeMission("PARTY", "&inviteOnly=true");
+        assertEquals(403, call("GET", "/Marti/api/missions/PARTY/token", MATE, null).statusCode(),
+                "the token route skipped the invitation");
+        ok(call("PUT", "/Marti/api/missions/PARTY/invite/username/someone?creatorUid=OLGA-DEVICE", OWNER, null));
+        String listed = ok(call("GET", "/Marti/api/missions/PARTY/invitations", MATE, null));
+        assertFalse(listed.contains("\"token\":\"ey"), "someone else's invitation came with its token: " + listed);
+
+        ok(call("PUT", "/Marti/api/missions/PARTY/invite/username/milo?creatorUid=OLGA-DEVICE", OWNER, null));
+        ok(call("GET", "/Marti/api/missions/PARTY", MATE, null));
+        ok(call("PUT", "/Marti/api/missions/PARTY/subscription?uid=MILO-DEVICE", MATE, null));
+    }
+
+    @Test
+    void aChecklistCannotReplaceOrDeleteAnotherFile() throws Exception {
+        Map<String, Object> file = Json.parseObject(ok(call("POST", "/api/files?name=plan.txt", OWNER, "the plan")));
+        String uid = Json.str(file, "uid", "");
+        String hash = Json.str(file, "hash", "");
+        assertFalse(uid.isEmpty() || hash.isEmpty(), file.toString());
+
+        HttpResponse<String> replaced = call("POST", "/Marti/api/excheck/checklist?clientUid=MILO-DEVICE", MATE,
+                checklist("CL-REPLACE", uid));
+        assertEquals(409, replaced.statusCode(), replaced.body());
+        assertFileKept(uid, hash);
+
+        ok(call("POST", "/Marti/api/excheck/checklist?clientUid=MILO-DEVICE", MATE, checklist("CL-DELETE", "TASK-1")));
+        ok(call("PUT", "/Marti/api/missions/CL-DELETE/contents", MATE, "{\"hashes\":[\"" + hash + "\"]}"));
+        call("PUT", "/Marti/api/excheck/checklist/CL-DELETE/task/" + uid, MATE,
+                "<checklistTask><uid>" + uid + "</uid></checklistTask>");
+        assertFileKept(uid, hash);
+        ok(call("DELETE", "/Marti/api/excheck/checklist/CL-DELETE?clientUid=MILO-DEVICE", MATE, null));
+        assertFileKept(uid, hash);
+        assertEquals(null, server.files.get("TASK-1"), "the checklist's own task went with it");
+    }
+
+    private static String checklist(String uid, String task) {
+        return "<checklist><checklistDetails><uid>" + uid + "</uid><name>" + uid + "</name></checklistDetails>"
+                + "<checklistTasks><checklistTask><uid>" + task + "</uid></checklistTask></checklistTasks></checklist>";
+    }
+
+    private static void assertFileKept(String uid, String hash) {
+        Map<String, Object> now = server.files.get(uid);
+        assertNotNull(now, "the file is gone");
+        assertEquals(hash, Json.str(now, "hash", ""));
+        assertEquals("olga", Json.str(now, "submitter", ""));
+    }
+
+    @Test
+    void anotherGroupCannotSilenceAnEmergency() throws Exception {
+        raise("RED-ALERT", "b-a-o-tbl", "Red");
+        assertTrue(repeats("RED-ALERT"), "the alert repeats until someone cancels it");
+        call("GET", "/Marti/api/repeater/remove/RED-ALERT", MATE, null);
+        assertTrue(repeats("RED-ALERT"), "the repeat call silenced another group's alert");
+        raise("RED-ALERT", "b-a-o-can", "Blue");
+        assertTrue(repeats("RED-ALERT"), "a cancel event silenced another group's alert");
+        raise("RED-ALERT", "b-a-o-can", "Red");
+        assertFalse(repeats("RED-ALERT"), "a teammate can cancel the alert");
+
+        raise("BLUE-ALERT", "b-a-o-tbl", "Blue");
+        ok(call("GET", "/Marti/api/repeater/remove/BLUE-ALERT", MATE, null));
+        assertFalse(repeats("BLUE-ALERT"));
+    }
+
+    private static void raise(String uid, String type, String group) {
+        CotEvent alert = CotEvent.create(uid, type, 60);
+        alert.detail.add("emergency").attr("type", "911 Alert");
+        server.broker.publish(new Message(alert, null, Set.of(group)));
+    }
+
+    private static boolean repeats(String uid) {
+        return server.broker.repeating().stream().anyMatch(m -> m.event.uid.equals(uid));
+    }
+
+    private static String ok(HttpResponse<String> r) {
+        assertTrue(r.statusCode() >= 200 && r.statusCode() < 300, r.request().uri() + " " + r.statusCode() + " " + r.body());
+        return r.body();
+    }
+
+    private static HttpResponse<String> call(String method, String path, String auth, String body) throws Exception {
+        HttpRequest.BodyPublisher sent = body == null
+                ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body);
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + path))
+                .header("Content-Type", "application/json").header("Authorization", auth).method(method, sent);
+        return HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+}

@@ -29,7 +29,7 @@ final class MissionDashboard {
             if (!MissionRoutes.visible(id, m) || MissionRoutes.sharedContainer(m)) {
                 continue;
             }
-            Map<String, Object> j = missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE);
+            Map<String, Object> j = missions.listedJson(q, m);
             j.put("subscribers", Missions.list(m, "subs").size());
             j.put("items", Missions.list(m, "items").size());
             j.put("files", Missions.list(m, "contents").size());
@@ -70,6 +70,9 @@ final class MissionDashboard {
         Map<String, Object> m = missions.ms().get(q.param("name"));
         if (m == null || !MissionRoutes.visible(Api.who(q), m)) {
             return Response.json(404, Json.map("error", "mission not found"));
+        }
+        if (!missions.mayRead(q, m)) {
+            return Response.json(403, Json.map("error", "This mission is protected. Ask its owner to invite you."));
         }
         m = MissionRoutes.sharedContainer(m) ? missions.visibleCopy(Api.who(q), m) : m;
         Map<String, Object> j = missions.missionJson(Api.who(q), m, new MissionRoutes.Opts(true, true, null, null));
