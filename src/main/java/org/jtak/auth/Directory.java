@@ -217,9 +217,9 @@ public final class Directory implements java.io.Closeable {
         }
     }
 
-    // A name as it goes in the log, where a line break could fake another entry.
-    private static String oneLine(String name) {
-        return name.replaceAll("[\\r\\n]+", " ");
+    // A log entry on one line, because a line break in a name could fake another entry.
+    private static String oneLine(String entry) {
+        return entry.replace('\n', ' ').replace('\r', ' ');
     }
 
     private static List<String> clean(List<String> l) {
@@ -402,7 +402,7 @@ public final class Directory implements java.io.Closeable {
         try {
             return user(name) != null || ldap.lookup(name) != null;
         } catch (Ldap.UnavailableException e) {
-            LOG.warning("treated the name " + oneLine(name) + " as taken; " + e.getMessage());
+            LOG.warning(oneLine("treated the name " + name + " as taken; " + e.getMessage()));
             return true;
         }
     }
@@ -417,7 +417,7 @@ public final class Directory implements java.io.Closeable {
             Identity id = effective(ldap.lookup(name));
             return id == null ? null : new Identity(id.name(), id.admin(), id.inGroups(), id.outGroups(), via);
         } catch (Ldap.UnavailableException e) {
-            LOG.warning("refused the sign-in of " + oneLine(name) + " because its groups are unknown; " + e.getMessage());
+            LOG.warning(oneLine("refused the sign-in of " + name + " because its groups are unknown; " + e.getMessage()));
             return null;
         }
     }
@@ -443,7 +443,7 @@ public final class Directory implements java.io.Closeable {
         try {
             viaLdap = effective(ldap.lookup(cn));
         } catch (Ldap.UnavailableException e) {
-            LOG.warning("refused the certificate of " + oneLine(cn) + " because its groups are unknown; " + e.getMessage());
+            LOG.warning(oneLine("refused the certificate of " + cn + " because its groups are unknown; " + e.getMessage()));
             return null;
         }
         if (viaLdap != null) {
