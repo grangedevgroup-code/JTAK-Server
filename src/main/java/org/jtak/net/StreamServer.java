@@ -286,6 +286,6 @@ public final class StreamServer implements AutoCloseable {
     @Override
     public void close() throws IOException {
         running = false;
-        server.close();
+        guard.stop(server);
     }
 }

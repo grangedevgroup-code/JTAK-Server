@@ -298,7 +298,7 @@ public final class Broker implements AutoCloseable {
         closed = true;
         try {
             if (server != null) {
-                server.close();
+                guard.stop(server);
             }
         } catch (IOException e) {
             LOG.finest("mqtt listener close failed");

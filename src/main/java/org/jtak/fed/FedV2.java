@@ -97,7 +97,7 @@ final class FedV2 {
             port = -1;
             if (l != null) {
                 try {
-                    l.close();
+                    server.guard.stop(l);
                 } catch (IOException e) {
                     LOG.log(Level.FINE, "closing a federation listener failed", e);
                 }

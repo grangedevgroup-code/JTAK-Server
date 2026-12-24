@@ -7,6 +7,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -27,6 +29,7 @@ public final class ConnectionGuard {
     private static final long MAX_CHECK_MILLIS = 1000;
     private static final long FIRST_ACCEPT_RETRY_MILLIS = 50;
     private static final long LAST_ACCEPT_RETRY_MILLIS = 1000;
+    private static final long STOP_WAIT_SECONDS = 5;
     private static final long NANOS_PER_MILLI = 1_000_000;
     private static final long MILLIS_PER_SECOND = 1000;
 
@@ -35,6 +38,7 @@ public final class ConnectionGuard {
     private final IntSupplier handshakeSeconds;
     private final Map<InetAddress, Integer> byAddress = new ConcurrentHashMap<>();
     private final AtomicInteger open = new AtomicInteger();
+    private final Map<ServerSocket, CountDownLatch> accepting = new ConcurrentHashMap<>();
     private final Map<Socket, Long> due = new ConcurrentHashMap<>();
     private final AtomicLong refused = new AtomicLong();
     private final AtomicLong lastWarning = new AtomicLong();
@@ -56,6 +60,33 @@ public final class ConnectionGuard {
 
     // Accepts connections until the listener closes, serving each one the caps admit on its own thread.
     public void accept(ServerSocket listener, String name, Thread.Builder threads, Consumer<Socket> serve) {
+        CountDownLatch ended = new CountDownLatch(1);
+        accepting.put(listener, ended);
+        try {
+            acceptAll(listener, name, threads, serve);
+        } finally {
+            accepting.remove(listener);
+            ended.countDown();
+        }
+    }
+
+    // Closes a listener and waits until its port is free to open again.
+    public void stop(ServerSocket listener) throws IOException {
+        CountDownLatch ended = accepting.get(listener);
+        listener.close();
+        if (ended == null) {
+            return;
+        }
+        try {
+            if (!ended.await(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                LOG.warning("port " + listener.getLocalPort() + " is still closing");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void acceptAll(ServerSocket listener, String name, Thread.Builder threads, Consumer<Socket> serve) {
         long retry = 0;
         while (!listener.isClosed()) {
             Socket s;

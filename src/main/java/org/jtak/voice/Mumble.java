@@ -367,7 +367,7 @@ public final class Mumble implements AutoCloseable {
         synchronized (this) {
             closed = true;
             for (ServerSocket l : listeners) {
-                closeQuietly(l);
+                closeQuietly(() -> guard.stop(l));
             }
             all = new ArrayList<>(users.values());
             if (udp != null) {

@@ -416,7 +416,7 @@ public final class HttpServer implements AutoCloseable {
     @Override
     public void close() throws IOException {
         running = false;
-        server.close();
+        guard.stop(server);
     }
 
     /** Reads exactly the declared content length. */

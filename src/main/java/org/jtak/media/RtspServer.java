@@ -213,7 +213,7 @@ public final class RtspServer implements AutoCloseable {
     public void close() {
         closed = true;
         for (ServerSocket l : listeners) {
-            closeQuietly(l);
+            closeQuietly(() -> guard.stop(l));
         }
         for (Conn c : conns) {
             closeQuietly(c.socket);

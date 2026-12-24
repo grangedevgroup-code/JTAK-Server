@@ -127,7 +127,7 @@ public final class RtmpServer implements AutoCloseable {
     @Override
     public void close() {
         for (ServerSocket l : listeners) {
-            RtspServer.closeQuietly(l);
+            RtspServer.closeQuietly(() -> guard.stop(l));
         }
         for (Socket s : conns) {
             RtspServer.closeQuietly(s);

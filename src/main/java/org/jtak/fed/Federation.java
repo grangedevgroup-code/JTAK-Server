@@ -289,7 +289,7 @@ public final class Federation implements AutoCloseable {
         listenerPort = -1;
         if (l != null) {
             try {
-                l.close();
+                server.guard.stop(l);
             } catch (IOException e) {
                 LOG.log(Level.FINE, "closing the federation listener failed", e);
             }

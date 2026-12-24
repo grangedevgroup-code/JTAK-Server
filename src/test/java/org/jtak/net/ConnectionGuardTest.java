@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConnectionGuardTest {
+    private static final int REOPEN_ROUNDS = 40;
     private static final int SHORT_WAIT_MILLIS = 500;
     private static final long SETTLE_MILLIS = 5000;
 
@@ -237,5 +238,21 @@ class ConnectionGuardTest {
         assertEquals(1_047_552, ConnectionGuard.capForDescriptors(1_048_576));
         assertEquals(1, ConnectionGuard.capForDescriptors(1));
         assertEquals(0, ConnectionGuard.capForDescriptors(0));
+    }
+
+    @Test
+    void aStoppedPortCanBeOpenedAgainAtOnce() throws Exception {
+        int port = org.jtak.TestPorts.freeTcpAndUdpPort();
+        for (int round = 0; round < REOPEN_ROUNDS; round++) {
+            try (org.jtak.http.HttpServer web = org.jtak.http.HttpServer.plain("127.0.0.1", port,
+                    q -> org.jtak.http.Response.text(200, "here"), () -> 0, ConnectionGuard.uncapped())) {
+                web.start();
+                try (java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient()) {
+                    java.net.URI page = java.net.URI.create("http://127.0.0.1:" + port + "/");
+                    assertEquals("here", client.send(java.net.http.HttpRequest.newBuilder(page).build(),
+                            java.net.http.HttpResponse.BodyHandlers.ofString()).body());
+                }
+            }
+        }
     }
 }
