@@ -138,29 +138,32 @@ class LetsEncryptTest {
         assertEquals(0, authority.issued.get());
     }
 
+    /** An answer the certificate authority gives instead of the right one, and the error it leads to. */
+    private record Broken(String path, String body, int status, String error) {
+    }
+
     @Test
     void brokenAuthorityAnswersNeverReplaceTheCertificate() throws IOException {
         LetsEncrypt client = open();
         assertEquals("", client.renew(true));
         X509Certificate kept = shown();
         String authorization = "/authorization/" + NAME;
-        String[][] broken = {
-            {"/directory", "", "500", "directory answered 500"},
-            {"/nonce", "", "200", "no nonce"},
-            {"/account", "{}", "201", "no location"},
-            {"/order", "{\"type\":\"urn:ietf:params:acme:error:rateLimited\",\"detail\":\"too many\"}", "429", "too many"},
-            {"/order", "plain text", "503", "HTTP 503"},
-            {authorization, "{\"status\":\"pending\",\"challenges\":[{\"type\":\"dns-01\"}]}", "200", "no usable http-01"},
-            {authorization, "{\"status\":\"pending\",\"challenges\":[{\"type\":\"http-01\",\"url\":\"https://x\",\"token\":\"../a\"}]}", "200", "no usable http-01"},
-            {"/order/1", "{\"status\":\"invalid\"}", "200", "order became invalid"},
-            {"/certificate", "not a certificate", "200", "not PEM"},
-        };
-        for (String[] b : broken) {
-            authority.brokenPath = b[0];
-            authority.brokenBody = b[1];
-            authority.brokenStatus = Integer.parseInt(b[2]);
+        List<Broken> broken = List.of(
+            new Broken("/directory", "", 500, "directory answered 500"),
+            new Broken("/nonce", "", 200, "no nonce"),
+            new Broken("/account", "{}", 201, "no location"),
+            new Broken("/order", "{\"type\":\"urn:ietf:params:acme:error:rateLimited\",\"detail\":\"too many\"}", 429, "too many"),
+            new Broken("/order", "plain text", 503, "HTTP 503"),
+            new Broken(authorization, "{\"status\":\"pending\",\"challenges\":[{\"type\":\"dns-01\"}]}", 200, "no usable http-01"),
+            new Broken(authorization, "{\"status\":\"pending\",\"challenges\":[{\"type\":\"http-01\",\"url\":\"https://x\",\"token\":\"../a\"}]}", 200, "no usable http-01"),
+            new Broken("/order/1", "{\"status\":\"invalid\"}", 200, "order became invalid"),
+            new Broken("/certificate", "not a certificate", 200, "not PEM"));
+        for (Broken b : broken) {
+            authority.brokenPath = b.path();
+            authority.brokenBody = b.body();
+            authority.brokenStatus = b.status();
             String said = client.renew(true);
-            assertTrue(said.contains(b[3]), b[0] + " gave " + said);
+            assertTrue(said.contains(b.error()), b.path() + " gave " + said);
             assertEquals(said, client.status().get("error"));
         }
         authority.brokenPath = "";

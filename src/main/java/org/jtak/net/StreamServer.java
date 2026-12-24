@@ -105,7 +105,7 @@ public final class StreamServer implements AutoCloseable {
     }
 
     private void serve(Socket s) {
-        String remote = s.getRemoteSocketAddress().toString();
+        String remote = org.jtak.util.Hosts.remoteOf(s);
         Client client = null;
         try {
             s.setTcpNoDelay(true);

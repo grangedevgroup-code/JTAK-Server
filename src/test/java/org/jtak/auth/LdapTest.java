@@ -155,9 +155,10 @@ class LdapTest {
         private final Map<String, List<String>> people = new ConcurrentHashMap<>();
         private final List<Socket> open = java.util.Collections.synchronizedList(new ArrayList<>());
         private final ServerSocket listener = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+        private final Thread accepting;
 
         DirectoryServer() throws IOException {
-            Thread.ofVirtual().start(() -> {
+            accepting = Thread.ofVirtual().start(() -> {
                 while (!listener.isClosed()) {
                     try {
                         Socket s = listener.accept();
@@ -185,14 +186,18 @@ class LdapTest {
         @Override
         public void close() throws IOException {
             listener.close();
+            try {
+                accepting.join();
+            } catch (InterruptedException e) {
+                throw new IOException(e);
+            }
             for (Socket s : List.copyOf(open)) {
                 s.close();
             }
         }
 
         private void serve(Socket s) {
-            try (s) {
-                DataInputStream in = new DataInputStream(s.getInputStream());
+            try (s; DataInputStream in = new DataInputStream(s.getInputStream())) {
                 while (true) {
                     Der.Node message = Der.read(readMessage(in));
                     byte[] id = message.children().get(0).encoded();

@@ -286,9 +286,13 @@ public final class ServerPlugins implements AutoCloseable {
         if (p == null) {
             return false;
         }
+        boolean isRunning = enabled(p.def) && p.state.equals("running");
         Map<String, Object> s = stateOf(name);
         s.put("enabled", on);
         state.put(name.toLowerCase(Locale.ROOT), s);
+        if (on && isRunning) {
+            return true;
+        }
         stop(p);
         if (on) {
             p.restarts = 0;

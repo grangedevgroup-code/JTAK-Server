@@ -11,6 +11,7 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Collection;
 import org.jtak.store.History;
+import org.jtak.util.Geo;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
@@ -49,7 +50,6 @@ final class LegacyRoutes {
     private static final int MAX_KML_POINTS = 100_000;
     private static final int MAX_QUERY_ROWS = 100_000;
     private static final int DEFAULT_QUERY_ROWS = 10_000;
-    private static final double EARTH_RADIUS_METERS = 6_371_000;
     // A send job stops after an hour, and replay waits at most ten minutes between two events.
     private static final long MAX_SEND_MS = Duration.ofHours(1).toMillis();
     private static final long MAX_REPLAY_GAP_MS = Duration.ofMinutes(10).toMillis();
@@ -247,18 +247,6 @@ final class LegacyRoutes {
         }
     }
 
-    private static double meters(double lat1, double lon1, double lat2, double lon2) {
-        double p1 = Math.toRadians(lat1);
-        double p2 = Math.toRadians(lat2);
-        double dp = Math.toRadians(lat2 - lat1);
-        double dl = Math.toRadians(lon2 - lon1);
-        double a =
-                Math.sin(dp / 2) * Math.sin(dp / 2)
-                        + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
-        double earthRadiusMeters = EARTH_RADIUS_METERS;
-        return 2 * earthRadiusMeters * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    }
-
     /** Sends matching history to a TCP or UDP endpoint, optionally replayed at its original pace. */
     private Response cotQuery(Request q) throws IOException {
         Map<String, String> p = params(q);
@@ -315,7 +303,8 @@ final class LegacyRoutes {
                     || e.lon < num(p, "rectangleLeft") || e.lon > num(p, "rectangleRight"))) {
                 continue;
             }
-            if (area.equals("circle") && meters(e.lat, e.lon, num(p, "centerLatitude"), num(p, "centerLongitude")) > num(p, "radius")) {
+            if (area.equals("circle") && Geo.distanceMeters(new Geo.Position(e.lat, e.lon),
+                    new Geo.Position(num(p, "centerLatitude"), num(p, "centerLongitude"))) > num(p, "radius")) {
                 continue;
             }
             keep.add(e);

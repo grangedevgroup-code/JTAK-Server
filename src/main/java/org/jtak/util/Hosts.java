@@ -33,4 +33,10 @@ public final class Hosts {
         }
         return host;
     }
+
+    /** The address and port of the other end of a connection, or an empty text when it is not connected. */
+    public static String remoteOf(java.net.Socket socket) {
+        java.net.SocketAddress at = socket.getRemoteSocketAddress();
+        return at == null ? "" : at.toString().replaceFirst("^/", "");
+    }
 }

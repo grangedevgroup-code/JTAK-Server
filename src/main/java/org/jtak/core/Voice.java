@@ -32,7 +32,7 @@ public final class Voice implements AutoCloseable {
     private Mumble server;
     private String key = "";
     private int port;
-    private List<String> lastGroups = List.of();
+    private List<Mumble.Channel> lastChannels = List.of();
 
     public Voice(Supplier<Config> config, Directory directory, Supplier<SSLContext> tls,
                  org.jtak.net.ConnectionGuard guard) {
@@ -101,7 +101,7 @@ public final class Voice implements AutoCloseable {
                             configuredPort(),
                             guard);
             port = s.getLocalPort();
-            lastGroups = List.of();
+            lastChannels = List.of();
             refreshChannels();
             LOG.info("voice server listening on " + port);
         } catch (IOException e) {
@@ -129,17 +129,15 @@ public final class Voice implements AutoCloseable {
         if (server == null) {
             return;
         }
-        List<String> groups = directory.groupNames();
-        if (groups.equals(lastGroups)) {
+        List<Mumble.Channel> list = new ArrayList<>();
+        for (String g : directory.groupNames()) {
+            Map<String, Object> saved = directory.group(g);
+            list.add(new Mumble.Channel(g, saved == null ? "" : Json.str(saved, "description", ""), g, list.size()));
+        }
+        if (list.equals(lastChannels)) {
             return;
         }
-        lastGroups = new ArrayList<>(groups);
-        List<Mumble.Channel> list = new ArrayList<>();
-        int i = 0;
-        for (String g : groups) {
-            Object d = directory.group(g) == null ? null : directory.group(g).get("description");
-            list.add(new Mumble.Channel(g, d == null ? "" : d.toString(), g, i++));
-        }
+        lastChannels = list;
         server.setChannels(list);
     }
 

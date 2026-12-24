@@ -376,7 +376,7 @@ public final class Federation implements AutoCloseable {
     }
 
     private void inbound(Socket s) {
-        String remote = s.getRemoteSocketAddress().toString();
+        String remote = org.jtak.util.Hosts.remoteOf(s);
         try {
             s.setSoTimeout(READ_TIMEOUT_MS);
             // Each handshake uses the newest trust list, so a CA added through the API works without a restart.
@@ -439,7 +439,7 @@ public final class Federation implements AutoCloseable {
             return true;
         }
         String name = CertAuthority.commonName(peer);
-        LOG.info("refused the user certificate of " + name + " on a federation port from " + s.getRemoteSocketAddress());
+        LOG.info("refused the user certificate of " + name + " on a federation port from " + org.jtak.util.Hosts.remoteOf(s));
         org.jtak.core.Audit.context("", s.getInetAddress().getHostAddress());
         server.audit.record("federation.refused", Json.map("federate", name, "reason", "a user certificate of this server"));
         org.jtak.core.Audit.clearContext();
@@ -566,7 +566,7 @@ public final class Federation implements AutoCloseable {
                 closeQuietly(s);
             }
         };
-        Session ses = attach(p, direction, link, peer, s.getRemoteSocketAddress().toString(), "v1", o);
+        Session ses = attach(p, direction, link, peer, org.jtak.util.Hosts.remoteOf(s), "v1", o);
         if (ses == null) {
             return;
         }

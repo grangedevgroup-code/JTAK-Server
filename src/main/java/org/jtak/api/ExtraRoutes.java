@@ -7,6 +7,7 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Collection;
 import org.jtak.store.History;
+import org.jtak.util.Geo;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
@@ -19,6 +20,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -34,6 +36,7 @@ final class ExtraRoutes {
     private static final long MAX_UPLOAD_LIMIT_MB = 100_000;
 
     private static final int MAX_NAME_CHARS = 200;
+    private static final double MAX_ALTITUDE_METERS = 100_000;
     private static final int MAX_XML_CHARS = 8192;
     private static final int MAX_HISTORY_EVENTS = 10000;
     // Searches over history may cover at most a month.
@@ -253,18 +256,26 @@ final class ExtraRoutes {
                 }
                 case "mimetype" -> rec.put("mimeType", value);
                 case "creatoruid" -> rec.put("creatorUid", value);
-                case "latitude" -> rec.put("lat", Double.parseDouble(value));
-                case "longitude" -> rec.put("lon", Double.parseDouble(value));
-                case "altitude" -> rec.put("alt", Double.parseDouble(value));
+                case "latitude" -> rec.put("lat", number(value, Geo.MAX_LATITUDE_DEGREES));
+                case "longitude" -> rec.put("lon", number(value, Geo.MAX_LONGITUDE_DEGREES));
+                case "altitude" -> rec.put("alt", number(value, MAX_ALTITUDE_METERS));
                 default -> {
                     return Response.text(400, "unknown metadata field " + q.param("metadata"));
                 }
             }
         } catch (NumberFormatException e) {
-            return Response.text(400, field + " must be a number");
+            return Response.text(400, field + " must be a number in its range");
         }
         api.server.files.update(Json.str(rec, "uid", ""), rec);
         return Response.empty(200);
+    }
+
+    private static double number(String value, double largest) {
+        double v = Double.parseDouble(value);
+        if (Double.isNaN(v) || Math.abs(v) > largest) {
+            throw new NumberFormatException("out of range");
+        }
+        return v;
     }
 
     private Response resource(Request q) {
@@ -321,24 +332,26 @@ final class ExtraRoutes {
         return Response.apiResult("Mission", new ArrayList<>(out.stream().skip(offset).limit(size).toList()));
     }
 
+    // The folders shared pictures are in, as nested lists of named nodes.
     private Response copHierarchy(Request q) {
-        Map<String, Object> root = new LinkedHashMap<>();
+        List<Map<String, Object>> top = new ArrayList<>();
+        Map<String, List<Map<String, Object>>> children = new HashMap<>(Map.of("", top));
         for (Map<String, Object> m : copMissions(Api.who(q))) {
-            Map<String, Object> node = root;
-            for (String part : Json.str(m, "path", "").split("/")) {
-                if (part.isBlank()) {
+            String path = "";
+            for (String folder : Json.str(m, "path", "").split("/")) {
+                if (folder.isBlank()) {
                     continue;
                 }
-                @SuppressWarnings("unchecked")
-                Map<String, Object> next =
-                        (Map<String, Object>)
-                                node.computeIfAbsent(
-                                        part, k -> new LinkedHashMap<String, Object>());
-                node = next;
+                List<Map<String, Object>> siblings = children.get(path);
+                path += "/" + folder;
+                if (!children.containsKey(path)) {
+                    List<Map<String, Object>> inside = new ArrayList<>();
+                    siblings.add(Json.map("name", folder, "children", inside));
+                    children.put(path, inside);
+                }
             }
-            node.put(Json.str(m, "name", ""), Json.str(m, "guid", ""));
         }
-        return Response.apiResult("java.util.Map", root);
+        return Response.apiResult("CopHierarchyNode", top);
     }
 
     private static long parse(String s) {

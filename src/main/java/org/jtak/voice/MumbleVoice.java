@@ -102,7 +102,7 @@ final class MumbleVoice {
                     Set<Integer> chans = new HashSet<>();
                     for (int cid : t.channels()) {
                         Mumble.Chan c = server.channels.get(cid);
-                        if (c != null && server.canEnter(u, c)) {
+                        if (c != null) {
                             if (t.children()) {
                                 server.channelTree(cid, chans);
                             } else {
@@ -110,6 +110,7 @@ final class MumbleVoice {
                             }
                         }
                     }
+                    chans.removeIf(cid -> !server.canEnter(u, server.channels.get(cid)));
                     for (Mumble.User o : server.users.values()) {
                         if (chans.contains(o.channel)) {
                             add.accept(o, 1);

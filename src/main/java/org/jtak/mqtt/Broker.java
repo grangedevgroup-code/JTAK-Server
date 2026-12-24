@@ -148,7 +148,7 @@ public final class Broker implements AutoCloseable {
             Session ses = s;
             Thread.ofPlatform().daemon().name("mqtt-out").start(ses::writer);
             s.send(encode(Packets.CONNACK, 0, new byte[] {0, 0}));
-            LOG.info("mqtt client connected client=" + clientId + " remote=" + c.getRemoteSocketAddress());
+            LOG.info("mqtt client connected client=" + clientId + " remote=" + org.jtak.util.Hosts.remoteOf(c));
             guard.ready(c);
             c.setSoTimeout(
                     keepAlive == 0
@@ -200,9 +200,9 @@ public final class Broker implements AutoCloseable {
             return null;
         }
         Auth a = auth;
-        if (a != null && !a.allow(clientId, user, pass, String.valueOf(c.getRemoteSocketAddress()))) {
+        if (a != null && !a.allow(clientId, user, pass, org.jtak.util.Hosts.remoteOf(c))) {
             raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 5}));
-            LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + c.getRemoteSocketAddress());
+            LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + org.jtak.util.Hosts.remoteOf(c));
             return null;
         }
         return new Connect(clientId, user, keepAlive);

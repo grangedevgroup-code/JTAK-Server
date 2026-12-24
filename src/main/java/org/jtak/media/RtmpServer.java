@@ -115,7 +115,7 @@ public final class RtmpServer implements AutoCloseable {
                     } catch (EOFException | java.net.SocketException e) {
                         LOG.finest("rtmp connection ended");
                     } catch (IOException | RuntimeException e) {
-                        LOG.log(Level.INFO, "rtmp connection from " + s.getRemoteSocketAddress() + " ended: " + e.getMessage());
+                        LOG.log(Level.INFO, "rtmp connection from " + org.jtak.util.Hosts.remoteOf(s) + " ended: " + e.getMessage());
                     } finally {
                         RtspServer.closeQuietly(s);
                         conns.remove(s);
@@ -496,7 +496,7 @@ public final class RtmpServer implements AutoCloseable {
                                             q.getOrDefault("pass", q.getOrDefault("password", "")),
                                             true,
                                             p,
-                                            socket.getRemoteSocketAddress().toString());
+                                            org.jtak.util.Hosts.remoteOf(socket));
                             user = name2 == null ? "" : name2;
                         } catch (RtspServer.Unauthorized | RtspServer.Forbidden e) {
                             status(sid, "error", "NetStream.Publish.Unauthorized", "sign in with ?user=NAME&pass=PASSWORD on the stream URL");
@@ -598,7 +598,7 @@ public final class RtmpServer implements AutoCloseable {
                         .append(HexFormat.of().formatHex(aacConfig)).append("\r\na=control:trackID=1\r\n");
             }
             Sdp.Description desc = Sdp.parse(sdp.toString().getBytes(StandardCharsets.UTF_8));
-            stream = registry.publish(path, desc, user.isEmpty() ? "anonymous" : user, "rtmp " + socket.getRemoteSocketAddress());
+            stream = registry.publish(path, desc, user.isEmpty() ? "anonymous" : user, "rtmp " + org.jtak.util.Hosts.remoteOf(socket));
             stream.setMeta("kick", (Runnable) () -> RtspServer.closeQuietly(socket));
             LOG.info("video stream started path=" + stream.name + " user=" + stream.publisher + " protocol=rtmp");
         }

@@ -497,7 +497,7 @@ public final class RtspServer implements AutoCloseable {
                 }
             }
             try {
-                String name = a.check(user, pass, publish, path, socket.getRemoteSocketAddress().toString());
+                String name = a.check(user, pass, publish, path, org.jtak.util.Hosts.remoteOf(socket));
                 if (name != null && !name.isEmpty()) {
                     this.user = name;
                 }
@@ -719,7 +719,7 @@ public final class RtspServer implements AutoCloseable {
             Registry.Stream st;
             try {
                 st = registry.publish(s.path, s.desc, s.user.isEmpty() ? "anonymous" : s.user,
-                        "rtsp " + socket.getRemoteSocketAddress());
+                        "rtsp " + org.jtak.util.Hosts.remoteOf(socket));
             } catch (IllegalArgumentException | IllegalStateException e) {
                 respond(req, NOT_ENOUGH_BANDWIDTH, null, null);
                 return;
@@ -736,7 +736,7 @@ public final class RtspServer implements AutoCloseable {
                     udpPubs.put(t.clientRtcp, new Route(s, e.getKey(), true));
                 }
             }
-            LOG.info("video stream started path=" + st.name + " user=" + st.publisher + " remote=" + socket.getRemoteSocketAddress());
+            LOG.info("video stream started path=" + st.name + " user=" + st.publisher + " remote=" + org.jtak.util.Hosts.remoteOf(socket));
             respond(req, OK, sessionHeader(s), null);
         }
 

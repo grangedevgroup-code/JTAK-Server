@@ -266,7 +266,7 @@ final class FedV2 {
     }
 
     private void connection(Socket s, boolean token) {
-        String remote = s.getRemoteSocketAddress().toString();
+        String remote = org.jtak.util.Hosts.remoteOf(s);
         try {
             s.setSoTimeout(READ_TIMEOUT_MS);
             SSLSocket tls =

@@ -175,8 +175,8 @@ final class PluginRoutes {
                     "enabled", st.get("enabled"), "started", "running".equals(st.get("state")),
                     "exceptionMessage", st.get("lastExit"), "archiveEnabled", false));
         }
-        for (Map<String, Object> p : hostedPlugins()) {
-            out.add(p);
+        for (ServerPlugins.Def host : pluginHosts()) {
+            out.addAll(hostedPlugins(host));
         }
         return Response.apiResult("PluginInfo", out);
     }
@@ -214,24 +214,15 @@ final class PluginRoutes {
 
     private static final HttpClient HOST_HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
-    /** The official plugins each plugin host reports, in the plugin manager's format. */
-    private List<Map<String, Object>> hostedPlugins() {
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (ServerPlugins.Def d : pluginHosts()) {
-            try {
-                HttpResponse<String> r = hostCall(d, "GET", "/official/info", false);
-                if (r.statusCode() == 200 && Json.parse(r.body()) instanceof List<?> l) {
-                    for (Object o : l) {
-                        if (o instanceof Map<?, ?>) {
-                            out.add(Json.parseObject(Json.write(o)));
-                        }
-                    }
-                }
-            } catch (IOException | RuntimeException e) {
-                LOG.finest("plugin host " + d.name() + " did not answer");
-            }
+    /** The official plugins a plugin host reports, in the plugin manager's format. */
+    private List<Map<String, Object>> hostedPlugins(ServerPlugins.Def host) {
+        try {
+            HttpResponse<String> r = hostCall(host, "GET", "/official/info", false);
+            return r.statusCode() == 200 ? Json.objects(Json.map("plugins", Json.parse(r.body())), "plugins") : List.of();
+        } catch (IOException | RuntimeException e) {
+            LOG.finest("plugin host " + host.name() + " did not answer");
+            return List.of();
         }
-        return out;
     }
 
     /** Sends a data request to the JTAK plugin of that name, or else to the host running that official plugin. */
@@ -240,7 +231,7 @@ final class PluginRoutes {
             return proxy(q, name, rest);
         }
         for (ServerPlugins.Def d : pluginHosts()) {
-            for (Map<String, Object> p : hostedPlugins()) {
+            for (Map<String, Object> p : hostedPlugins(d)) {
                 if (name.equals(Json.str(p, "className", "")) || name.equals(Json.str(p, "name", ""))) {
                     return proxy(
                             q,

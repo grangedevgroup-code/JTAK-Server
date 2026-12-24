@@ -115,7 +115,7 @@ public final class Mumble implements AutoCloseable {
 
         User(Socket sock) {
             this.sock = sock;
-            this.remote = sock.getRemoteSocketAddress().toString().replaceFirst("^/", "");
+            this.remote = org.jtak.util.Hosts.remoteOf(sock);
             this.remoteIp = sock.getInetAddress();
         }
 
@@ -235,7 +235,7 @@ public final class Mumble implements AutoCloseable {
 
     /** Replaces the channel list, keeping the ids of channels whose names did not change. */
     public void setChannels(List<Channel> list) {
-        List<Chan> added = new ArrayList<>();
+        List<Chan> changed = new ArrayList<>();
         List<Integer> removed = new ArrayList<>();
         List<User> moved = new ArrayList<>();
         List<User> all;
@@ -250,14 +250,18 @@ public final class Mumble implements AutoCloseable {
             for (Channel c : list) {
                 Chan old = byName.get(c.name());
                 if (old != null) {
-                    channels.put(old.id, new Chan(old.id, 0, c.name(), c.description(), c.group(), c.position()));
+                    Chan now = new Chan(old.id, 0, c.name(), c.description(), c.group(), c.position());
+                    channels.put(old.id, now);
                     keep.add(old.id);
+                    if (!now.equals(old)) {
+                        changed.add(now);
+                    }
                     continue;
                 }
                 Chan nc = new Chan(nextChannel++, 0, c.name(), c.description(), c.group(), c.position());
                 channels.put(nc.id, nc);
                 keep.add(nc.id);
-                added.add(nc);
+                changed.add(nc);
             }
             for (Integer id : new ArrayList<>(channels.keySet())) {
                 if (!keep.contains(id)) {
@@ -273,7 +277,7 @@ public final class Mumble implements AutoCloseable {
                 u.listening.retainAll(keep);
             }
             all = new ArrayList<>(users.values());
-            for (Chan c : added) {
+            for (Chan c : changed) {
                 for (User u : all) {
                     u.send(CHANNEL_STATE, channelState(c, u));
                 }
@@ -346,7 +350,7 @@ public final class Mumble implements AutoCloseable {
                     try {
                         serveConn(s);
                     } catch (RuntimeException e) {
-                        LOG.log(Level.WARNING, "voice connection from " + s.getRemoteSocketAddress() + " failed", e);
+                        LOG.log(Level.WARNING, "voice connection from " + org.jtak.util.Hosts.remoteOf(s) + " failed", e);
                     } finally {
                         closeQuietly(s);
                     }

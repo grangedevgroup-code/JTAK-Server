@@ -154,7 +154,7 @@ public final class MeshBridge {
             CotEvent e = m.event;
             boolean sa = org.jtak.core.Broker.isSa(e);
             boolean chat = e.type.equals("b-t-f") && Telegram.toEveryone(e) && !fromMesh(e);
-            if (!sa && !chat) {
+            if (!sa && !chat || !e.destinations().isEmpty()) {
                 return;
             }
             if (!opt("group").isEmpty() && !m.everyone && !m.groups.contains(opt("group"))) {
@@ -198,7 +198,7 @@ public final class MeshBridge {
         }
         Run r;
         try {
-            r = new Run(Map.copyOf(cfg));
+            r = new Run(new LinkedHashMap<>(cfg));
         } catch (IllegalArgumentException e) {
             LOG.warning("Meshtastic bridge not started: " + e.getMessage());
             return;
@@ -417,14 +417,8 @@ public final class MeshBridge {
                 n.lastPub = Instant.now();
                 ev = nodeEvent(n);
             }
-            if (!update.chat().isEmpty()) {
-                chatEv =
-                        GeoChat.message(
-                                callsign(n),
-                                uid(n),
-                                GeoChat.ALL,
-                                GeoChat.ALL,
-                                shortened(update.chat()));
+            if (update.chat() != null) {
+                chatEv = update.chat().event(n);
             }
         }
         if (ev != null) {
@@ -436,14 +430,43 @@ public final class MeshBridge {
     }
 
     /** What a packet calls for, which is sending the node's position again, passing on a chat message, or neither. */
-    private record NodeUpdate(boolean publish, String chat) {
-        static final NodeUpdate NONE = new NodeUpdate(false, "");
+    private record NodeUpdate(boolean publish, Chat chat) {
+        static final NodeUpdate NONE = new NodeUpdate(false, null);
+    }
+
+    /** A chat message from the mesh, for everyone or for the device with the given UID. */
+    private record Chat(String text, String toUid, String toCallsign) {
+        static Chat toEveryone(String text) {
+            return new Chat(text, GeoChat.ALL, GeoChat.ALL);
+        }
+
+        CotEvent event(Node sender) {
+            CotEvent e = GeoChat.message(callsign(sender), uid(sender), toCallsign, toUid, shortened(text));
+            if (!toUid.equals(GeoChat.ALL)) {
+                e.detail.child("marti").child("dest").attr("uid", toUid);
+            }
+            return e;
+        }
+    }
+
+    /** The chat in a packet from the ATAK plugin, or null when there is none to pass on. */
+    private static Chat chatOf(Meshtastic.Packet p, Meshtastic.TakPacket t) {
+        if (!t.hasChat || t.compressed || !printable(t.message)) {
+            return null;
+        }
+        if (!t.to.isEmpty() && !t.to.equals(GeoChat.ALL)) {
+            if (!printable(t.to) || !validUid(t.to)) {
+                return null;
+            }
+            return new Chat(t.message, t.to, printable(t.toCallsign) ? t.toCallsign : t.to);
+        }
+        return p.to == Meshtastic.BROADCAST ? Chat.toEveryone(t.message) : null;
     }
 
     private static NodeUpdate update(Node n, Meshtastic.Packet p, Meshtastic.Data data) {
         return switch (data.portnum) {
-            case Meshtastic.PORT_NODEINFO -> new NodeUpdate(updateNames(n, data), "");
-            case Meshtastic.PORT_POSITION -> new NodeUpdate(updatePosition(n, data), "");
+            case Meshtastic.PORT_NODEINFO -> new NodeUpdate(updateNames(n, data), null);
+            case Meshtastic.PORT_POSITION -> new NodeUpdate(updatePosition(n, data), null);
             case Meshtastic.PORT_TELEMETRY -> {
                 int battery = Meshtastic.battery(data.payload);
                 if (battery >= 0) {
@@ -452,14 +475,14 @@ public final class MeshBridge {
                 yield NodeUpdate.NONE;
             }
             case Meshtastic.PORT_TEXT -> {
-                String text = new String(data.payload, StandardCharsets.UTF_8);
-                boolean isChat = p.to == Meshtastic.BROADCAST && !text.contains("\ufffd");
-                yield new NodeUpdate(false, isChat ? text.strip() : "");
+                String text = new String(data.payload, StandardCharsets.UTF_8).strip();
+                boolean isChat = p.to == Meshtastic.BROADCAST && !text.isEmpty() && !text.contains("\ufffd");
+                yield new NodeUpdate(false, isChat ? Chat.toEveryone(text) : null);
             }
             case Meshtastic.PORT_ATAK -> {
                 Meshtastic.TakPacket t = Meshtastic.TakPacket.parse(data.payload);
                 boolean moved = updateFromTak(n, t);
-                yield new NodeUpdate(moved, t.hasChat && !t.compressed && printable(t.message) ? t.message : "");
+                yield new NodeUpdate(moved, chatOf(p, t));
             }
             default -> NodeUpdate.NONE;
         };

@@ -11,8 +11,16 @@ FEATURE=25
 ALL_TARGETS="linux-x64 linux-aarch64 linux-ppc64le linux-s390x linux-riscv64 linux-musl-x64 linux-musl-aarch64 macos-x64 macos-aarch64 windows-x64 windows-aarch64"
 TARGETS="${*:-$ALL_TARGETS}"
 API="https://api.adoptium.net/v3/binary/latest/$FEATURE/ga"
+RELEASES="https://github.com/adoptium/temurin$FEATURE-binaries/releases"
 
 die() { printf 'package: %s\n' "$*" >&2; exit 1; }
+
+# Compares a file with the checksum published at an address.
+check_sha256() {
+	want="$(curl -fsSL --retry 3 "$2" | awk '{print $1}')"
+	got="$(sha256sum "$1" | awk '{print $1}')"
+	[ -n "$want" ] && [ "$want" = "$got" ] || die "the download does not match $2"
+}
 
 host_target() {
 	case "$(uname -m)" in
@@ -32,6 +40,21 @@ adoptium() {
 	esac
 }
 
+# Prints the address of a Temurin file, taken from Adoptium's newest GitHub release when its API does not answer.
+temurin_url() {
+	os="$1"; arch="$2"; kind="$3"
+	url="$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' "$API/$os/$arch/$kind/hotspot/normal/eclipse" || true)"
+	if [ -z "$url" ]; then
+		tag="$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' "$RELEASES/latest")"
+		tag="${tag##*/}"
+		build="$(printf '%s' "${tag#jdk-}" | sed 's/%2B/_/; s/+/_/')"
+		ext=tar.gz
+		[ "$os" != windows ] || ext=zip
+		url="$RELEASES/download/$tag/OpenJDK${FEATURE}U-${kind}_${arch}_${os}_hotspot_$build.$ext"
+	fi
+	printf '%s' "$url"
+}
+
 fetch() {
 	os="$1"; arch="$2"; kind="$3"; dest="$4"
 	if [ -d "$dest" ]; then
@@ -41,7 +64,9 @@ fetch() {
 	tmp="$CACHE/download.$$"
 	rm -rf "$tmp"
 	mkdir -p "$tmp"
-	curl -fsSL --retry 3 -o "$tmp/archive" "$API/$os/$arch/$kind/hotspot/normal/eclipse"
+	url="$(temurin_url "$os" "$arch" "$kind")"
+	curl -fsSL --retry 3 -o "$tmp/archive" "$url"
+	check_sha256 "$tmp/archive" "$url.sha256.txt"
 	if unzip -tq "$tmp/archive" >/dev/null 2>&1; then
 		(cd "$tmp" && unzip -q archive)
 	else
@@ -65,9 +90,7 @@ fetch_microsoft() {
 	mkdir -p "$tmp"
 	url="https://aka.ms/download-jdk/microsoft-jdk-$FEATURE-windows-aarch64.zip"
 	curl -fsSL --retry 3 -o "$tmp/archive.zip" "$url"
-	want="$(curl -fsSL --retry 3 "$url.sha256sum.txt" | awk '{print $1}')"
-	got="$(sha256sum "$tmp/archive.zip" | awk '{print $1}')"
-	[ -n "$want" ] && [ "$want" = "$got" ] || die "checksum mismatch for the Microsoft JDK"
+	check_sha256 "$tmp/archive.zip" "$url.sha256sum.txt"
 	(cd "$tmp" && unzip -q archive.zip)
 	jmods="$(find "$tmp" -mindepth 2 -maxdepth 2 -type d -name jmods | head -n 1)"
 	[ -n "$jmods" ] || die "the Microsoft JDK has no jmods"

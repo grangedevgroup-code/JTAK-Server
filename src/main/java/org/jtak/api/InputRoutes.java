@@ -510,7 +510,7 @@ final class InputRoutes {
         }
         double[][] poly = parsePolygon(MissionLayers.polygonParam(points));
         if (poly == null) {
-            return error(400, "expected a polygon of at least three lat,lon points");
+            return error(400, "expected a polygon of at least three lon,lat points");
         }
         return Response.apiResult("tak.server.feeds.DataFeed", feedsWhere(Api.who(q), e -> inside(e.lat, e.lon, poly)));
     }
