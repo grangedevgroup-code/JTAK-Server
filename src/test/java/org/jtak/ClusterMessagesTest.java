@@ -55,14 +55,14 @@ class ClusterMessagesTest {
     }
 
     /** A second node that connects to the server and says whatever a test wants. */
-    private final class Node implements AutoCloseable {
+    private static final class Node implements AutoCloseable {
         private final ServerTest.WsClient heard = new ServerTest.WsClient();
         private final HttpClient http = HttpClient.newHttpClient();
         private final WebSocket ws;
 
-        Node(String hello) throws Exception {
+        Node(int port, String hello) throws Exception {
             ws = http.newWebSocketBuilder().header("Authorization", "Cluster " + SECRET)
-                    .buildAsync(URI.create("ws://127.0.0.1:" + live.config.httpPort + "/api/cluster/ws"), heard).get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
+                    .buildAsync(URI.create("ws://127.0.0.1:" + port + "/api/cluster/ws"), heard).get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
             say(hello);
         }
 
@@ -104,12 +104,12 @@ class ClusterMessagesTest {
         live.get(ADMIN, "/api/cluster", "https://127.0.0.1:" + closedPort, "!plain.example");
         live.server.missions.put(Json.map("name", "kept", "guid", "g-1", "groups", List.of("Blue"), "created", "2026-12-09T00:00:00Z"));
         live.server.directory.deleteUser(LiveServer.RED);
-        try (Node two = new Node(hello("two", "")); ServerTest.TakClient bea = live.device(BLUE, "D-1", "BEA")) {
+        try (Node two = new Node(live.config.httpPort, hello("two", "")); ServerTest.TakClient bea = live.device(BLUE, "D-1", "BEA")) {
             bea.send(ServerTest.sa("D-1", "BEA"));
             two.next("\"kept\"");
             two.next("\"t\":\"synced\"");
             live.until(ADMIN, "/api/cluster", "two-name");
-            try (Node again = new Node(hello("two", ""))) {
+            try (Node again = new Node(live.config.httpPort, hello("two", ""))) {
                 assertTrue(again.isEnded(), "a second link to the same node stayed open");
             }
             two.say("t", "here", "uid", "FAR-1", "name", "FAR", "on", true);
@@ -120,7 +120,7 @@ class ClusterMessagesTest {
         }
         assertFalse(live.until(ADMIN, "/api/cluster", "\"state\":\"connecting\"").contains("two-name"));
         for (String bad : List.of("not json", "{\"t\":\"other\",\"node\":\"x\"}", hello("", ""), hello(live.config.nodeId, ""))) {
-            try (Node wrong = new Node(bad)) {
+            try (Node wrong = new Node(live.config.httpPort, bad)) {
                 assertTrue(wrong.isEnded(), bad + " was accepted as a hello");
             }
         }
@@ -133,7 +133,7 @@ class ClusterMessagesTest {
 
     @Test
     void trafficAndRecordsFromAnotherNodeAreChecked() throws Exception {
-        try (ServerTest.TakClient bea = live.device(BLUE, "D-1", "BEA"); Node two = new Node(hello("two", ""))) {
+        try (ServerTest.TakClient bea = live.device(BLUE, "D-1", "BEA"); Node two = new Node(live.config.httpPort, hello("two", ""))) {
             two.next("\"t\":\"synced\"");
             two.say("broken {");
             two.say("t", "something new");
@@ -166,7 +166,7 @@ class ClusterMessagesTest {
     void addressesFromAnotherNodeAreDialed() throws Exception {
         String url = "https://127.0.0.1:" + ServerTest.freePort();
         String more = "https://127.0.0.1:" + ServerTest.freePort();
-        try (Node two = new Node(hello("two", url))) {
+        try (Node two = new Node(live.config.httpPort, hello("two", url))) {
             assertTrue(two.next("\"t\":\"members\"").contains("" + closedPort));
             two.say("t", "members", "urls", List.of("", "http://plain.example", more, url));
             live.until(ADMIN, "/api/cluster", more);
@@ -200,7 +200,7 @@ class ClusterMessagesTest {
         Map<String, byte[]> served = new ConcurrentHashMap<>();
         served.put("/api/cluster/blob/files/" + bad, "something else".getBytes(StandardCharsets.UTF_8));
         HttpsServer files = files(served);
-        try (Node two = new Node(hello("two", "https://127.0.0.1:" + files.getAddress().getPort()))) {
+        try (Node two = new Node(live.config.httpPort, hello("two", "https://127.0.0.1:" + files.getAddress().getPort()))) {
             two.next("\"t\":\"synced\"");
             long now = System.currentTimeMillis() * 1_000_000L + DAY_NANOS;
             for (String hash : List.of(good, bad, missing)) {

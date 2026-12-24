@@ -1,0 +1,110 @@
+package org.jtak;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.jtak.LiveServer.ADMIN;
+import static org.jtak.LiveServer.BLUE;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+
+import org.jtak.util.Json;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/** Changing the server settings through its pages. */
+class SettingsTest {
+    private static final int CHANGES = 40;
+    private static final Map<String, String> SECRETS = Map.of("oauth", "clientSecret", "cloudwatch", "secretAccessKey", "cluster", "secret",
+            "telegram", "token", "email", "password", "metrics", "token", "certificates", "password");
+    private LiveServer live;
+
+    @BeforeEach
+    void start() throws Exception {
+        live = new LiveServer(c -> {
+            for (Map<String, Object> section : List.of(c.oauth, c.cloudwatch, c.cluster, c.telegram)) {
+                section.put("note", "kept");
+            }
+            c.oauth.put("clientSecret", "saved-secret");
+            c.cloudwatch.put("secretAccessKey", "saved-secret");
+            c.cluster.put("secret", "saved-secret");
+            c.telegram.put("token", "saved-secret");
+            c.emailPassword = "saved-secret";
+            c.metricsToken = "saved-secret";
+            c.certPassword = "saved-secret";
+            c.ldapBindPassword = "saved-secret";
+        });
+    }
+
+    @AfterEach
+    void stop() {
+        live.close();
+    }
+
+    private Map<String, Object> saved() throws IOException {
+        return Json.parseObject(Files.readString(live.dir.resolve("config.json")));
+    }
+
+    @Test
+    void secretsAreHiddenAndSurviveASave() throws Exception {
+        String shown = live.get(ADMIN, "/api/config", "!saved-secret");
+        live.expect(200, ADMIN, "PUT", "/api/config", shown, "\"saved\":true");
+        Map<String, Object> now = saved();
+        SECRETS.forEach((section, secret) -> assertEquals("saved-secret", Json.obj(now, section).get(secret), section));
+        assertEquals("saved-secret", Json.obj(Json.obj(now, "auth"), "ldap").get("bindPassword"));
+        assertEquals("kept", Json.obj(now, "telegram").get("note"));
+        live.expect(200, ADMIN, "PUT", "/api/settings", "{\"telegram\":{\"token\":\"new\"},\"name\":\"Renamed\"}");
+        assertEquals(Json.map("token", "new"), Json.obj(saved(), "telegram"));
+        live.get(ADMIN, "/api/settings", "Renamed");
+        live.expect(403, BLUE, "PUT", "/api/config", shown);
+        live.expect(400, ADMIN, "PUT", "/api/config", "not json");
+    }
+
+    @Test
+    void aNewLdapAddressNeedsItsPassword() throws Exception {
+        String moved = "{\"auth\":{\"ldap\":{\"urls\":[\"ldaps://other.example\"]}}}";
+        live.expect(400, ADMIN, "PUT", "/api/config", moved, "enter the bind password again");
+        live.expect(400, ADMIN, "PUT", "/Marti/api/authentication/config", "{\"url\":\"ldaps://other.example\",\"serviceAccountCredential\":\"********\"}",
+                "enter the bind password again");
+        assertEquals(List.of(), live.server.config().ldapUrls);
+        live.expect(200, ADMIN, "PUT", "/api/config", moved.replace("]}", "],\"bindPassword\":\"entered\"}"));
+        assertEquals("entered", live.server.config().ldapBindPassword);
+        live.expect(200, ADMIN, "PUT", "/api/config", moved, "saved");
+    }
+
+    @Test
+    void changesMadeAtTheSameTimeAreAllKept() throws Exception {
+        List<CompletableFuture<Void>> all = new ArrayList<>();
+        for (int i = 0; i < CHANGES; i++) {
+            String name = "host" + i + ".example";
+            CompletableFuture<Void> done = new CompletableFuture<>();
+            all.add(done);
+            Thread.ofVirtual().start(() -> {
+                try {
+                    live.server.changeConfig(c -> c.extraHostNames.add(name));
+                    done.complete(null);
+                } catch (IOException | RuntimeException e) {
+                    done.completeExceptionally(e);
+                }
+            });
+        }
+        CompletableFuture.allOf(all.toArray(CompletableFuture[]::new)).join();
+        assertEquals(CHANGES, live.server.config().extraHostNames.size());
+        assertEquals(CHANGES, Json.strings(saved(), "extraHostNames").size());
+    }
+
+    @Test
+    void theHardenedProfileRefusesAChangeThatBreaksIt() throws Exception {
+        String before = Files.readString(live.dir.resolve("config.json"));
+        live.expect(400, ADMIN, "PUT", "/api/config", "{\"hardened\":true}", "auth.allowAnonymous must be false");
+        assertEquals(before, Files.readString(live.dir.resolve("config.json")));
+        assertFalse(live.server.config().hardened);
+        assertTrue(live.server.config().allowAnonymous);
+    }
+}

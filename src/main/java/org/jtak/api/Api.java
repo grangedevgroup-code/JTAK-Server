@@ -374,25 +374,17 @@ public final class Api {
         return (r.secure ? "https://" : "http://") + h;
     }
 
-    /** A copy of the live configuration that can be changed and saved with updateConfig. */
-    Config editableConfig() {
-        Config c = new Config();
-        c.apply(config().toJson());
-        return c;
+    /** Refuses a new LDAP address without its password, so the saved one never goes to a server it was not entered for. */
+    static void checkLdapAddress(List<String> before, Config after, boolean isNewPassword) {
+        if (!isNewPassword && !after.ldapBindPassword.isEmpty() && !before.containsAll(after.ldapUrls)) {
+            throw new IllegalArgumentException("the LDAP address changed, so enter the bind password again");
+        }
     }
 
     /** The groups that can see what this identity stores, which stay the person's own when all of them are turned off. */
     List<String> writeGroups(Identity id) {
-        if (id == null) {
-            return List.of(config().anonymousGroup);
-        }
-        List<Collection<String>> choices = List.of(id.inGroups(), id.switchedOff("IN"), id.outGroups(), id.switchedOff("OUT"));
-        for (Collection<String> groups : choices) {
-            if (!groups.isEmpty()) {
-                return List.copyOf(groups);
-            }
-        }
-        return List.of(config().anonymousGroup);
+        String anonymous = config().anonymousGroup;
+        return id == null ? List.of(anonymous) : id.storageGroups(anonymous);
     }
 
     // The groups that receive a live message from this identity, which is nobody when all of them are turned off.

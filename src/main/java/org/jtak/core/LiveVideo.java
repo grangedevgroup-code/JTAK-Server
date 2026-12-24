@@ -43,6 +43,8 @@ public final class LiveVideo {
     private final java.nio.file.Path recordingsDir;
     private final Map<String, java.util.concurrent.atomic.AtomicBoolean> recorders =
             new java.util.concurrent.ConcurrentHashMap<>();
+    // The groups of everyone who signed in to publish, by user name.
+    private final Map<String, List<String>> publisherGroups = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Set<Thread> recording = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private RtspServer rtsp;
     private org.jtak.media.RtmpServer rtmp;
@@ -141,11 +143,13 @@ public final class LiveVideo {
         if (id == null) {
             throw new RtspServer.Forbidden();
         }
-        if (!publish) {
-            Registry.Stream st = registry.get(path);
-            if (st != null && !visible(id, st)) {
-                throw new RtspServer.Forbidden();
-            }
+        if (publish) {
+            publisherGroups.put(id.name(), id.storageGroups(config.get().anonymousGroup));
+            return id.name();
+        }
+        Registry.Stream st = registry.get(path);
+        if (st != null && !visible(id, st)) {
+            throw new RtspServer.Forbidden();
         }
         return id.name();
     }
@@ -156,7 +160,11 @@ public final class LiveVideo {
         return g instanceof List<?> l ? (List<String>) l : List.of();
     }
 
+    /** True when the person may watch the stream, which nobody but administrators may before its groups are known. */
     public static boolean visible(Identity id, Registry.Stream st) {
+        if (st.meta("groups") == null) {
+            return id != null && id.admin();
+        }
         List<String> g = groups(st);
         if (id == null) {
             return g.isEmpty();
@@ -177,8 +185,7 @@ public final class LiveVideo {
     }
 
     private void published(Registry.Stream st) {
-        Identity publisher = st.publisher.isEmpty() ? null : directory.signedIn(st.publisher, "video");
-        List<String> groups = publisher == null ? List.of() : new ArrayList<>(publisher.inGroups());
+        List<String> groups = publisherGroups.getOrDefault(st.publisher, List.of());
         st.setMeta("groups", groups);
         String host = publicHost.get();
         String url = "rtsp://" + org.jtak.util.Hosts.forUrl(host) + ":" + rtspPort + "/" + st.name;

@@ -36,6 +36,8 @@ public final class RtmpServer implements AutoCloseable {
     private static final int CHUNK_OUT_BYTES = 4096;
     private static final int WINDOW_BYTES = 2_500_000;
     private static final int MAX_MESSAGE_BYTES = 16 << 20;
+    private static final int MAX_SIGN_IN_BYTES = 64 << 10;
+    private static final int MAX_PENDING_BYTES = 32 << 20;
     private static final int[] AAC_RATES = {
         96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
     };
@@ -76,6 +78,7 @@ public final class RtmpServer implements AutoCloseable {
     private static final int AAC_SOUND_FORMAT = 10;
     private static final int AVC_KEY_FRAME = 1;
     private static final int AVC_CONFIG = 0;
+    private static final int AVC_VERSION_AND_PROFILE_BYTES = 5;
     private static final int MEDIA_DATA = 1;
     private static final int MAX_AAC_FRAME_BYTES = 8191;
     // RTP sends each AAC frame after a 16-bit header length field holding one 16-bit size header.
@@ -155,39 +158,29 @@ public final class RtmpServer implements AutoCloseable {
     record Avc(byte[] sps, byte[] pps) {
     }
 
+    // Reads a list of parameter sets and returns the first one, or null when the list is empty.
+    private static byte[] firstParameterSet(ByteBuffer in, int count) {
+        byte[] first = null;
+        for (int i = 0; i < count; i++) {
+            byte[] set = new byte[Math.min(in.getShort() & 0xffff, in.remaining() + 1)];
+            in.get(set);
+            first = first == null ? set : first;
+        }
+        return first;
+    }
+
     static Avc parseAvcConfig(byte[] b, int off) {
         if (b.length - off < 8 || b[off] != 1) {
             throw new IllegalArgumentException("bad AVC configuration");
         }
-        int pos = off + 5;
-        int nsps = b[pos++] & 0x1f;
-        byte[] sps = null;
-        byte[] pps = null;
-        for (int i = 0; i < nsps; i++) {
-            int n = (b[pos] & 0xff) << 8 | b[pos + 1] & 0xff;
-            pos += 2;
-            if (pos + n > b.length) {
-                throw new IllegalArgumentException("bad AVC configuration");
-            }
-            if (sps == null) {
-                sps = java.util.Arrays.copyOfRange(b, pos, pos + n);
-            }
-            pos += n;
-        }
-        if (pos >= b.length) {
-            throw new IllegalArgumentException("bad AVC configuration");
-        }
-        int npps = b[pos++] & 0xff;
-        for (int i = 0; i < npps; i++) {
-            int n = (b[pos] & 0xff) << 8 | b[pos + 1] & 0xff;
-            pos += 2;
-            if (pos + n > b.length) {
-                throw new IllegalArgumentException("bad AVC configuration");
-            }
-            if (pps == null) {
-                pps = java.util.Arrays.copyOfRange(b, pos, pos + n);
-            }
-            pos += n;
+        ByteBuffer in = ByteBuffer.wrap(b, off + AVC_VERSION_AND_PROFILE_BYTES, b.length - off - AVC_VERSION_AND_PROFILE_BYTES);
+        byte[] sps;
+        byte[] pps;
+        try {
+            sps = firstParameterSet(in, in.get() & 0x1f);
+            pps = firstParameterSet(in, in.get() & 0xff);
+        } catch (java.nio.BufferUnderflowException e) {
+            throw new IllegalArgumentException("bad AVC configuration", e);
         }
         if (sps == null || sps.length < 4 || pps == null || pps.length == 0) {
             throw new IllegalArgumentException("AVC configuration has no SPS or PPS");
@@ -219,6 +212,7 @@ public final class RtmpServer implements AutoCloseable {
         int audioSeq;
         boolean hasAudio;
         final List<Message> pending = new ArrayList<>();
+        int pendingBytes;
         Instant started;
 
         Conn(Socket socket) throws IOException {
@@ -329,7 +323,7 @@ public final class RtmpServer implements AutoCloseable {
                         default -> st.ts += st.delta;
                     }
                 }
-                if (st.length > MAX_MESSAGE_BYTES || st.length < 0) {
+                if (st.length > (path.isEmpty() ? MAX_SIGN_IN_BYTES : MAX_MESSAGE_BYTES)) {
                     throw new IOException("rtmp message too large");
                 }
                 if (st.buf == null) {
@@ -566,7 +560,7 @@ public final class RtmpServer implements AutoCloseable {
             if (stream == null) {
                 if (video == null) {
                     if (pending.size() < MAX_PENDING_MESSAGES) {
-                        pending.add(m);
+                        hold(m);
                         return;
                     }
                     throw new IOException("the RTMP stream sent no H.264 configuration");
@@ -574,7 +568,7 @@ public final class RtmpServer implements AutoCloseable {
                 if (!hasAudio
                         && Duration.between(started, Instant.now()).toMillis() < AUDIO_WAIT_MS
                         && pending.size() < MAX_PENDING_MESSAGES) {
-                    pending.add(m);
+                    hold(m);
                     return;
                 }
                 startStream();
@@ -584,6 +578,15 @@ public final class RtmpServer implements AutoCloseable {
                 pending.clear();
             }
             forward(m);
+        }
+
+        // Keeps a frame until the stream can start.
+        void hold(Message m) throws IOException {
+            pendingBytes += m.data().length;
+            if (pendingBytes > MAX_PENDING_BYTES) {
+                throw new IOException("the RTMP stream sent too much before its H.264 configuration");
+            }
+            pending.add(m);
         }
 
         void startStream() {

@@ -168,10 +168,8 @@ final class AdminCommands {
 
     private static int installPrepare(Server s, Map<String, String> opts, Map<String, String> values)
             throws Exception {
-        Config c = s.config();
         if (opts.containsKey("address")) {
-            c.address = opts.get("address");
-            s.updateConfig(c);
+            s.changeConfig(c -> c.address = opts.get("address"));
         }
         if (s.directory.userCount() == 0) {
             values.put("password", Main.createAdmin(s.directory, s.dataDir));
@@ -183,13 +181,13 @@ final class AdminCommands {
 
     private static int addHostNames(Server s, Map<String, String> opts, Map<String, String> values)
             throws Exception {
-        Config c = s.config();
-        for (String n : opts.getOrDefault("names", "").split(",")) {
-            if (!n.isBlank() && !c.extraHostNames.contains(n.strip())) {
-                c.extraHostNames.add(n.strip());
+        s.changeConfig(c -> {
+            for (String n : opts.getOrDefault("names", "").split(",")) {
+                if (!n.isBlank() && !c.extraHostNames.contains(n.strip())) {
+                    c.extraHostNames.add(n.strip());
+                }
             }
-        }
-        s.updateConfig(c);
+        });
         if (s.certNeedsRestart()) {
             s.renewServerCert();
         }

@@ -27,6 +27,8 @@ import static org.jtak.api.Api.USER;
 /** The JSON API behind the web dashboard, plus sign-in and sign-out. */
 final class AdminRoutes {
     private static final int MAX_LOG_LINES = 500;
+    private static final Map<String, String> SECTION_SECRETS =
+            Map.of("oauth", "clientSecret", "cloudwatch", "secretAccessKey", "cluster", "secret", "telegram", "token");
     private static final int DEFAULT_LINK_MINUTES = 30;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(AdminRoutes.class.getName());
     private final Api api;
@@ -482,37 +484,23 @@ final class AdminRoutes {
         return buildPackage(l.kind, l.user, l.host);
     }
 
+    // A section is replaced whole, so a secret the page was not shown is put back when the page leaves it out.
+    private static void keepSecret(Map<String, Object> sent, Map<String, Object> saved, String section, String secret) {
+        Object value = Json.obj(saved, section).get(secret);
+        if (value != null && sent.get(section) instanceof Map<?, ?>) {
+            Json.obj(sent, section).putIfAbsent(secret, value);
+        }
+    }
+
     private Response putConfig(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        Config c = Config.load(api.server.dataDir.resolve("config.json"));
-        Map<String, Object> certs = Json.obj(m, "certificates");
-        if (!certs.containsKey("password")) {
-            certs.put("password", c.certPassword);
-            m.put("certificates", certs);
-        }
-        Map<String, Object> ldap = Json.obj(Json.obj(m, "auth"), "ldap");
-        if (!ldap.containsKey("bindPassword") && m.containsKey("auth")) {
-            ldap.put("bindPassword", c.ldapBindPassword);
-            Json.obj(m, "auth").put("ldap", ldap);
-        }
-        if (m.get("oauth") instanceof Map<?, ?> && !Json.obj(m, "oauth").containsKey("clientSecret")
-                && c.oauth.containsKey("clientSecret")) {
-            Json.obj(m, "oauth").put("clientSecret", c.oauth.get("clientSecret"));
-        }
-        if (m.get("cloudwatch") instanceof Map<?, ?> && !Json.obj(m, "cloudwatch").containsKey("secretAccessKey")
-                && c.cloudwatch.containsKey("secretAccessKey")) {
-            Json.obj(m, "cloudwatch").put("secretAccessKey", c.cloudwatch.get("secretAccessKey"));
-        }
-        if (m.get("cluster") instanceof Map<?, ?> && !Json.obj(m, "cluster").containsKey("secret")
-                && c.cluster.containsKey("secret")) {
-            Json.obj(m, "cluster").put("secret", c.cluster.get("secret"));
-        }
-        if (m.get("telegram") instanceof Map<?, ?> && !Json.obj(m, "telegram").containsKey("token")
-                && c.telegram.containsKey("token")) {
-            Json.obj(m, "telegram").put("token", c.telegram.get("token"));
-        }
-        c.apply(m);
-        api.server.updateConfig(c);
+        api.server.changeConfig(c -> {
+            Map<String, Object> saved = c.toJson();
+            SECTION_SECRETS.forEach((section, secret) -> keepSecret(m, saved, section, secret));
+            List<String> ldapUrls = c.ldapUrls;
+            c.apply(m);
+            Api.checkLdapAddress(ldapUrls, c, Json.obj(Json.obj(m, "auth"), "ldap").containsKey("bindPassword"));
+        });
         return Response.json(Json.map("saved", true, "restartNeeded", true));
     }
 

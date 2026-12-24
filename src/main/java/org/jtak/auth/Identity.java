@@ -3,6 +3,7 @@ package org.jtak.auth;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
@@ -61,6 +62,16 @@ public record Identity(String name, boolean admin, Set<String> inGroups, Set<Str
     public List<String> switchedOff(String direction) {
         String end = "|" + direction;
         return switchedOff.stream().filter(k -> k.endsWith(end)).map(k -> k.substring(0, k.length() - end.length())).toList();
+    }
+
+    /** The groups that can see what this person stores, which stay their own when all of them are turned off. */
+    public List<String> storageGroups(String fallback) {
+        for (Collection<String> groups : List.of(inGroups, switchedOff("IN"), outGroups, switchedOff("OUT"))) {
+            if (!groups.isEmpty()) {
+                return List.copyOf(groups);
+            }
+        }
+        return List.of(fallback);
     }
 
     public Set<String> allGroups() {

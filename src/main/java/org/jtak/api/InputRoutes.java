@@ -254,15 +254,13 @@ final class InputRoutes {
             if (b == null) {
                 return error(400, "expected messaging settings");
             }
-            Config c = api.editableConfig();
-            if (b.get("latestSA") instanceof Boolean v) {
-                c.sendLatestSa = v;
-            }
-            if (b.get("archive") instanceof Boolean v) {
-                int days = c.historyDays == 0 ? DEFAULT_HISTORY_DAYS : c.historyDays;
-                c.historyDays = v ? days : 0;
-            }
-            api.server.updateConfig(c);
+            api.server.changeConfig(c -> {
+                c.sendLatestSa = Json.bool(b, "latestSA", c.sendLatestSa);
+                if (b.get("archive") instanceof Boolean v) {
+                    int days = c.historyDays == 0 ? DEFAULT_HISTORY_DAYS : c.historyDays;
+                    c.historyDays = v ? days : 0;
+                }
+            });
         }
         Config c = api.config();
         return Response.json(Json.map("latestSA", c.sendLatestSa, "archive", c.historyDays != 0, "numDbConnections", 0,
@@ -271,9 +269,7 @@ final class InputRoutes {
     }
 
     private Response storeForward(boolean on) throws IOException {
-        Config c = api.editableConfig();
-        c.storeForwardChat = on;
-        api.server.updateConfig(c);
+        api.server.changeConfig(c -> c.storeForwardChat = on);
         return Response.apiResult("java.lang.Boolean", on);
     }
 

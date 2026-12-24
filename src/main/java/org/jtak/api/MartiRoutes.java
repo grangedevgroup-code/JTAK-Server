@@ -75,10 +75,7 @@ final class MartiRoutes {
             if (s < 1 || s > 3600) {
                 return Response.text(400, "the period is 1 to 3600 seconds");
             }
-            api.server.broker.setRepeaterSeconds(s);
-            org.jtak.Config c = org.jtak.Config.load(api.server.dataDir.resolve("config.json"));
-            c.repeaterSeconds = s;
-            api.server.updateConfig(c);
+            api.server.changeConfig(c -> c.repeaterSeconds = s);
             return Response.apiResult("java.lang.Integer", s);
         });
     }

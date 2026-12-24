@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.jtak.api.Api.ADMIN;
 
@@ -88,7 +89,7 @@ final class RetentionRoutes {
         } catch (Json.ParseException | ClassCastException e) {
             return error(400, "expected a map of retention hours");
         }
-        Config c = api.editableConfig();
+        List<Consumer<Config>> changes = new ArrayList<>();
         for (Map.Entry<String, Object> e : body.entrySet()) {
             int d;
             try {
@@ -97,17 +98,17 @@ final class RetentionRoutes {
                 return error(400, e.getKey() + " must be a number of hours or null");
             }
             switch (e.getKey()) {
-                case "cot" -> c.historyDays = d;
-                case "files" -> c.fileDays = d;
-                case "missionpackages" -> c.packageDays = d;
-                case "missions" -> c.missionDays = d;
-                case "geochat" -> c.geochatDays = d;
+                case "cot" -> changes.add(c -> c.historyDays = d);
+                case "files" -> changes.add(c -> c.fileDays = d);
+                case "missionpackages" -> changes.add(c -> c.packageDays = d);
+                case "missions" -> changes.add(c -> c.missionDays = d);
+                case "geochat" -> changes.add(c -> c.geochatDays = d);
                 default -> {
                     return error(400, "unknown retention category " + e.getKey());
                 }
             }
         }
-        api.server.updateConfig(c);
+        api.server.changeConfig(c -> changes.forEach(change -> change.accept(c)));
         return policy();
     }
 
@@ -131,9 +132,7 @@ final class RetentionRoutes {
         } catch (IllegalArgumentException e) {
             return error(400, e.getMessage());
         }
-        Config c = api.editableConfig();
-        c.retentionSchedule = expr;
-        api.server.updateConfig(c);
+        api.server.changeConfig(c -> c.retentionSchedule = expr);
         return schedule();
     }
 
@@ -221,28 +220,25 @@ final class RetentionRoutes {
         } catch (Json.ParseException | ClassCastException e) {
             return error(400, "expected a mission archive configuration");
         }
-        Config c = api.editableConfig();
-        if (b.get("cronExpression") instanceof String s) {
+        String cron = b.get("cronExpression") instanceof String s ? s.strip() : null;
+        if (cron != null) {
             try {
-                Cron.validate(s);
+                Cron.validate(cron);
             } catch (IllegalArgumentException e) {
                 return error(400, e.getMessage());
             }
-            c.archiveSchedule = s.strip();
         }
-        if (b.get("archiveMissionByNoContentActivity") instanceof Boolean v) {
-            c.archiveByContent = v;
-        }
-        if (b.get("archiveMissionByNoSubscriptionActivity") instanceof Boolean v) {
-            c.archiveBySubscription = v;
-        }
-        if (b.get("timeToArchiveAfterNoActivityDays") instanceof Number v) {
-            c.archiveAfterDays = Config.keepDays(v.doubleValue());
-        }
-        if (b.get("removeFromArchiveAfterDays") instanceof Number v) {
-            c.archiveRemoveDays = Config.keepDays(v.doubleValue());
-        }
-        api.server.updateConfig(c);
+        api.server.changeConfig(c -> {
+            c.archiveSchedule = cron == null ? c.archiveSchedule : cron;
+            c.archiveByContent = Json.bool(b, "archiveMissionByNoContentActivity", c.archiveByContent);
+            c.archiveBySubscription = Json.bool(b, "archiveMissionByNoSubscriptionActivity", c.archiveBySubscription);
+            if (b.get("timeToArchiveAfterNoActivityDays") instanceof Number v) {
+                c.archiveAfterDays = Config.keepDays(v.doubleValue());
+            }
+            if (b.get("removeFromArchiveAfterDays") instanceof Number v) {
+                c.archiveRemoveDays = Config.keepDays(v.doubleValue());
+            }
+        });
         return archiveConfig();
     }
 }

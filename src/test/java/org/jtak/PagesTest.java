@@ -520,10 +520,16 @@ class PagesTest {
         String sign = "/Marti/api/authentication/config";
         live.expect(200, ADMIN, "POST", sign, null, "No LDAP server");
         live.expect(400, ADMIN, "PUT", sign, json("url", "http://192.0.2.1"));
-        live.expect(200, ADMIN, "PUT", sign, json("url", "ldap://127.0.0.1:" + ServerTest.freePort(), "groupPrefix", "TAK_",
+        String address = "ldap://127.0.0.1:" + ServerTest.freePort();
+        live.expect(200, ADMIN, "PUT", sign, json("url", address, "groupPrefix", "TAK_",
                 "serviceAccountDN", "cn=a", "serviceAccountCredential", "Hidden-2026", "groupBaseRDN", "dc=b"), "********", "!Hidden-2026");
-        live.expect(200, ADMIN, "PUT", sign, json("url", "ldap://127.0.0.1:" + ServerTest.freePort(), "serviceAccountCredential", "********"));
+        live.expect(200, ADMIN, "PUT", sign, json("url", address, "serviceAccountCredential", "********"));
         assertEquals("Hidden-2026", live.server.config().ldapBindPassword);
+        String moved = "ldap://127.0.0.1:" + ServerTest.freePort();
+        live.expect(400, ADMIN, "PUT", sign, json("url", moved, "serviceAccountCredential", "********"), "enter the bind password again");
+        assertEquals(List.of(address), live.server.config().ldapUrls);
+        live.expect(200, ADMIN, "PUT", sign, json("url", moved, "serviceAccountCredential", "Moved-2026"), "!Moved-2026");
+        assertEquals("Moved-2026", live.server.config().ldapBindPassword);
         live.get(BLUE, "/Marti/api/groupprefix", "TAK_");
         live.expect(200, ADMIN, "POST", sign, null, "Could not use the LDAP server");
         live.expect(200, ADMIN, "PUT", sign, json("url", ""));

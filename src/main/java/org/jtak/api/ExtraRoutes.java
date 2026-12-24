@@ -224,10 +224,8 @@ final class ExtraRoutes {
         if (mb < 1 || mb > MAX_UPLOAD_LIMIT_MB) {
             return Response.text(400, "uploadSizeLimit must be 1 to 100000 (MB)");
         }
-        org.jtak.Config c = api.editableConfig();
-        c.maxUploadMB = (int) mb;
-        api.server.updateConfig(c);
-        return Response.json(Json.map("uploadSizeLimit", c.maxUploadMB));
+        api.server.changeConfig(c -> c.maxUploadMB = (int) mb);
+        return Response.json(Json.map("uploadSizeLimit", mb));
     }
 
     private Response setMetadata(Request q) throws IOException {

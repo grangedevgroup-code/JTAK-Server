@@ -837,35 +837,31 @@ public final class Cluster {
         if (url.equals(nodeUrl()) || allMembers().contains(url)) {
             return;
         }
-        editCluster(c -> {
-            List<String> m = new ArrayList<>(Json.strings(c, "members"));
-            m.add(url);
-            c.put("members", m);
-        });
+        saveAddress("members", url);
     }
 
     private synchronized boolean addDial(String url) {
         if (url.isEmpty() || url.equals(nodeUrl()) || allMembers().contains(url) || !url.matches("https://[A-Za-z0-9.:\\[\\]-]{1,300}")) {
             return false;
         }
-        editCluster(c -> {
-            List<String> d = new ArrayList<>(Json.strings(c, "dial"));
-            d.add(url);
-            c.put("dial", d);
-        });
+        saveAddress("dial", url);
         return true;
     }
 
-    private void editCluster(java.util.function.Consumer<Map<String, Object>> change) {
-        Config c = new Config();
-        c.apply(server.config().toJson());
-        Map<String, Object> cl = new LinkedHashMap<>(server.config().cluster);
-        change.accept(cl);
-        c.cluster = cl;
+    private void editCluster(java.util.function.Consumer<Map<String, Object>> change) throws IOException {
+        server.changeConfig(c -> change.accept(c.cluster));
+    }
+
+    // Adds an address to one of the saved address lists.
+    private void saveAddress(String list, String url) {
         try {
-            server.updateConfig(c);
+            editCluster(c -> {
+                List<String> urls = new ArrayList<>(Json.strings(c, list));
+                urls.add(url);
+                c.put(list, urls);
+            });
         } catch (IOException e) {
-            LOG.log(Level.WARNING, "could not save cluster settings", e);
+            LOG.log(Level.WARNING, "could not save the address of cluster node " + url, e);
         }
     }
 
@@ -973,7 +969,7 @@ public final class Cluster {
     }
 
     /** Stops replication and closes every link; the stores stay as they are. */
-    public void leave() {
+    public void leave() throws IOException {
         editCluster(Map::clear);
         for (Link l : links.values()) {
             l.done.set(true);

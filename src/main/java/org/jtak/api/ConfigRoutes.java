@@ -163,16 +163,14 @@ final class ConfigRoutes {
 
     private Response putSecurityConfig(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        Config c = api.editableConfig();
-        if (m.containsKey("x509addAnon")) {
-            c.allowAnonymous = Json.bool(m, "x509addAnon", c.allowAnonymous);
-        }
-        long days = Json.num(m, "validityDays", c.clientDays);
+        long days = Json.num(m, "validityDays", api.config().clientDays);
         if (days < 1 || days > MAX_VALIDITY_DAYS) {
             return Response.text(400, "validityDays must be 1 to " + MAX_VALIDITY_DAYS);
         }
-        c.clientDays = (int) days;
-        api.server.updateConfig(c);
+        api.server.changeConfig(c -> {
+            c.allowAnonymous = Json.bool(m, "x509addAnon", c.allowAnonymous);
+            c.clientDays = (int) days;
+        });
         return securityConfig();
     }
 
@@ -189,21 +187,24 @@ final class ConfigRoutes {
 
     private Response putAuthConfig(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        Config c = api.editableConfig();
         String url = Json.str(m, "url", "");
         if (!url.isEmpty() && !url.matches("ldaps?://[A-Za-z0-9.:\\[\\]_-]+(/.*)?")) {
             return Response.text(400, "url must start with ldap:// or ldaps://");
         }
-        c.ldapUrls = url.isEmpty() ? new ArrayList<>() : new ArrayList<>(List.of(url));
-        c.ldapUserFilter = Json.str(m, "userString", c.ldapUserFilter);
-        c.ldapGroupPrefix = Json.str(m, "groupPrefix", c.ldapGroupPrefix);
-        c.ldapBindDn = Json.str(m, "serviceAccountDN", c.ldapBindDn);
         String cred = Json.str(m, "serviceAccountCredential", "");
-        if (!cred.isEmpty() && !cred.equals("********")) {
-            c.ldapBindPassword = cred;
-        }
-        c.ldapUserBase = Json.str(m, "groupBaseRDN", c.ldapUserBase);
-        api.server.updateConfig(c);
+        boolean isNewPassword = !cred.isEmpty() && !cred.equals("********");
+        api.server.changeConfig(c -> {
+            List<String> ldapUrls = c.ldapUrls;
+            c.ldapUrls = url.isEmpty() ? new ArrayList<>() : new ArrayList<>(List.of(url));
+            c.ldapUserFilter = Json.str(m, "userString", c.ldapUserFilter);
+            c.ldapGroupPrefix = Json.str(m, "groupPrefix", c.ldapGroupPrefix);
+            c.ldapBindDn = Json.str(m, "serviceAccountDN", c.ldapBindDn);
+            if (isNewPassword) {
+                c.ldapBindPassword = cred;
+            }
+            c.ldapUserBase = Json.str(m, "groupBaseRDN", c.ldapUserBase);
+            Api.checkLdapAddress(ldapUrls, c, isNewPassword);
+        });
         return authConfig();
     }
 

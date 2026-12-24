@@ -28,6 +28,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.net.ssl.SSLContext;
@@ -47,6 +48,7 @@ public final class Server implements AutoCloseable {
     private final org.jtak.store.DataFolderLock folderLock;
     public final String version;
     private volatile Config config;
+    private final Object configLock = new Object();
     public final CertAuthority ca;
     public final Directory directory;
     public final org.jtak.auth.Accounts accounts;
@@ -222,7 +224,23 @@ public final class Server implements AutoCloseable {
     }
 
     /** Saves new settings, which take effect for listeners on the next restart. */
-    public void updateConfig(Config c) throws IOException {
+    void updateConfig(Config c) throws IOException {
+        synchronized (configLock) {
+            useConfig(c);
+        }
+    }
+
+    /** Changes a copy of the settings, saves it and puts it into use, one change at a time. */
+    public void changeConfig(Consumer<Config> change) throws IOException {
+        synchronized (configLock) {
+            Config c = new Config();
+            c.apply(config.toJson());
+            change.accept(c);
+            useConfig(c);
+        }
+    }
+
+    private void useConfig(Config c) throws IOException {
         c.checkHardening();
         Map<String, Object> before = config.toJson();
         Map<String, Object> after = c.toJson();
@@ -331,19 +349,13 @@ public final class Server implements AutoCloseable {
         if (st == null) {
             return;
         }
-        Config c = new Config();
-        c.apply(config.toJson());
-        boolean changed = false;
-        for (String n : org.jtak.agent.Agent.vpnNames(st)) {
-            if (!c.extraHostNames.contains(n) && !n.equals(c.address)) {
-                c.extraHostNames.add(n);
-                changed = true;
-            }
-        }
-        if (changed) {
+        List<String> added = new ArrayList<>(org.jtak.agent.Agent.vpnNames(st));
+        added.removeAll(config.extraHostNames);
+        added.remove(config.address);
+        if (!added.isEmpty()) {
             try {
-                updateConfig(c);
-                LOG.info("added VPN names to the certificate list: " + c.extraHostNames
+                changeConfig(c -> c.extraHostNames.addAll(added));
+                LOG.info("added VPN names to the certificate list: " + config.extraHostNames
                         + "; restart the server to put them in its certificate");
             } catch (IOException e) {
                 LOG.log(Level.WARNING, "could not save VPN names", e);

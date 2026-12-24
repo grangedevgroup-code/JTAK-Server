@@ -41,6 +41,9 @@ public final class Telegram {
     // Shared locations last as long as Telegram's live period, at most a day, or ten minutes for a single pin.
     private static final long MAX_LIVE_SECONDS = 86400;
     private static final int PIN_STALE_SECONDS = 600;
+    // The same alert is sent again only after this long, and old ones are forgotten once this many are remembered.
+    private static final Duration ALERT_QUIET_TIME = Duration.ofMinutes(5);
+    private static final int MAX_REMEMBERED_ALERTS = 1000;
     private static final int MAX_CHAT_CHARS = 2000;
     // Stands in for a missing coordinate so the range check rejects it.
     private static final double NO_COORDINATE = 999;
@@ -48,7 +51,7 @@ public final class Telegram {
     private static final Logger LOG = Logger.getLogger(Telegram.class.getName());
     private static final String UID_PREFIX = "telegram-";
     private static final Map<String, String> ALERTS = Map.of("b-a-o-tbl", "911 alert", "b-a-o-pan", "Ring the bell",
-            "b-a-g", "Geofence breach", "b-a-o-opn", "Troops in contact", "b-a-o-can", "Emergency canceled");
+            "b-a-g", "Geofence breach", "b-a-o-opn", "Troops in contact");
 
     private final Broker broker;
     private final Directory directory;
@@ -59,15 +62,28 @@ public final class Telegram {
                     .build();
     private final AtomicLong in = new AtomicLong();
     private final AtomicLong out = new AtomicLong();
-    private final Map<String, Instant> seenAlerts = new ConcurrentHashMap<>();
+    private final Map<String, SentAlert> sentAlerts = new ConcurrentHashMap<>();
     private volatile Run run;
-    private volatile String lastError = "";
+    // Why the last read or send failed, or empty after one that worked.
+    private volatile String readError = "";
+    private volatile String sendError = "";
     private volatile String botName = "";
+
+    /** The last alert sent for a uid. */
+    private record SentAlert(String kind, Instant at) {
+        boolean isRecent() {
+            return at.isAfter(Instant.now().minus(ALERT_QUIET_TIME));
+        }
+    }
+
+    /** A line waiting to be sent, with the uid of the alert it tells about or an empty one for chat. */
+    private record Line(String text, String alertUid) {
+    }
 
     /** One running bridge with its own settings, threads and outgoing queue. */
     final class Run {
         final Map<String, Object> cfg;
-        final BlockingQueue<String> outbox = new ArrayBlockingQueue<>(OUTBOX_MESSAGES);
+        final BlockingQueue<Line> outbox = new ArrayBlockingQueue<>(OUTBOX_MESSAGES);
         final Consumer<Message> tap = this::offer;
         volatile boolean stop;
         Thread poller;
@@ -99,7 +115,7 @@ public final class Telegram {
             if (!chat && !alert || !opt("group").isEmpty() && !m.everyone && !m.groups.contains(opt("group"))) {
                 return;
             }
-            String text;
+            Line line;
             if (chat) {
                 Xml remarks = e.detail.child("remarks");
                 String body = remarks == null ? "" : remarks.text.strip();
@@ -108,21 +124,15 @@ public final class Telegram {
                 }
                 Xml c = e.detail.child("__chat");
                 String from = c != null && !c.attr("senderCallsign").isEmpty() ? c.attr("senderCallsign") : e.callsign();
-                text = (from.isEmpty() ? "TAK" : from) + ": " + body;
+                line = new Line((from.isEmpty() ? "TAK" : from) + ": " + body, "");
+            } else if (isRepeat(e)) {
+                return;
             } else {
-                String key = e.uid + "|" + e.type;
-                Instant seen = seenAlerts.get(key);
-                if (seen != null && seen.isAfter(Instant.now().minus(Duration.ofMinutes(5)))) {
-                    return;
-                }
-                seenAlerts.put(key, Instant.now());
-                if (seenAlerts.size() > 1000) {
-                    seenAlerts.values().removeIf(t -> t.isBefore(Instant.now().minus(Duration.ofMinutes(5))));
-                }
-                text = alertText(e);
+                line = new Line(alertText(e), e.uid);
             }
-            if (!outbox.offer(text)) {
-                LOG.fine("Telegram outbox full, dropped a message");
+            if (!outbox.offer(line)) {
+                sentAlerts.remove(line.alertUid());
+                LOG.warning("too many messages are waiting for Telegram, so one was dropped");
             }
         }
     }
@@ -131,6 +141,24 @@ public final class Telegram {
         this.broker = broker;
         this.directory = directory;
         this.config = config;
+    }
+
+    // True when the same alert went out a short time ago, which a cancel in between ends.
+    private boolean isRepeat(CotEvent e) {
+        String kind = alertKind(e);
+        SentAlert last = sentAlerts.get(e.uid);
+        if (last != null && last.kind().equals(kind) && last.isRecent()) {
+            return true;
+        }
+        Xml link = e.detail.child("link");
+        if (link != null && Broker.isEmergencyCancel(e)) {
+            sentAlerts.remove(link.attr("uid"));
+        }
+        if (sentAlerts.size() >= MAX_REMEMBERED_ALERTS) {
+            sentAlerts.values().removeIf(sent -> !sent.isRecent());
+        }
+        sentAlerts.put(e.uid, new SentAlert(kind, Instant.now()));
+        return false;
     }
 
     static boolean toEveryone(CotEvent e) {
@@ -144,19 +172,17 @@ public final class Telegram {
         return g != null && g.attr("uid0").startsWith(UID_PREFIX);
     }
 
-    static String alertText(CotEvent e) {
-        String kind = ALERTS.getOrDefault(e.type, "Alert");
+    private static String alertKind(CotEvent e) {
         Xml em = e.detail.child("emergency");
-        if (em != null) {
-            if (!em.attr("type").isEmpty()) {
-                kind = em.attr("type");
-            }
-            if ("true".equals(em.attr("cancel"))) {
-                kind = "Emergency canceled";
-            }
+        if (Broker.isEmergencyCancel(e)) {
+            return "Emergency canceled";
         }
+        return em == null || em.attr("type").isEmpty() ? ALERTS.getOrDefault(e.type, "Alert") : em.attr("type");
+    }
+
+    static String alertText(CotEvent e) {
         String who = e.callsign().isEmpty() ? e.uid : e.callsign();
-        return String.format(java.util.Locale.ROOT, "%s: %s at %.5f, %.5f", kind, who, e.lat, e.lon);
+        return String.format(java.util.Locale.ROOT, "%s: %s at %.5f, %.5f", alertKind(e), who, e.lat, e.lon);
     }
 
     /** Starts, restarts or stops the bridge to match the saved settings. */
@@ -230,11 +256,11 @@ public final class Telegram {
         }
     }
 
-    private void setError(String e) {
-        if (!e.isEmpty() && !e.equals(lastError)) {
-            LOG.warning("Telegram bridge: " + e);
+    private static String logged(String error, String before) {
+        if (!error.equals(before)) {
+            LOG.warning("Telegram bridge: " + error);
         }
-        lastError = e;
+        return error;
     }
 
     private void poll(Run r) {
@@ -243,7 +269,7 @@ public final class Telegram {
                 botName = String.valueOf(me.get("username"));
             }
         } catch (IOException e) {
-            setError(e.getMessage());
+            readError = logged(e.getMessage(), readError);
         }
         long offset = 0;
         long delay = 1000;
@@ -252,13 +278,13 @@ public final class Telegram {
             try {
                 res = call(r, "getUpdates", Json.map("offset", offset, "timeout", LONG_POLL_SECONDS,
                         "allowed_updates", List.of("message", "edited_message")), Duration.ofSeconds(LONG_POLL_TIMEOUT_SECONDS));
-                setError("");
+                readError = "";
                 delay = 1000;
             } catch (IOException e) {
                 if (r.stop) {
                     return;
                 }
-                setError(e.getMessage());
+                readError = logged(e.getMessage(), readError);
                 try {
                     Thread.sleep(delay);
                 } catch (InterruptedException ie) {
@@ -355,21 +381,24 @@ public final class Telegram {
 
     private void send(Run r) {
         while (!r.stop) {
-            String text;
+            Line line;
             try {
-                text = r.outbox.poll(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                line = r.outbox.poll(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 return;
             }
-            if (text == null) {
+            if (line == null) {
                 continue;
             }
             try {
-                call(r, "sendMessage", Json.map("chat_id", r.opt("chatId"), "text", text, "disable_web_page_preview", true),
+                call(r, "sendMessage", Json.map("chat_id", r.opt("chatId"), "text", line.text(), "disable_web_page_preview", true),
                         Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS));
                 out.incrementAndGet();
+                sendError = "";
             } catch (IOException e) {
-                setError(e.getMessage());
+                // The next repeat of an alert that was not sent goes out again.
+                sentAlerts.remove(line.alertUid());
+                sendError = logged(e.getMessage(), sendError);
             }
         }
     }
@@ -385,7 +414,7 @@ public final class Telegram {
 
     public Map<String, Object> status() {
         Map<String, Object> cfg = config.get().telegram;
-        return Json.map("enabled", Json.bool(cfg, "enabled", false), "running", run != null, "error", lastError,
+        return Json.map("enabled", Json.bool(cfg, "enabled", false), "running", run != null, "error", readError.isEmpty() ? sendError : readError,
                 "bot", botName, "received", in.get(), "sent", out.get());
     }
 }
