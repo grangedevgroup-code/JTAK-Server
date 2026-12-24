@@ -3,10 +3,12 @@ package org.jtak.api;
 import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
 import org.jtak.auth.OAuth;
+import org.jtak.http.HttpException;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Collection;
+import org.jtak.util.Hosts;
 import org.jtak.util.Json;
 
 import java.io.IOException;
@@ -276,7 +278,7 @@ final class AuthVideoRoutes {
                 v.put("uuid", uuid);
             }
             v.put("owner", old != null ? Json.str(old, "owner", id.name()) : id.name());
-            v.put("groups", old != null ? Json.strings(old, "groups") : new ArrayList<>(id.outGroups()));
+            v.put("groups", old != null ? Json.strings(old, "groups") : new ArrayList<>(api.writeGroups(id)));
             v.putIfAbsent("active", true);
             videos.put(uuid, v);
         }
@@ -325,6 +327,10 @@ final class AuthVideoRoutes {
         return Response.empty(200);
     }
 
+    // The port each video protocol uses when a source address leaves it out.
+    private static final Map<String, Integer> DEFAULT_PORTS = Map.of("rtsp", 554, "rtsps", 554, "rtmp", 1935, "rtmps", 443,
+            "srt", 8890, "http", 80, "https", 443, "udp", 1234, "rtp", 1234);
+
     private static final List<String> LEGACY_FIELDS = List.of("protocol", "address", "port", "path", "roverPort",
             "ignoreEmbeddedKLV", "preferredMacAddress", "preferredInterfaceAddress", "buffer", "timeout", "rtspReliable",
             "latitude", "longitude");
@@ -351,10 +357,12 @@ final class AuthVideoRoutes {
     /** Builds a feed url from the parts a legacy video form or XML gives. */
     private static String legacyUrl(Map<String, Object> f) {
         String proto = Json.str(f, "protocol", "").isEmpty() ? "rtsp" : Json.str(f, "protocol", "");
-        String host = Json.str(f, "address", "");
+        String address = Json.str(f, "address", "");
+        int hostStart = address.lastIndexOf('@') + 1;
         long port = Json.num(f, "port", 0);
         String path = Json.str(f, "path", "");
-        StringBuilder b = new StringBuilder(proto.toLowerCase(java.util.Locale.ROOT)).append("://").append(host);
+        StringBuilder b = new StringBuilder(proto.toLowerCase(java.util.Locale.ROOT)).append("://");
+        b.append(address, 0, hostStart).append(Hosts.forUrl(address.substring(hostStart)));
         if (port > 0) {
             b.append(':').append(port);
         }
@@ -364,11 +372,16 @@ final class AuthVideoRoutes {
         return b.toString();
     }
 
-    /** Saves a legacy feed as a video connection with one feed, keeping its legacy fields. */
-    private String saveLegacy(Identity id, Map<String, Object> f, String uid, String alias) {
-        if (Json.str(f, "address", "").isEmpty() && Json.str(f, "path", "").isEmpty()) {
-            return "address is required";
+    private static boolean hasSource(Map<String, Object> f) {
+        return !Json.str(f, "address", "").isEmpty() || !Json.str(f, "path", "").isEmpty();
+    }
+
+    /** Saves a legacy feed as a video connection with one feed, keeping its legacy fields, and returns its id. */
+    private String saveLegacy(Identity id, Map<String, Object> f, String givenUid, String alias) {
+        if (!hasSource(f)) {
+            throw new HttpException(400, "address is required");
         }
+        String uid = givenUid;
         if (uid.isEmpty() && !alias.isEmpty()) {
             for (Map<String, Object> v : videos.values()) {
                 if (alias.equals(Json.str(v, "alias", "")) && canEdit(id, v)) {
@@ -378,27 +391,50 @@ final class AuthVideoRoutes {
         }
         Map<String, Object> old = uid.isEmpty() ? null : videos.get(uid);
         if (old != null && !canEdit(id, old)) {
-            return "only the owner or an administrator can change " + uid;
+            throw new HttpException(403, "only the owner or an administrator can change " + uid);
         }
         if (uid.isEmpty()) {
             uid = UUID.randomUUID().toString();
         }
+        String name = alias.isEmpty() ? uid : alias;
         Map<String, Object> feed = new java.util.LinkedHashMap<>(f);
         feed.put("uuid", uid);
-        feed.put("alias", alias.isEmpty() ? uid : alias);
+        feed.put("alias", name);
         feed.put("url", legacyUrl(f));
         feed.put("active", true);
-        Map<String, Object> v = Json.map("uuid", uid, "alias", alias.isEmpty() ? uid : alias, "active", true,
+        Map<String, Object> v = Json.map("uuid", uid, "alias", name, "active", true,
                 "thumbnail", Json.str(f, "thumbnail", ""), "classification", Json.str(f, "classification", ""),
                 "feeds", new ArrayList<>(List.of(feed)));
         String err = clean(v);
         if (err != null) {
-            return err;
+            throw new HttpException(400, err);
         }
         v.put("owner", old != null ? Json.str(old, "owner", id.name()) : id.name());
-        v.put("groups", old != null ? Json.strings(old, "groups") : new ArrayList<>(id.outGroups()));
+        v.put("groups", old != null ? Json.strings(old, "groups") : new ArrayList<>(api.writeGroups(id)));
         videos.put(uid, v);
-        return null;
+        return uid;
+    }
+
+    /** The host of a feed url with its sign-in, as the address field holds it. */
+    private static String addressOf(java.net.URI u) {
+        if (u == null || u.getHost() == null) {
+            return "";
+        }
+        return u.getRawUserInfo() == null ? u.getHost() : u.getRawUserInfo() + "@" + u.getHost();
+    }
+
+    private static String pathOf(java.net.URI u) {
+        if (u == null || u.getRawPath() == null) {
+            return "";
+        }
+        return u.getRawQuery() == null ? u.getRawPath() : u.getRawPath() + "?" + u.getRawQuery();
+    }
+
+    private static long portOf(java.net.URI u) {
+        if (u == null || u.getScheme() == null) {
+            return 0;
+        }
+        return u.getPort() > 0 ? u.getPort() : DEFAULT_PORTS.getOrDefault(u.getScheme().toLowerCase(java.util.Locale.ROOT), 0);
     }
 
     private Response vcmGet(Request q) {
@@ -408,19 +444,22 @@ final class AuthVideoRoutes {
             if (!canSee(id, v)) {
                 continue;
             }
-            for (Map<String, Object> f : Json.objects(v, "feeds")) {
+            List<Map<String, Object>> feeds = Json.objects(v, "feeds");
+            for (int i = 0; i < feeds.size(); i++) {
+                Map<String, Object> f = feeds.get(i);
+                Map<String, Object> named = i == 0 ? v : f;
                 java.net.URI u = parseUri(Json.str(f, "url", ""));
                 org.jtak.util.Xml feed = root.add("feed");
                 feed.add("protocol").text = Json.str(f, "protocol", u == null || u.getScheme() == null ? "rtsp" : u.getScheme());
-                feed.add("alias").text = Json.str(v, "alias", Json.str(v, "uuid", ""));
-                feed.add("uid").text = Json.str(v, "uuid", "");
-                feed.add("address").text = Json.str(f, "address", u == null || u.getHost() == null ? "" : u.getHost());
-                feed.add("port").text = Long.toString(Json.num(f, "port", u == null ? 0 : Math.max(0, u.getPort())));
+                feed.add("alias").text = Json.str(named, "alias", Json.str(v, "alias", ""));
+                feed.add("uid").text = Json.str(named, "uuid", "");
+                feed.add("address").text = Json.str(f, "address", addressOf(u));
+                feed.add("port").text = Long.toString(Json.num(f, "port", portOf(u)));
                 feed.add("roverPort").text = Json.str(f, "roverPort", "-1");
                 feed.add("ignoreEmbeddedKLV").text = Json.str(f, "ignoreEmbeddedKLV", "false");
                 feed.add("preferredMacAddress").text = Json.str(f, "preferredMacAddress", "");
                 feed.add("preferredInterfaceAddress").text = Json.str(f, "preferredInterfaceAddress", "");
-                feed.add("path").text = Json.str(f, "path", u == null || u.getRawPath() == null ? "" : u.getRawPath());
+                feed.add("path").text = Json.str(f, "path", pathOf(u));
                 feed.add("buffer").text = Json.str(f, "buffer", "");
                 feed.add("timeout").text = Json.str(f, "timeout", "10000");
                 feed.add("rtspReliable").text = Json.str(f, "rtspReliable", "1");
@@ -459,14 +498,8 @@ final class AuthVideoRoutes {
             }
             org.jtak.util.Xml uid = fx.child("uid");
             org.jtak.util.Xml alias = fx.child("alias");
-            String err =
-                    saveLegacy(
-                            id,
-                            f,
-                            uid == null ? "" : uid.text.strip(),
-                            alias == null ? "" : alias.text.strip());
-            if (err != null && !err.equals("address is required")) {
-                return Response.text(err.startsWith("only") ? 403 : 400, err);
+            if (hasSource(f)) {
+                saveLegacy(id, f, uid == null ? "" : uid.text.strip(), alias == null ? "" : alias.text.strip());
             }
         }
         return Response.empty(200);
@@ -492,16 +525,7 @@ final class AuthVideoRoutes {
         f.put("thumbnail", p.getOrDefault("thumbnail", ""));
         f.put("classification", p.getOrDefault("classification", ""));
         String uid = p.getOrDefault("uuid", p.getOrDefault("feedId", ""));
-        String err = saveLegacy(Api.who(q), f, uid, p.getOrDefault("alias", ""));
-        if (err != null) {
-            return Response.text(err.startsWith("only") ? 403 : 400, err);
-        }
-        for (Map<String, Object> v : videos.values()) {
-            if (Json.str(v, "alias", "").equals(p.getOrDefault("alias", "")) || Json.str(v, "uuid", "").equals(uid)) {
-                return Response.ok(Json.str(v, "uuid", ""));
-            }
-        }
-        return Response.ok(uid);
+        return Response.ok(saveLegacy(Api.who(q), f, uid, p.getOrDefault("alias", "")));
     }
 
     private Response vcmDelete(Request q) throws IOException {
@@ -565,11 +589,11 @@ final class AuthVideoRoutes {
         e.detail.add("contact").attr("callsign", alias);
         e.detail.add("__video").attr("url", Json.str(f, "url", "")).add("ConnectionEntry")
                 .attr("networkTimeout", Json.str(f, "timeout", "12000")).attr("uid", Json.str(v, "uuid", ""))
-                .attr("path", Json.str(f, "path", u == null || u.getRawPath() == null ? "" : u.getRawPath()))
+                .attr("path", Json.str(f, "path", pathOf(u)))
                 .attr("protocol", Json.str(f, "protocol", u == null || u.getScheme() == null ? "rtsp" : u.getScheme()))
                 .attr("bufferTime", Json.str(f, "buffer", "-1"))
-                .attr("address", Json.str(f, "address", u == null || u.getHost() == null ? "" : u.getHost()))
-                .attr("port", Long.toString(Json.num(f, "port", u == null ? 0 : Math.max(0, u.getPort()))))
+                .attr("address", Json.str(f, "address", addressOf(u)))
+                .attr("port", Long.toString(Json.num(f, "port", portOf(u))))
                 .attr("roverPort", Json.str(f, "roverPort", "-1")).attr("rtspReliable", Json.str(f, "rtspReliable", "0"))
                 .attr("ignoreEmbeddedKLV", Json.str(f, "ignoreEmbeddedKLV", "false")).attr("alias", alias);
         return e;
@@ -606,7 +630,7 @@ final class AuthVideoRoutes {
         }
         List<String> groups = Json.strings(b, "groups");
         if (groups.isEmpty()) {
-            groups = new ArrayList<>(id.outGroups());
+            groups = new ArrayList<>(api.writeGroups(id));
         } else if (!id.admin() && !id.outGroups().containsAll(groups) && !id.inGroups().containsAll(groups)) {
             return Response.json(403, Json.map("error", "you can only share video with your own groups"));
         }

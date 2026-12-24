@@ -8,7 +8,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -88,8 +87,7 @@ final class AdminCommands {
                     err.println("user " + rest.get(2) + " already exists; change the password with user passwd");
                     return 1;
                 }
-                List<String> groups = opts.containsKey("groups")
-                        ? Arrays.stream(opts.get("groups").split(",")).map(String::trim).toList() : List.of();
+                List<String> groups = Main.groupNames(opts);
                 d.putUser(rest.get(2), opts.get("password"), flags.contains("admin"), groups, groups);
                 out.println("saved user " + rest.get(2));
             }

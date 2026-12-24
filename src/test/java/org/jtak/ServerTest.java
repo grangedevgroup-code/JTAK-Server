@@ -662,6 +662,41 @@ class ServerTest {
     }
 
     @Test
+    void videoConnectionsKeepTheirAddressAndTheirGroups() throws Exception {
+        String root = basic("root", "rootpass1");
+        String owner = basic("vidowner", "Video-pass-2026");
+        String other = basic("vidother", "Video-pass-2026");
+        for (String[] user : new String[][] {{"vidowner", "VidRed"}, {"vidother", "VidBlue"}}) {
+            HttpResponse<String> added = call("POST", "/api/users", root, "{\"name\":\"" + user[0]
+                    + "\",\"password\":\"Video-pass-2026\",\"inGroups\":[\"" + user[1] + "\"],\"outGroups\":[\"" + user[1] + "\"]}");
+            assertEquals(200, added.statusCode(), added.body());
+        }
+        String off = "[{\"name\":\"VidRed\",\"direction\":\"IN\",\"active\":false},{\"name\":\"VidRed\",\"direction\":\"OUT\",\"active\":false}]";
+        assertEquals(200, call("PUT", "/Marti/api/groups/active?clientUid=VID", owner, off).statusCode());
+        assertEquals(200, call("POST", "/Marti/api/video", owner, "{\"uuid\":\"VID-1\",\"alias\":\"Tower\",\"feeds\":["
+                + "{\"uuid\":\"VID-1A\",\"alias\":\"North\",\"url\":\"rtsp://viewer:hidden@192.0.2.3/n?ch=1\"},"
+                + "{\"uuid\":\"VID-1B\",\"alias\":\"South\",\"url\":\"rtsp://[2001:db8::1]:8554/s\"}]}").statusCode());
+        assertEquals(200, call("POST", "/api/video", owner, "{\"alias\":\"VidDash\",\"url\":\"rtsp://192.0.2.4/d\"}").statusCode());
+        assertEquals(200, call("POST", "/Marti/vcm", owner, "<videoConnections><feed><uid>VID-2</uid><alias>VidGate</alias>"
+                + "<address>viewer:hidden@2001:db8::2</address><port>8554</port><path>gate</path></feed><feed><alias>none</alias></feed></videoConnections>").statusCode());
+
+        String xml = call("GET", "/Marti/vcm", owner, null).body();
+        for (String part : List.of("<address>viewer:hidden@192.0.2.3</address>", "<path>/n?ch=1</path>", "<port>554</port>",
+                "<uid>VID-1</uid>", "<uid>VID-1B</uid>", "<alias>South</alias>", "<address>[2001:db8::1]</address>")) {
+            assertTrue(xml.contains(part), part + " is missing in " + xml);
+        }
+        assertTrue(call("GET", "/Marti/api/video/VID-2", owner, null).body().contains("rtsp://viewer:hidden@[2001:db8::2]:8554/gate"));
+        for (String caller : new String[] {null, other}) {
+            for (String page : List.of("/Marti/vcm", "/Marti/api/video", "/api/video")) {
+                String seen = call("GET", page, caller, null).body();
+                assertFalse(seen.contains("hidden") || seen.contains("Vid") || seen.contains("VID-"), page + " shows " + seen);
+            }
+        }
+        assertEquals(403, call("POST", "/Marti/vcm", other, "<feed><uid>VID-2</uid><address>192.0.2.9</address></feed>").statusCode());
+        assertEquals(400, call("POST", "/Marti/vcm", other, "<feed").statusCode());
+    }
+
+    @Test
     void qosReadLimitDropsFastPositionReports() throws Exception {
         String root = basic("root", "rootpass1");
         assertEquals(200, call("PUT", "/Marti/api/qos/read/set", root, "[{\"clientThresholdCount\":0,\"reportingRateLimitSeconds\":60}]").statusCode());

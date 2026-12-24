@@ -30,7 +30,6 @@ import java.util.logging.Logger;
 public final class Main {
     // The options that take no value.
     private static final java.util.Set<String> SWITCHES = java.util.Set.of("admin", "disabled", "dry-run", "help");
-    private static final PrintStream OUT = System.out;
     private static final int ADMIN_ATTEMPTS = 3;
     private static final Duration RUN_LOCK_WAIT = Duration.ofSeconds(60);
 
@@ -86,6 +85,14 @@ public final class Main {
             """;
 
     public static void main(String[] args) throws Exception {
+        int code = execute(args);
+        if (code != 0) {
+            System.exit(code);
+        }
+    }
+
+    /** Runs one command line and returns its exit code. */
+    static int execute(String... args) throws Exception {
         List<String> rest = new ArrayList<>(Arrays.asList(args));
         Map<String, String> opts = new HashMap<>();
         List<String> flags = new ArrayList<>();
@@ -111,23 +118,19 @@ public final class Main {
             }
         }
         if (flags.contains("help") || !rest.isEmpty() && rest.getFirst().equals("help")) {
-            OUT.print(USAGE);
-            return;
+            System.out.print(USAGE);
+            return 0;
         }
         String env = System.getenv("JTAK_DATA");
         Path data = Path.of(opts.getOrDefault("data", env != null && !env.isBlank() ? env : defaultData()))
                 .toAbsolutePath();
         String cmd = rest.isEmpty() ? "run" : rest.getFirst();
         setupLogging(opts.get("log"));
-        int code;
         try {
-            code = command(cmd, data, rest, opts, flags);
+            return command(cmd, data, rest, opts, flags);
         } catch (Exception | Error e) {
             Logger.getLogger(Main.class.getName()).log(Level.SEVERE, "JTAK Server stopped: " + e, e);
-            code = 1;
-        }
-        if (code != 0) {
-            System.exit(code);
+            return 1;
         }
     }
 
@@ -148,7 +151,7 @@ public final class Main {
             case "agent" -> agent(data);
             case "restart", "reboot", "update", "tailscale", "zerotier" -> control(data, rest, opts);
             case "version" -> {
-                OUT.println("JTAK Server " + version());
+                System.out.println("JTAK Server " + version());
                 yield 0;
             }
             default -> {
@@ -279,11 +282,11 @@ public final class Main {
 
     // Prints what a command said, writes the files it made and returns its exit code.
     private static int report(AdminCommands.Result r) throws IOException {
-        OUT.print(r.out());
+        System.out.print(r.out());
         System.err.print(r.err());
         for (Map.Entry<String, byte[]> f : r.files().entrySet()) {
             org.jtak.util.PrivateFiles.write(Path.of(f.getKey()), f.getValue());
-            OUT.println("wrote " + f.getKey());
+            System.out.println("wrote " + f.getKey());
         }
         return r.code();
     }
@@ -332,10 +335,10 @@ public final class Main {
         switch (sub) {
             case "list" -> {
                 if (defs.isEmpty()) {
-                    OUT.println("No server plugins. Add one with: jtak plugin add NAME -- COMMAND [ARGS...]");
+                    System.out.println("No server plugins. Add one with: jtak plugin add NAME -- COMMAND [ARGS...]");
                 }
                 for (org.jtak.core.ServerPlugins.Def d : defs) {
-                    OUT.println(d.name() + (d.enabled() ? "" : " (disabled)") + (d.admin() ? " (admin)" : "") + ": "
+                    System.out.println(d.name() + (d.enabled() ? "" : " (disabled)") + (d.admin() ? " (admin)" : "") + ": "
                             + d.command() + (d.args().isEmpty() ? "" : " " + String.join(" ", d.args())));
                 }
             }
@@ -349,16 +352,14 @@ public final class Main {
                     System.err.println("plugin names use letters, digits, dot, dash and underscore");
                     return 2;
                 }
-                List<String> groups = opts.containsKey("groups")
-                        ? Arrays.stream(opts.get("groups").split(",")).map(String::trim).filter(g -> !g.isEmpty()).toList()
-                        : List.of();
+                List<String> groups = groupNames(opts);
                 org.jtak.core.ServerPlugins.Def d = new org.jtak.core.ServerPlugins.Def(name, rest.get(3),
                         List.copyOf(rest.subList(4, rest.size())), opts.getOrDefault("dir", ""), Map.of(),
                         flags.contains("admin"), groups, !flags.contains("disabled"));
                 defs.removeIf(x -> x.name().equalsIgnoreCase(name));
                 defs.add(d);
                 org.jtak.core.ServerPlugins.writeDefs(file, defs);
-                OUT.println("Saved plugin " + name + ". A running server starts it within a few seconds; "
+                System.out.println("Saved plugin " + name + ". A running server starts it within a few seconds; "
                         + "its output is on the dashboard under Server plugins.");
             }
             case "del" -> {
@@ -368,7 +369,7 @@ public final class Main {
                     return 1;
                 }
                 org.jtak.core.ServerPlugins.writeDefs(file, defs);
-                OUT.println("Removed plugin " + name + "; the running server stops it and deletes its account.");
+                System.out.println("Removed plugin " + name + "; the running server stops it and deletes its account.");
             }
             default -> {
                 System.err.print(USAGE);
@@ -376,6 +377,11 @@ public final class Main {
             }
         }
         return 0;
+    }
+
+    // The group names given with the groups option.
+    static List<String> groupNames(Map<String, String> opts) {
+        return Arrays.stream(opts.getOrDefault("groups", "").split(",")).map(String::trim).filter(g -> !g.isEmpty()).toList();
     }
 
     static int user(Path data, List<String> rest, Map<String, String> opts, List<String> flags) throws Exception {
@@ -401,7 +407,7 @@ public final class Main {
         }
         int code = report(adminResult(data, "user", rest, sent, flags));
         if (code == 0 && pw != null && pw.generated()) {
-            OUT.println("password: " + pw.text());
+            System.out.println("password: " + pw.text());
         }
         return code;
     }
@@ -452,7 +458,7 @@ public final class Main {
             case "tailscale" -> {
                 switch (sub) {
                     case "status" -> {
-                        OUT.println(org.jtak.util.Json.pretty(org.jtak.util.Json.obj(a.status(), "vpn").get("tailscale")));
+                        System.out.println(org.jtak.util.Json.pretty(org.jtak.util.Json.obj(a.status(), "vpn").get("tailscale")));
                         return 0;
                     }
                     case "up" -> {
@@ -475,7 +481,7 @@ public final class Main {
             default -> {
                 switch (sub) {
                     case "status" -> {
-                        OUT.println(org.jtak.util.Json.pretty(org.jtak.util.Json.obj(a.status(), "vpn").get("zerotier")));
+                        System.out.println(org.jtak.util.Json.pretty(org.jtak.util.Json.obj(a.status(), "vpn").get("zerotier")));
                         return 0;
                     }
                     case "join", "leave" -> {
@@ -496,9 +502,9 @@ public final class Main {
         try {
             String[] r = a.runNow(action, args);
             if (!r[2].isBlank()) {
-                OUT.println(r[2].strip());
+                System.out.println(r[2].strip());
             }
-            OUT.println(r[1]);
+            System.out.println(r[1]);
             return r[0].equals("ok") ? 0 : 1;
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
@@ -577,24 +583,24 @@ public final class Main {
         int[][] ports = org.jtak.install.Installer.ports(c, l.data());
         org.jtak.install.Installer.Manager m = in.install(ports[0], ports[1]);
         if (dry) {
-            in.actions().forEach(a -> OUT.println("would run: " + a));
+            in.actions().forEach(a -> System.out.println("would run: " + a));
             return 0;
         }
-        OUT.println();
-        OUT.println("JTAK Server " + version() + " is installed (" + m.name().toLowerCase(java.util.Locale.ROOT)
+        System.out.println();
+        System.out.println("JTAK Server " + version() + " is installed (" + m.name().toLowerCase(java.util.Locale.ROOT)
                 + ").");
-        OUT.println("  data folder:     " + l.data());
-        OUT.println("  web dashboard:   https://" + host + ":" + c.httpsPort + "/  and  http://" + host + ":"
+        System.out.println("  data folder:     " + l.data());
+        System.out.println("  web dashboard:   https://" + host + ":" + c.httpsPort + "/  and  http://" + host + ":"
                 + c.httpPort + "/");
-        OUT.println("  TAK clients:     " + host + ":" + c.tlsPort + " (TLS), " + host + ":" + c.tcpPort + " (TCP)");
-        OUT.println("  enrollment:      " + host + ":" + c.enrollPort);
-        OUT.println("  CA fingerprint:  " + fingerprint);
-        OUT.println("  admin user:      admin");
-        OUT.println("  admin password:  " + (password != null ? password + "   (also in " : "unchanged (see ")
+        System.out.println("  TAK clients:     " + host + ":" + c.tlsPort + " (TLS), " + host + ":" + c.tcpPort + " (TCP)");
+        System.out.println("  enrollment:      " + host + ":" + c.enrollPort);
+        System.out.println("  CA fingerprint:  " + fingerprint);
+        System.out.println("  admin user:      admin");
+        System.out.println("  admin password:  " + (password != null ? password + "   (also in " : "unchanged (see ")
                 + l.data().resolve("admin-password.txt") + ")");
         if (in.followUp != null) {
-            OUT.println();
-            OUT.println("One step is left: " + in.followUp);
+            System.out.println();
+            System.out.println("One step is left: " + in.followUp);
         }
         printQrCodes(c, host);
         return 0;
@@ -612,11 +618,10 @@ public final class Main {
 
     /** Prints QR codes for the dashboard and for iTAK so a phone can connect straight from the terminal. */
     static void printQrCodes(Config c, String host) {
-        OUT.flush();
+        System.out.flush();
         String h = org.jtak.util.Hosts.forUrl(host);
-        OUT.println();
-        PrintStream utf8 = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true,
-                java.nio.charset.StandardCharsets.UTF_8);
+        System.out.println();
+        PrintStream utf8 = new PrintStream(System.out, true, StandardCharsets.UTF_8);
         String itak = Packages.itakString(c, host, false);
         utf8.println("Scan to open the dashboard (https://" + h + ":" + c.httpsPort + "/):");
         utf8.print(org.jtak.util.Qr.encode("https://" + h + ":" + c.httpsPort + "/").terminal());
@@ -635,7 +640,7 @@ public final class Main {
         }
         org.jtak.agent.Agent a = new org.jtak.agent.Agent(l.data(), home());
         if (ts != null) {
-            OUT.println("Connecting to Tailscale" + (ts.equals("login") ? "; sign in with the link below" : ""));
+            System.out.println("Connecting to Tailscale" + (ts.equals("login") ? "; sign in with the link below" : ""));
             Map<String, Object> args = new java.util.LinkedHashMap<>();
             if (!ts.isBlank() && !ts.equals("login")) {
                 args.put("authKey", ts);
@@ -644,12 +649,12 @@ public final class Main {
                 args.put("hostname", opts.get("tailscale-hostname"));
             }
             String[] r = a.runNow("tailscale-up", args);
-            OUT.println("  " + r[1]);
+            System.out.println("  " + r[1]);
         }
         if (zt != null) {
-            OUT.println("Joining ZeroTier network " + zt);
+            System.out.println("Joining ZeroTier network " + zt);
             String[] r = a.runNow("zerotier-join", Map.of("network", zt));
-            OUT.println("  " + r[1]);
+            System.out.println("  " + r[1]);
         }
         List<String> names = org.jtak.agent.Agent.vpnNames(a.status());
         if (names.isEmpty()) {
@@ -661,7 +666,7 @@ public final class Main {
             System.err.print(added.err());
         } else {
             boolean pending = Boolean.parseBoolean(added.values().get("restartPending"));
-            OUT.println("  VPN names " + (pending ? "saved, certificate update pending: "
+            System.out.println("  VPN names " + (pending ? "saved, certificate update pending: "
                     : "added to the server certificate: ") + String.join(", ", names));
         }
         for (String n : names) {
@@ -682,9 +687,9 @@ public final class Main {
                 org.jtak.install.Installer.defaults(home()), dry);
         in.uninstall();
         if (dry) {
-            in.actions().forEach(a -> OUT.println("would run: " + a));
+            in.actions().forEach(a -> System.out.println("would run: " + a));
         } else {
-            OUT.println("JTAK Server service removed. The data folder was kept.");
+            System.out.println("JTAK Server service removed. The data folder was kept.");
         }
         return 0;
     }
