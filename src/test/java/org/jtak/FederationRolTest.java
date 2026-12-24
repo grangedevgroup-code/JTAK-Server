@@ -1,6 +1,8 @@
 package org.jtak;
 
 import org.jtak.fed.FedConfig;
+import org.jtak.fed.FigProto;
+import org.jtak.fed.Rol;
 import org.jtak.pki.Pem;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
@@ -169,6 +171,164 @@ class FederationRolTest {
         assertEquals(200, call(eHttp, "DELETE", "/Marti/api/missions/Op%20Live?creatorUid=e-1", null).statusCode());
         Thread.sleep(800);
         assertNotNull(mission(f, "Op Live"), "a federated delete went through although deletes are off");
+    }
+
+    private static void toFoxtrot(String op, String resource, Map<String, Object> params) {
+        e.federation.rol().broadcast(new Rol.Program(op, resource, params, List.of("Blue")));
+    }
+
+    private static void fileToFoxtrot(String op, Map<String, Object> params, byte[] data) {
+        e.federation.rol().broadcast(new Rol.Program(op, "resource", params, List.of("Blue"))
+                .withPayload(List.of(new FigProto.Blob(1, data, "file"))));
+    }
+
+    /** Waits until Foxtrot has handled everything sent so far, since the link keeps the order. */
+    private static void settle() throws Exception {
+        String marker = "Marker " + java.util.UUID.randomUUID();
+        toFoxtrot("create", "mission", Json.map("name", marker));
+        FederationTest.await(() -> mission(f, marker) != null, 10_000);
+    }
+
+    private static void contentChange(String mission, String change, List<String> hashes, List<String> uids) {
+        toFoxtrot("update", "mission", Json.map("missionName", mission, "changeType", change, "creatorUid", "e-1",
+                "content", Json.map("hashes", hashes, "uids", uids)));
+    }
+
+    private static void allowDeletes(boolean allowed) throws Exception {
+        f.federation.config.update(x -> x.put("allowFederatedDelete", allowed));
+    }
+
+    @Test
+    void filesOfAnotherGroupStayHiddenFromAFederate() throws Exception {
+        byte[] data = "red file".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        f.files.put(data);
+        f.files.record(Json.map("uid", "red-file", "hash", hash, "name", "red-plan.txt", "groups", List.of("Red")));
+        contentChange("Op Files", "ADD_CONTENT", List.of(hash, "not-a-hash"), List.of());
+        settle();
+        assertEquals(List.of(), Json.objects(mission(f, "Op Files"), "contents"));
+        fileToFoxtrot("create", Json.map("name", "blue.txt", "hash", hash, "uid", "red-file", "latitude", 47.0,
+                "longitude", -122.9, "altitude", 10.0, "tool", "public", "submissionTime", "2026-12-24T10:00:00.000Z"), data);
+        contentChange("Op Files", "ADD_CONTENT", List.of(hash), List.of());
+        settle();
+        assertEquals(1, Json.objects(mission(f, "Op Files"), "contents").size());
+        assertEquals("red-plan.txt", f.files.get("red-file").get("name"));
+        Map<String, Object> blue = f.files.get(hash, r -> Json.strings(r, "groups").contains("Blue"));
+        assertEquals("blue.txt", blue.get("name"));
+        assertEquals(47.0, Json.dbl(blue, "lat", 0));
+
+        toFoxtrot("update", "resource", Json.map("hash", hash, "name", "renamed.txt", "keywords", List.of("k"), "expiration", 5L));
+        fileToFoxtrot("create", Json.map("name", "bad.txt", "hash", "0".repeat(64)), data);
+        toFoxtrot("create", "resource", Json.map("name", "empty.txt", "hash", hash));
+        toFoxtrot("update", "resource", Json.map("hash", "0".repeat(64), "name", "none"));
+        toFoxtrot("dance", "resource", Json.map("hash", hash));
+        settle();
+        blue = f.files.get(hash, r -> Json.strings(r, "groups").contains("Blue"));
+        assertEquals("renamed.txt", blue.get("name"));
+        assertEquals(-1L, Json.num(blue, "expiration", 0), "a federate shortened a file's life although deletes are off");
+        assertEquals("red-plan.txt", f.files.get("red-file").get("name"));
+        assertTrue(f.files.get("0".repeat(64)) == null);
+    }
+
+    @Test
+    void feedsOfAnotherGroupStayOutOfAFederatedMission() throws Exception {
+        f.inputs.save(Json.map("kind", "feed", "uuid", "RED-FEED", "name", "Red trackers", "type", "Federation",
+                "filterGroups", List.of("Red"), "enabled", true), null);
+        toFoxtrot("create", "mission", Json.map("name", "Op Feeds"));
+        Map<String, Object> red = Json.map("missionName", "Op Feeds", "missionFeedUid", "MF-R", "dataFeedUid", "RED-FEED", "feedName", "Taken");
+        toFoxtrot("create", "data_feed", red);
+        toFoxtrot("update", "data_feed", red);
+        Map<String, Object> buses = Json.map("missionName", "Op Feeds", "missionFeedUid", "MF-1", "dataFeedUid", "BUS-FEED", "feedName", "Buses");
+        toFoxtrot("create", "data_feed", buses);
+        toFoxtrot("create", "data_feed", buses);
+        toFoxtrot("create", "data_feed", Json.map("missionName", "Op Feeds"));
+        toFoxtrot("create", "data_feed", Json.map("dataFeedUid", "ODD-FEED", "feedName", "<odd>"));
+        toFoxtrot("delete", "data_feed", buses);
+        settle();
+        List<Map<String, Object>> feeds = Json.objects(mission(f, "Op Feeds"), "feeds");
+        assertEquals(1, feeds.size(), feeds.toString());
+        assertEquals("BUS-FEED", feeds.getFirst().get("dataFeedUid"));
+        assertEquals("Red trackers", f.inputs.find("RED-FEED", true).get("name"));
+        assertEquals(List.of("Red"), Json.strings(f.inputs.find("RED-FEED", true), "filterGroups"));
+        assertEquals("ODD-FEED", f.inputs.find("ODD-FEED", true).get("name"));
+        buses.put("filterCallsign", "BUS 7");
+        toFoxtrot("update", "data_feed", buses);
+        settle();
+        assertEquals("BUS 7", Json.objects(mission(f, "Op Feeds"), "feeds").getFirst().get("filterCallsign"));
+    }
+
+    @Test
+    void contentLayersLogsAndParentsFollowTheOtherServer() throws Exception {
+        toFoxtrot("create", "mission", Json.map("name", "Op Parent"));
+        toFoxtrot("create", "mission", Json.map("name", "Op Full", "description", "first", "defaultRoleId", 3, "inviteOnly", false));
+        toFoxtrot("create", "mission", Json.map("name", "Op Full", "description", "second"));
+        toFoxtrot("create", "mission", Json.map("name", "Op Tool", "tool", "ExCheck"));
+        contentChange("Op Full", "ADD_CONTENT", List.of(), List.of("UID-1", "", "UID-1"));
+        contentChange("Op Full", "SHUFFLE", List.of(), List.of("UID-2"));
+        Map<String, Object> layer = Json.map("uid", "L-1", "name", "Roads", "type", "WMS", "url", "https://maps.example/wms");
+        for (String kind : List.of("ADD_MAPLAYER_TO_MISSION", "ADD_MAPLAYER_TO_MISSION", "PAINT_MAPLAYER")) {
+            toFoxtrot("update", "mission", Json.map("missionName", "Op Full", "type", kind, "mapLayer", layer));
+        }
+        toFoxtrot("update", "mission", Json.map("missionName", "Op Full", "type", "UPDATE_MAPLAYER",
+                "mapLayer", Json.map("uid", "L-1", "name", "Rivers", "type", "WMS")));
+        toFoxtrot("update", "mission", Json.map("missionName", "Op Full", "type", "UPDATE_MAPLAYER",
+                "mapLayer", Json.map("uid", "L-2", "name", "Bad", "type", "WMS", "url", "javascript:alert(1)")));
+        Map<String, Object> entry = Json.map("missionNames", List.of("Op Full", "Op Nowhere"), "content", "seen", "keywords", List.of("a"));
+        for (String text : List.of("seen", "seen", "corrected")) {
+            entry.put("content", text);
+            toFoxtrot("update", "mission", Json.map("id", "LOG-1", "logEntry", entry, "missionUpdateDetailsForLogEntryType", "ADD_UPDATE_LOG_ENTRY"));
+        }
+        toFoxtrot("update", "mission", Json.map("missionName", "Op Full"));
+        toFoxtrot("dance", "mission", Json.map("missionName", "Op Full"));
+        toFoxtrot("assign", "mission", Json.map("missionName", "Op Full", "parentMissionName", "Op Parent"));
+        toFoxtrot("assign", "mission", Json.map("missionName", "Op Parent", "parentMissionName", "Op Full"));
+        toFoxtrot("assign", "mission", Json.map("missionName", "Op Parent", "parentMissionName", "Op Nowhere"));
+        toFoxtrot("assign", "mission", Json.map("missionName", "Op Full", "missionExpiration", 5L));
+        settle();
+        Map<String, Object> m = mission(f, "Op Full");
+        assertEquals("first", m.get("description"));
+        assertEquals("MISSION_READONLY_SUBSCRIBER", m.get("defaultRole"));
+        assertTrue(mission(f, "Op Tool") == null);
+        assertEquals(List.of("UID-1"), Json.objects(m, "items").stream().map(i -> i.get("uid")).toList());
+        assertEquals(List.of("Rivers"), Json.objects(m, "mapLayers").stream().map(l -> l.get("name")).toList());
+        assertEquals(List.of("corrected"), Json.objects(m, "logs").stream().map(l -> l.get("content")).toList());
+        assertEquals("Op Parent", m.get("parent"));
+        assertEquals("", Json.str(mission(f, "Op Parent"), "parent", ""));
+        assertEquals(-1L, Json.num(m, "expiration", 0), "a federate shortened a mission although deletes are off");
+        removeEverything("Op Full", layer);
+        m = mission(f, "Op Full");
+        assertEquals(1, Json.objects(m, "items").size(), "a federate removed content although deletes are off");
+        assertEquals(1, Json.objects(m, "mapLayers").size());
+        assertEquals(1, Json.objects(m, "logs").size());
+
+        allowDeletes(true);
+        try {
+            removeEverything("Op Full", layer);
+            removeEverything("Op Full", layer);
+            m = mission(f, "Op Full");
+            assertEquals(List.of(), Json.objects(m, "items"));
+            assertEquals(List.of(), Json.objects(m, "mapLayers"));
+            assertEquals(List.of(), Json.objects(m, "logs"));
+            assertEquals("", Json.str(m, "parent", ""));
+            toFoxtrot("assign", "mission", Json.map("missionName", "Op Full", "missionExpiration", 4_000_000_000L));
+            settle();
+            assertEquals(4_000_000_000L, Json.num(mission(f, "Op Full"), "expiration", 0));
+            toFoxtrot("delete", "mission", Json.map("name", "Op Full"));
+            toFoxtrot("delete", "mission", Json.map("name", ""));
+            settle();
+            assertTrue(mission(f, "Op Full") == null);
+        } finally {
+            allowDeletes(false);
+        }
+    }
+
+    private static void removeEverything(String mission, Map<String, Object> layer) throws Exception {
+        contentChange(mission, "REMOVE_CONTENT", List.of("0".repeat(64)), List.of("UID-1"));
+        toFoxtrot("update", "mission", Json.map("missionName", mission, "type", "REMOVE_MAPLAYER_FROM_MISSION", "mapLayer", layer));
+        toFoxtrot("update", "mission", Json.map("id", "LOG-1", "logEntry", Json.map("missionNames", List.of(mission)),
+                "missionUpdateDetailsForLogEntryType", "DELETE_LOG_ENTRY"));
+        toFoxtrot("assign", "mission", Json.map("missionName", mission, "parentMissionName", ""));
+        settle();
     }
 
     private static HttpResponse<String> uploadPackage(byte[] data, String hash, String auth) throws Exception {

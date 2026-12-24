@@ -48,6 +48,9 @@ public final class Config {
     // Requires a client certificate on the HTTPS port, so password-only callers cannot reach the dashboard or API.
     public boolean requireClientCert = false;
     public int keyBits = 2048;
+    /** A hundred years, the longest time any setting in days may ask for. */
+    public static final int MAX_SETTING_DAYS = 36_500;
+
     public int clientDays = 365;
     public int serverDays = 825;
     public boolean legacyPkcs12 = true;
@@ -226,8 +229,8 @@ public final class Config {
         certUnit = Json.str(certs, "unit", certUnit);
         certPassword = Json.str(certs, "password", certPassword);
         keyBits = (int) Math.max(MIN_KEY_BITS, Json.num(certs, "keyBits", keyBits));
-        clientDays = (int) Math.max(1, Json.num(certs, "clientDays", clientDays));
-        serverDays = (int) Math.max(1, Json.num(certs, "serverDays", serverDays));
+        clientDays = Math.clamp(Json.num(certs, "clientDays", clientDays), 1, MAX_SETTING_DAYS);
+        serverDays = Math.clamp(Json.num(certs, "serverDays", serverDays), 1, MAX_SETTING_DAYS);
         legacyPkcs12 = Json.bool(certs, "legacyPkcs12", legacyPkcs12);
     }
 
@@ -260,20 +263,25 @@ public final class Config {
         handshakeTimeoutSec = (int) Math.max(1, Json.num(lim, "handshakeTimeoutSec", handshakeTimeoutSec));
     }
 
+    /** Keeps a number of days between zero and a hundred years. */
+    public static double keepDays(double days) {
+        return Math.clamp(days, 0, MAX_SETTING_DAYS);
+    }
+
     private void applyRetention(Map<String, Object> ret) {
-        historyDays = (int) Math.max(0, Json.num(ret, "historyDays", historyDays));
-        fileDays = (int) Math.max(0, Json.num(ret, "fileDays", fileDays));
-        missionDays = (int) Math.max(0, Json.num(ret, "missionDays", missionDays));
-        packageDays = (int) Math.max(0, Json.num(ret, "packageDays", packageDays));
-        geochatDays = (int) Math.max(0, Json.num(ret, "geochatDays", geochatDays));
+        historyDays = (int) keepDays(Json.num(ret, "historyDays", historyDays));
+        fileDays = (int) keepDays(Json.num(ret, "fileDays", fileDays));
+        missionDays = (int) keepDays(Json.num(ret, "missionDays", missionDays));
+        packageDays = (int) keepDays(Json.num(ret, "packageDays", packageDays));
+        geochatDays = (int) keepDays(Json.num(ret, "geochatDays", geochatDays));
         if (ret.get("exemptKeywords") instanceof List<?>) {
             exemptKeywords = new ArrayList<>(Json.strings(ret, "exemptKeywords"));
         }
         retentionSchedule = Json.str(ret, "schedule", retentionSchedule);
         Map<String, Object> arc = Json.obj(ret, "missionArchive");
         archiveSchedule = Json.str(arc, "schedule", archiveSchedule);
-        archiveAfterDays = Math.max(0, Json.dbl(arc, "afterNoActivityDays", archiveAfterDays));
-        archiveRemoveDays = Math.max(0, Json.dbl(arc, "removeAfterDays", archiveRemoveDays));
+        archiveAfterDays = keepDays(Json.dbl(arc, "afterNoActivityDays", archiveAfterDays));
+        archiveRemoveDays = keepDays(Json.dbl(arc, "removeAfterDays", archiveRemoveDays));
         archiveByContent = Json.bool(arc, "byNoContentActivity", archiveByContent);
         archiveBySubscription = Json.bool(arc, "byNoSubscriptionActivity", archiveBySubscription);
     }

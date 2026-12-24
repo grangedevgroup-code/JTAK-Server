@@ -446,6 +446,9 @@ final class DataApiRoutes {
     private Response revokeUser(Request q) {
         String name = q.param("name");
         int n = api.server.directory.revokeAll(name);
+        if (n == 0 && api.server.directory.user(name) == null) {
+            return Response.json(404, Json.map("error", "no such user"));
+        }
         for (Client c : api.server.broker.clients()) {
             if (name.equalsIgnoreCase(c.identity().name()) && !c.certSerial.isEmpty()) {
                 c.close();

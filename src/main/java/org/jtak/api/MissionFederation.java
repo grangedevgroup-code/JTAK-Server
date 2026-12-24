@@ -263,6 +263,12 @@ final class MissionFederation implements Rol.App {
                 new LinkedHashSet<>(in.groups()), "federation");
     }
 
+    /** The file with this content that the federate's groups may see. */
+    Map<String, Object> visibleFile(Rol.Incoming in, String hash) {
+        Identity who = reader(in);
+        return files().get(hash, rec -> Api.visible(who, Json.strings(rec, "groups"), null));
+    }
+
     private boolean mission(Rol.Incoming in) {
         Map<String, Object> p = in.params();
         switch (in.op()) {
@@ -377,7 +383,10 @@ final class MissionFederation implements Rol.App {
                 if (!Files.validHash(h) || Missions.find(contents, "hash", h) != null) {
                     continue;
                 }
-                Map<String, Object> res = files().get(h);
+                Map<String, Object> res = visibleFile(in, h);
+                if (res == null && files().get(h) != null) {
+                    continue;
+                }
                 if (res == null) {
                     res = Json.map("uid", h, "hash", h);
                 }
@@ -658,6 +667,10 @@ final class MissionFederation implements Rol.App {
         String op = in.op();
         if (op.equals("create") || op.equals("update")) {
             Map<String, Object> existing = api.server.inputs.find(feedUid, true);
+            List<String> feedGroups = existing == null ? List.of() : Json.strings(existing, "filterGroups");
+            if (!feedGroups.isEmpty() && feedGroups.stream().noneMatch(in.groups()::contains)) {
+                return false;
+            }
             if (existing == null || "Federation".equalsIgnoreCase(Json.str(existing, "type", ""))) {
                 String name = Json.str(md, "feedName", "").strip();
                 if (name.isEmpty() || !name.matches("[A-Za-z0-9 ._()-]{1,100}")) {
@@ -739,7 +752,7 @@ final class MissionFederation implements Rol.App {
         if (name.isEmpty()) {
             name = hash + ".zip";
         }
-        if (files().get(hash) == null || !files().exists(hash)) {
+        if (visibleFile(in, hash) == null || !files().exists(hash)) {
             if (in.payload().isEmpty()) {
                 LOG.warning("federated data package " + name + " from " + in.from() + " came without its file");
                 return;
@@ -755,9 +768,9 @@ final class MissionFederation implements Rol.App {
                 LOG.warning("could not save federated data package " + name + " from " + in.from() + ": " + e.getMessage());
                 return;
             }
-            files().record(Json.map("uid", hash, "hash", hash, "name", name, "mimeType", "application/x-zip-compressed",
+            files().recordUnlessTaken(Json.map("uid", hash, "hash", hash, "name", name, "mimeType", "application/x-zip-compressed",
                     "size", (long) data.length, "keywords", new ArrayList<>(List.of("missionpackage")), "tool", "public",
-                    "submitter", "federate:" + in.from(), "groups", new ArrayList<>(in.groups())));
+                    "submitter", "federate:" + in.from(), "groups", new ArrayList<>(in.groups())), old -> false);
         }
         Map<String, Object> dests;
         try {

@@ -45,7 +45,7 @@ public final class MeshBridge {
     private static final int FIRST_ANNOUNCE_DELAY_SECONDS = 20;
     // Radio messages stay short, so chat sent to the mesh is cut to this many bytes and names to this many characters.
     private static final int MAX_MESH_TEXT_BYTES = 200;
-    private static final int MAX_LONG_NAME_CHARS = 36;
+    private static final int MAX_LONG_NAME_BYTES = 36;
     private static final int MAX_TAK_CHAT_CHARS = 2000;
     private static final int MAX_UID_CHARS = 128;
 
@@ -665,11 +665,18 @@ public final class MeshBridge {
         r.out.incrementAndGet();
     }
 
+    /** The start of the text that fits in the given number of UTF-8 bytes, without a broken character at the end. */
+    static String fit(String text, int maxBytes) {
+        java.nio.CharBuffer in = java.nio.CharBuffer.wrap(text);
+        StandardCharsets.UTF_8.newEncoder().encode(in, java.nio.ByteBuffer.allocate(maxBytes), true);
+        return text.substring(0, in.position());
+    }
+
     private void announce(Run r) {
         String name = config.get().name;
         Meshtastic.User u = new Meshtastic.User();
         u.id = Meshtastic.nodeId(r.nodeNum);
-        u.longName = name.length() > MAX_LONG_NAME_CHARS ? name.substring(0, MAX_LONG_NAME_CHARS) : name;
+        u.longName = fit(name, MAX_LONG_NAME_BYTES);
         u.shortName = "TAK";
         Meshtastic.Data d = new Meshtastic.Data();
         d.portnum = Meshtastic.PORT_NODEINFO;
@@ -705,13 +712,9 @@ public final class MeshBridge {
                 Xml c = e.detail.child("__chat");
                 String from = c != null && !c.attr("senderCallsign").isEmpty() ? c.attr("senderCallsign") : e.callsign();
                 String msg = (from.isEmpty() ? "TAK" : from) + ": " + text;
-                byte[] b = msg.getBytes(StandardCharsets.UTF_8);
-                if (b.length > MAX_MESH_TEXT_BYTES) {
-                    msg = new String(b, 0, MAX_MESH_TEXT_BYTES, StandardCharsets.UTF_8).replace("�", "");
-                }
                 Meshtastic.Data d = new Meshtastic.Data();
                 d.portnum = Meshtastic.PORT_TEXT;
-                d.payload = msg.getBytes(StandardCharsets.UTF_8);
+                d.payload = fit(msg, MAX_MESH_TEXT_BYTES).getBytes(StandardCharsets.UTF_8);
                 send(r, d);
                 continue;
             }

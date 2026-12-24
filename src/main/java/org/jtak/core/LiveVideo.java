@@ -455,7 +455,7 @@ public final class LiveVideo {
 
     /** Deletes recordings older than the configured number of days and returns how many went. */
     public int pruneRecordings() {
-        long days = Json.num(cfg(), "recordDays", 7);
+        long days = Math.min(Json.num(cfg(), "recordDays", 7), Config.MAX_SETTING_DAYS);
         if (days <= 0) {
             return 0;
         }

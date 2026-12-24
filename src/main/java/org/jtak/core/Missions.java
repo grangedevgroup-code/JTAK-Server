@@ -205,6 +205,8 @@ public final class Missions implements java.io.Closeable {
     /** When a mission last saw activity, counting content changes, new subscriptions or both. */
     public static Instant lastActivity(Map<String, Object> m, boolean contentOnly, boolean subscriptionsOnly) {
         Instant last = parseTime(Json.str(m, "created", ""));
+        Instant restored = parseTime(Json.str(m, "restored", ""));
+        last = restored.isAfter(last) ? restored : last;
         if (!subscriptionsOnly) {
             List<Map<String, Object>> ch = list(m, "changes");
             if (!ch.isEmpty()) {
@@ -263,11 +265,12 @@ public final class Missions implements java.io.Closeable {
         if (exists(Json.str(m, "name", ""))) {
             throw new MissionException(409, "a mission named " + Json.str(m, "name", "") + " already exists");
         }
-        addChange(m, change("CHANGE", "JTAK-Server", null));
-        m = put(m);
         for (Map.Entry<String, Object> e : Json.obj(a, "cot").entrySet()) {
             setCot(key(Json.str(m, "name", "")), e.getKey(), String.valueOf(e.getValue()));
         }
+        m.put("restored", Instant.now().toString());
+        addChange(m, change("CHANGE", "JTAK-Server", null));
+        m = put(m);
         archive.delete(Long.toString(id));
         return m;
     }

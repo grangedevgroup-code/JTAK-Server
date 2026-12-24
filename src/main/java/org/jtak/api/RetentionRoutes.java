@@ -64,7 +64,10 @@ final class RetentionRoutes {
         } else {
             throw new NumberFormatException();
         }
-        return h <= 0 ? 0 : (int) Math.ceil(h / 24);
+        if (Double.isNaN(h)) {
+            throw new NumberFormatException();
+        }
+        return (int) Math.ceil(Config.keepDays(h / 24));
     }
 
     private Response policy() {
@@ -234,10 +237,10 @@ final class RetentionRoutes {
             c.archiveBySubscription = v;
         }
         if (b.get("timeToArchiveAfterNoActivityDays") instanceof Number v) {
-            c.archiveAfterDays = Math.max(0, v.doubleValue());
+            c.archiveAfterDays = Config.keepDays(v.doubleValue());
         }
         if (b.get("removeFromArchiveAfterDays") instanceof Number v) {
-            c.archiveRemoveDays = Math.max(0, v.doubleValue());
+            c.archiveRemoveDays = Config.keepDays(v.doubleValue());
         }
         api.server.updateConfig(c);
         return archiveConfig();

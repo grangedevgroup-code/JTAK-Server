@@ -490,6 +490,12 @@ public final class Directory implements java.io.Closeable {
                 "expires", cert.getNotAfter().toInstant().toString()));
     }
 
+    /** True when this server issued the certificate. */
+    public boolean issued(X509Certificate cert) {
+        Map<String, Object> rec = certs.get(cert.getSerialNumber().toString(16));
+        return rec != null && org.jtak.pki.CertAuthority.fingerprint(cert).equals(Json.str(rec, "fingerprint", ""));
+    }
+
     /** Marks a certificate that was issued to a password without the account's second sign-in step. */
     public void markPasswordOnly(X509Certificate cert) {
         certs.update(cert.getSerialNumber().toString(16), rec -> {

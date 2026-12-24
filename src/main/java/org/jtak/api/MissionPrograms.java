@@ -204,8 +204,7 @@ final class MissionPrograms {
                 MissionFederation.LOG.warning("federated file " + Json.str(rr, "name", "") + " from " + in.from() + " does not match its hash");
                 return false;
             }
-            Map<String, Object> existing = federation.files().get(got);
-            if (existing != null && got.equals(Json.str(existing, "hash", "")) && federation.files().exists(got)) {
+            if (federation.visibleFile(in, got) != null && federation.files().exists(got)) {
                 return false;
             }
             try {

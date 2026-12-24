@@ -1370,6 +1370,16 @@ class ServerTest {
         HttpResponse<String> back = call("POST", b + "restoremission", root, id);
         assertEquals(200, back.statusCode(), back.body());
         assertEquals(200, call("GET", "/Marti/api/missions/Old%20Op", alice, null).statusCode());
+        server.missions.update("Old Op", m -> m.put("created", "2001-01-01T00:00:00Z"));
+        call("PUT", b + "missionarchiveconfig", root, "{\"archiveMissionByNoSubscriptionActivity\":true}");
+        server.runMissionArchive();
+        assertEquals(200, call("GET", "/Marti/api/missions/Old%20Op", alice, null).statusCode(), "a restored mission was archived again");
+        String huge = call("PUT", b + "policy", root, "{\"files\":1e300}").body();
+        assertTrue(huge.contains("\"files\":876000"), huge);
+        assertEquals(400, call("PUT", b + "policy", root, "{\"files\":\"NaN\"}").statusCode());
+        call("PUT", b + "missionarchiveconfig", root, "{\"timeToArchiveAfterNoActivityDays\":1e300,\"removeFromArchiveAfterDays\":1e300}");
+        server.runMissionArchive();
+        call("PUT", b + "missionarchiveconfig", root, "{\"archiveMissionByNoSubscriptionActivity\":false,\"removeFromArchiveAfterDays\":0}");
         call("DELETE", "/Marti/api/missions/Old%20Op", root, null);
         call("PUT", b + "policy", root, "{\"files\":null,\"missionpackages\":null}");
         call("PUT", b + "service/schedule", root, "\"-\"");
@@ -1789,6 +1799,7 @@ class ServerTest {
         assertEquals(List.of("Blue", "Green"), server.directory.user("bob").inGroups());
         assertEquals(400, call("PUT", "/api/users/root", root, "{\"admin\":false}").statusCode());
         assertTrue(call("POST", "/api/users/bob/revoke", root, null).body().contains("\"revoked\""));
+        assertEquals(404, call("POST", "/api/users/nobody-here/revoke", root, null).statusCode());
         assertTrue(call("GET", "/api/certs/revocation", root, null).body().contains("\"crls\""));
         assertTrue(call("GET", "/api/settings", root, null).body().contains("\"ports\""));
 

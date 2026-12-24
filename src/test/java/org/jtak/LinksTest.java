@@ -63,6 +63,7 @@ class LinksTest {
         b.start();
         code = Json.str(a.links.invite("bravo", List.of("__ANON__")), "code", "");
         assertTrue(code.startsWith("jtak-link:"), code);
+        assertThrows(IllegalArgumentException.class, () -> a.links.join(code, "alpha", List.of()), "a server joined its own link code");
         Map<String, Object> joined = b.links.join(code, "alpha", List.of("__ANON__"));
         assertEquals("alpha", joined.get("name"));
         FederationTest.await(() -> "connected".equals(state(a, "invited")) && "connected".equals(state(b, "joined")), 15_000);

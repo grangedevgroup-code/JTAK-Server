@@ -172,13 +172,17 @@ public final class Links {
         if (Json.num(lc, "v", 0) != 1 || url.isEmpty() || certPem.isEmpty() || caPem.isEmpty()) {
             throw new IllegalArgumentException("the link code is incomplete or from a newer server version");
         }
+        X509Certificate cert;
         try {
             Pem.readCertificates(caPem).getFirst();
-            Pem.readCertificates(certPem).getFirst();
+            cert = Pem.readCertificates(certPem).getFirst();
             Pem.readPrivateKey(certPem);
             target(url);
         } catch (GeneralSecurityException | RuntimeException e) {
             throw new IllegalArgumentException("the link code's certificates or address are not valid");
+        }
+        if (server.directory.issued(cert)) {
+            throw new IllegalArgumentException("this link code was made on this server; use it on the other server");
         }
         String base = slug(name == null || name.isBlank() ? Json.str(lc, "server", "") : name);
         if (base.isEmpty()) {
