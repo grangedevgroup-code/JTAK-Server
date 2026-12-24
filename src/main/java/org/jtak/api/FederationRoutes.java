@@ -260,6 +260,7 @@ final class FederationRoutes {
                 "federatedGroupMapping", !gm.isEmpty(), "automaticGroupMapping", Json.bool(f, "automaticGroupMapping", false),
                 "maxHops", Json.num(f, "maxHops", 0), "useGroupHopLimiting", Json.bool(f, "useGroupHopLimiting", false),
                 "fallbackWhenNoGroupMappings", Json.bool(f, "fallbackWhenNoGroupMappings", false),
+                "tokenFederate", Json.bool(f, "tokenFederate", false), "tokenExpiration", Json.num(f, "tokenExpiration", 0),
                 "inboundGroup", Json.strings(f, "inboundGroups"), "outboundGroup", Json.strings(f, "outboundGroups"),
                 "inboundGroupMapping", mapping, "outboundGroupHopLimit", hops,
                 "missionFederateDefault", Json.bool(f, "missionsDefault", true), "mission", missions,
@@ -365,7 +366,7 @@ final class FederationRoutes {
         String id = Json.str(f, "id", "");
         String name = Json.str(f, "name", "");
         change(c -> FedConfig.list(c, "federates").removeIf(o -> o instanceof Map<?, ?> m
-                && (id.equals(m.get("id")) || "".equals(m.get("id")) && name.equals(m.get("name")))));
+                && id.equals(m.get("id")) && (!id.isEmpty() || name.equals(m.get("name")))));
         fed().forgetSeen(id);
         return Response.empty(200);
     }
@@ -834,7 +835,7 @@ final class FederationRoutes {
                 "serverPortEnabled",
                 v1 > 0,
                 "serverPortv1",
-                v1,
+                v1 > 0 ? v1 : org.jtak.fed.FedConfig.DEFAULT_V1_PORT,
                 "serverPortEnabledv2",
                 v2 > 0,
                 "serverPortv2",
