@@ -1,6 +1,7 @@
 package org.jtak;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -119,6 +120,45 @@ class DurableStorageTest {
             h.prune();
             assertNull(h.latest("old"));
             assertNotNull(h.latest("new"));
+        }
+    }
+
+    @Test
+    void storedEventsThatCannotBeReadAreSkippedAndDropped() throws Exception {
+        Path folder = dir.resolve("history");
+        try (History h = new History(folder, Config::new)) {
+            h.record(new Message(CotEvent.create("bad", "a-f-G", 60), null, Set.of("Blue")));
+            h.record(new Message(CotEvent.create("good", "a-f-G", 60), null, Set.of("Blue")));
+        }
+        with(latestFile(folder), latest -> latest.update("bad", r -> {
+            r.put("xml", "<event uid='bad'/>");
+            return r;
+        }));
+        try (History h = new History(folder, Config::new)) {
+            assertNull(h.latest("bad"));
+            assertEquals(1, h.latestAll().size());
+            h.prune();
+            assertFalse(h.forget("bad"), "an event that cannot be read was kept");
+            assertTrue(h.forget("good"));
+        }
+    }
+
+    @Test
+    void itemsForEveryoneAreStoredForEveryoneAndCanBeDeleted() throws Exception {
+        try (History h = new History(dir.resolve("history"), Config::new)) {
+            for (String uid : List.of("all", "blue")) {
+                Message m = new Message(CotEvent.create(uid, "a-f-G", 60), null, Set.of("Blue"));
+                m.everyone = uid.equals("all");
+                h.record(m);
+            }
+            assertEquals(List.of(Set.of(), Set.of("Blue")), List.of(h.latest("all").groups(), h.latest("blue").groups()));
+            for (String uid : List.of("all", "blue", "none")) {
+                CotEvent delete = CotEvent.create("delete-" + uid, "t-x-d-d", 60);
+                delete.detail.add("link").attr("uid", uid);
+                h.record(new Message(delete, null, Set.of("Red")));
+            }
+            assertNull(h.latest("all"));
+            assertNotNull(h.latest("blue"), "another group deleted an item it cannot see");
         }
     }
 

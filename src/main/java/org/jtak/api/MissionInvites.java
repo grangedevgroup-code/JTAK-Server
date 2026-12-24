@@ -29,10 +29,14 @@ final class MissionInvites {
         this.missions = missions;
     }
 
-    // The signed-in user of the connected device with this uid, or an empty string when it is offline or anonymous.
+    // The signed-in user of the device with this uid, or its last one while it is offline, or an empty string when unknown.
     String deviceUser(String uid) {
-        org.jtak.core.Client c = api.server.broker.byUid(uid);
-        return c == null || c.identity().anonymous() ? "" : c.identity().name();
+        Client c = api.server.broker.byUid(uid);
+        if (c != null) {
+            return c.identity().anonymous() ? "" : c.identity().name();
+        }
+        History.Entry last = api.server.history.latest(uid);
+        return last == null ? "" : last.user();
     }
 
     boolean inviteMatches(Map<String, Object> inv, String uid, Identity id) {

@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
@@ -56,7 +57,8 @@ class OidcKeysTest {
             case "ES" -> Signature.getInstance("SHA" + bits + "withECDSAinP1363Format");
             case "PS" -> {
                 Signature s = Signature.getInstance("RSASSA-PSS");
-                s.setParameter(new PSSParameterSpec("SHA-" + bits, "MGF1", new MGF1ParameterSpec("SHA-" + bits), Integer.parseInt(bits) / Byte.SIZE, 1));
+                int saltBytes = MessageDigest.getInstance("SHA-" + bits).getDigestLength();
+                s.setParameter(new PSSParameterSpec("SHA-" + bits, "MGF1", new MGF1ParameterSpec("SHA-" + bits), saltBytes, 1));
                 yield s;
             }
             default -> Signature.getInstance("Ed25519");

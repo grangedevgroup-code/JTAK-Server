@@ -381,8 +381,7 @@ public final class Api {
         return c;
     }
 
-    /** Groups a request may write to, falling back to the anonymous group. */
-    // The groups that can see what this identity stores, which stay the person's own when all of them are turned off.
+    /** The groups that can see what this identity stores, which stay the person's own when all of them are turned off. */
     List<String> writeGroups(Identity id) {
         if (id == null) {
             return List.of(config().anonymousGroup);

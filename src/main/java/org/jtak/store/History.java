@@ -31,6 +31,7 @@ public final class History implements java.io.Closeable {
 
     // Saved as the group of a message that nobody may see, since no group can have a blank name.
     private static final String NOBODY = "";
+    private static final String USER = "user";
     private static final String READERS = "readers";
 
     private final Collection latest;
@@ -47,8 +48,8 @@ public final class History implements java.io.Closeable {
         java.nio.file.Files.createDirectories(logDir);
     }
 
-    /** One stored event with the groups it was written to. */
-    public record Entry(CotEvent event, Set<String> groups, Instant received, List<String> readers) {
+    /** One stored event with the groups it was written to and the user whose device reported itself with it. */
+    public record Entry(CotEvent event, Set<String> groups, Instant received, List<String> readers, String user) {
     }
 
     /** Stores a routed message unless it is a control message. */
@@ -67,7 +68,14 @@ public final class History implements java.io.Closeable {
         if (m.readers() != null) {
             rec.put(READERS, List.copyOf(m.readers()));
         }
-        latest.update(e.uid, old -> m.readers() != null && !old.isEmpty() && readers(old) == null ? old : rec);
+        String user = deviceUser(m);
+        latest.update(e.uid, old -> {
+            if (m.readers() != null && !old.isEmpty() && readers(old) == null) {
+                return old;
+            }
+            rec.put(USER, user.isEmpty() ? Json.str(old, USER, "") : user);
+            return rec;
+        });
         if (config.get().historyDays <= 0) {
             return;
         }
@@ -89,12 +97,21 @@ public final class History implements java.io.Closeable {
         }
     }
 
-    // The groups saved with a message, where an empty list means everyone.
-    private static List<String> audience(Message m) {
-        return m.groups.isEmpty() && !m.everyone ? List.of(NOBODY) : List.copyOf(m.groups);
+    // The signed-in user of a device that reports itself, or an empty string for any other message.
+    private static String deviceUser(Message m) {
+        boolean isOwnReport = m.from != null && m.event.uid.equals(m.from.uid) && !m.from.identity().anonymous();
+        return isOwnReport ? m.from.identity().name() : "";
     }
 
-    /** Drops the item a delete message names when the sender shares a group with it. */
+    // The groups saved with a message, where an empty list means everyone.
+    private static List<String> audience(Message m) {
+        if (m.everyone) {
+            return List.of();
+        }
+        return m.groups.isEmpty() ? List.of(NOBODY) : List.copyOf(m.groups);
+    }
+
+    /** Drops the item a delete message names when the message reaches someone who could see the item. */
     private void deleted(Message m) {
         Xml link = m.event.detail.child("link");
         String target = link == null ? "" : link.attr("uid");
@@ -102,7 +119,12 @@ public final class History implements java.io.Closeable {
             return;
         }
         Map<String, Object> rec = latest.get(target);
-        if (rec != null && !java.util.Collections.disjoint(Json.strings(rec, "groups"), m.groups)) {
+        if (rec == null) {
+            return;
+        }
+        List<String> groups = Json.strings(rec, "groups");
+        boolean isShared = m.everyone || groups.isEmpty() || !java.util.Collections.disjoint(groups, m.groups);
+        if (isShared) {
             latest.delete(target);
         }
     }
@@ -118,12 +140,22 @@ public final class History implements java.io.Closeable {
 
     private static Entry entry(Map<String, Object> rec) {
         return new Entry(CotEvent.parse(Json.str(rec, "xml", "")), Set.copyOf(Json.strings(rec, "groups")),
-                Instant.parse(Json.str(rec, "received", Instant.EPOCH.toString())), readers(rec));
+                Instant.parse(Json.str(rec, "received", Instant.EPOCH.toString())), readers(rec), Json.str(rec, USER, ""));
+    }
+
+    // Null when the record holds no event that can be read.
+    private static Entry entryOrNull(Map<String, Object> rec) {
+        try {
+            return entry(rec);
+        } catch (RuntimeException e) {
+            LOG.log(Level.FINE, "skipped bad history record", e);
+            return null;
+        }
     }
 
     public Entry latest(String uid) {
         Map<String, Object> rec = latest.get(uid);
-        return rec == null ? null : entry(rec);
+        return rec == null ? null : entryOrNull(rec);
     }
 
     /** Drops the latest event for a uid so it no longer lists, returning false when there was none. */
@@ -134,10 +166,9 @@ public final class History implements java.io.Closeable {
     public List<Entry> latestAll() {
         List<Entry> out = new ArrayList<>();
         for (Map<String, Object> rec : latest.values()) {
-            try {
-                out.add(entry(rec));
-            } catch (RuntimeException e) {
-                LOG.log(Level.FINE, "skipped bad history record", e);
+            Entry e = entryOrNull(rec);
+            if (e != null) {
+                out.add(e);
             }
         }
         return out;
@@ -207,7 +238,12 @@ public final class History implements java.io.Closeable {
         int days = config.get().historyDays;
         int chatDays = config.get().geochatDays;
         int removed = 0;
-        for (Entry e : latestAll()) {
+        for (Map<String, Object> rec : latest.values()) {
+            Entry e = entryOrNull(rec);
+            if (e == null) {
+                removed += latest.delete(Json.str(rec, "uid", "")) ? 1 : 0;
+                continue;
+            }
             boolean chat = e.event().type.startsWith("b-t-f");
             int keep = chat && chatDays > 0 ? chatDays : days;
             Instant now = Instant.now();

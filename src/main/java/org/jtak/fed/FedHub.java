@@ -21,6 +21,9 @@ import java.util.regex.Pattern;
 
 /** Federation hub mode: which federates and links may pass traffic to each other, as name rules or a node graph. */
 public final class FedHub {
+    private static final Set<String> EVERYONE = Set.of("__ANON__");
+    // Missions and files are not map events, so only rules without event types or with "*" let them pass.
+    private static final String NO_EVENT_TYPE = "";
     private static final Logger LOG = Logger.getLogger(FedHub.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
     static final Set<String> NODE_TYPES = Set.of("ca", "token", "outgoing", "federate");
@@ -61,6 +64,17 @@ public final class FedHub {
 
     /** Who a connection is, as the policy's nodes and rules see it. */
     record Peer(String name, String id, String caFingerprint, String tokenGroup) {
+        static Peer of(Map<String, Object> m) {
+            return new Peer(Json.str(m, "name", ""), Json.str(m, "id", ""), Json.str(m, "caFingerprint", ""), Json.str(m, "tokenGroup", ""));
+        }
+
+        Map<String, Object> toMap() {
+            return Json.map("name", name, "id", id, "caFingerprint", caFingerprint, "tokenGroup", tokenGroup);
+        }
+
+        boolean isSameServer(Peer other) {
+            return id.isEmpty() || other.id.isEmpty() ? !name.isEmpty() && name.equals(other.name) : id.equals(other.id);
+        }
     }
 
     /** True when a link name matches a rule pattern, which may use wildcards or the certificate's common name. */
@@ -177,7 +191,7 @@ public final class FedHub {
         };
     }
 
-    private boolean graphAllows(Message m, Peer src, Peer dst) {
+    private boolean graphAllows(Peer src, Peer dst, Set<String> groups, String eventType) {
         List<String> from = nodesFor(src);
         List<String> to = nodesFor(dst);
         if (from.isEmpty() || to.isEmpty()) {
@@ -189,13 +203,12 @@ public final class FedHub {
                 return true;
             }
         }
-        Set<String> groups = m.everyone ? Set.of("__ANON__") : m.groups;
         for (Map<String, Object> e : Json.objects(policy, "edges")) {
             if (!from.contains(Json.str(e, "from", "")) || !to.contains(Json.str(e, "to", ""))) {
                 continue;
             }
             List<String> types = Json.strings(e, "types");
-            if (!types.isEmpty() && !typeMatches(m.event.type, types)) {
+            if (!types.isEmpty() && !typeMatches(eventType, types)) {
                 continue;
             }
             if (edgePasses(e, groups)) {
@@ -215,11 +228,23 @@ public final class FedHub {
             return true;
         }
         if (!isLink(target)) {
-            return !Json.bool(policy, "brokerOnly", false);
+            return !relayOnly();
         }
-        Peer src = fed.peerOf(m.from);
-        Peer dst = fed.peerOf(target);
-        if (graph() && graphAllows(m, src, dst)) {
+        return passes(fed.peerOf(m.from), fed.peerOf(target), m.everyone ? EVERYONE : m.groups, m.event.type);
+    }
+
+    /** True when federated traffic only passes through and is not kept for this server's own devices. */
+    boolean relayOnly() {
+        return enabled() && Json.bool(policy, "brokerOnly", false);
+    }
+
+    /** True when the hub policy lets a mission or file that came from one federate go to another. */
+    boolean allowsMission(Peer src, Peer dst, List<String> groups) {
+        return !enabled() || src.isSameServer(dst) || passes(src, dst, groups.isEmpty() ? EVERYONE : Set.copyOf(groups), NO_EVENT_TYPE);
+    }
+
+    private boolean passes(Peer src, Peer dst, Set<String> groups, String eventType) {
+        if (graph() && graphAllows(src, dst, groups, eventType)) {
             return true;
         }
         for (Map<String, Object> r : Json.objects(policy, "rules")) {
@@ -227,7 +252,7 @@ public final class FedHub {
                 continue;
             }
             List<String> types = Json.strings(r, "types");
-            if (!types.isEmpty() && !typeMatches(m.event.type, types)) {
+            if (!types.isEmpty() && !typeMatches(eventType, types)) {
                 continue;
             }
             return true;

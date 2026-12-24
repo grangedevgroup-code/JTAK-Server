@@ -977,12 +977,7 @@ final class FederationRoutes {
     }
 
     private Response hubToken(Request q) throws java.io.IOException {
-        Map<String, Object> in;
-        try {
-            in = q.bodyText().isBlank() ? Map.of() : Json.parseObject(q.bodyText());
-        } catch (RuntimeException e) {
-            in = Map.of();
-        }
+        Map<String, Object> in = body(q);
         String name = Json.str(in, "name", "").strip();
         if (name.isEmpty()) {
             return Response.json(400, Json.map("error", "Give the token a name."));

@@ -82,31 +82,32 @@ class MailTest {
     }
 
     private void serve(Socket s) throws IOException {
-        BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-        if (lines.isEmpty() || !lines.getLast().equals("STARTTLS")) {
-            say(s.getOutputStream(), replies.get("GREETING"));
-        }
-        boolean data = false;
-        int signIn = 0;
-        String line;
-        while ((line = in.readLine()) != null) {
-            lines.add(line);
-            String verb = line.split("[ :]")[0];
-            if (data) {
-                data = !line.equals(".");
-                if (!data) {
-                    say(s.getOutputStream(), "250 queued");
-                }
-            } else if (signIn > 0) {
-                say(s.getOutputStream(), signIn == 2 ? "334 UGFzc3dvcmQ6" : "235 welcome");
-                signIn--;
-            } else {
-                say(s.getOutputStream(), replies.getOrDefault(verb, "250 ok"));
-                data = verb.equals("DATA");
-                signIn = line.equals("AUTH LOGIN") ? 2 : 0;
-                if (verb.equals("STARTTLS")) {
-                    serve(encrypted(s));
-                    return;
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))) {
+            if (lines.isEmpty() || !lines.getLast().equals("STARTTLS")) {
+                say(s.getOutputStream(), replies.get("GREETING"));
+            }
+            boolean data = false;
+            int signIn = 0;
+            String line;
+            while ((line = in.readLine()) != null) {
+                lines.add(line);
+                String verb = line.split("[ :]")[0];
+                if (data) {
+                    data = !line.equals(".");
+                    if (!data) {
+                        say(s.getOutputStream(), "250 queued");
+                    }
+                } else if (signIn > 0) {
+                    say(s.getOutputStream(), signIn == 2 ? "334 UGFzc3dvcmQ6" : "235 welcome");
+                    signIn--;
+                } else {
+                    say(s.getOutputStream(), replies.getOrDefault(verb, "250 ok"));
+                    data = verb.equals("DATA");
+                    signIn = line.equals("AUTH LOGIN") ? 2 : 0;
+                    if (verb.equals("STARTTLS")) {
+                        serve(encrypted(s));
+                        return;
+                    }
                 }
             }
         }

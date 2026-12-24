@@ -272,7 +272,7 @@ class RtspServerTest {
         }
         server.maxConns = 0;
         try (Client refused = new Client()) {
-            assertEquals("closed", refused.ask("OPTIONS", "*", "", ""), "a connection over the limit was served");
+            assertEquals(-1, refused.in.read(), "a connection over the limit was served");
         }
     }
 

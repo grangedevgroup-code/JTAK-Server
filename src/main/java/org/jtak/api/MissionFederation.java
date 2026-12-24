@@ -70,9 +70,19 @@ final class MissionFederation implements Rol.App {
         return t == null ? "" : t.toString();
     }
 
+    // The federate a mission came from as the hub policy knows it, or null for a mission made on this server.
+    private static Map<String, Object> source(Map<String, Object> m) {
+        Map<String, Object> from = Json.obj(m, "receivedFrom");
+        return from.isEmpty() && Json.str(m, "origin", "").isEmpty() ? null : from;
+    }
+
+    private void send(Map<String, Object> m, Rol.Program p) {
+        rol().broadcast(p.from(source(m)));
+    }
+
     void created(Map<String, Object> m) {
         if (federates(m)) {
-            rol().broadcast(new Rol.Program("create", "mission", MissionPrograms.meta(m), groups(m)));
+            send(m, new Rol.Program("create", "mission", MissionPrograms.meta(m), groups(m)));
         }
     }
 
@@ -80,7 +90,7 @@ final class MissionFederation implements Rol.App {
         if (federates(m)) {
             Map<String, Object> md = Json.map("type", "MissionMetadata", "name", MissionRoutes.name(m),
                     "creatorUid", creator == null ? "" : creator, "tool", tool(m));
-            rol().broadcast(new Rol.Program("delete", "mission", md, groups(m)));
+            send(m, new Rol.Program("delete", "mission", md, groups(m)));
         }
     }
 
@@ -92,31 +102,31 @@ final class MissionFederation implements Rol.App {
         List<String> uids = new ArrayList<>();
         if (res != null) {
             if (type.equals("ADD_CONTENT")) {
-                rol().broadcast(programs.resource(res, groups(m), true));
+                send(m, programs.resource(res, groups(m), true));
             }
             hashes.add(Json.str(res, "hash", ""));
         }
         if (it != null) {
             uids.add(Json.str(it, "uid", ""));
         }
-        rol().broadcast(MissionPrograms.contentUpdate(m, type, creator, hashes, uids));
+        send(m, MissionPrograms.contentUpdate(m, type, creator, hashes, uids));
     }
 
     void log(Map<String, Object> m, Map<String, Object> l, boolean deleted) {
         if (federates(m)) {
-            rol().broadcast(MissionPrograms.logProgram(m, l, deleted ? "DELETE_LOG_ENTRY" : "ADD_UPDATE_LOG_ENTRY"));
+            send(m, MissionPrograms.logProgram(m, l, deleted ? "DELETE_LOG_ENTRY" : "ADD_UPDATE_LOG_ENTRY"));
         }
     }
 
     void parent(Map<String, Object> m) {
         if (federates(m)) {
-            rol().broadcast(MissionPrograms.parentProgram(m));
+            send(m, MissionPrograms.parentProgram(m));
         }
     }
 
     void expiration(Map<String, Object> m) {
         if (federates(m)) {
-            rol().broadcast(new Rol.Program("assign", "mission", Json.map("missionName", MissionRoutes.name(m),
+            send(m, new Rol.Program("assign", "mission", Json.map("missionName", MissionRoutes.name(m),
                     "missionExpiration", Json.num(m, "expiration", -1)), groups(m)));
         }
     }
@@ -125,14 +135,14 @@ final class MissionFederation implements Rol.App {
         if (federates(m) && rol().feedsOn()) {
             Rol.Program p = programs.feedProgram(m, mf, op);
             if (p != null) {
-                rol().broadcast(p);
+                send(m, p);
             }
         }
     }
 
     void mapLayer(Map<String, Object> m, Map<String, Object> l, String creator, String kind) {
         if (federates(m)) {
-            rol().broadcast(MissionPrograms.layerProgram(m, l, creator, kind));
+            send(m, MissionPrograms.layerProgram(m, l, creator, kind));
         }
     }
 
@@ -143,7 +153,8 @@ final class MissionFederation implements Rol.App {
                 continue;
             }
             List<String> g = groups(m);
-            if (!t.push(new Rol.Program("create", "mission", MissionPrograms.meta(m), g))) {
+            Map<String, Object> from = source(m);
+            if (!t.push(new Rol.Program("create", "mission", MissionPrograms.meta(m), g).from(from))) {
                 return;
             }
             List<String> hashes = new ArrayList<>();
@@ -151,7 +162,7 @@ final class MissionFederation implements Rol.App {
             for (Map<String, Object> c : Missions.list(m, "contents")) {
                 Map<String, Object> res = files().get(Json.str(c, "uid", ""));
                 if (res != null) {
-                    if (!t.push(programs.resource(res, g, true))) {
+                    if (!t.push(programs.resource(res, g, true).from(from))) {
                         return;
                     }
                     hashes.add(Json.str(res, "hash", ""));
@@ -160,28 +171,28 @@ final class MissionFederation implements Rol.App {
             for (Map<String, Object> it : Missions.list(m, "items")) {
                 uids.add(Json.str(it, "uid", ""));
             }
-            if (hashes.size() + uids.size() > 0 && !t.push(MissionPrograms.contentUpdate(m, "ADD_CONTENT", Json.str(m, "creatorUid", ""), hashes, uids))) {
+            if (hashes.size() + uids.size() > 0 && !t.push(MissionPrograms.contentUpdate(m, "ADD_CONTENT", Json.str(m, "creatorUid", ""), hashes, uids).from(from))) {
                 return;
             }
             for (Map<String, Object> l : Missions.list(m, "logs")) {
-                if (!t.push(MissionPrograms.logProgram(m, l, "ADD_UPDATE_LOG_ENTRY"))) {
+                if (!t.push(MissionPrograms.logProgram(m, l, "ADD_UPDATE_LOG_ENTRY").from(from))) {
                     return;
                 }
             }
             for (Map<String, Object> l : Missions.list(m, "mapLayers")) {
-                if (!t.push(MissionPrograms.layerProgram(m, l, Json.str(l, "creatorUid", ""), "ADD_MAPLAYER_TO_MISSION"))) {
+                if (!t.push(MissionPrograms.layerProgram(m, l, Json.str(l, "creatorUid", ""), "ADD_MAPLAYER_TO_MISSION").from(from))) {
                     return;
                 }
             }
             if (rol().feedsOn()) {
                 for (Map<String, Object> mf : Missions.list(m, "feeds")) {
                     Rol.Program p = programs.feedProgram(m, mf, "create");
-                    if (p != null && !t.push(p)) {
+                    if (p != null && !t.push(p.from(from))) {
                         return;
                     }
                 }
             }
-            if (!Json.str(m, "parent", "").isEmpty() && !t.push(MissionPrograms.parentProgram(m))) {
+            if (!Json.str(m, "parent", "").isEmpty() && !t.push(MissionPrograms.parentProgram(m).from(from))) {
                 return;
             }
         }
@@ -273,7 +284,7 @@ final class MissionFederation implements Rol.App {
         Map<String, Object> p = in.params();
         switch (in.op()) {
             case "create" -> {
-                return createMission(p, in.groups(), in.origin());
+                return createMission(p, in);
             }
             case "delete" -> {
                 String name = Json.str(p, "name", "");
@@ -307,7 +318,7 @@ final class MissionFederation implements Rol.App {
         }
     }
 
-    private boolean createMission(Map<String, Object> md, List<String> groups, String origin) {
+    private boolean createMission(Map<String, Object> md, Rol.Incoming in) {
         String name = Json.str(md, "name", "").strip();
         String t = Json.str(md, "tool", "");
         if (name.isEmpty() || name.length() > MissionRoutes.MAX_NAME_CHARS || !t.isEmpty() && !t.equals("public")) {
@@ -327,8 +338,8 @@ final class MissionFederation implements Rol.App {
                             : Missions.SUBSCRIBER;
             m = Json.map("name", name, "guid", guid.isEmpty() || ms().byGuid(guid) != null ? CotEvent.newUid() : guid,
                     "created", Instant.now().toString(), "creatorUid", Json.str(md, "creatorUid", ""), "creatorUser", "",
-                    "groups", new ArrayList<>(groups), "expiration", exp == 0 ? -1L : exp, "keywords", new ArrayList<>(),
-                    "defaultRole", role, "tool", "public", "origin", origin == null ? "" : origin);
+                    "groups", new ArrayList<>(in.groups()), "expiration", exp == 0 ? -1L : exp, "keywords", new ArrayList<>(),
+                    "defaultRole", role, "tool", "public", "origin", in.origin() == null ? "" : in.origin(), "receivedFrom", in.sender());
             for (String f : List.of("description", "chatRoom", "baseLayer", "bbox", "path", "classification", "passwordHash")) {
                 if (!Json.str(md, f, "").isEmpty()) {
                     m.put(f, Json.str(md, f, ""));
@@ -367,7 +378,7 @@ final class MissionFederation implements Rol.App {
         if (!ms().exists(name)) {
             createMission(Json.map("name", name, "creatorUid", Json.str(mud, "missionCreatorUid", ""),
                     "chatRoom", Json.str(mud, "missionChatRoom", ""), "description", Json.str(mud, "missionDescription", ""),
-                    "tool", "public"), in.groups(), in.origin());
+                    "tool", "public"), in);
         }
         Map<String, Object> m = ms().get(name);
         if (!accepts(m, in.groups())) {
@@ -554,7 +565,7 @@ final class MissionFederation implements Rol.App {
         String pn = Json.str(p, "parentMissionName", "");
         if (!pn.isEmpty()) {
             Map<String, Object> pm = ms().get(pn);
-            if (pm == null || MissionRoutes.name(pm).equalsIgnoreCase(MissionRoutes.name(m))) {
+            if (!accepts(pm, in.groups()) || MissionRoutes.name(pm).equalsIgnoreCase(MissionRoutes.name(m))) {
                 return false;
             }
             for (String cur = MissionRoutes.name(pm); !cur.isEmpty(); ) {

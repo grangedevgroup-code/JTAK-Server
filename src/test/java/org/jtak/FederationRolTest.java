@@ -231,6 +231,42 @@ class FederationRolTest {
     }
 
     @Test
+    void aMissionKeptFromAFederateStaysClosedInEveryKindOfChange() throws Exception {
+        for (String name : List.of("Op Shared", "Op Private")) {
+            toFoxtrot("create", "mission", Json.map("name", name));
+        }
+        settle();
+        String echo = f.federation.connections().getFirst().get("federateId").toString();
+        f.federation.config.update(x -> FedConfig.list(x, "federates").add(Json.map("id", echo, "name", "Echo", "missions", Json.map("op private", false))));
+        f.federation.apply();
+        FederationTest.await(() -> e.federation.connectedCount() == 1 && f.federation.connectedCount() == 1, 15_000);
+        Map<String, Object> entry = Json.map("missionNames", List.of("Op Shared", "Op Private"), "content", "both");
+        toFoxtrot("update", "mission", Json.map("id", "LOG-BOTH", "logEntry", entry, "missionUpdateDetailsForLogEntryType", "ADD_UPDATE_LOG_ENTRY"));
+        Map<String, Object> hidden = Json.map("missionNames", List.of("Op Private"), "content", "hidden");
+        toFoxtrot("update", "mission", Json.map("id", "LOG-HIDDEN", "missionName", "Op Shared", "logEntry", hidden, "missionUpdateDetailsForLogEntryType", "ADD_UPDATE_LOG_ENTRY"));
+        toFoxtrot("assign", "mission", Json.map("missionName", "Op Shared", "parentMissionName", "Op Private"));
+        settle();
+        try {
+            assertEquals(List.of("both"), Json.objects(mission(f, "Op Shared"), "logs").stream().map(l -> l.get("content")).toList());
+            assertEquals(List.of(), Json.objects(mission(f, "Op Private"), "logs"), "a federate wrote in a mission it is kept from");
+            assertEquals("", Json.str(mission(f, "Op Shared"), "parent", ""));
+        } finally {
+            f.federation.config.update(x -> FedConfig.list(x, "federates").clear());
+            f.federation.apply();
+            FederationTest.await(() -> e.federation.connectedCount() == 1 && f.federation.connectedCount() == 1, 15_000);
+        }
+    }
+
+    @Test
+    void aFederateCannotUseAParentItMayNotSee() throws Exception {
+        f.missions.put(Json.map("name", "Op Red Parent", "groups", List.of("Red"), "tool", "public"));
+        toFoxtrot("create", "mission", Json.map("name", "Op Child"));
+        toFoxtrot("assign", "mission", Json.map("missionName", "Op Child", "parentMissionName", "Op Red Parent"));
+        settle();
+        assertEquals("", Json.str(mission(f, "Op Child"), "parent", ""));
+    }
+
+    @Test
     void feedsOfAnotherGroupStayOutOfAFederatedMission() throws Exception {
         f.inputs.save(Json.map("kind", "feed", "uuid", "RED-FEED", "name", "Red trackers", "type", "Federation",
                 "filterGroups", List.of("Red"), "enabled", true), null);
@@ -367,7 +403,7 @@ class FederationRolTest {
         return data;
     }
 
-    private static String sha256(byte[] data) throws Exception {
+    static String sha256(byte[] data) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
     }
 

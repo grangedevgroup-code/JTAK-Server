@@ -536,7 +536,9 @@ final class DataApiRoutes {
         }
         if (b.containsKey("groups")) {
             List<String> groups = Json.strings(b, "groups");
-            if (!id.admin() && !groups.stream().allMatch(id.inGroups()::contains)) {
+            if (groups.isEmpty() && !id.admin()) {
+                groups = api.writeGroups(id);
+            } else if (!groups.stream().allMatch(g -> api.mayStoreIn(id, g))) {
                 return Response.json(403, Json.map("error", "you can only share files with your own groups"));
             }
             upd.put("groups", groups);

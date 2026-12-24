@@ -197,6 +197,40 @@ class FederationAdminTest {
     }
 
     @Test
+    void federatesThatConnectedWithoutSettingsAreListed() throws Exception {
+        server.store("federates-seen.jsonl").put("aa:bb", Json.map("id", "aa:bb", "name", "Visitor", "remoteGroups", List.of("Rescue"), "lastDisconnected", Instant.now().toString()));
+        assertHas(expect(200, "GET", "federates", ""), "Visitor");
+        for (String id : List.of("AABB", "visitor", "aa:bb")) {
+            assertHas(expect(200, "GET", "federatedetails/" + id, ""), "Visitor");
+            assertHas(expect(200, "GET", "federateremotegroups/" + id, ""), "Rescue");
+        }
+        assertFalse(expect(200, "GET", "federateremotegroups/nobody", "").contains("Rescue"));
+        expect(200, "GET", "clearFederationEvents", "");
+        assertFalse(expect(200, "GET", "federates", "").contains("Visitor"));
+    }
+
+    @Test
+    void unusableCertificatesAndSettingsAreRefused() throws Exception {
+        for (String upload : List.of("", "words", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "-----BEGIN NOTHING-----\n")) {
+            expect(400, "POST", "federatecertificates", upload);
+        }
+        String fingerprint = CertAuthority.fingerprint(server.ca.cert());
+        server.federation.config.update(c -> c.put("trustedCAs", List.of("not a certificate", Pem.certificate(server.ca.cert()))));
+        expect(200, "DELETE", "federatecertificates/" + fingerprint, "");
+        assertEquals(List.of("not a certificate"), Json.strings(server.federation.config.snapshot(), "trustedCAs"));
+        expect(404, "DELETE", "federatecertificates/" + fingerprint, "");
+        for (String bad : List.of("{\"serverPortv1\":0}", "{\"serverPortv2\":70000}", "{\"maxHops\":0}", "{\"federationTokenAuthentication\":{\"port\":0}}",
+                "{\"federationTokenAuthentication\":[{\"port\":70000}]}", "{\"groups\":[\"bad\\ngroup\"]}")) {
+            expect(400, "PUT", "federationconfig", bad);
+        }
+        int v1 = FederationTest.freePort();
+        int v2 = FederationTest.freePort();
+        assertHas(expect(200, "PUT", "federationconfig", Json.write(Json.map("serverPortv1", v1, "serverPortv2", v2, "maxHops", 4, "groups", List.of("Partners")))),
+                "\"serverPortv1\":" + v1, "\"serverPortv2\":" + v2, "Partners");
+        assertHas(expect(200, "PUT", "federationconfig", "{\"serverPortEnabled\":false,\"serverPortEnabledv2\":false}"), "\"serverPortEnabled\":false", "\"serverPortEnabledv2\":false");
+    }
+
+    @Test
     void settingsReadFromThePageCanBeSavedBack() throws Exception {
         expect(400, "PUT", "federationconfig", "{\"serverPortv1\":70000}");
         expect(400, "PUT", "federationconfig", "{\"serverPortv2\":0}");

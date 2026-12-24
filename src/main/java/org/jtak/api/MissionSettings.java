@@ -301,7 +301,7 @@ final class MissionSettings {
             c.put("created", Instant.now().toString());
             c.put("creatorUid", creator);
             c.put("creatorUser", id.anonymous() ? "" : id.name());
-            for (String k : List.of("parent", "subs", "invites", "logs", "changes", "properties", "passwordHash", "accessVersion")) {
+            for (String k : List.of("parent", "subs", "invites", "logs", "changes", "properties", "passwordHash", "accessVersion", "origin")) {
                 c.remove(k);
             }
             c.put("nextSeq", 0L);

@@ -6,7 +6,7 @@ import org.jtak.core.Message;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -30,19 +30,27 @@ public final class Rol {
         Program announce(Message m);
     }
 
-    /** One parsed program from a federate. */
+    /** One parsed program from a federate, with the sender as the hub policy knows it. */
     public record Incoming(String from, String op, String resource, Map<String, Object> params,
-            List<FigProto.Blob> payload, List<String> groups, String origin, Client client) {
+            List<FigProto.Blob> payload, List<String> groups, String origin, Map<String, Object> sender, Client client) {
     }
 
-    /** A program to send, with the local groups that may see it. */
-    public record Program(String text, List<FigProto.Blob> payload, List<String> groups) {
+    /** A program to send, with the local groups that may see it and the federate it came from, or null for this server's own. */
+    public record Program(String text, List<FigProto.Blob> payload, List<String> groups, Map<String, Object> source) {
         public Program(String op, String resource, Map<String, Object> params, List<String> groups) {
-            this(op + " " + resource + "\n" + Json.write(params) + ";", List.of(), groups);
+            this(text(op, resource, params), List.of(), groups, null);
+        }
+
+        static String text(String op, String resource, Map<String, Object> params) {
+            return op + " " + resource + "\n" + Json.write(params) + ";";
         }
 
         public Program withPayload(List<FigProto.Blob> p) {
-            return new Program(text, p, groups);
+            return new Program(text, p, groups, source);
+        }
+
+        public Program from(Map<String, Object> federate) {
+            return new Program(text, payload, groups, federate);
         }
     }
 
@@ -117,7 +125,11 @@ public final class Rol {
         if (!p.groups().isEmpty() && groups.isEmpty()) {
             return;
         }
-        if (!permitted(pol, p.text())) {
+        if (p.source() != null && !fed.hub().allowsMission(FedHub.Peer.of(p.source()), fed.peerOf(s.client), p.groups())) {
+            return;
+        }
+        String text = permitted(pol, p.text());
+        if (text.isEmpty()) {
             return;
         }
         String own = fed.server.config().nodeId;
@@ -140,7 +152,7 @@ public final class Rol {
             return;
         }
         prov.add(new FedProto.Provenance(own, fed.server.config().name));
-        byte[] out = FigProto.encodeRol(new FigProto.Rol(p.text(), p.payload(), groups, prov, maxHops, hops));
+        byte[] out = FigProto.encodeRol(new FigProto.Rol(text, p.payload(), groups, prov, maxHops, hops));
         try {
             s.out.rol(out);
         } catch (IOException e) {
@@ -148,14 +160,35 @@ public final class Rol {
         }
     }
 
-    /** Whether the federate's mission list lets a program through. */
-    private boolean permitted(Federation.Policy pol, String program) {
+    /** The program with only the missions this federate may exchange, or an empty text when nothing is left of it. */
+    private String permitted(Federation.Policy pol, String program) {
         Parsed pr = parse(program);
         if (pr.resource.equals("data_feed") && !feedsOn()) {
-            return false;
+            return "";
         }
-        String mission = missionOf(pr);
-        return mission.isEmpty() || missionAllowed(pol, mission);
+        if (!pr.resource.equals("mission") && !pr.resource.equals("data_feed")) {
+            return program;
+        }
+        for (String key : List.of("missionName", "name", "parentMissionName")) {
+            String mission = pr.resource.equals("data_feed") && key.equals("name") ? "" : Json.str(pr.params, key, "");
+            if (!mission.isEmpty() && !missionAllowed(pol, mission)) {
+                return "";
+            }
+        }
+        List<String> logged = Json.strings(Json.obj(pr.params, "logEntry"), "missionNames");
+        List<String> allowed = logged.stream().filter(mission -> missionAllowed(pol, mission)).toList();
+        if (allowed.size() == logged.size()) {
+            return program;
+        }
+        return allowed.isEmpty() ? "" : Program.text(pr.op, pr.resource, withLogMissions(pr.params, allowed));
+    }
+
+    private static Map<String, Object> withLogMissions(Map<String, Object> params, List<String> missions) {
+        Map<String, Object> entry = new LinkedHashMap<>(Json.obj(params, "logEntry"));
+        entry.put("missionNames", missions);
+        Map<String, Object> out = new LinkedHashMap<>(params);
+        out.put("logEntry", entry);
+        return out;
     }
 
     boolean missionAllowed(Federation.Policy pol, String mission) {
@@ -170,21 +203,6 @@ public final class Rol {
             }
         }
         return Json.bool(f, "missionsDefault", true);
-    }
-
-    private static String missionOf(Parsed p) {
-        if (!p.resource.equals("mission") && !p.resource.equals("data_feed")) {
-            return "";
-        }
-        String n = Json.str(p.params, "missionName", "");
-        if (n.isEmpty() && p.resource.equals("mission")) {
-            n = Json.str(p.params, "name", "");
-        }
-        if (n.isEmpty()) {
-            List<String> names = Json.strings(Json.obj(p.params, "logEntry"), "missionNames");
-            n = names.isEmpty() ? "" : names.getFirst();
-        }
-        return n;
     }
 
     /** An operation, the resource it acts on and its JSON parameters. */
@@ -243,20 +261,26 @@ public final class Rol {
         if (!missionsOn()) {
             return;
         }
-        Parsed p = parse(r.program());
-        if (p.params == null) {
+        if (parse(r.program()).params == null) {
             LOG.fine("ROL program from " + ses.policy.name() + " has bad parameters");
             return;
         }
-        if (!permitted(ses.policy, r.program())) {
+        String program = permitted(ses.policy, r.program());
+        if (program.isEmpty()) {
             return;
         }
+        Parsed p = parse(program);
         Set<String> local = fed.policies.inboundGroups(ses.policy, r.groups());
         if (local == null) {
             LOG.fine("dropped a ROL program from " + ses.policy.name() + " because its groups are not mapped");
             return;
         }
         List<String> groups = new ArrayList<>(local);
+        Map<String, Object> sender = fed.peerOf(ses.client).toMap();
+        if (fed.hub().relayOnly()) {
+            forward(ses, new Program(program, r.payload(), groups, sender), r);
+            return;
+        }
         String origin = r.provenance().isEmpty() ? ses.node : r.provenance().getFirst().serverId();
         boolean applied;
         try {
@@ -270,16 +294,22 @@ public final class Rol {
                                     r.payload(),
                                     groups,
                                     origin,
+                                    sender,
                                     ses.client));
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "applying a ROL program from " + ses.policy.name() + " failed", e);
             return;
         }
         if (applied && !p.resource.equals("package")) {
-            for (Federation.Session s : fed.sessionsList()) {
-                if (s != ses && s.version.equals("v2")) {
-                    send(s, new Program(r.program(), r.payload(), groups), r);
-                }
+            forward(ses, new Program(program, r.payload(), groups, sender), r);
+        }
+    }
+
+    // Passes a federate's program on to the other v2 federates.
+    private void forward(Federation.Session from, Program p, FigProto.Rol received) {
+        for (Federation.Session s : fed.sessionsList()) {
+            if (s != from && s.version.equals("v2")) {
+                send(s, p, received);
             }
         }
     }

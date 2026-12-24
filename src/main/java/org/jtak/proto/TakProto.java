@@ -333,6 +333,9 @@ public final class TakProto {
         if (e.uid.isEmpty()) {
             throw new Wire.WireException("event has no uid");
         }
+        if (e.type.isEmpty()) {
+            throw new Wire.WireException("event has no type");
+        }
         return e;
     }
 

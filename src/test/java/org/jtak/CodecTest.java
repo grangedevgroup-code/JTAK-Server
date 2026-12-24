@@ -79,6 +79,16 @@ class CodecTest {
     }
 
     @Test
+    void eventsWithoutAnIdOrTypeAreRefused() {
+        CotEvent noType = CotEvent.create("unit", "", 60);
+        CotEvent noUid = CotEvent.create("", "a-f-G", 60);
+        for (CotEvent e : new CotEvent[] {noType, noUid}) {
+            assertThrows(RuntimeException.class, () -> CotEvent.parse(e.toXmlString()));
+            assertThrows(RuntimeException.class, () -> TakProto.decode(TakProto.encodeEvent(e)));
+        }
+    }
+
+    @Test
     void controlMessageRoundTrips() {
         TakProto.Message m = TakProto.decode(TakProto.encodeControl(1, 1));
         assertEquals(1, m.minVersion());

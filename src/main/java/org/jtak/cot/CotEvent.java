@@ -79,6 +79,9 @@ public final class CotEvent {
         if (e.uid.isEmpty()) {
             throw new Xml.XmlException("event has no uid");
         }
+        if (e.type.isEmpty()) {
+            throw new Xml.XmlException("event has no type");
+        }
         return e;
     }
 
