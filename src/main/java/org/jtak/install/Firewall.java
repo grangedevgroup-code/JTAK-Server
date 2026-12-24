@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /** Opens and closes the server's ports in whichever firewall is active. */
@@ -15,6 +16,9 @@ public final class Firewall {
     private static final Path PF_RULES = Path.of("/etc/jtak-pf.conf");
     private static final int IPFW_TCP = 4100;
     private static final int IPFW_UDP = 4101;
+    // The most ports one iptables multiport rule holds, where a range counts as two.
+    private static final int MULTIPORT_SLOTS = 15;
+    private static final int SHORTEST_RANGE = 3;
 
     private Firewall() {
     }
@@ -100,10 +104,10 @@ public final class Firewall {
             case NETSH -> {
                 close(in, os);
                 in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "add", "rule", "name=JTAK Server TCP", "dir=in",
-                        "action=allow", "protocol=TCP", "localport=" + join(tcp, ","));
+                        "action=allow", "protocol=TCP", "localport=" + join(tcp, "-", ","));
                 if (udp.length > 0) {
                     in.run(org.jtak.util.Proc.windowsTool("netsh"), "advfirewall", "firewall", "add", "rule", "name=JTAK Server UDP", "dir=in",
-                            "action=allow", "protocol=UDP", "localport=" + join(udp, ","));
+                            "action=allow", "protocol=UDP", "localport=" + join(udp, "-", ","));
                 }
             }
             case MACOS -> {
@@ -117,19 +121,19 @@ public final class Firewall {
                 }
             }
             case FIREWALLD -> {
-                for (int p : tcp) {
+                for (String p : ranges(tcp, "-")) {
                     in.run("firewall-cmd", "--permanent", "--add-port=" + p + "/tcp");
                 }
-                for (int p : udp) {
+                for (String p : ranges(udp, "-")) {
                     in.run("firewall-cmd", "--permanent", "--add-port=" + p + "/udp");
                 }
                 in.run("firewall-cmd", "--reload");
             }
             case UFW -> {
-                for (int p : tcp) {
+                for (String p : ranges(tcp, ":")) {
                     in.run("ufw", "allow", p + "/tcp", "comment", TAG);
                 }
-                for (int p : udp) {
+                for (String p : ranges(udp, ":")) {
                     in.run("ufw", "allow", p + "/udp", "comment", TAG);
                 }
             }
@@ -137,7 +141,7 @@ public final class Firewall {
             case PF -> openPf(in, tcp, udp);
             case NPF -> {
                 return "NPF is active: add a rule such as \"pass in final proto tcp to any port { "
-                        + join(tcp, " ") + " }\" and the UDP port " + join(udp, " ")
+                        + join(tcp, "-", " ") + " }\" and the UDP port " + join(udp, "-", " ")
                         + " to /etc/npf.conf, then run npfctl reload";
             }
             case NONE -> {
@@ -155,10 +159,10 @@ public final class Firewall {
                 for (String c : nftInputChains(in.output("nft", "list", "ruleset"))) {
                     String[] p = c.split(" ");
                     if (udp.length > 0) {
-                        in.run("nft", "insert", "rule", p[0], p[1], p[2], "udp", "dport", "{ " + join(udp, ", ") + " }",
+                        in.run("nft", "insert", "rule", p[0], p[1], p[2], "udp", "dport", "{ " + join(udp, "-", ", ") + " }",
                                 "accept", "comment", "\"" + TAG + "\"");
                     }
-                    in.run("nft", "insert", "rule", p[0], p[1], p[2], "tcp", "dport", "{ " + join(tcp, ", ") + " }",
+                    in.run("nft", "insert", "rule", p[0], p[1], p[2], "tcp", "dport", "{ " + join(tcp, "-", ", ") + " }",
                             "accept", "comment", "\"" + TAG + "\"");
                 }
             }
@@ -168,19 +172,21 @@ public final class Firewall {
                         continue;
                     }
                     removeIptables(in, tool);
-                    if (udp.length > 0) {
-                        in.run(iptablesRule(tool, "-I", "udp", udp));
+                    for (String ports : multiports(udp)) {
+                        in.run(iptablesRule(tool, "udp", ports));
                     }
-                    in.run(iptablesRule(tool, "-I", "tcp", tcp));
+                    for (String ports : multiports(tcp)) {
+                        in.run(iptablesRule(tool, "tcp", ports));
+                    }
                 }
             }
             case IPFW -> {
                 in.run("ipfw", "-q", "delete", String.valueOf(IPFW_TCP), String.valueOf(IPFW_UDP));
                 in.run("ipfw", "-q", "add", String.valueOf(IPFW_TCP), "allow", "tcp", "from", "any", "to", "me",
-                        "dst-port", join(tcp, ","), "in");
+                        "dst-port", join(tcp, "-", ","), "in");
                 if (udp.length > 0) {
                     in.run("ipfw", "-q", "add", String.valueOf(IPFW_UDP), "allow", "udp", "from", "any", "to", "me",
-                            "dst-port", join(udp, ","), "in");
+                            "dst-port", join(udp, "-", ","), "in");
                 }
             }
             default -> {
@@ -188,8 +194,8 @@ public final class Firewall {
         }
     }
 
-    private static String[] iptablesRule(String tool, String op, String proto, int[] ports) {
-        return new String[] {tool, op, "INPUT", "-p", proto, "-m", "multiport", "--dports", join(ports, ","),
+    private static String[] iptablesRule(String tool, String proto, String ports) {
+        return new String[] {tool, "-I", "INPUT", "-p", proto, "-m", "multiport", "--dports", ports,
             "-m", "comment", "--comment", TAG, "-j", "ACCEPT"};
     }
 
@@ -217,9 +223,9 @@ public final class Firewall {
 
     private static void openPf(Installer in, int[] tcp, int[] udp) throws IOException, InterruptedException {
         StringBuilder rules = new StringBuilder(PF_MARK + " ports, managed by the installer\n");
-        rules.append("pass in quick proto tcp to port { ").append(join(tcp, " ")).append(" } keep state\n");
+        rules.append("pass in quick proto tcp to port { ").append(join(tcp, ":", " ")).append(" } keep state\n");
         if (udp.length > 0) {
-            rules.append("pass in quick proto udp to port { ").append(join(udp, " ")).append(" } keep state\n");
+            rules.append("pass in quick proto udp to port { ").append(join(udp, ":", " ")).append(" } keep state\n");
         }
         in.write(PF_RULES, rules.toString(), "rw-r--r--");
         if (in.dryRun || !Files.exists(PF_CONF)) {
@@ -251,10 +257,10 @@ public final class Firewall {
             }
             case FIREWALLD -> {
                 int[][] ports = in.ports();
-                for (int p : ports[0]) {
+                for (String p : ranges(ports[0], "-")) {
                     in.run("firewall-cmd", "--permanent", "--remove-port=" + p + "/tcp");
                 }
-                for (int p : ports[1]) {
+                for (String p : ranges(ports[1], "-")) {
                     in.run("firewall-cmd", "--permanent", "--remove-port=" + p + "/udp");
                 }
                 in.run("firewall-cmd", "--reload");
@@ -301,14 +307,48 @@ public final class Firewall {
         }
     }
 
-    static String join(int[] ports, String sep) {
-        StringBuilder b = new StringBuilder();
-        for (int p : ports) {
-            if (!b.isEmpty()) {
-                b.append(sep);
+    private static String join(int[] ports, String dash, String separator) {
+        return String.join(separator, ranges(ports, dash));
+    }
+
+    /** The ports in ascending order, with each longer run of neighbors written as one range. */
+    public static List<String> ranges(int[] ports, String dash) {
+        int[] sorted = Arrays.stream(ports).sorted().distinct().toArray();
+        List<String> out = new ArrayList<>();
+        int start = 0;
+        while (start < sorted.length) {
+            int end = start;
+            while (end + 1 < sorted.length && sorted[end + 1] == sorted[end] + 1) {
+                end++;
             }
-            b.append(p);
+            if (end - start + 1 >= SHORTEST_RANGE) {
+                out.add(sorted[start] + dash + sorted[end]);
+            } else {
+                Arrays.stream(sorted, start, end + 1).mapToObj(String::valueOf).forEach(out::add);
+            }
+            start = end + 1;
         }
-        return b.toString();
+        return out;
+    }
+
+    /** The port lists of as many iptables multiport rules as the ports need. */
+    public static List<String> multiports(int[] ports) {
+        List<String> rules = new ArrayList<>();
+        List<String> rule = new ArrayList<>();
+        int used = 0;
+        for (String p : ranges(ports, ":")) {
+            int slots = p.contains(":") ? 2 : 1;
+            if (used + slots > MULTIPORT_SLOTS) {
+                rules.add(String.join(",", rule));
+                rule.clear();
+                used = 0;
+            }
+            rule.add(p);
+            used += slots;
+        }
+        if (!rule.isEmpty()) {
+            rules.add(String.join(",", rule));
+        }
+        return rules;
     }
 }

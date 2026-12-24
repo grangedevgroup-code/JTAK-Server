@@ -216,8 +216,11 @@ public final class Collection {
     }
 
     private void append(Map<String, Object> rec) {
+        if (closed) {
+            throw new IllegalStateException("the data file " + path + " is closed; restart the server");
+        }
         try {
-            if (out == null && !closed) {
+            if (out == null) {
                 out = openForAppend();
             }
             if (brokenLine) {

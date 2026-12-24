@@ -48,6 +48,7 @@ public final class ServerPlugins implements AutoCloseable {
     // After a plugin exits, its output reader gets this long to pass on the last lines.
     private static final int READER_STOP_WAIT_MS = 2000;
     private static final Logger LOG = Logger.getLogger(ServerPlugins.class.getName());
+    private static final SecureRandom RANDOM = new SecureRandom();
     public static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,47}");
     public static final String SECRET_MASK = "********";
     private static final int LOG_LINES = 300;
@@ -698,7 +699,7 @@ public final class ServerPlugins implements AutoCloseable {
         List<String> groups = d.groups().isEmpty() ? server.config().defaultGroups : d.groups();
         if (u == null || u.admin() != d.admin() || !u.inGroups().equals(groups) || !u.outGroups().equals(groups)) {
             byte[] pw = new byte[24];
-            new SecureRandom().nextBytes(pw);
+            RANDOM.nextBytes(pw);
             dir.putUser(user, u == null ? Base64.getUrlEncoder().withoutPadding().encodeToString(pw) + "aA1!" : null,
                     d.admin(), groups, groups);
         }

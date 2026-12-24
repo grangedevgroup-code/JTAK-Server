@@ -141,6 +141,24 @@ class InstallerTest {
         assertFalse(udpPorts(c, data).contains(3478));
     }
 
+    @Test
+    void neighboringPortsBecomeOneRange() {
+        assertEquals(List.of("80", "8000", "8001", "49160-49200"), org.jtak.install.Firewall.ranges(
+                java.util.stream.IntStream.concat(java.util.stream.IntStream.of(8001, 80, 8000),
+                        java.util.stream.IntStream.rangeClosed(49160, 49200)).toArray(), "-"));
+        assertEquals(List.of(), org.jtak.install.Firewall.ranges(new int[0], "-"));
+    }
+
+    @Test
+    void iptablesRulesStayWithinTheirPortLimit() throws Exception {
+        int[] udp = Installer.ports(new Config(), Files.createTempDirectory("jtak-fw-rules"))[1];
+        assertEquals(1, org.jtak.install.Firewall.multiports(udp).size());
+        int[] scattered = java.util.stream.IntStream.range(0, 40).map(i -> 2000 + i * 2).toArray();
+        List<String> rules = org.jtak.install.Firewall.multiports(scattered);
+        assertTrue(rules.stream().allMatch(r -> r.split("[,:]").length <= 15), rules.toString());
+        assertEquals(40, rules.stream().mapToInt(r -> r.split(",").length).sum());
+    }
+
     private static List<Integer> udpPorts(Config c, Path data) {
         return java.util.Arrays.stream(Installer.ports(c, data)[1]).boxed().toList();
     }

@@ -191,7 +191,7 @@ class FederationRolTest {
 
     private static byte[] packageData(int seed) {
         byte[] data = new byte[5000];
-        new java.util.Random(seed).nextBytes(data);
+        java.util.Arrays.fill(data, (byte) seed);
         return data;
     }
 
