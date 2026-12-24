@@ -138,7 +138,7 @@ final class MartiRoutes {
             for (History.Entry e : api.server.history.latestAll()) {
                 CotEvent ev = e.event();
                 if (out.containsKey(ev.uid) || !org.jtak.core.Broker.isSa(ev) || e.received().isBefore(cut)
-                        || !receives(id, e.groups())) {
+                        || !(id.admin() || e.readers() == null && receives(id, e.groups()))) {
                     continue;
                 }
                 Map<String, Object> entry = Json.map("callsign", ev.callsign(), "uid", ev.uid, "username", "",
@@ -209,6 +209,13 @@ final class MartiRoutes {
         for (String g : id.outGroups()) {
             out.add(groupJson(g, "OUT"));
         }
+        for (String direction : List.of("IN", "OUT")) {
+            for (String g : id.switchedOff(direction)) {
+                Map<String, Object> off = groupJson(g, direction);
+                off.put("active", false);
+                out.add(off);
+            }
+        }
         return Response.apiResult("com.bbn.marti.remote.groups.Group", out);
     }
 
@@ -259,7 +266,7 @@ final class MartiRoutes {
 
     private Response cotXml(Request q) {
         History.Entry e = api.server.history.latest(q.param("uid"));
-        if (e == null || !Api.visible(Api.who(q), List.copyOf(e.groups()), null)) {
+        if (e == null || !Api.mayRead(Api.who(q), e)) {
             return Response.text(404, "no event with that uid");
         }
         return Response.xml(e.event().toXmlString());
@@ -277,7 +284,7 @@ final class MartiRoutes {
             start = parseTime(q.query("start"), end.minus(Duration.ofDays(1)));
         }
         List<History.Entry> list = api.server.history.search(start, end,
-                rec -> uid.equals(Json.str(rec, "uid", "")) && Api.visible(id, Json.strings(rec, "groups"), null),
+                rec -> uid.equals(Json.str(rec, "uid", "")) && Api.mayReadRecord(id, rec),
                 MAX_EVENTS_PER_UID);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (History.Entry e : list) {
@@ -296,7 +303,7 @@ final class MartiRoutes {
         for (Message m : api.server.broker.latest()) {
             CotEvent e = m.event;
             if (e.lat >= bottom && e.lat <= top && e.lon >= left && e.lon <= right
-                    && (id.admin() || m.readableBy(id))) {
+                    && (m.visibleTo(id))) {
                 e.toXml().write(b);
             }
         }
@@ -309,7 +316,7 @@ final class MartiRoutes {
         List<String> out = new ArrayList<>();
         for (History.Entry e : api.server.history.latestAll()) {
             if (e.event().uid.toLowerCase(java.util.Locale.ROOT).contains(s)
-                    && Api.visible(id, List.copyOf(e.groups()), null)) {
+                    && Api.mayRead(id, e)) {
                 out.add(e.event().uid);
             }
         }
@@ -323,7 +330,7 @@ final class MartiRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         for (History.Entry e : api.server.history.latestAll()) {
             if (e.received().isBefore(start) || e.received().isAfter(end)
-                    || !Api.visible(id, List.copyOf(e.groups()), null)) {
+                    || !Api.mayRead(id, e)) {
                 continue;
             }
             out.add(Json.map("uid", e.event().uid, "callsign", e.event().callsign(), "type", e.event().type,
@@ -335,7 +342,7 @@ final class MartiRoutes {
     private Response postCot(Request q) throws Exception {
         Identity id = Api.who(q);
         CotEvent e = CotEvent.parse(q.body(api.config().maxMessageBytes));
-        Message m = new Message(e, null, Set.copyOf(api.writeGroups(id)));
+        Message m = new Message(e, null, api.sendGroups(id));
         api.server.broker.publish(m);
         return Response.empty(200);
     }
@@ -344,7 +351,7 @@ final class MartiRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         Identity id = Api.who(q);
         for (Message m : api.server.broker.repeating()) {
-            if (id.admin() || m.readableBy(id)) {
+            if (m.visibleTo(id)) {
                 out.add(Json.map("uid", m.event.uid, "cotType", m.event.type, "callsign", m.event.callsign(),
                         "dateTimeActivated", m.event.time.toString(), "repeatType", "EMERGENCY",
                         "xml", m.event.toXmlString()));

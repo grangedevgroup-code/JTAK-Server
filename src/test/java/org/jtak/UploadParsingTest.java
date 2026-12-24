@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.jtak.api.Packages;
@@ -37,6 +38,12 @@ class UploadParsingTest {
         assertEquals("Zürich; north.kml", p.filename);
         assertEquals("map", new String(p.readAllBytes(), StandardCharsets.UTF_8));
         assertNull(m.next());
+    }
+
+    @Test
+    void aCutOffUploadIsAFormatError() throws IOException {
+        Multipart.Part p = form("--line\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\nmap").next();
+        assertThrows(Multipart.FormatException.class, p::readAllBytes);
     }
 
     @Test

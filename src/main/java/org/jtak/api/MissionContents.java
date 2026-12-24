@@ -291,7 +291,7 @@ final class MissionContents {
 
     // True when the caller's groups may read a live message.
     static boolean readable(Message live, Identity id) {
-        return id.admin() || live.everyone || live.readableBy(id);
+        return live.visibleTo(id);
     }
 
     // The newest event for a uid that the caller's groups may see, from live traffic or else from history.
@@ -301,7 +301,7 @@ final class MissionContents {
             return live.event;
         }
         History.Entry stored = api.server.history.latest(uid);
-        if (stored != null && Api.visible(id, List.copyOf(stored.groups()), null)) {
+        if (stored != null && Api.mayRead(id, stored)) {
             return stored.event();
         }
         return null;

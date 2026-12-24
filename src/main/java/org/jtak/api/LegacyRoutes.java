@@ -205,7 +205,7 @@ final class LegacyRoutes {
         msgs.sort(Comparator.comparing(m -> m.event.uid));
         for (Message m : msgs) {
             CotEvent e = m.event;
-            if (!(id.admin() || m.everyone || m.readableBy(id))
+            if (!m.visibleTo(id)
                     || secago > 0 && e.time.isBefore(now.minusSeconds(secago))
                     || !types.isEmpty() && !typeMatches(e.type, types) || e.lat == 0 && e.lon == 0) {
                 continue;
@@ -231,7 +231,7 @@ final class LegacyRoutes {
         Identity id = Api.who(q);
         List<History.Entry> hits = api.server.history.search(start, end,
                 rec -> (uids.isEmpty() || uids.contains(Json.str(rec, "uid", "")))
-                        && Api.visible(id, Json.strings(rec, "groups"), null), MAX_KML_POINTS);
+                        && Api.mayReadRecord(id, rec), MAX_KML_POINTS);
         return Response.bytes(200, KML, OpsRoutes.tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("export.kml");
     }
 
@@ -294,7 +294,7 @@ final class LegacyRoutes {
                         end,
                         rec ->
                                 (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
-                                        && Api.visible(id, Json.strings(rec, "groups"), null),
+                                        && Api.mayReadRecord(id, rec),
                         limit);
         if ("true".equals(p.get("latestByUid"))) {
             Map<String, History.Entry> last = new LinkedHashMap<>();
@@ -400,7 +400,8 @@ final class LegacyRoutes {
     }
 
     private Response dbAdmin(Request q) throws IOException {
-        String action = params(q).getOrDefault("action", params(q).getOrDefault("op", "")).toLowerCase(Locale.ROOT);
+        Map<String, String> form = params(q);
+        String action = form.getOrDefault("action", form.getOrDefault("op", "")).toLowerCase(Locale.ROOT);
         if (!action.equals("vacuum") && !action.equals("reindex")) {
             return Response.text(400, "Invalid parameters");
         }
@@ -417,11 +418,11 @@ final class LegacyRoutes {
         Identity id = Api.who(q);
         Message m = api.server.broker.latest(uid);
         CotEvent e = null;
-        if (m != null && (id.admin() || m.everyone || m.readableBy(id))) {
+        if (m != null && m.visibleTo(id)) {
             e = m.event;
         } else {
             History.Entry h = api.server.history.latest(uid);
-            if (h != null && Api.visible(id, List.copyOf(h.groups()), null)) {
+            if (h != null && Api.mayRead(id, h)) {
                 e = h.event();
             }
         }

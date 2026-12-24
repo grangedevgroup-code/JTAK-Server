@@ -220,7 +220,7 @@ final class OpsRoutes {
         Identity id = Api.who(q);
         Predicate<Map<String, Object>> f = rec -> (s.type.isEmpty() || Json.str(rec, "type", "").startsWith(s.type))
                 && (s.uid.isEmpty() || Json.str(rec, "uid", "").equals(s.uid))
-                && Api.visible(id, Json.strings(rec, "groups"), null)
+                && Api.mayReadRecord(id, rec)
                 && (s.callsign.isEmpty() || hasCallsign(rec, s.callsign));
         return api.server.history.search(s.from, s.to, f, s.limit);
     }
@@ -317,7 +317,7 @@ final class OpsRoutes {
                 + "<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document><name>JTAK positions</name>\n");
         for (History.Entry e : api.server.history.latestAll()) {
             CotEvent ev = e.event();
-            if (ev.time.isBefore(since) || !Api.visible(id, List.copyOf(e.groups()), null)
+            if (ev.time.isBefore(since) || !Api.mayRead(id, e)
                     || !org.jtak.util.Geo.isLatitude(ev.lat) || !org.jtak.core.Broker.isSa(ev)) {
                 continue;
             }

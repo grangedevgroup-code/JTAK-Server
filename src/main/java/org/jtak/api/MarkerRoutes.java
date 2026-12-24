@@ -11,7 +11,6 @@ import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -71,7 +70,7 @@ final class MarkerRoutes {
         } catch (BadMarker ex) {
             return Response.json(400, Json.map("error", ex.getMessage()));
         }
-        Message m = new Message(e, null, new LinkedHashSet<>(api.writeGroups(id)));
+        Message m = new Message(e, null, api.sendGroups(id));
         m.everyone = id.admin();
         api.server.broker.publish(m);
         return Response.json(Json.map("ok", true, "uid", e.uid));

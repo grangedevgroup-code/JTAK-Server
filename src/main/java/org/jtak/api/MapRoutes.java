@@ -137,7 +137,7 @@ final class MapRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         for (History.Entry e : api.server.history.latestAll()) {
             CotEvent ev = e.event();
-            if (!Api.visible(id, List.copyOf(e.groups()), null) || ev.stale.isBefore(oldest)) {
+            if (!Api.mayRead(id, e) || ev.stale.isBefore(oldest)) {
                 continue;
             }
             if (ev.type.startsWith("b-t-f") || ev.type.startsWith("b-f-t")) {
@@ -247,7 +247,7 @@ final class MapRoutes {
         List<List<Object>> points = new ArrayList<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
-            if (!Api.visible(id, List.copyOf(e.groups()), null) || !Geo.isLatitude(ev.lat)) {
+            if (!Api.mayRead(id, e) || !Geo.isLatitude(ev.lat)) {
                 continue;
             }
             points.add(List.of(ev.lat, ev.lon, ev.time.toString()));

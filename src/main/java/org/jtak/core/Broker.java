@@ -139,7 +139,7 @@ public final class Broker {
     /** Stops repeating an alert when the reader is an administrator or can see it. */
     public boolean cancelRepeat(String uid, org.jtak.auth.Identity reader) {
         Message alert = repeating.get(uid);
-        return alert != null && (reader.admin() || alert.readableBy(reader)) && repeating.remove(uid, alert);
+        return alert != null && (alert.visibleTo(reader)) && repeating.remove(uid, alert);
     }
 
     private void cancelRepeat(String uid, Message cancel) {
@@ -480,6 +480,7 @@ public final class Broker {
     /** Publishes a message to listeners, caches and clients. */
     public void publish(Message m) {
         m.viaPublish = true;
+        m.addressTo(recipients(m));
         for (Consumer<Message> l : listeners) {
             try {
                 l.accept(m);
@@ -488,7 +489,7 @@ public final class Broker {
             }
         }
         CotEvent e = m.event;
-        if (!m.noCache && isSa(e)) {
+        if (!m.noCache && m.readers() == null && isSa(e)) {
             latest.put(e.uid, m);
         }
         if (isEmergency(e) || e.type.equals("b-a-o-can")) {
@@ -510,6 +511,12 @@ public final class Broker {
     /** Sets a check every delivery must pass, such as the federation hub policy. */
     public void setDeliveryFilter(java.util.function.BiPredicate<Message, Client> f) {
         deliveryFilter = f;
+    }
+
+    // The connected clients a message names, leaving out any in other groups.
+    private List<Client> recipients(Message m) {
+        return m.event.destinations().stream().map(d -> d.uid.isEmpty() ? byCallsign.get(d.callsign) : byUid.get(d.uid))
+                .filter(c -> c != null && m.readableBy(c.identity())).toList();
     }
 
     /** Delivers a message to the clients that may read it. */

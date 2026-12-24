@@ -4,7 +4,6 @@ import static org.jtak.api.Api.SIGNED_IN;
 
 import java.io.IOException;
 import java.time.Instant;
-import java.util.LinkedHashSet;
 import java.util.function.Supplier;
 import org.jtak.auth.Identity;
 import org.jtak.core.Message;
@@ -43,7 +42,7 @@ final class DrawingRoutes {
             String callsign = id.name() == null || id.name().isBlank() ? UNNAMED_CREATOR : id.name();
             Drawings.Creator creator = new Drawings.Creator("JTAK-" + api.config().nodeId, callsign);
             CotEvent e = Drawings.build(request, creator, Instant.now());
-            Message m = new Message(e, null, new LinkedHashSet<>(api.writeGroups(id)));
+            Message m = new Message(e, null, api.sendGroups(id));
             m.everyone = id.admin();
             api.server.broker.publish(m);
             return Response.json(Json.map("ok", true, "uid", e.uid));

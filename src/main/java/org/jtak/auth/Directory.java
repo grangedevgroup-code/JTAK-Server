@@ -303,13 +303,14 @@ public final class Directory implements java.io.Closeable {
         }
         LinkedHashSet<String> in = new LinkedHashSet<>(id.inGroups());
         LinkedHashSet<String> out = new LinkedHashSet<>(id.outGroups());
+        LinkedHashSet<String> removed = new LinkedHashSet<>(id.switchedOff());
         for (String k : off) {
             int bar = k.lastIndexOf('|');
-            if (bar > 0) {
-                (k.endsWith("|IN") ? in : out).remove(k.substring(0, bar));
+            if (bar > 0 && (k.endsWith("|IN") ? in : out).remove(k.substring(0, bar))) {
+                removed.add(k);
             }
         }
-        return new Identity(id.name(), id.admin(), in, out, id.via());
+        return new Identity(id.name(), id.admin(), in, out, id.via(), removed);
     }
 
     /** Groups a user switched off, as name|IN or name|OUT. */
@@ -415,7 +416,7 @@ public final class Directory implements java.io.Closeable {
         }
         try {
             Identity id = effective(ldap.lookup(name));
-            return id == null ? null : new Identity(id.name(), id.admin(), id.inGroups(), id.outGroups(), via);
+            return id == null ? null : new Identity(id.name(), id.admin(), id.inGroups(), id.outGroups(), via, id.switchedOff());
         } catch (Ldap.UnavailableException e) {
             LOG.warning(oneLine("refused the sign-in of " + name + " because its groups are unknown; " + e.getMessage()));
             return null;

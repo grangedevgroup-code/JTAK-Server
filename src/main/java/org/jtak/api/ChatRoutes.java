@@ -44,16 +44,6 @@ final class ChatRoutes {
         r.add("GET", "/api/chat/contacts", SIGNED_IN, this::contacts);
     }
 
-    static String webUid(String user) {
-        byte[] h;
-        try {
-            h = java.security.MessageDigest.getInstance("SHA-256").digest(user.getBytes(StandardCharsets.UTF_8));
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
-        return "JTAK-WEB-" + HexFormat.of().formatHex(h, 0, 8);
-    }
-
     private Response history(Request q) throws IOException {
         Identity id = Api.who(q);
         int hours =
@@ -68,7 +58,7 @@ final class ChatRoutes {
         List<History.Entry> hits = api.server.history.search(to.minus(Duration.ofHours(hours)), to,
                 rec -> Json.str(rec, "type", "").startsWith("b-t-f"), MAX_HISTORY_MESSAGES);
         List<Map<String, Object>> out = new ArrayList<>();
-        String mine = webUid(id.name());
+        String mine = id.webUid();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
             Map<String, Object> m = view(ev);
@@ -76,7 +66,7 @@ final class ChatRoutes {
                 continue;
             }
             boolean involved = mine.equals(m.get("senderUid")) || mine.equals(m.get("toUid"));
-            if (!involved && !Api.visible(id, List.copyOf(e.groups()), null)) {
+            if (!involved && !Api.mayRead(id, e)) {
                 continue;
             }
             out.add(m);
@@ -137,9 +127,10 @@ final class ChatRoutes {
         if (target != null && !id.admin() && !id.canReach(target.identity())) {
             return Response.text(403, "that contact is outside your groups");
         }
-        CotEvent ev = geoChat(id.name(), webUid(id.name()), target == null ? ALL : target.callsign,
+        CotEvent ev = geoChat(id.name(), id.webUid(), target == null ? ALL : target.callsign,
                 target == null ? ALL : target.uid, text);
         Message m = new Message(ev, null, new LinkedHashSet<>(id.inGroups()));
+        m.author = id;
         if (id.admin() && target == null) {
             m.everyone = true;
         }

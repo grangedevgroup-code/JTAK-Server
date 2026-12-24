@@ -29,6 +29,10 @@ import java.util.logging.Logger;
 public final class History implements java.io.Closeable {
     private static final Logger LOG = Logger.getLogger(History.class.getName());
 
+    // Saved as the group of a message that nobody may see, since no group can have a blank name.
+    private static final String NOBODY = "";
+    private static final String READERS = "readers";
+
     private final Collection latest;
     private final Path logDir;
     private final Supplier<Config> config;
@@ -44,7 +48,7 @@ public final class History implements java.io.Closeable {
     }
 
     /** One stored event with the groups it was written to. */
-    public record Entry(CotEvent event, Set<String> groups, Instant received) {
+    public record Entry(CotEvent event, Set<String> groups, Instant received, List<String> readers) {
     }
 
     /** Stores a routed message unless it is a control message. */
@@ -58,9 +62,12 @@ public final class History implements java.io.Closeable {
             return;
         }
         Instant now = Instant.now();
-        Map<String, Object> rec = Json.map("uid", e.uid, "type", e.type, "groups", new ArrayList<>(m.groups),
+        Map<String, Object> rec = Json.map("uid", e.uid, "type", e.type, "groups", audience(m),
                 "received", now.toString(), "xml", e.toXmlString());
-        latest.put(e.uid, rec);
+        if (m.readers() != null) {
+            rec.put(READERS, List.copyOf(m.readers()));
+        }
+        latest.update(e.uid, old -> m.readers() != null && !old.isEmpty() && readers(old) == null ? old : rec);
         if (config.get().historyDays <= 0) {
             return;
         }
@@ -82,6 +89,11 @@ public final class History implements java.io.Closeable {
         }
     }
 
+    // The groups saved with a message, where an empty list means everyone.
+    private static List<String> audience(Message m) {
+        return m.groups.isEmpty() && !m.everyone ? List.of(NOBODY) : List.copyOf(m.groups);
+    }
+
     /** Drops the item a delete message names when the sender shares a group with it. */
     private void deleted(Message m) {
         Xml link = m.event.detail.child("link");
@@ -95,9 +107,18 @@ public final class History implements java.io.Closeable {
         }
     }
 
+    /** Who a stored direct message is for, or null when its groups decide. */
+    public static List<String> readers(Map<String, Object> rec) {
+        if (rec.containsKey(READERS)) {
+            return Json.strings(rec, READERS);
+        }
+        String xml = Json.str(rec, "xml", "");
+        return xml.contains("<dest ") && Message.isDirect(CotEvent.parse(xml)) ? List.of() : null;
+    }
+
     private static Entry entry(Map<String, Object> rec) {
         return new Entry(CotEvent.parse(Json.str(rec, "xml", "")), Set.copyOf(Json.strings(rec, "groups")),
-                Instant.parse(Json.str(rec, "received", Instant.EPOCH.toString())));
+                Instant.parse(Json.str(rec, "received", Instant.EPOCH.toString())), readers(rec));
     }
 
     public Entry latest(String uid) {

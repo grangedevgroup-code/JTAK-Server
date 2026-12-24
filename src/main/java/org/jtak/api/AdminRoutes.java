@@ -181,7 +181,7 @@ final class AdminRoutes {
         }
         List<Map<String, Object>> out = new ArrayList<>();
         for (org.jtak.store.History.Entry e : api.server.history.latestAll()) {
-            if (!org.jtak.core.Broker.isSa(e.event()) || !Api.visible(id, List.copyOf(e.groups()), null)) {
+            if (!org.jtak.core.Broker.isSa(e.event()) || !Api.mayRead(id, e)) {
                 continue;
             }
             org.jtak.util.Xml takv = e.event().detail.child("takv");
@@ -199,7 +199,7 @@ final class AdminRoutes {
         Identity id = Api.who(q);
         List<Map<String, Object>> out = new ArrayList<>();
         for (org.jtak.core.Message m : api.server.broker.repeating()) {
-            if (id.admin() || m.readableBy(id)) {
+            if (m.visibleTo(id)) {
                 out.add(Json.map("uid", m.event.uid, "type", m.event.type, "callsign", m.event.callsign(),
                         "time", m.event.time.toString(), "lat", m.event.lat, "lon", m.event.lon));
             }

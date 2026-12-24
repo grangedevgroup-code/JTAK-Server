@@ -3,10 +3,12 @@ package org.jtak.api;
 import org.jtak.Config;
 import org.jtak.Server;
 import org.jtak.auth.Identity;
+import org.jtak.core.Readers;
 import org.jtak.http.HttpException;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.store.History;
 import org.jtak.util.Json;
 
 import java.nio.charset.StandardCharsets;
@@ -14,8 +16,10 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -122,7 +126,8 @@ public final class Api {
             return m.route().handler().handle(r);
         } catch (HttpException e) {
             return Response.text(e.status, e.getMessage());
-        } catch (IllegalArgumentException | org.jtak.util.Json.ParseException e) {
+        } catch (IllegalArgumentException | org.jtak.util.Json.ParseException | org.jtak.util.Xml.XmlException
+                | org.jtak.http.Multipart.FormatException e) {
             return Response.text(400, e.getMessage());
         } catch (Exception e) {
             LOG.log(Level.WARNING, "request failed: " + r.method + " " + r.path, e);
@@ -365,11 +370,23 @@ public final class Api {
     }
 
     /** Groups a request may write to, falling back to the anonymous group. */
+    // The groups that can see what this identity stores, which stay the person's own when all of them are turned off.
     List<String> writeGroups(Identity id) {
-        if (id == null || id.inGroups().isEmpty()) {
+        if (id == null) {
             return List.of(config().anonymousGroup);
         }
-        return List.copyOf(id.inGroups());
+        List<Collection<String>> choices = List.of(id.inGroups(), id.switchedOff("IN"), id.outGroups(), id.switchedOff("OUT"));
+        for (Collection<String> groups : choices) {
+            if (!groups.isEmpty()) {
+                return List.copyOf(groups);
+            }
+        }
+        return List.of(config().anonymousGroup);
+    }
+
+    // The groups that receive a live message from this identity, which is nobody when all of them are turned off.
+    Set<String> sendGroups(Identity id) {
+        return id == null ? Set.of(config().anonymousGroup) : id.inGroups();
     }
 
     /** A time from a request, or the default when it is blank, refusing text that is not a time. */
@@ -386,7 +403,7 @@ public final class Api {
 
     /** A message the server sends for a caller, which only the caller's groups can see. */
     org.jtak.core.Message messageFrom(Identity id, org.jtak.cot.CotEvent e) {
-        return new org.jtak.core.Message(e, null, new java.util.LinkedHashSet<>(writeGroups(id)));
+        return new org.jtak.core.Message(e, null, sendGroups(id));
     }
 
     // True when the identity may store something for the members of this group to see.
@@ -402,6 +419,17 @@ public final class Api {
     // True when the identity may replace or change this file record.
     static boolean mayChangeFile(Identity id, Map<String, Object> rec) {
         return id.admin() || !id.anonymous() && id.name().equals(Json.str(rec, "submitter", ""));
+    }
+
+    /** True when the person may see this stored event. */
+    static boolean mayRead(Identity id, History.Entry e) {
+        return id.admin() || (e.readers() == null ? visible(id, List.copyOf(e.groups()), null) : Readers.include(e.readers(), id));
+    }
+
+    /** True when the person may see this line of the event log. */
+    static boolean mayReadRecord(Identity id, Map<String, Object> rec) {
+        List<String> readers = id.admin() ? null : History.readers(rec);
+        return readers == null ? visible(id, Json.strings(rec, "groups"), null) : Readers.include(readers, id);
     }
 
     /** True when the identity may see something stored with these groups. */

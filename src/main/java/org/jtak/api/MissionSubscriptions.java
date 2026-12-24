@@ -290,7 +290,7 @@ final class MissionSubscriptions {
                 continue;
             }
             History.Entry stored = api.server.history.latest(uid);
-            boolean seen = stored != null && Api.visible(Api.who(q), List.copyOf(stored.groups()), null);
+            boolean seen = stored != null && Api.mayRead(Api.who(q), stored);
             History.Entry dev = seen ? stored : null;
             CotEvent ev = dev == null ? null : dev.event();
             data.add(Json.map("uid", uid, "callsign", ev == null ? "" : ev.callsign(),

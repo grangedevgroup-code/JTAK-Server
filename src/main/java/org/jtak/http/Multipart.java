@@ -25,6 +25,15 @@ public final class Multipart {
     private boolean finished;
     private Part current;
 
+    /** The upload does not follow the multipart format. */
+    public static final class FormatException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        FormatException(String message) {
+            super(message);
+        }
+    }
+
     /** One part of the body. */
     public final class Part extends InputStream {
         public final Map<String, String> headers;
@@ -59,7 +68,7 @@ public final class Multipart {
             byte[] buf = new byte[want];
             int got = readSome(buf, want);
             if (got < delimiter.length) {
-                throw new IOException("multipart body ended before the closing boundary");
+                throw new FormatException("multipart body ended before the closing boundary");
             }
             int at = indexOf(buf, got, delimiter);
             if (at == 0) {
@@ -151,7 +160,7 @@ public final class Multipart {
             }
             total += line.length();
             if (total > MAX_PART_HEADER_BYTES) {
-                throw new IOException("multipart headers too large");
+                throw new FormatException("multipart headers too large");
             }
             int c = line.indexOf(':');
             if (c > 0) {
@@ -174,7 +183,7 @@ public final class Multipart {
             b = in.read();
         }
         if (a != '\r' || b != '\n') {
-            throw new IOException("bad multipart boundary line");
+            throw new FormatException("bad multipart boundary line");
         }
     }
 

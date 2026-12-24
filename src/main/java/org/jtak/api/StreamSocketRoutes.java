@@ -121,7 +121,7 @@ final class StreamSocketRoutes {
         return WebSocket.accept(q, null, 64 << 10, ws -> {
             BlockingQueue<Message> queue = new ArrayBlockingQueue<>(1024);
             Consumer<Message> tap = m -> {
-                if (m.everyone || id.admin() || m.readableBy(id)) {
+                if (m.visibleTo(id)) {
                     queue.offer(m);
                 }
             };

@@ -409,7 +409,7 @@ final class ExtraRoutes {
         Identity id = Api.who(q);
         List<History.Entry> list = api.server.history.search(from, to,
                 rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
-                        && Api.visible(id, Json.strings(rec, "groups"), null), MAX_HISTORY_EVENTS);
+                        && Api.mayReadRecord(id, rec), MAX_HISTORY_EVENTS);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (History.Entry e : list) {
             b.append(e.event().toXmlString());

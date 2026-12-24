@@ -839,6 +839,70 @@ class ServerTest {
     }
 
     @Test
+    void aUserWithEveryGroupOffIsHiddenFromGuests() throws Exception {
+        String bobAuth = basic("bob", "bobpass12");
+        String groups = call("GET", "/Marti/api/groups/all", bobAuth, null).body();
+        List<Map<String, Object>> mine = Json.objects(Json.parseObject(groups), "data");
+        mine.forEach(g -> g.put("active", false));
+        try (TakClient b = TakClient.tls("bob")) {
+            assertNotNull(b.next("t-x-takp-v", 5000));
+            assertEquals(200, call("PUT", "/Marti/api/groups/active", bobAuth, Json.write(mine)).statusCode());
+            List<Map<String, Object>> after = Json.objects(Json.parseObject(
+                    call("GET", "/Marti/api/groups/all", bobAuth, null).body()), "data");
+            assertEquals(mine.size(), after.size(), "a group that is off left the list");
+            assertTrue(after.stream().noneMatch(g -> Json.bool(g, "active", true)));
+            b.send(sa("QUIET-B", "QUIETB"));
+            for (int i = 0; i < 50 && server.history.latest("QUIET-B") == null; i++) {
+                Thread.sleep(50);
+            }
+            assertNotNull(server.history.latest("QUIET-B"));
+            assertFalse(call("GET", "/Marti/api/cot/xml/QUIET-B", null, null).body().contains("QUIETB"));
+            assertFalse(call("GET", "/Marti/api/clientEndPoints", null, null).body().contains("QUIETB"));
+            assertEquals(200, call("POST", "/Marti/sync/upload?name=quiet.txt&uid=quiet-file", bobAuth, "quiet").statusCode());
+            assertNotEquals(200, call("GET", "/Marti/sync/content?uid=quiet-file", null, null).statusCode());
+        } finally {
+            server.directory.setActive("bob", mine.stream().collect(java.util.stream.Collectors.toMap(
+                    g -> Json.str(g, "name", "") + "|" + Json.str(g, "direction", ""), g -> true)));
+        }
+    }
+
+    @Test
+    void directMessagesStayBetweenTheirPeople() throws Exception {
+        List<org.jtak.core.Message> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.function.Consumer<org.jtak.core.Message> tap = seen::add;
+        server.directory.putUser("dora", "dorapass12", false, List.of("Blue"), List.of("Blue"));
+        try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
+            b.send(sa("DIRECT-B", "DIRECTB"));
+            for (int i = 0; i < 100 && server.broker.byUid("DIRECT-B") == null; i++) {
+                Thread.sleep(20);
+            }
+            server.broker.addListener(tap);
+            a.send(sa("DIRECT-POINT", "SECRETPOINT").replace("<detail>", "<detail><marti><dest uid=\"DIRECT-B\"/></marti>"));
+            for (int i = 0; i < 100 && server.history.latest("DIRECT-POINT") == null; i++) {
+                Thread.sleep(20);
+            }
+            String page = "/Marti/api/cot/xml/DIRECT-POINT";
+            assertEquals(200, call("GET", page, basic("bob", "bobpass12"), null).statusCode());
+            assertEquals(404, call("GET", page, basic("dora", "dorapass12"), null).statusCode());
+            assertFalse(call("GET", "/api/cot/latest", basic("dora", "dorapass12"), null).body().contains("SECRETPOINT"));
+            org.jtak.core.Message sent = seen.stream().filter(m -> m.event.uid.equals("DIRECT-POINT")).findFirst().orElseThrow();
+            assertFalse(sent.visibleTo(server.directory.signedIn("dora", "password")), "shown on another member's live stream");
+            assertTrue(sent.visibleTo(server.directory.signedIn("alice", "password")));
+        } finally {
+            server.broker.removeListener(tap);
+            server.directory.deleteUser("dora");
+        }
+    }
+
+    @Test
+    void badBodiesAreRefusedAsTheCallersMistake() throws Exception {
+        String root = basic("root", "rootpass1");
+        assertEquals(400, call("POST", "/Marti/api/cot", root, "<a><b></a>").statusCode());
+        assertEquals(400, call("POST", "/Marti/DBAdmin?action=other", root, "").statusCode());
+        assertEquals(200, call("POST", "/Marti/DBAdmin?action=vacuum", root, "").statusCode());
+    }
+
+    @Test
     void outgoingSubscriptionStreamsGroupTraffic() throws Exception {
         String root = basic("root", "rootpass1");
         try (ServerSocket sink = new ServerSocket(0, 5, InetAddress.getLoopbackAddress());

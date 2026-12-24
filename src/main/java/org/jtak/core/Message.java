@@ -5,6 +5,8 @@ import org.jtak.cot.CotEvent;
 import org.jtak.proto.TakProto;
 
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 /** A routed CoT event with its sender and lazily built wire encodings. */
@@ -26,6 +28,11 @@ public final class Message {
     public volatile boolean viaPublish;
     /** Federation hops the message has already made, zero for local messages. */
     public long hops;
+
+    /** The account that sent it through the web, or null. */
+    public Identity author;
+    /** Who a message sent to named people is for, by account and device, or null when its groups decide. */
+    private Set<String> readers;
 
     static final String FLOW_TAGS = "_flow-tags_";
     private static final String ROUTING = "marti";
@@ -77,6 +84,8 @@ public final class Message {
 
     private Message copyWith(CotEvent copy) {
         Message m = new Message(copy, from, groups);
+        m.author = author;
+        m.readers = readers;
         m.everyone = everyone;
         m.noCache = noCache;
         m.feed = feed;
@@ -96,6 +105,42 @@ public final class Message {
     // True when the event still carries a marti routing element.
     public boolean hasRouting() {
         return event.detail.child(ROUTING) != null;
+    }
+
+    /** Limits who may look the message up when it is addressed to people, given the clients it goes to. */
+    void addressTo(List<Client> recipients) {
+        if (!isDirect(event)) {
+            return;
+        }
+        Set<String> to = new LinkedHashSet<>();
+        for (CotEvent.Dest d : event.destinations()) {
+            to.add(Readers.device(d.uid));
+        }
+        for (Client c : recipients) {
+            to.add(Readers.account(c.identity()));
+        }
+        to.add(Readers.account(author));
+        to.add(from == null ? "" : Readers.account(from.identity()));
+        to.remove("");
+        readers = to;
+    }
+
+    /** True when the event names people to receive it. */
+    public static boolean isDirect(CotEvent e) {
+        return e.destinations().stream().anyMatch(d -> !d.uid.isEmpty() || !d.callsign.isEmpty());
+    }
+
+    /** Who a direct message is for, or null when its groups decide. */
+    public Set<String> readers() {
+        return readers;
+    }
+
+    /** True when this person may look the message up after it was sent. */
+    public boolean visibleTo(Identity viewer) {
+        if (viewer.admin()) {
+            return true;
+        }
+        return readers == null ? readableBy(viewer) : Readers.include(readers, viewer);
     }
 
     /** True when the event already passed through the server with this flow tag key. */

@@ -262,7 +262,7 @@ final class ConfigRoutes {
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
         for (String uid : q.query("uids", "").split(",")) {
             History.Entry e = uid.isBlank() ? null : api.server.history.latest(uid.strip());
-            if (e != null && Api.visible(id, List.copyOf(e.groups()), null)) {
+            if (e != null && Api.mayRead(id, e)) {
                 b.append(e.event().toXmlString());
             }
         }

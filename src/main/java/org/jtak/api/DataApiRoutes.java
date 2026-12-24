@@ -133,7 +133,7 @@ final class DataApiRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         for (History.Entry h : api.server.history.latestAll()) {
             CotEvent e = h.event();
-            if (!Api.visible(id, List.copyOf(h.groups()), null) || !e.type.startsWith(prefix)
+            if (!Api.mayRead(id, h) || !e.type.startsWith(prefix)
                     || !uid.isEmpty() && !uid.equals(e.uid)) {
                 continue;
             }
@@ -170,7 +170,7 @@ final class DataApiRoutes {
         List<History.Entry> hits = api.server.history.search(w[0], w[1],
                 rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
                         && Json.str(rec, "type", "").startsWith(type)
-                        && Api.visible(id, Json.strings(rec, "groups"), null), (int) limit);
+                        && Api.mayReadRecord(id, rec), (int) limit);
         if ("xml".equals(q.query("format", ""))) {
             StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
             for (History.Entry h : hits) {
@@ -190,7 +190,7 @@ final class DataApiRoutes {
         Identity id = Api.who(q);
         String raw = new String(q.body(api.config().maxMessageBytes), StandardCharsets.UTF_8);
         boolean everyone = id.admin() && "all".equals(q.query("groups", ""));
-        Set<String> groups = new LinkedHashSet<>(api.writeGroups(id));
+        Set<String> groups = new LinkedHashSet<>(api.sendGroups(id));
         List<String> asked = splitList(q.query("groups", ""));
         if (!asked.isEmpty() && !everyone) {
             for (String g : asked) {
@@ -269,7 +269,7 @@ final class DataApiRoutes {
         CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         e.detail.add("link").attr("uid", uid).attr("relation", "none").attr("type", type);
         e.detail.add("__forcedelete");
-        Message m = new Message(e, null, new LinkedHashSet<>(api.writeGroups(id)));
+        Message m = new Message(e, null, api.sendGroups(id));
         m.everyone = id.admin();
         m.noCache = true;
         api.server.broker.publish(m);
@@ -314,7 +314,7 @@ final class DataApiRoutes {
 
     private Response image(Request q) {
         History.Entry h = api.server.history.latest(q.param("uid"));
-        byte[] data = h == null || !Api.visible(Api.who(q), List.copyOf(h.groups()), null) ? null : imageOf(h.event());
+        byte[] data = h == null || !Api.mayRead(Api.who(q), h) ? null : imageOf(h.event());
         if (data == null) {
             return Response.json(404, Json.map("error", "no image for that object"));
         }
@@ -343,7 +343,7 @@ final class DataApiRoutes {
                         to,
                         rec ->
                                 want.contains(Json.str(rec, "uid", ""))
-                                        && Api.visible(id, Json.strings(rec, "groups"), null),
+                                        && Api.mayReadRecord(id, rec),
                         MAX_TRACK_POINTS);
         Map<String, String> callsigns = new HashMap<>();
         Map<String, List<Map<String, Object>>> points = new LinkedHashMap<>();
@@ -378,7 +378,7 @@ final class DataApiRoutes {
         List<String> uids = splitList(q.query("uid", ""));
         List<History.Entry> hits = api.server.history.search(w[0], w[1],
                 rec -> (uids.isEmpty() || uids.contains(Json.str(rec, "uid", "")))
-                        && Api.visible(id, Json.strings(rec, "groups"), null), MAX_KML_POINTS);
+                        && Api.mayReadRecord(id, rec), MAX_KML_POINTS);
         return Response.bytes(200, "application/vnd.google-earth.kml+xml",
                 OpsRoutes.tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("tracks.kml");
     }
