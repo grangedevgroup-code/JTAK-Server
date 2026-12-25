@@ -148,6 +148,7 @@ final class MissionFederation implements Rol.App {
 
     @Override
     public void snapshot(Rol.Target t) {
+        List<Map<String, Object>> children = new ArrayList<>();
         for (Map<String, Object> m : ms().all()) {
             if (!federates(m) || !t.node().isEmpty() && t.node().equals(Json.str(m, "origin", ""))) {
                 continue;
@@ -192,7 +193,13 @@ final class MissionFederation implements Rol.App {
                     }
                 }
             }
-            if (!Json.str(m, "parent", "").isEmpty() && !t.push(MissionPrograms.parentProgram(m).from(from))) {
+            if (!Json.str(m, "parent", "").isEmpty()) {
+                children.add(m);
+            }
+        }
+        // Parents go last because the other server needs both missions first.
+        for (Map<String, Object> m : children) {
+            if (!t.push(MissionPrograms.parentProgram(m).from(source(m)))) {
                 return;
             }
         }

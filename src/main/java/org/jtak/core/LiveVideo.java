@@ -24,8 +24,6 @@ public final class LiveVideo {
     private static final int PLAYER_NETWORK_TIMEOUT_MS = 5000;
     private static final java.time.Duration STREAM_START_WAIT = java.time.Duration.ofSeconds(20);
     private static final int DEFAULT_RECORD_MINUTES = 30;
-    // Recordings sit in folders by stream path, which are never deeper than this.
-    private static final int MAX_RECORDING_DEPTH = 12;
     // Ports the video server uses when its settings leave them out.
     public static final int DEFAULT_RTSP_PORT = 8554;
     public static final int DEFAULT_RTP_PORT = 8000;
@@ -393,22 +391,28 @@ public final class LiveVideo {
         return ended;
     }
 
+    // True for a details file whose video is still there.
+    private static boolean describesRecording(java.nio.file.Path details) {
+        String name = details.getFileName().toString();
+        return name.endsWith(".mp4.json") && java.nio.file.Files.isRegularFile(details.resolveSibling(name.substring(0, name.length() - ".json".length())));
+    }
+
     /** Every saved recording, newest first. */
     public List<Map<String, Object>> recordings() {
         List<Map<String, Object>> out = new ArrayList<>();
         if (!java.nio.file.Files.isDirectory(recordingsDir)) {
             return out;
         }
-        try (var walk = java.nio.file.Files.walk(recordingsDir, MAX_RECORDING_DEPTH)) {
-            for (java.nio.file.Path p : walk.filter(x -> x.toString().endsWith(".mp4.json")).toList()) {
+        try (var walk = java.nio.file.Files.walk(recordingsDir)) {
+            for (java.nio.file.Path p : walk.filter(LiveVideo::describesRecording).toList()) {
                 try {
                     out.add(Json.parseObject(java.nio.file.Files.readString(p)));
                 } catch (IOException | RuntimeException e) {
                     LOG.fine("skipped bad recording details " + p);
                 }
             }
-        } catch (IOException e) {
-            LOG.fine("could not list recordings: " + e.getMessage());
+        } catch (IOException | java.io.UncheckedIOException e) {
+            LOG.log(Level.WARNING, "could not list the recordings in " + recordingsDir, e);
         }
         out.sort((a, b) -> Json.str(b, "start", "").compareTo(Json.str(a, "start", "")));
         return out;

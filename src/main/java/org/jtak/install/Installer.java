@@ -9,6 +9,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.jtak.util.PrivateFiles;
 import org.jtak.util.Proc;
 
 /** Installs JTAK as a system service with firewall rules on Linux, macOS, FreeBSD and Windows. */
@@ -901,9 +902,13 @@ public final class Installer {
         if (dryRun) {
             return;
         }
-        String s = Files.exists(conf) ? Files.readString(conf) : "";
+        if (!Files.exists(conf)) {
+            Files.writeString(conf, line + "\n");
+            return;
+        }
+        String s = Files.readString(conf);
         if (!s.lines().anyMatch(x -> x.strip().equals(line))) {
-            Files.writeString(conf, s + (s.isEmpty() || s.endsWith("\n") ? "" : "\n") + line + "\n");
+            PrivateFiles.update(conf, s + (s.isEmpty() || s.endsWith("\n") ? "" : "\n") + line + "\n");
         }
     }
 
@@ -919,7 +924,7 @@ public final class Installer {
                 b.append(x).append('\n');
             }
         }
-        Files.writeString(conf, b.toString());
+        PrivateFiles.update(conf, b.toString());
     }
 
     /** Stops and removes the service, keeping the data folder. */

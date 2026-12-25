@@ -313,12 +313,6 @@ public final class Directory implements java.io.Closeable {
         return new Identity(id.name(), id.admin(), in, out, id.via(), removed);
     }
 
-    /** Groups a user switched off, as name|IN or name|OUT. */
-    public List<String> inactiveGroups(String user) {
-        Map<String, Object> rec = inactive.get(key(user));
-        return rec == null ? List.of() : Json.strings(rec, "off");
-    }
-
     /** Switches a user's groups on or off; keys are name|IN or name|OUT. */
     public void setActive(String user, Map<String, Boolean> changes) {
         inactive.update(key(user), m -> {

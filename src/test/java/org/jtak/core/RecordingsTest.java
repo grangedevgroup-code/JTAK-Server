@@ -21,6 +21,7 @@ import java.util.Set;
 
 import org.jtak.Config;
 import org.jtak.auth.Identity;
+import org.jtak.media.FakeCamera;
 import org.jtak.media.Registry;
 import org.jtak.media.RtspServer;
 import org.jtak.media.Sdp;
@@ -78,6 +79,21 @@ class RecordingsTest {
     }
 
     @Test
+    void recordingsInDeepFoldersAreListedAndDeletedToo() throws Exception {
+        String deep = "a/".repeat(60) + "cam";
+        saved(deep, OLD, Instant.now().minus(Duration.ofDays(30)).toString());
+        assertEquals(3, video.recordings().size());
+        assertEquals(2, video.pruneRecordings());
+        assertNull(video.findRecording(deep + "/" + OLD));
+    }
+
+    @Test
+    void detailsWithoutTheirVideoAreNotListed() throws Exception {
+        Files.delete(recordings().resolve("yard/cam").resolve(OLD));
+        assertEquals(1, video.recordings().size());
+    }
+
+    @Test
     void onlyRecordingsCanBeFound() throws Exception {
         Files.writeString(dir.resolve(OLD), "outside");
         for (String bad : List.of(OLD, "../" + OLD, "yard/../../" + OLD, "yard/cam/notes.txt", "yard/cam/" + OLD + ".json", "yard/cam/20200102-000000.mp4", "yard/none/" + OLD)) {
@@ -120,15 +136,51 @@ class RecordingsTest {
         track.media = "audio";
         sound.tracks.add(track);
         Registry.Stream stream = video.registry.publish("radio", sound, "", "test");
-        Instant end = Instant.now().plusSeconds(10);
-        while (video.isRecording("radio") && Instant.now().isBefore(end)) {
-            Thread.sleep(20);
-        }
-        assertFalse(video.isRecording("radio"));
+        waitUntil(() -> !video.isRecording("radio"));
         assertFalse(video.stopRecording("radio") || video.stopRecording(null) || video.stop("none"));
         boolean[] kicked = new boolean[1];
         stream.setMeta("kick", (Runnable) () -> kicked[0] = true);
         assertTrue(video.stop("radio") && kicked[0] && stream.isClosed());
+    }
+
+    @Test
+    void aStreamIsRecordedUntilItEnds() throws Exception {
+        config.video.put("record", true);
+        FakeCamera camera = new FakeCamera(video.registry, "roof");
+        waitUntil(() -> camera.stream.readers() == 1);
+        camera.frame(FakeCamera.KEY_FRAME);
+        for (int i = 0; i < 50; i++) {
+            camera.frame(FakeCamera.OTHER_FRAME);
+        }
+        assertFalse(video.startRecording(camera.stream), "a stream was recorded twice");
+        Path folder = recordings().resolve("roof");
+        waitUntil(() -> Files.isDirectory(folder));
+        Thread.sleep(200);
+        video.registry.unpublish(camera.stream);
+        waitUntil(() -> !video.isRecording("roof"));
+        var saved = video.recordings().getFirst();
+        assertEquals("roof", saved.get("path"));
+        assertNotNull(video.findRecording("roof/" + saved.get("file")));
+    }
+
+    @Test
+    void aFolderThatCannotBeWrittenEndsTheRecordingAndNotTheStream() throws Exception {
+        config.video.put("record", true);
+        Files.writeString(recordings().resolve("roof"), "a file where the folder should be");
+        FakeCamera camera = new FakeCamera(video.registry, "roof");
+        waitUntil(() -> camera.stream.readers() == 1);
+        camera.frame(FakeCamera.KEY_FRAME);
+        camera.frame(FakeCamera.OTHER_FRAME);
+        waitUntil(() -> !video.isRecording("roof"));
+        assertFalse(video.isRecording("roof") || camera.stream.isClosed());
+    }
+
+    private static void waitUntil(java.util.function.BooleanSupplier done) throws InterruptedException {
+        Instant end = Instant.now().plusSeconds(10);
+        while (!done.getAsBoolean() && Instant.now().isBefore(end)) {
+            Thread.sleep(20);
+        }
+        assertTrue(done.getAsBoolean(), "nothing happened in time");
     }
 
     @Test

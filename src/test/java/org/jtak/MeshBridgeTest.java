@@ -187,11 +187,13 @@ class MeshBridgeTest {
                 up.publish(TOPIC, envelope(RIDGE, Meshtastic.BROADCAST, data(999, new byte[1])));
                 up.publish(TOPIC, new byte[] {(byte) 0xff});
                 up.publish(TOPIC, envelope(RIDGE, Meshtastic.BROADCAST, data(Meshtastic.PORT_ATAK, new byte[] {(byte) 0xff})));
+                byte[] numberInPlaceOfContact = {0x10, 0x01};
+                up.publish(TOPIC, envelope(RIDGE, Meshtastic.BROADCAST, data(Meshtastic.PORT_ATAK, numberInPlaceOfContact)));
                 up.publish(TOPIC, envelope(RIDGE, Meshtastic.BROADCAST, data(Meshtastic.PORT_TELEMETRY, new byte[] {0x12, 0x02, 0x08, 0x5a})));
                 up.publish(TOPIC, envelope(RIDGE, Meshtastic.BROADCAST, text, "Renamed", CHANNEL));
                 assertEquals("renamed channel", nextChat(blair));
                 Map<String, Object> status = live.server.mesh.status();
-                assertEquals(unreadableBefore + 4, Json.num(status, "undecryptable", 0));
+                assertEquals(unreadableBefore + 5, Json.num(status, "undecryptable", 0));
                 Map<String, Object> node = Json.objects(status, "nodes").stream().filter(n -> n.get("id").equals("!0a0b0c0d")).findFirst().orElseThrow();
                 assertEquals(90L, Json.num(node, "battery", 0));
                 assertEquals(0.0, node.get("lat"), "a position off the globe was kept");

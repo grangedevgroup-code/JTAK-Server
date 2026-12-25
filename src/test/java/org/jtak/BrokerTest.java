@@ -255,6 +255,14 @@ class BrokerTest {
             b.receive(mover, inside);
             assertEquals("INSIDE-1", waitFor(got, "a-f-G").uid);
             assertTrue(got.stream().noneMatch(e -> e.uid.equals("OUTSIDE-1")), "a position outside the area was sent");
+            box.attr("maxLatitude", "20 degrees").attr("minLatitude", "-90");
+            b.receive(watcher, area);
+            assertEquals(10, watcher.geoFilter.boxes().getFirst().minLat(), "a filter with a mistyped number replaced the good one");
+            box.attr("maxLatitude", "20");
+            area.detail.child("subscription").child("geospatialFilter").attr("filterTAKClients", "false");
+            b.receive(watcher, area);
+            assertTrue(watcher.wants(Message.server(position("FRIEND-1", "Friend"))), "another device was hidden though only markers are limited");
+            assertFalse(watcher.wants(Message.server(CotEvent.create("MARKER-1", "a-h-G", 60))));
             b.receive(watcher, control("t-x-c-f"));
             assertNull(watcher.geoFilter, "a filter without an area was kept");
         } finally {

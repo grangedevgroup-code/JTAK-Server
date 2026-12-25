@@ -16,6 +16,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -28,6 +30,7 @@ import static org.jtak.mqtt.Packets.u16;
 public final class MqttClient implements AutoCloseable {
     private static final int ACK_TIMEOUT_MS = 15_000;
 
+    private static final Logger LOG = Logger.getLogger(MqttClient.class.getName());
     // Standard MQTT ports without and with TLS.
     private static final int DEFAULT_PORT = 1883;
     private static final int DEFAULT_TLS_PORT = 8883;
@@ -35,6 +38,7 @@ public final class MqttClient implements AutoCloseable {
     private static final int READ_TIMEOUT_MS_PER_KEEP_ALIVE_SECOND = 2000;
     private static final int MAX_PACKET_ID = 65535;
     private static final int ACK_WAIT_SECONDS = 20;
+    private static final int KEEP_ALIVE_SECONDS = 60;
     private static final Map<Integer, String> REFUSED = Map.of(1, "unsupported protocol version", 2, "client id rejected",
             3, "server unavailable", 4, "bad user name or password", 5, "not authorized");
 
@@ -57,6 +61,11 @@ public final class MqttClient implements AutoCloseable {
 
     /** Connects and signs in, failing with the broker's reason when it refuses. */
     public static MqttClient connect(String url, String clientId, String user, String pass) throws IOException {
+        return connect(url, clientId, user, pass, (SSLSocketFactory) SSLSocketFactory.getDefault(), ACK_TIMEOUT_MS);
+    }
+
+    static MqttClient connect(String url, String clientId, String user, String pass, SSLSocketFactory secure, int answerTimeoutMs)
+            throws IOException {
         URI u;
         try {
             u = URI.create(url);
@@ -85,21 +94,18 @@ public final class MqttClient implements AutoCloseable {
         if (port <= 0) {
             port = tls ? DEFAULT_TLS_PORT : DEFAULT_PORT;
         }
-        Socket s;
-        if (tls) {
-            SSLSocket ss = (SSLSocket) SSLSocketFactory.getDefault().createSocket();
-            ss.connect(new InetSocketAddress(u.getHost(), port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
-            SSLParameters p = ss.getSSLParameters();
-            p.setEndpointIdentificationAlgorithm("HTTPS");
-            ss.setSSLParameters(p);
-            ss.startHandshake();
-            s = ss;
-        } else {
-            s = new Socket();
-            s.connect(new InetSocketAddress(u.getHost(), port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
-        }
-        MqttClient c = new MqttClient(s, 60);
+        Socket s = tls ? secure.createSocket() : new Socket();
+        MqttClient c;
         try {
+            s.connect(new InetSocketAddress(u.getHost(), port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
+            s.setSoTimeout(answerTimeoutMs);
+            if (s instanceof SSLSocket ss) {
+                SSLParameters p = ss.getSSLParameters();
+                p.setEndpointIdentificationAlgorithm("HTTPS");
+                ss.setSSLParameters(p);
+                ss.startHandshake();
+            }
+            c = new MqttClient(s, KEEP_ALIVE_SECONDS);
             int flags = 0x02;
             java.io.ByteArrayOutputStream payload = new java.io.ByteArrayOutputStream();
             payload.writeBytes(str(clientId));
@@ -111,7 +117,6 @@ public final class MqttClient implements AutoCloseable {
                     payload.writeBytes(str(pass));
                 }
             }
-            s.setSoTimeout(ACK_TIMEOUT_MS);
             c.write(
                     encode(
                             Packets.CONNECT,
@@ -147,10 +152,11 @@ public final class MqttClient implements AutoCloseable {
 
     private void fail(String why) {
         done.complete(why);
+        acks.values().forEach(ack -> ack.completeExceptionally(new IOException(why)));
         try {
             socket.close();
         } catch (IOException e) {
-            done.complete(why);
+            LOG.log(Level.FINEST, "mqtt close failed", e);
         }
     }
 
@@ -181,7 +187,9 @@ public final class MqttClient implements AutoCloseable {
                     throw new IOException("mqtt: subscription to " + filters[Math.min(i, filters.length - 1)] + " refused");
                 }
             }
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw new IOException("mqtt: the connection ended before the broker answered: " + error());
+        } catch (java.util.concurrent.TimeoutException e) {
             throw new IOException("mqtt: no acknowledgement from the broker");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

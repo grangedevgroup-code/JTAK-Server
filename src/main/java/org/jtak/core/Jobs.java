@@ -41,6 +41,17 @@ public final class Jobs {
 
     private final Map<String, Job> jobs = new LinkedHashMap<>();
 
+    /** Wraps repeated work so that a failed run is logged and the next runs still happen. */
+    public static Runnable repeatable(String name, Runnable work) {
+        return () -> {
+            try {
+                work.run();
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "repeated work failed and will be tried again: " + name, e);
+            }
+        };
+    }
+
     public synchronized void register(String id, String name, String every, Task task) {
         jobs.put(id, new Job(id, name, every, task));
     }

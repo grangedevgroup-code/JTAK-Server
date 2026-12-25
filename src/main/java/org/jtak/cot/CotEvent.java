@@ -111,13 +111,17 @@ public final class CotEvent {
         }
     }
 
+    /** The value itself, or the default when it is not a number or is endless. */
+    public static double finite(double v, double def) {
+        return Double.isFinite(v) ? v : def;
+    }
+
     private static double num(String s, double def) {
         if (s == null || s.isEmpty()) {
             return def;
         }
         try {
-            double v = Double.parseDouble(s);
-            return Double.isFinite(v) ? v : def;
+            return finite(Double.parseDouble(s), def);
         } catch (NumberFormatException ex) {
             return def;
         }

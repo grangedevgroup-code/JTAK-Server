@@ -241,7 +241,7 @@ public final class ServerPlugins implements AutoCloseable {
             if (d == null) {
                 try {
                     forget(e.getValue().def.name());
-                } catch (IOException ex) {
+                } catch (IOException | RuntimeException ex) {
                     LOG.warning("could not remove the account of plugin " + e.getValue().def.name() + ": " + ex.getMessage());
                 }
             }
@@ -636,7 +636,13 @@ public final class ServerPlugins implements AutoCloseable {
         p.log("JTAK: started " + command + " (process " + proc.pid() + ")");
         LOG.info("server plugin " + d.name() + " started as process " + proc.pid());
         Thread reader = Thread.ofVirtual().start(() -> pipe(p, proc.getInputStream()));
-        int code = proc.waitFor();
+        int code;
+        try {
+            code = proc.waitFor();
+        } catch (InterruptedException e) {
+            terminate(proc);
+            throw e;
+        }
         reader.join(READER_STOP_WAIT_MS);
         p.process = null;
         if (p.stop || closed) {

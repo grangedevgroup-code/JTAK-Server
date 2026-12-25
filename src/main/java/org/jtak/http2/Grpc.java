@@ -42,12 +42,6 @@ public final class Grpc {
         }
     }
 
-    /** True when the request headers describe a gRPC call. */
-    public static boolean isGrpc(List<Hpack.Field> h) {
-        String ct = Http2.header(h, "content-type");
-        return "POST".equals(Http2.header(h, ":method")) && ct != null && ct.startsWith("application/grpc");
-    }
-
     static byte[] read(InputStream in, int max, String encoding) throws IOException {
         byte[] head = in.readNBytes(5);
         if (head.length == 0) {

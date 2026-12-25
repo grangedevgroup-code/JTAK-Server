@@ -1,6 +1,7 @@
 package org.jtak.core;
 
 import org.jtak.Config;
+import org.jtak.TestPorts;
 import org.jtak.auth.Identity;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.Test;
@@ -125,5 +126,52 @@ class CallsTest {
         assertEquals("2001:db8::1", Calls.hostOnly("[2001:db8::1]:8443"));
         assertEquals("2001:db8::1", Calls.hostOnly("2001:db8::1"));
         assertTrue(hub().iceServers("jtak.example", "alice").isEmpty(), "ICE servers were offered with the relay off");
+    }
+
+    @Test
+    void onlyInvitedPeopleDeclineOrRingInACall() {
+        Calls h = hub();
+        Calls.Conn a = h.join(user("alice", false, "Red"), "h");
+        Calls.Conn b = h.join(user("bob", false, "Red"), "h");
+        Calls.Conn c = h.join(user("carol", false, "Red"), "h");
+        h.message(a, "{\"t\":\"ring\",\"room\":\"x\",\"to\":[\"bob\"]}");
+        assertNull(last(b, "ring"), "a call with a bad name rang");
+        h.message(a, "{\"t\":\"ring\",\"room\":\"room1234\",\"to\":[\"bob\"]}");
+        h.message(a, "{\"t\":\"join\",\"room\":\"room1234\"}");
+        last(b, "x");
+        h.message(c, "{\"t\":\"ring\",\"room\":\"room1234\",\"to\":[\"bob\"]}");
+        assertNull(last(b, "ring"), "someone outside the call rang others into it");
+        h.message(c, "{\"t\":\"decline\",\"room\":\"room1234\"}");
+        assertNull(last(a, "declined"), "someone outside the call declined it");
+        h.message(b, "not json");
+        h.message(b, "{\"t\":\"dance\",\"room\":\"room1234\"}");
+        h.message(b, "{\"t\":\"decline\",\"room\":\"room1234\"}");
+        assertEquals("bob", last(a, "declined").get("user"));
+        h.message(a, "{\"t\":\"ring\",\"room\":\"room5678\",\"to\":[\"bob\"]}");
+        h.message(b, "{\"t\":\"join\",\"room\":\"room1234\"}");
+        last(b, "x");
+        h.message(a, "{\"t\":\"join\",\"room\":\"room5678\"}");
+        assertEquals("room1234", last(b, "left").get("room"), "joining a second call did not leave the first");
+    }
+
+    @Test
+    void aBrowserIsOfferedEveryAddressOfTheRelay() throws Exception {
+        Config c = new Config();
+        c.address = "2001:db8::5";
+        c.calls = new java.util.LinkedHashMap<>(Map.of("turnPort", TestPorts.free(), "relayAddress", "tak.example"));
+        Calls h = new Calls(() -> c, () -> "127.0.0.1");
+        try {
+            h.apply();
+            int port = h.turnPort();
+            List<Map<String, Object>> ice = h.iceServers("tak.example:8443", "alice");
+            assertEquals(List.of("stun:tak.example:" + port, "stun:[2001:db8::5]:" + port), ice.getFirst().get("urls"));
+            assertEquals(2, ice.size());
+            assertTrue(ice.getLast().get("username").toString().endsWith("alice"));
+            c.address = "";
+            c.calls.remove("relayAddress");
+            assertEquals(List.of(), h.iceServers("localhost:8443", "alice"));
+        } finally {
+            h.close();
+        }
     }
 }

@@ -8,7 +8,6 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -32,6 +31,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import javax.security.auth.x500.X500Principal;
+import org.jtak.util.PrivateFiles;
 
 /** The server's own certificate authority, stored as PEM files in the data folder. */
 public final class CertAuthority {
@@ -81,7 +81,14 @@ public final class CertAuthority {
         if (Files.exists(certFile) && Files.exists(keyFile)) {
             X509Certificate c = Pem.readCertificates(Files.readString(certFile)).getFirst();
             PrivateKey k = Pem.readPrivateKey(Files.readString(keyFile));
+            if (!belongTogether(c, k)) {
+                throw new GeneralSecurityException("the key in " + keyFile + " does not belong to the certificate in " + certFile + "; restore both from a backup");
+            }
             return new CertAuthority(dir, c, k, keyBits);
+        }
+        if (Files.exists(certFile) || Files.exists(keyFile)) {
+            throw new GeneralSecurityException("the certificate authority in " + dir + " needs both " + certFile.getFileName() + " and " + keyFile.getFileName()
+                    + "; restore the missing one from a backup, or remove both to start over with new device certificates");
         }
         KeyPair kp = rsa(keyBits);
         String cn = "JTAK CA " + Long.toHexString(RNG.nextLong() & 0xffffffL).toUpperCase(Locale.ROOT);
@@ -94,9 +101,29 @@ public final class CertAuthority {
                 extension("2.5.29.14", false, Der.octets(ski)));
         X509Certificate c = sign(subject, subject, kp.getPublic(), kp.getPrivate(), now.minus(Duration.ofDays(1)),
                 now.plus(Duration.ofDays(CA_VALIDITY_DAYS)), ext);
-        writePrivate(keyFile, Pem.privateKey(kp.getPrivate()));
-        writePublic(certFile, Pem.certificate(c));
+        replaceFiles(dir, Pem.certificate(c), Pem.privateKey(kp.getPrivate()));
         return new CertAuthority(dir, c, kp.getPrivate(), keyBits);
+    }
+
+    /** Replaces the authority's certificate and key in a folder together. */
+    public static void replaceFiles(Path dir, String certificatePem, String keyPem) throws IOException {
+        PrivateFiles.replace(new PrivateFiles.Content(dir.resolve("ca-key.pem"), keyPem.getBytes(StandardCharsets.US_ASCII), true),
+                new PrivateFiles.Content(dir.resolve("ca.pem"), certificatePem.getBytes(StandardCharsets.US_ASCII), false));
+    }
+
+    /** True when the private key belongs to the certificate, which a test signature shows. */
+    public static boolean belongTogether(X509Certificate cert, PrivateKey key) throws GeneralSecurityException {
+        if (!key.getAlgorithm().equals(cert.getPublicKey().getAlgorithm())) {
+            return false;
+        }
+        byte[] text = "certificate and key".getBytes(StandardCharsets.US_ASCII);
+        Signature signature = Signature.getInstance(key.getAlgorithm().equals("EC") ? "SHA256withECDSA" : "SHA256withRSA");
+        signature.initSign(key);
+        signature.update(text);
+        byte[] signed = signature.sign();
+        signature.initVerify(cert.getPublicKey());
+        signature.update(text);
+        return signature.verify(signed);
     }
 
     /** Builds a subject name from parts, skipping blank ones. */
@@ -363,16 +390,6 @@ public final class CertAuthority {
         } catch (GeneralSecurityException e) {
             return KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
         }
-    }
-
-    static void writePrivate(Path file, String pem) throws IOException {
-        org.jtak.util.PrivateFiles.write(file, pem);
-    }
-
-    static void writePublic(Path file, String pem) throws IOException {
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(tmp, pem);
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     public static String fingerprint(X509Certificate c) {

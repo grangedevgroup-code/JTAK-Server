@@ -246,7 +246,8 @@ class PagesTest {
             live.expect(404, ADMIN, "PUT", "/Marti/api/subscriptions/none/filter", "<a/>");
             live.expect(404, ADMIN, "DELETE", "/Marti/api/subscriptions/none/filter", null);
             for (String bad : List.of("<a", "<a/>", "<filter><geospatialFilter/></filter>",
-                    "<filter><geospatialFilter><boundingBox minLatitude='x'/></geospatialFilter></filter>")) {
+                    "<filter><geospatialFilter><boundingBox minLatitude='x'/></geospatialFilter></filter>",
+                    "<filter><geospatialFilter><boundingBox minLatitude='NaN' minLongitude='0' maxLatitude='5' maxLongitude='5'/></geospatialFilter></filter>")) {
                 live.expect(400, ADMIN, "PUT", filter, bad);
             }
             live.expect(200, ADMIN, "PUT", filter, "<filter><geospatialFilter><boundingBox minLatitude='0' minLongitude='0' maxLatitude='5' maxLongitude='5'/>"

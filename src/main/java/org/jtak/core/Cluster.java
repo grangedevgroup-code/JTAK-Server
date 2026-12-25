@@ -5,6 +5,7 @@ import org.jtak.Server;
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.WebSocket;
+import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.store.Collection;
 import org.jtak.util.Json;
@@ -922,17 +923,7 @@ public final class Cluster {
         try {
             var caCert = Pem.readCertificates(Json.str(cc, "ca", "")).getFirst();
             var caKey = Pem.readPrivateKey(Json.str(cc, "caKey", ""));
-            java.security.Signature sig =
-                    java.security.Signature.getInstance(
-                            caKey.getAlgorithm().equals("EC")
-                                    ? "SHA256withECDSA"
-                                    : "SHA256withRSA");
-            sig.initSign(caKey);
-            sig.update(new byte[] {1, 2, 3});
-            byte[] s = sig.sign();
-            sig.initVerify(caCert.getPublicKey());
-            sig.update(new byte[] {1, 2, 3});
-            if (!sig.verify(s)) {
+            if (!CertAuthority.belongTogether(caCert, caKey)) {
                 throw new IllegalArgumentException("the cluster code's CA key does not match its certificate");
             }
             missionKey = Base64.getUrlDecoder().decode(Json.str(cc, "missionKey", ""));
@@ -944,8 +935,7 @@ public final class Cluster {
             throw new IllegalArgumentException("the cluster code has no signing keys");
         }
         Path certs = server.dataDir.resolve("certs");
-        writeSecret(certs.resolve("ca-key.pem"), Json.str(cc, "caKey", "").getBytes(StandardCharsets.US_ASCII));
-        Files.writeString(certs.resolve("ca.pem"), Json.str(cc, "ca", ""));
+        CertAuthority.replaceFiles(certs, Json.str(cc, "ca", ""), Json.str(cc, "caKey", ""));
         writeSecret(certs.resolve("mission-token.key"), missionKey);
         writeSecret(certs.resolve("oauth-token.key"), oauthKey);
         Files.deleteIfExists(certs.resolve("server.pem"));

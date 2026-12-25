@@ -235,15 +235,6 @@ public final class Meshtastic {
         return String.format("!%08x", n & 0xffffffffL);
     }
 
-    /** The node number in an id like !a1b2c3d4, or -1. */
-    public static long parseNodeId(String s) {
-        String t = s == null ? "" : s.strip().replaceFirst("^!", "");
-        if (t.isEmpty() || t.length() > 8 || !t.matches("[0-9a-fA-F]+")) {
-            return -1;
-        }
-        return Long.parseLong(t, 16);
-    }
-
     public static String teamName(int n) {
         return n > 0 && n < TEAMS.size() ? TEAMS.get(n) : "Cyan";
     }
@@ -280,7 +271,11 @@ public final class Meshtastic {
         void accept(Field f);
     }
 
+    // Reads a message's fields, where null stands for a field that should have held a message and did not.
     static void fields(byte[] b, FieldFn fn) {
+        if (b == null) {
+            throw new IllegalArgumentException("meshtastic: malformed message");
+        }
         int p = 0;
         while (p < b.length) {
             long[] kv = varint(b, p);

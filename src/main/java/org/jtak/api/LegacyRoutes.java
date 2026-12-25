@@ -792,19 +792,16 @@ final class LegacyRoutes {
         if (gf == null) {
             return Response.json(400, Json.map("error", "the filter has no geospatialFilter"));
         }
-        List<Client.Box> boxes = new ArrayList<>();
-        for (Xml b : gf.all("boundingBox")) {
-            try {
-                boxes.add(new Client.Box(Double.parseDouble(b.attr("minLatitude")), Double.parseDouble(b.attr("minLongitude")),
-                        Double.parseDouble(b.attr("maxLatitude")), Double.parseDouble(b.attr("maxLongitude"))));
-            } catch (NumberFormatException e) {
-                return Response.json(400, Json.map("error", "a boundingBox has a value that is not a number"));
-            }
+        Client.AreaFilter filter;
+        try {
+            filter = Client.AreaFilter.read(gf);
+        } catch (IllegalArgumentException e) {
+            return Response.json(400, Json.map("error", e.getMessage()));
         }
-        if (boxes.isEmpty()) {
+        if (filter.boxes().isEmpty()) {
             return Response.json(400, Json.map("error", "the filter has no boundingBox"));
         }
-        c.geoFilter = boxes;
+        c.geoFilter = filter;
         return Response.empty(200);
     }
 }

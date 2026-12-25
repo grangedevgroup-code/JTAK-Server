@@ -27,6 +27,7 @@ public final class Broker implements AutoCloseable {
     private static final int CONNECT_WAIT_MS = 20_000;
 
     private static final int OUTBOX_PACKETS = 512;
+    static final int MAX_SUBSCRIPTIONS = 256;
     // MQTT lets a client go silent for one and a half keep-alive periods, or 30 minutes when it sets none.
     private static final double KEEP_ALIVE_GRACE = 1.5;
     private static final int NO_KEEP_ALIVE_TIMEOUT_MS = 30 * 60_000;
@@ -259,11 +260,12 @@ public final class Broker implements AutoCloseable {
         while (r.more()) {
             String f = r.string();
             r.u8();
-            if (!Packets.validFilter(f)) {
+            boolean isNew = !s.subs.contains(f);
+            if (!Packets.validFilter(f) || isNew && s.subs.size() >= MAX_SUBSCRIPTIONS) {
                 codes.write(0x80);
                 continue;
             }
-            if (!s.subs.contains(f)) {
+            if (isNew) {
                 s.subs.add(f);
             }
             codes.write(0);

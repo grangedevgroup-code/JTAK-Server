@@ -28,14 +28,6 @@ final class AdminCommands {
     record Result(int code, String out, String err, Map<String, String> values, Map<String, byte[]> files) {
     }
 
-    // True for the commands this class runs.
-    static boolean handles(String cmd) {
-        return switch (cmd) {
-            case "init", "user", "users", "package", "qr", INSTALL_PREPARE, ADD_HOST_NAMES -> true;
-            default -> false;
-        };
-    }
-
     static Result run(Server s, String cmd, List<String> rest, Map<String, String> opts, List<String> flags) {
         ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
         ByteArrayOutputStream errBytes = new ByteArrayOutputStream();

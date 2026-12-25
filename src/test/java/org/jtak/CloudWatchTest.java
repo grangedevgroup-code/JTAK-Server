@@ -48,6 +48,56 @@ class CloudWatchTest {
     }
 
     @Test
+    void aFailedSendIsReportedAndItsCountsAreSentLater() throws Exception {
+        LinkedBlockingQueue<String> got = new LinkedBlockingQueue<>();
+        int[] answer = {500};
+        HttpServer cw = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        cw.createContext("/", x -> {
+            got.add(URLDecoder.decode(new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+            byte[] out = "<Error>out of order</Error>".getBytes(StandardCharsets.UTF_8);
+            x.sendResponseHeaders(answer[0], out.length);
+            x.getResponseBody().write(out);
+            x.close();
+        });
+        cw.start();
+        try {
+            Config c = new Config();
+            c.cloudwatch = new HashMap<>(Json.map("enabled", true, "region", "us-test-1", "accessKeyId", "AKID", "secretAccessKey", "SKEY",
+                    "endpoint", "http://127.0.0.1:" + cw.getAddress().getPort() + "/"));
+            CloudWatch w = new CloudWatch(() -> c);
+            java.lang.reflect.Field next = CloudWatch.class.getDeclaredField("nextRun");
+            next.setAccessible(true);
+            double[] sent = {5};
+            w.samples = () -> List.of(new CloudWatch.Sample("uptime_seconds", "gauge", 1.5, List.of("node", "")),
+                    new CloudWatch.Sample("sent_total", "counter", sent[0], List.of()));
+            String said = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, w::job).getMessage();
+            assertEquals("CloudWatch answered 500: <Error>out of order</Error>", said);
+            assertEquals(said, w.status().get("lastError"));
+            assertTrue(got.take().contains("Value=1.5&MetricData.member.1.Unit=Seconds"));
+            w.job();
+            assertTrue(got.isEmpty(), "metrics were sent again before the next step");
+
+            sent[0] = 7;
+            next.set(w, Instant.EPOCH);
+            org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, w::job);
+            assertTrue(got.take().contains("MetricData.member.2.Value=2&"));
+            answer[0] = 200;
+            sent[0] = 10;
+            next.set(w, Instant.EPOCH);
+            w.job();
+            assertTrue(got.take().contains("MetricData.member.2.Value=5&"), "the counts of the failed send were lost");
+            assertEquals("", w.status().get("lastError"));
+
+            sent[0] = 3;
+            next.set(w, Instant.EPOCH);
+            w.job();
+            assertTrue(got.take().contains("MetricData.member.2.Value=3&"), "a counter that started over was sent as a negative number");
+        } finally {
+            cw.stop(0);
+        }
+    }
+
+    @Test
     void metricsAreSignedBatchedAndCountersSendDeltas() throws Exception {
         LinkedBlockingQueue<Map<String, Object>> got = new LinkedBlockingQueue<>();
         HttpServer cw = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

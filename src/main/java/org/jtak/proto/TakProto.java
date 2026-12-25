@@ -288,11 +288,11 @@ public final class TakProto {
                 case CotEventField.START -> e.start = Instant.ofEpochMilli(r.varint());
                 case CotEventField.STALE -> e.stale = Instant.ofEpochMilli(r.varint());
                 case CotEventField.HOW -> e.how = r.string();
-                case CotEventField.LAT -> e.lat = r.dbl();
-                case CotEventField.LON -> e.lon = r.dbl();
-                case CotEventField.HAE -> e.hae = r.dbl();
-                case CotEventField.CE -> e.ce = r.dbl();
-                case CotEventField.LE -> e.le = r.dbl();
+                case CotEventField.LAT -> e.lat = CotEvent.finite(r.dbl(), 0);
+                case CotEventField.LON -> e.lon = CotEvent.finite(r.dbl(), 0);
+                case CotEventField.HAE -> e.hae = CotEvent.finite(r.dbl(), CotEvent.UNKNOWN);
+                case CotEventField.CE -> e.ce = CotEvent.finite(r.dbl(), CotEvent.UNKNOWN);
+                case CotEventField.LE -> e.le = CotEvent.finite(r.dbl(), CotEvent.UNKNOWN);
                 case CotEventField.DETAIL -> {
                     Wire.Reader d = r.sub();
                     while (d.next()) {
@@ -358,9 +358,9 @@ public final class TakProto {
         double course = 0;
         while (t.next()) {
             if (t.field == TrackField.SPEED) {
-                speed = t.dbl();
+                speed = CotEvent.finite(t.dbl(), 0);
             } else if (t.field == TrackField.COURSE) {
-                course = t.dbl();
+                course = CotEvent.finite(t.dbl(), 0);
             } else {
                 t.skip();
             }
@@ -393,16 +393,6 @@ public final class TakProto {
         ByteArrayOutputStream o = new ByteArrayOutputStream(payload.length + 6);
         o.write(MAGIC);
         o.writeBytes(Wire.varintBytes(payload.length));
-        o.writeBytes(payload);
-        return o.toByteArray();
-    }
-
-    /** Frames a payload for a UDP or multicast mesh datagram. */
-    public static byte[] meshFrame(byte[] payload) {
-        ByteArrayOutputStream o = new ByteArrayOutputStream(payload.length + 3);
-        o.write(MAGIC);
-        o.write(VERSION);
-        o.write(MAGIC);
         o.writeBytes(payload);
         return o.toByteArray();
     }

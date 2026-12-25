@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import org.jtak.util.PrivateFiles;
 
 /** Opens and closes the server's ports in whichever firewall is active. */
 public final class Firewall {
@@ -237,9 +238,9 @@ public final class Firewall {
             String before = conf;
             String add = (conf.endsWith("\n") ? "" : "\n") + PF_MARK + "\nanchor \"" + TAG + "\"\nload anchor \""
                     + TAG + "\" from \"" + PF_RULES + "\"\n";
-            Files.writeString(PF_CONF, conf + add, StandardCharsets.UTF_8);
+            PrivateFiles.update(PF_CONF, conf + add);
             if (in.run("pfctl", "-nf", PF_CONF.toString()) != 0) {
-                Files.writeString(PF_CONF, before, StandardCharsets.UTF_8);
+                PrivateFiles.update(PF_CONF, before);
                 in.run("pfctl", "-a", TAG, "-f", PF_RULES.toString());
                 return;
             }
@@ -297,7 +298,7 @@ public final class Firewall {
                         }
                         kept.append(line).append('\n');
                     }
-                    Files.writeString(PF_CONF, kept.toString(), StandardCharsets.UTF_8);
+                    PrivateFiles.update(PF_CONF, kept.toString());
                     in.run("pfctl", "-f", PF_CONF.toString());
                     Files.deleteIfExists(PF_RULES);
                 }

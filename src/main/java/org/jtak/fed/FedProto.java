@@ -256,10 +256,6 @@ public final class FedProto {
         return Instant.ofEpochMilli(Math.max(0, ms));
     }
 
-    private static double finite(double v, double def) {
-        return Double.isFinite(v) ? v : def;
-    }
-
     private static void decodeGeo(Wire.Reader r, Event f) {
         CotEvent e = new CotEvent();
         GeoExtras extras = new GeoExtras();
@@ -271,18 +267,18 @@ public final class FedProto {
                 case GeoField.TIME -> e.time = time(r.varint());
                 case GeoField.START -> e.start = time(r.varint());
                 case GeoField.STALE -> e.stale = time(r.varint());
-                case GeoField.LAT -> e.lat = finite(r.dbl(), 0);
-                case GeoField.LON -> e.lon = finite(r.dbl(), 0);
+                case GeoField.LAT -> e.lat = CotEvent.finite(r.dbl(), 0);
+                case GeoField.LON -> e.lon = CotEvent.finite(r.dbl(), 0);
                 case GeoField.HAE -> {
-                    e.hae = finite(r.dbl(), CotEvent.UNKNOWN);
+                    e.hae = CotEvent.finite(r.dbl(), CotEvent.UNKNOWN);
                     hae = true;
                 }
                 case GeoField.CE -> {
-                    e.ce = finite(r.dbl(), CotEvent.UNKNOWN);
+                    e.ce = CotEvent.finite(r.dbl(), CotEvent.UNKNOWN);
                     ce = true;
                 }
                 case GeoField.LE -> {
-                    e.le = finite(r.dbl(), CotEvent.UNKNOWN);
+                    e.le = CotEvent.finite(r.dbl(), CotEvent.UNKNOWN);
                     le = true;
                 }
                 case GeoField.UID -> e.uid = r.string();
@@ -292,8 +288,8 @@ public final class FedProto {
                 case GeoField.BATTERY -> extras.battery = (int) r.varint();
                 case GeoField.LOCATION_SOURCE -> extras.locationSource = r.string();
                 case GeoField.ALTITUDE_SOURCE -> extras.altitudeSource = r.string();
-                case GeoField.SPEED -> extras.speed = finite(r.dbl(), 0);
-                case GeoField.COURSE -> extras.course = finite(r.dbl(), 0);
+                case GeoField.SPEED -> extras.speed = CotEvent.finite(r.dbl(), 0);
+                case GeoField.COURSE -> extras.course = CotEvent.finite(r.dbl(), 0);
                 case GeoField.DEST_UID -> extras.uids.add(r.string());
                 case GeoField.DEST_CALLSIGN -> extras.callsigns.add(r.string());
                 case GeoField.FEED_UID -> f.feedUid = r.string();

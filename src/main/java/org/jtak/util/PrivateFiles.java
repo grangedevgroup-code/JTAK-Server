@@ -13,13 +13,17 @@ import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.nio.file.attribute.UserPrincipalLookupService;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.logging.Logger;
 
@@ -40,25 +44,74 @@ public final class PrivateFiles {
 
     // Replaces the file with these bytes through a temporary file that is restricted before any byte is written.
     public static void write(Path file, byte[] data) throws IOException {
-        Path dir = file.toAbsolutePath().getParent();
-        Files.createDirectories(dir);
-        Path tmp = createRestricted(dir, file.getFileName().toString());
+        replace(new Content(file, data, true));
+    }
+
+    // The new content of a file, and whether only its owner and administrators may read it.
+    public record Content(Path file, byte[] data, boolean isPrivate) {
+    }
+
+    // Replaces files that belong together, such as a key and its certificate, once all of their new content is on disk.
+    public static void replace(Content... files) throws IOException {
+        Map<Path, Path> ready = new LinkedHashMap<>();
         try {
-            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                ByteBuffer b = ByteBuffer.wrap(data);
-                while (b.hasRemaining()) {
-                    ch.write(b);
-                }
-                ch.force(true);
+            for (Content c : files) {
+                Path dir = c.file().toAbsolutePath().getParent();
+                Files.createDirectories(dir);
+                Path tmp = c.isPrivate() ? createRestricted(dir, c.file().getFileName().toString()) : createReadable(c.file());
+                ready.put(tmp, c.file());
+                fill(tmp, c.data());
             }
-            try {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            for (Map.Entry<Path, Path> e : ready.entrySet()) {
+                moveOver(e.getKey(), e.getValue());
             }
+        } finally {
+            for (Path tmp : ready.keySet()) {
+                Files.deleteIfExists(tmp);
+            }
+        }
+    }
+
+    // Replaces the text of a system file, keeping its owner, its permissions and any link that leads to it.
+    public static void update(Path file, String text) throws IOException {
+        Path real = file.toRealPath();
+        PosixFileAttributes old = Files.readAttributes(real, PosixFileAttributes.class);
+        Path tmp = createRestricted(real.getParent(), real.getFileName().toString());
+        try {
+            fill(tmp, text.getBytes(StandardCharsets.UTF_8));
+            PosixFileAttributeView view = Files.getFileAttributeView(tmp, PosixFileAttributeView.class);
+            view.setOwner(old.owner());
+            view.setGroup(old.group());
+            view.setPermissions(old.permissions());
+            moveOver(tmp, real);
         } finally {
             Files.deleteIfExists(tmp);
         }
+    }
+
+    private static void fill(Path file, byte[] data) throws IOException {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer b = ByteBuffer.wrap(data);
+            while (b.hasRemaining()) {
+                ch.write(b);
+            }
+            ch.force(true);
+        }
+    }
+
+    private static void moveOver(Path from, Path to) throws IOException {
+        try {
+            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    // Creates an empty file next to its final place with the permissions other new files get.
+    private static Path createReadable(Path file) throws IOException {
+        Path tmp = file.toAbsolutePath().resolveSibling(file.getFileName() + ".tmp");
+        Files.write(tmp, new byte[0]);
+        return tmp;
     }
 
     private static Path createRestricted(Path dir, String name) throws IOException {

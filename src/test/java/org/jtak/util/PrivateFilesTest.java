@@ -15,7 +15,9 @@ import java.util.Locale;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 public class PrivateFilesTest {
     // Accounts that a private file must never let in on an English Windows runner.
@@ -56,5 +58,40 @@ public class PrivateFilesTest {
         try (Stream<Path> left = Files.list(dir)) {
             assertEquals(List.of(f), left.toList(), "a temporary file was left behind");
         }
+    }
+
+    @Test
+    void filesThatBelongTogetherAreReplacedTogether(@TempDir Path dir) throws Exception {
+        Path key = dir.resolve("key.pem");
+        Path cert = dir.resolve("cert.pem");
+        PrivateFiles.replace(content(key, "old key", true), content(cert, "old cert", false));
+        assertPrivate(key);
+        assertThrows(java.io.IOException.class,
+                () -> PrivateFiles.replace(content(key, "new key", true), content(cert.resolve("inside a file"), "new cert", false)));
+        assertEquals(List.of("old key", "old cert"), List.of(Files.readString(key), Files.readString(cert)));
+        PrivateFiles.replace(content(key, "new key", true), content(cert, "new cert", false));
+        assertEquals(List.of("new key", "new cert"), List.of(Files.readString(key), Files.readString(cert)));
+        try (Stream<Path> all = Files.list(dir)) {
+            assertEquals(2, all.count(), "a temporary file was left behind");
+        }
+    }
+
+    @Test
+    void anUpdatedSystemFileKeepsItsLinkAndPermissions(@TempDir Path dir) throws Exception {
+        assumeTrue(Files.getFileAttributeView(dir, PosixFileAttributeView.class) != null, "this system has no POSIX permissions");
+        Path real = Files.writeString(Files.createDirectory(dir.resolve("real")).resolve("pf.conf"), "pass all\n");
+        Files.setPosixFilePermissions(real, PosixFilePermissions.fromString("rw-r-----"));
+        Path link = Files.createSymbolicLink(dir.resolve("pf.conf"), real);
+        PrivateFiles.update(link, "block all\n");
+        assertTrue(Files.isSymbolicLink(link), "the link was replaced by a file");
+        assertEquals("block all\n", Files.readString(real));
+        assertEquals("rw-r-----", PosixFilePermissions.toString(Files.getPosixFilePermissions(real)));
+        try (Stream<Path> all = Files.list(real.getParent())) {
+            assertEquals(List.of(real), all.toList(), "a temporary file was left behind");
+        }
+    }
+
+    private static PrivateFiles.Content content(Path file, String text, boolean isPrivate) {
+        return new PrivateFiles.Content(file, text.getBytes(StandardCharsets.UTF_8), isPrivate);
     }
 }

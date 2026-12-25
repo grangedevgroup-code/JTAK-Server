@@ -86,7 +86,7 @@ public final class Apk {
         }
         long labelRef = 0;
         long iconRef = 0;
-        List<String> strs = new ArrayList<>();
+        Strings strs = Strings.NONE;
         int off = u16(b, 2);
         while (off + 8 <= b.length) {
             int type = u16(b, off);
@@ -96,16 +96,7 @@ public final class Apk {
                 break;
             }
             if (type == 0x0001) {
-                long count = u32(b, off + 8);
-                long flags = u32(b, off + 16);
-                long start = u32(b, off + 20);
-                boolean utf8 = (flags & 0x100) != 0;
-                if (count > 100_000 || off + hsize + count * 4 > off + size || off + start > b.length) {
-                    break;
-                }
-                for (int i = 0; i < count; i++) {
-                    strs.add(string(b, (int) (off + start + u32(b, off + hsize + i * 4)), utf8));
-                }
+                strs = Strings.at(b, off);
             } else if (type == 0x0102) {
                 long name = u32(b, off + 20);
                 int attrStart = u16(b, off + 24);
@@ -114,7 +105,7 @@ public final class Apk {
                 if (attrSize == 0) {
                     attrSize = 20;
                 }
-                String el = name < strs.size() ? strs.get((int) name) : "";
+                String el = strs.get(name);
                 String metaName = "";
                 String metaValue = "";
                 for (int i = 0; i < attrCount; i++) {
@@ -126,14 +117,14 @@ public final class Apk {
                     long raw = u32(b, a + 8);
                     int dtype = b[a + 15] & 0xff;
                     long data = u32(b, a + 16);
-                    String attr = an < strs.size() ? strs.get((int) an) : "";
+                    String attr = strs.get(an);
                     String val = "";
-                    if (raw != 0xffffffffL && raw < strs.size()) {
-                        val = strs.get((int) raw);
+                    if (raw < strs.count()) {
+                        val = strs.get(raw);
                     } else if (dtype == 0x10 || dtype == 0x11) {
                         val = String.valueOf((int) data);
-                    } else if (dtype == 0x03 && data < strs.size()) {
-                        val = strs.get((int) data);
+                    } else if (dtype == 0x03) {
+                        val = strs.get(data);
                     }
                     switch (el + "/" + attr) {
                         case "manifest/package" -> pkg = val;
@@ -197,12 +188,33 @@ public final class Apk {
             len = (len & 0x7fff) << 16 | u16(b, off + 2);
             i += 2;
         }
-        return i + len * 2 > b.length ? "" : new String(b, i, len * 2, StandardCharsets.UTF_16LE);
+        return i + len * 2L > b.length ? "" : new String(b, i, len * 2, StandardCharsets.UTF_16LE);
+    }
+
+    /** A table of texts that reads each one only when asked, since many entries may share one long text. */
+    private record Strings(byte[] file, int entries, long texts, long count, boolean utf8) {
+        static final Strings NONE = new Strings(new byte[0], 0, 0, 0, false);
+
+        // Reads the table's header at this offset, using the field positions of Android's string pool chunk.
+        @SuppressWarnings("checkstyle:magicnumber")
+        static Strings at(byte[] b, int off) {
+            int header = u16(b, off + 2);
+            long room = Math.max(0, (u32(b, off + 4) - header) / 4);
+            return new Strings(b, off + header, off + u32(b, off + 20), Math.min(u32(b, off + 8), room), (u32(b, off + 16) & 0x100) != 0);
+        }
+
+        String get(long i) {
+            if (i < 0 || i >= count) {
+                return "";
+            }
+            long start = texts + u32(file, (int) (entries + i * 4));
+            return start >= file.length ? "" : string(file, (int) start, utf8);
+        }
     }
 
     /** Values from an APK's compiled resource table, enough to resolve a label and an icon. */
     static final class Resources {
-        final List<String> pool = new ArrayList<>();
+        private Strings pool = Strings.NONE;
         final java.util.Map<Long, List<long[]>> values = new java.util.HashMap<>();
 
         static Resources parse(byte[] b) {
@@ -217,8 +229,8 @@ public final class Apk {
                 if (size < 8 || off + size > b.length) {
                     break;
                 }
-                if (type == 0x0001 && r.pool.isEmpty()) {
-                    pool(b, off, r.pool);
+                if (type == 0x0001 && r.pool == Strings.NONE) {
+                    r.pool = Strings.at(b, off);
                 } else if (type == 0x0200) {
                     r.pkg(b, off, (int) size);
                 }
@@ -248,7 +260,7 @@ public final class Apk {
                     int density = u16(b, off + 20 + 14);
                     boolean sparse = (flags & 0x01) != 0;
                     boolean off16 = (flags & 0x02) != 0;
-                    int limit = (int) Math.min(count, 65536);
+                    int limit = (int) Math.clamp((csize - hsize) / (off16 ? 2 : 4), 0, Math.min(count, 65536));
                     for (int i = 0; i < limit; i++) {
                         int idx;
                         long eo;
@@ -292,20 +304,6 @@ public final class Apk {
             }
         }
 
-        // Reads a string pool chunk at the offsets Android's format fixes.
-        @SuppressWarnings("checkstyle:magicnumber")
-        private static void pool(byte[] b, int off, List<String> out) {
-            int hsize = u16(b, off + 2);
-            long count = u32(b, off + 8);
-            long flags = u32(b, off + 16);
-            long start = u32(b, off + 20);
-            boolean utf8 = (flags & 0x100) != 0;
-            int limit = (int) Math.min(count, 1_000_000);
-            for (int i = 0; i < limit; i++) {
-                out.add(Apk.string(b, (int) (off + start + u32(b, off + hsize + i * 4)), utf8));
-            }
-        }
-
         /** The text of a string resource, following references, or empty. */
         String string(long id) {
             for (int depth = 0; depth < 8; depth++) {
@@ -314,8 +312,8 @@ public final class Apk {
                     return "";
                 }
                 long[] v = vs.getFirst();
-                if (v[0] == 0x03 && v[1] < pool.size()) {
-                    return pool.get((int) v[1]);
+                if (v[0] == 0x03) {
+                    return pool.get(v[1]);
                 }
                 if (v[0] != 0x01) {
                     return "";
@@ -331,8 +329,8 @@ public final class Apk {
             int bestDensity = -1;
             List<long[]> vs = values.getOrDefault(id, List.of());
             for (long[] v : vs) {
-                if (v[0] == 0x03 && v[1] < pool.size()) {
-                    String path = pool.get((int) v[1]);
+                if (v[0] == 0x03) {
+                    String path = pool.get(v[1]);
                     int d = (int) v[2];
                     int rank = d == 0xffff || d == 0xfffe ? 0 : d;
                     if (path.endsWith(".png") && rank > bestDensity) {

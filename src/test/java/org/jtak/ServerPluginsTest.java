@@ -117,6 +117,45 @@ class ServerPluginsTest {
     }
 
     @Test
+    void aPluginOnAServerWithOnlyHttpsGetsItsHttpsAddress() throws Exception {
+        try (LiveServer live = new LiveServer(c -> {
+            c.httpPort = 0;
+            c.bind = "0.0.0.0";
+        })) {
+            apply(live, show(live, "show", "", "1"));
+            logged(live, "show", "url https://127.0.0.1:" + live.config.httpsPort + " stream wss://127.0.0.1:" + live.config.httpsPort + "/api/stream");
+        }
+    }
+
+    @Test
+    void aPluginThatIgnoresStoppingIsEnded() throws Exception {
+        try (LiveServer live = new LiveServer(c -> { })) {
+            Path work = Files.createDirectories(live.server.plugins.pluginDir("stubborn"));
+            Files.writeString(work.resolve("Stubborn.java"), """
+                    public class Stubborn {
+                        public static void main(String[] args) throws Exception {
+                            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                                while (true) {
+                                    java.util.concurrent.locks.LockSupport.park();
+                                }
+                            }));
+                            System.out.println("pid " + ProcessHandle.current().pid() + ".");
+                            Thread.sleep(Long.MAX_VALUE);
+                        }
+                    }
+                    """);
+            apply(live, new ServerPlugins.Def("stubborn", "java", List.of("Stubborn.java"), "", Map.of(), false, List.of(), true));
+            logged(live, "stubborn", "pid ");
+            String log = live.server.plugins.logs("stubborn").toString();
+            int start = log.indexOf("pid ") + "pid ".length();
+            ProcessHandle process = ProcessHandle.of(org.jtak.util.Numbers.wholeNumber(log.substring(start, log.indexOf('.', start)))).orElseThrow();
+            assertTrue(live.server.plugins.setEnabled("stubborn", false));
+            process.onExit().get(START_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertFalse(process.isAlive());
+        }
+    }
+
+    @Test
     void aPluginThatStopsIsStartedAgain() throws Exception {
         try (LiveServer live = new LiveServer(c -> { })) {
             ServerPlugins plugins = live.server.plugins;

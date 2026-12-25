@@ -12,10 +12,12 @@ import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.store.Files;
 import org.jtak.store.History;
+import org.jtak.util.PrivateFiles;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.PrivateKey;
@@ -203,7 +205,7 @@ public final class Server implements AutoCloseable {
                     1,
                     CERTIFICATE_CHECK_EVERY.toMinutes(),
                     java.util.concurrent.TimeUnit.MINUTES);
-            jobs.scheduleAtFixedRate(this::scheduledJobs, 60 - java.time.LocalTime.now().getSecond(), 60,
+            jobs.scheduleAtFixedRate(org.jtak.core.Jobs.repeatable("scheduled jobs", this::scheduledJobs), 60 - java.time.LocalTime.now().getSecond(), 60,
                     java.util.concurrent.TimeUnit.SECONDS);
             broker.addListener(history::record);
             loadServerCert();
@@ -483,29 +485,13 @@ public final class Server implements AutoCloseable {
         Path dir = dataDir.resolve("certs");
         Path certFile = dir.resolve("server.pem");
         Path keyFile = dir.resolve("server-key.pem");
-        Set<String> hosts = hostNames();
-        boolean reissue = true;
-        if (!force && java.nio.file.Files.exists(certFile) && java.nio.file.Files.exists(keyFile)) {
-            X509Certificate c = Pem.readCertificates(java.nio.file.Files.readString(certFile)).getFirst();
-            boolean fresh =
-                    c.getNotAfter()
-                            .toInstant()
-                            .isAfter(Instant.now().plus(Duration.ofDays(CERT_RENEW_BEFORE_DAYS)));
-            boolean sameCa = CertAuthority.signed(c, ca.cert());
-            boolean covers = certCovers(c);
-            if (fresh && sameCa && covers) {
-                serverCert = c;
-                serverKey = Pem.readPrivateKey(java.nio.file.Files.readString(keyFile));
-                reissue = false;
-            }
-        }
-        if (reissue) {
-            CertAuthority.Issued is = ca.issueServer("takserver", new ArrayList<>(hosts),
-                    Duration.ofDays(config.serverDays));
+        if (force || !reuseServerCert(certFile, keyFile)) {
+            Set<String> hosts = hostNames();
+            CertAuthority.Issued is = ca.issueServer("takserver", new ArrayList<>(hosts), Duration.ofDays(config.serverDays));
+            PrivateFiles.replace(new PrivateFiles.Content(keyFile, Pem.privateKey(is.key()).getBytes(StandardCharsets.US_ASCII), true),
+                    new PrivateFiles.Content(certFile, Pem.certificate(is.cert()).getBytes(StandardCharsets.US_ASCII), false));
             serverCert = is.cert();
             serverKey = is.key();
-            java.nio.file.Files.writeString(certFile, Pem.certificate(serverCert));
-            org.jtak.util.PrivateFiles.write(keyFile, Pem.privateKey(serverKey));
             LOG.info("issued server certificate for " + hosts);
         }
         X509Certificate[] chain = {serverCert, ca.cert()};
@@ -518,6 +504,27 @@ public final class Server implements AutoCloseable {
         } else {
             serverKeys.set(serverKey, chain);
             enrollKeys.set(serverKey, chain);
+        }
+    }
+
+    // Uses the saved server certificate, or returns false when a new one is needed.
+    private boolean reuseServerCert(Path certFile, Path keyFile) {
+        if (!java.nio.file.Files.exists(certFile) || !java.nio.file.Files.exists(keyFile)) {
+            return false;
+        }
+        try {
+            X509Certificate cert = Pem.readCertificates(java.nio.file.Files.readString(certFile)).getFirst();
+            PrivateKey key = Pem.readPrivateKey(java.nio.file.Files.readString(keyFile));
+            boolean isFresh = cert.getNotAfter().toInstant().isAfter(Instant.now().plus(Duration.ofDays(CERT_RENEW_BEFORE_DAYS)));
+            if (!isFresh || !CertAuthority.signed(cert, ca.cert()) || !certCovers(cert) || !CertAuthority.belongTogether(cert, key)) {
+                return false;
+            }
+            serverCert = cert;
+            serverKey = key;
+            return true;
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            LOG.log(Level.WARNING, "the server certificate in " + certFile + " cannot be used, so a new one is made", e);
+            return false;
         }
     }
 
@@ -600,7 +607,7 @@ public final class Server implements AutoCloseable {
         cluster.start();
         startLocalAgentIfPrivileged();
         AdminRequests.prepare(dataDir);
-        jobs.scheduleWithFixedDelay(() -> AdminRequests.serve(this), 0, ADMIN_REQUEST_POLL.toMillis(),
+        jobs.scheduleWithFixedDelay(org.jtak.core.Jobs.repeatable("command line requests", () -> AdminRequests.serve(this)), 0, ADMIN_REQUEST_POLL.toMillis(),
                 java.util.concurrent.TimeUnit.MILLISECONDS);
         LOG.info("JTAK Server " + version + " started: tcp=" + c.tcpPort + " tls=" + c.tlsPort + " udp=" + c.udpPort
                 + " http=" + c.httpPort + " https=" + c.httpsPort + " enroll=" + c.enrollPort);
@@ -609,21 +616,6 @@ public final class Server implements AutoCloseable {
     private void start(StreamServer s) {
         s.start();
         listeners.add(s);
-    }
-
-    /** Ports the listeners actually bound, useful when a port was set to pick any free one. */
-    public List<Integer> boundPorts() {
-        List<Integer> out = new ArrayList<>();
-        for (AutoCloseable l : listeners) {
-            if (l instanceof StreamServer s) {
-                out.add(s.port());
-            } else if (l instanceof HttpServer h) {
-                out.add(h.port());
-            } else if (l instanceof UdpServer u) {
-                out.add(u.port());
-            }
-        }
-        return out;
     }
 
     public List<AutoCloseable> listeners() {

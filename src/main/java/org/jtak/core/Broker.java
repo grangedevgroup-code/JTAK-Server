@@ -59,8 +59,8 @@ public final class Broker {
 
     public Broker(Supplier<Config> config) {
         this.config = config;
-        timer.scheduleAtFixedRate(this::sweep, 5, 5, TimeUnit.SECONDS);
-        timer.scheduleWithFixedDelay(this::repeat, 1, 1, TimeUnit.SECONDS);
+        timer.scheduleAtFixedRate(Jobs.repeatable("closing idle connections", this::sweep), 5, 5, TimeUnit.SECONDS);
+        timer.scheduleWithFixedDelay(Jobs.repeatable("repeating alerts", this::repeat), 1, 1, TimeUnit.SECONDS);
     }
 
     private final List<java.util.function.BiConsumer<Message, CotEvent.Dest>> undelivered =
@@ -263,7 +263,7 @@ public final class Broker {
                 return;
             }
             case "t-x-c-f" -> {
-                c.geoFilter = geoFilter(e);
+                limitArea(c, e);
                 return;
             }
             case "t-x-c-m" -> {
@@ -387,25 +387,14 @@ public final class Broker {
         this.qos = q;
     }
 
-    private static List<Client.Box> geoFilter(CotEvent e) {
-        Xml sub = e.detail.child("subscription");
-        Xml gf = sub == null ? null : sub.child("geospatialFilter");
-        if (gf == null) {
-            return null;
-        }
-        List<Client.Box> boxes = new ArrayList<>();
-        for (Xml b : gf.all("boundingBox")) {
-            boxes.add(new Client.Box(num(b.attr("minLatitude")), num(b.attr("minLongitude")),
-                    num(b.attr("maxLatitude")), num(b.attr("maxLongitude"))));
-        }
-        return boxes.isEmpty() ? null : boxes;
-    }
-
-    private static double num(String s) {
+    // Sets or clears the areas a device wants events from, keeping the old ones when the request cannot be read.
+    private static void limitArea(Client c, CotEvent request) {
+        Xml subscription = request.detail.child("subscription");
         try {
-            return Double.parseDouble(s);
-        } catch (NumberFormatException e) {
-            return 0;
+            Client.AreaFilter filter = Client.AreaFilter.read(subscription == null ? null : subscription.child("geospatialFilter"));
+            c.geoFilter = filter.boxes().isEmpty() ? null : filter;
+        } catch (IllegalArgumentException e) {
+            LOG.warning("ignored an area filter from " + c.describe() + " because " + e.getMessage());
         }
     }
 
@@ -549,9 +538,7 @@ public final class Broker {
             if (t != null && !targets.contains(t)) {
                 targets.add(t);
             } else if (t == null) {
-                for (var l : undelivered) {
-                    l.accept(m, d);
-                }
+                notDelivered(m, d);
             }
         }
         java.util.function.BiPredicate<Message, Client> gate = deliveryFilter;
@@ -569,6 +556,16 @@ public final class Broker {
                 continue;
             }
             deliver(t, m, forClients);
+        }
+    }
+
+    private void notDelivered(Message m, CotEvent.Dest recipient) {
+        for (java.util.function.BiConsumer<Message, CotEvent.Dest> l : undelivered) {
+            try {
+                l.accept(m, recipient);
+            } catch (RuntimeException e) {
+                LOG.log(java.util.logging.Level.WARNING, "could not keep message " + m.event.uid + " for a recipient who is offline", e);
+            }
         }
     }
 
@@ -599,7 +596,7 @@ public final class Broker {
         route(Message.server(e));
     }
 
-    private void sweep() {
+    void sweep() {
         Instant now = Instant.now();
         latest.values().removeIf(m -> m.event.isStale(now) && (m.from == null || m.from.isClosed()));
         repeating.values().removeIf(m -> m.from != null && m.from.isClosed() && m.event.isStale(now));
@@ -615,7 +612,7 @@ public final class Broker {
         }
     }
 
-    private void repeat() {
+    void repeat() {
         long now = System.nanoTime();
         if (now - lastRepeat < TimeUnit.SECONDS.toNanos(repeaterSeconds)) {
             return;

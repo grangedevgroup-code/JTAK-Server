@@ -17,6 +17,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -198,6 +199,29 @@ class Http2FramesTest {
                 p.send(wrong[0], Http2.END_HEADERS, wrong[1], NOTHING);
                 assertEquals(Http2.PROTOCOL_ERROR, p.next(Http2.GOAWAY).number(4), "headers were cut by " + wrong[0]);
             }
+        }
+    }
+
+    @Test
+    void nothingIsAddedToARequestThatEnded() throws Exception {
+        CountDownLatch isRead = new CountDownLatch(1);
+        CountDownLatch isOver = new CountDownLatch(1);
+        try (Peer p = clientOf(s -> {
+            isRead.await();
+            echo(s);
+            isOver.await();
+        })) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            p.send(Http2.DATA, Http2.END_STREAM, 1, "hello".getBytes(StandardCharsets.US_ASCII));
+            p.send(Http2.DATA, 0, 1, " again".getBytes(StandardCharsets.US_ASCII));
+            p.send(Http2.PING, 0, 0, new byte[8]);
+            p.next(Http2.PING);
+            isRead.countDown();
+            assertEquals("hello", new String(p.next(Http2.DATA).data, StandardCharsets.US_ASCII), "data sent after the end was read");
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            assertEquals(Http2.PROTOCOL_ERROR, p.next(Http2.GOAWAY).number(4), "a request that ended was opened again while it was answered");
+        } finally {
+            isOver.countDown();
         }
     }
 

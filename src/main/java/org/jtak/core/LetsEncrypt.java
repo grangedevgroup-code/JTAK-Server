@@ -7,6 +7,7 @@ import org.jtak.net.Tls;
 import org.jtak.pki.Acme;
 import org.jtak.pki.Pem;
 import org.jtak.util.Json;
+import org.jtak.util.PrivateFiles;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -162,13 +163,13 @@ public final class LetsEncrypt {
             return new KeyPair(pub, priv);
         }
         KeyPair k = ecKey();
-        writePrivate(p, k.getPrivate());
-        Files.writeString(certDir.resolve("acme-account.pub"), Pem.encode("PUBLIC KEY", k.getPublic().getEncoded()));
+        PrivateFiles.replace(new PrivateFiles.Content(p, Pem.privateKey(k.getPrivate()).getBytes(StandardCharsets.US_ASCII), true),
+                new PrivateFiles.Content(pubFile, Pem.encode("PUBLIC KEY", k.getPublic().getEncoded()).getBytes(StandardCharsets.US_ASCII), false));
         return k;
     }
 
     private static void writePrivate(Path p, PrivateKey k) throws IOException {
-        org.jtak.util.PrivateFiles.write(p, Pem.privateKey(k));
+        PrivateFiles.write(p, Pem.privateKey(k));
     }
 
     private SSLContext trust() throws IOException, GeneralSecurityException {

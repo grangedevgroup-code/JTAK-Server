@@ -4,6 +4,7 @@ import org.jtak.core.LetsEncrypt;
 import org.jtak.net.ConnectionGuard;
 import org.jtak.net.Tls;
 import org.jtak.pki.Pem;
+import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -156,6 +157,9 @@ class LetsEncryptTest {
             new Broken("/order", "plain text", 503, "HTTP 503"),
             new Broken(authorization, "{\"status\":\"pending\",\"challenges\":[{\"type\":\"dns-01\"}]}", 200, "no usable http-01"),
             new Broken(authorization, "{\"status\":\"pending\",\"challenges\":[{\"type\":\"http-01\",\"url\":\"https://x\",\"token\":\"../a\"}]}", 200, "no usable http-01"),
+            new Broken(authorization, Json.write(Json.map("status", "invalid", "identifier", Json.map("value", NAME), "challenges",
+                List.of(Json.map("type", "http-01", "url", authority.url("/challenge/" + NAME), "token", "t", "error", Json.map("detail", "wrong answer"))))),
+                200, NAME + " failed validation: wrong answer"),
             new Broken("/order/1", "{\"status\":\"invalid\"}", 200, "order became invalid"),
             new Broken("/certificate", "not a certificate", 200, "not PEM"));
         for (Broken b : broken) {

@@ -3,6 +3,7 @@ package org.jtak.util;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -187,7 +188,7 @@ public final class Json {
                             throw new ParseException("bad unicode escape", i);
                         }
                         try {
-                            b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                            b.append((char) HexFormat.fromHexDigits(s, i, i + 4));
                         } catch (NumberFormatException ex) {
                             throw new ParseException("bad unicode escape", i);
                         }

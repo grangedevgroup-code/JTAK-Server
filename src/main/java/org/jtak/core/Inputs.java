@@ -35,7 +35,7 @@ import java.util.logging.Logger;
 public final class Inputs {
     private static final Logger LOG = Logger.getLogger(Inputs.class.getName());
     public static final List<String> PROTOCOLS = List.of("tcp", "stcp", "tls", "ssl", "udp", "mcast");
-    private static final int SYNC_LIMIT = 20000;
+    static final int SYNC_LIMIT = 20000;
     private static final Duration SYNC_RETENTION = Duration.ofHours(1);
 
     private final Collection store;
@@ -71,6 +71,7 @@ public final class Inputs {
         public final AtomicInteger clients = new AtomicInteger();
         private Instant first;
         private Instant last;
+        private boolean hasArea;
         private double minLat;
         private double maxLat;
         private double minLon;
@@ -85,17 +86,16 @@ public final class Inputs {
             Instant now = Instant.now();
             if (first == null) {
                 first = now;
-                minLat = maxLat = e.lat;
-                minLon = maxLon = e.lon;
             }
             messages.incrementAndGet();
             bytes.addAndGet(size);
             last = now;
             if (e.lat != 0 || e.lon != 0) {
-                minLat = Math.min(minLat, e.lat);
-                maxLat = Math.max(maxLat, e.lat);
-                minLon = Math.min(minLon, e.lon);
-                maxLon = Math.max(maxLon, e.lon);
+                minLat = hasArea ? Math.min(minLat, e.lat) : e.lat;
+                maxLat = hasArea ? Math.max(maxLat, e.lat) : e.lat;
+                minLon = hasArea ? Math.min(minLon, e.lon) : e.lon;
+                maxLon = hasArea ? Math.max(maxLon, e.lon) : e.lon;
+                hasArea = true;
             }
             if (types.size() < 1000) {
                 types.add(e.type);
@@ -322,13 +322,13 @@ public final class Inputs {
 
     /** Saves a definition, replacing the one stored under a previous key, and restarts listeners. */
     public synchronized Map<String, Object> save(Map<String, Object> def, String replacingKey) {
-        if (replacingKey != null && !replacingKey.equals(key(def))) {
-            store.delete(replacingKey);
-        }
         for (String g : Json.strings(def, "filterGroups")) {
             directory.ensureGroup(g);
         }
         store.put(key(def), def);
+        if (replacingKey != null && !replacingKey.equals(key(def))) {
+            store.delete(replacingKey);
+        }
         sync();
         return store.get(key(def));
     }

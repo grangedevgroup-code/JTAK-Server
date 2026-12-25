@@ -462,7 +462,7 @@ public final class Http2 implements AutoCloseable {
             throw new ProtocolError(COMPRESSION_ERROR, e.getMessage());
         }
         boolean end = (flags & END_STREAM) != 0;
-        Stream s = streams.get(sid);
+        Stream s = receiving(sid);
         if (s == null) {
             if (!server || sid % 2 == 0 || sid <= lastPeerStream) {
                 if (!server) {
@@ -502,6 +502,12 @@ public final class Http2 implements AutoCloseable {
         }
     }
 
+    /** The open stream with this number, or null when there is none or the peer already ended its side. */
+    private Stream receiving(int sid) {
+        Stream s = streams.get(sid);
+        return s == null || s.hasRemoteEnded() ? null : s;
+    }
+
     private void runHandler(Stream s) {
         try {
             handler.handle(s);
@@ -536,7 +542,7 @@ public final class Http2 implements AutoCloseable {
         if (connRecvUnacked.addAndGet(p.length) > RECV_WINDOW_BYTES) {
             throw new ProtocolError(FLOW_CONTROL_ERROR, "the peer sent past the connection window");
         }
-        Stream s = streams.get(sid);
+        Stream s = receiving(sid);
         if (s == null) {
             connectionConsumed(p.length);
             return;
@@ -785,6 +791,10 @@ public final class Http2 implements AutoCloseable {
             unread += data.length;
             unacked += flowBytes - data.length;
             notifyAll();
+        }
+
+        synchronized boolean hasRemoteEnded() {
+            return remoteEnded;
         }
 
         void endRemote() {

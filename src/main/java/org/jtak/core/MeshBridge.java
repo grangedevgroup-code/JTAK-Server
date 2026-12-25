@@ -30,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /** Bridges positions and chat between Meshtastic radios and TAK through an MQTT broker. */
@@ -316,7 +317,17 @@ public final class MeshBridge {
         }
     }
 
-    void inbound(Run r, Packets.Message m) {
+    // Takes in one message, and keeps the connection it came over when the message cannot be handled.
+    private void inbound(Run r, Packets.Message m) {
+        try {
+            read(r, m);
+        } catch (RuntimeException e) {
+            r.bad.incrementAndGet();
+            LOG.log(Level.WARNING, "could not handle a Meshtastic message on " + m.topic(), e);
+        }
+    }
+
+    private void read(Run r, Packets.Message m) {
         String t = m.topic();
         if (t.contains("/2/e/") || t.contains("/2/c/")) {
             try {

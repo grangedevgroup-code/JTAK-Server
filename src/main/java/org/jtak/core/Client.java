@@ -1,9 +1,14 @@
 package org.jtak.core;
 
 import org.jtak.auth.Identity;
+import org.jtak.cot.CotEvent;
+import org.jtak.util.Numbers;
+import org.jtak.util.Xml;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -42,6 +47,26 @@ public final class Client {
         }
     }
 
+    /** The areas a device wants events from, and whether it still wants the positions of all other devices. */
+    public record AreaFilter(List<Box> boxes, boolean allDevices) {
+        /** Reads a geospatialFilter element, which has no areas when it is missing. */
+        public static AreaFilter read(Xml filter) {
+            List<Box> boxes = new ArrayList<>();
+            if (filter == null) {
+                return new AreaFilter(boxes, false);
+            }
+            for (Xml b : filter.all("boundingBox")) {
+                boxes.add(new Box(Numbers.decimal(b.attr("minLatitude")), Numbers.decimal(b.attr("minLongitude")),
+                        Numbers.decimal(b.attr("maxLatitude")), Numbers.decimal(b.attr("maxLongitude"))));
+            }
+            return new AreaFilter(boxes, filter.attr("filterTAKClients").equalsIgnoreCase("false"));
+        }
+
+        boolean wants(CotEvent e) {
+            return !e.type.startsWith("a-") || allDevices && Broker.isSa(e) || boxes.stream().anyMatch(b -> b.contains(e.lat, e.lon));
+        }
+    }
+
     public final String id = Long.toString(IDS.incrementAndGet());
     public final String kind;
     public final String remote;
@@ -69,7 +94,7 @@ public final class Client {
     public volatile boolean relay;
     /** The flow tag added to everything sent on this connection, or null for ordinary clients. */
     public volatile String flowKey;
-    public volatile java.util.List<Box> geoFilter;
+    public volatile AreaFilter geoFilter;
     public final AtomicLong received = new AtomicLong();
     public final AtomicLong sent = new AtomicLong();
     public final AtomicLong dropped = new AtomicLong();
@@ -190,16 +215,8 @@ public final class Client {
 
     /** True when the client's geographic filter lets this position through. */
     public boolean wants(Message m) {
-        java.util.List<Box> boxes = geoFilter;
-        if (boxes == null || boxes.isEmpty() || !m.event.type.startsWith("a-")) {
-            return true;
-        }
-        for (Box b : boxes) {
-            if (b.contains(m.event.lat, m.event.lon)) {
-                return true;
-            }
-        }
-        return false;
+        AreaFilter filter = geoFilter;
+        return filter == null || filter.wants(m.event);
     }
 
     public int queued() {

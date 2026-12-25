@@ -444,4 +444,88 @@ class FederationRolTest {
             assertFalse(f.files.exists(hash), "the federate got a file its sender may not see");
         }
     }
+
+    private static void hasArrived(String mission, String part, String field, String value) throws Exception {
+        FederationTest.await(() -> mission(f, mission) != null
+                && Json.objects(mission(f, mission), part).stream().anyMatch(o -> value.equals(o.get(field))), 10_000);
+    }
+
+    private static void hasEverything(String mission, String parent, String hash) throws Exception {
+        hasArrived(mission, "mapLayers", "name", "Roads");
+        hasArrived(mission, "feeds", "dataFeedUid", "TRAMS");
+        hasArrived(mission, "contents", "hash", hash);
+        FederationTest.await(() -> parent.equals(mission(f, mission).get("parent")), 10_000);
+    }
+
+    @Test
+    void layersFeedsParentsAndExpiryReachTheOtherServer() throws Exception {
+        String branch = "/Marti/api/missions/Op%20Branch";
+        byte[] data = "branch plan".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        e.files.put(data);
+        e.files.record(Json.map("uid", "branch-file", "hash", hash, "name", "plan.txt", "groups", List.of("Blue")));
+        e.inputs.save(Json.map("kind", "feed", "uuid", "TRAMS", "name", "City trams", "type", "Streaming", "authType", "X_509", "tags", List.of("city"),
+                "filterGroups", List.of("Blue"), "enabled", true), null);
+        for (String name : List.of("Op%20Trunk", "Op%20Branch")) {
+            assertEquals(201, call(eHttp, "PUT", "/Marti/api/missions/" + name + "?creatorUid=e-1", null).statusCode());
+        }
+        assertEquals(200, call(eHttp, "PUT", branch + "/parent/Op%20Trunk", null).statusCode());
+        assertEquals(200, call(eHttp, "POST", branch + "/feed?dataFeedUid=TRAMS&filterCallsign=T1", null).statusCode());
+        assertEquals(200, call(eHttp, "PUT", branch + "/contents?creatorUid=e-1", "{\"hashes\":[\"" + hash + "\"]}").statusCode());
+        HttpResponse<String> layer = call(eHttp, "POST", branch + "/maplayers?creatorUid=e-1", "{\"name\":\"Roads\",\"type\":\"WMS\",\"url\":\"https://maps.example/wms\"}");
+        assertEquals(2, layer.statusCode() / 100, layer.body());
+        hasEverything("Op Branch", "Op Trunk", hash);
+        allowDeletes(true);
+        try {
+            assertEquals(200, call(eHttp, "PUT", branch + "/expiration?expiration=4000000000", null).statusCode());
+            FederationTest.await(() -> Json.num(mission(f, "Op Branch"), "expiration", 0) == 4_000_000_000L, 10_000);
+        } finally {
+            allowDeletes(false);
+        }
+        assertEquals("City trams", f.inputs.find("TRAMS", true).get("name"));
+
+        for (String name : List.of("Op Branch", "Op Trunk")) {
+            f.missions.delete(name);
+        }
+        for (boolean isOn : new boolean[] {false, true}) {
+            f.federation.config.update(x -> Json.objects(x, "outgoing").getFirst().put("enabled", isOn));
+            f.federation.apply();
+            FederationTest.await(() -> f.federation.connectedCount() == (isOn ? 1 : 0), 15_000);
+        }
+        hasEverything("Op Branch", "Op Trunk", hash);
+    }
+
+    private static Rol.Program packageProgram(String op, String hash, String to, byte[] data) {
+        Rol.Program p = new Rol.Program(op, "package", Json.map("sha256", hash, "filename", "../pkg?.zip", "senderCallsign", "Echo One", "senderUid", to), List.of("Blue"));
+        return data == null ? p : p.withPayload(List.of(new FigProto.Blob(0, data, "pkg.zip")));
+    }
+
+    @Test
+    void onlyWholeDataPackagesAreTakenFromAFederate() throws Exception {
+        byte[] data = packageData(9);
+        String hash = sha256(data);
+        List<org.jtak.cot.CotEvent> shares = new java.util.concurrent.CopyOnWriteArrayList<>();
+        f.broker.addListener(m -> {
+            if (m.event.type.equals("b-f-t-r") && m.event.detail.child("fileshare").attr("senderCallsign").equals("Echo One")) {
+                shares.add(m.event);
+            }
+        });
+        String to = "{\"uids\":[\"DEVICE-1\"],\"callsigns\":[\"Medic\"]}";
+        Rol rol = e.federation.rol();
+        rol.broadcast(packageProgram("dance", hash, to, data));
+        rol.broadcast(packageProgram("announce", "not-a-hash", to, data));
+        rol.broadcast(packageProgram("announce", hash, to, null));
+        rol.broadcast(packageProgram("announce", "0".repeat(64), to, data));
+        settle();
+        assertEquals(0, shares.size());
+        assertFalse(f.files.exists(hash));
+        rol.broadcast(packageProgram("announce", hash, to, data));
+        rol.broadcast(packageProgram("announce", hash, "not json", null));
+        FederationTest.await(() -> shares.size() == 2, 10_000);
+        assertTrue(f.files.exists(hash));
+        assertEquals(List.of("DEVICE-1", "Medic"), shares.getFirst().destinations().stream().map(d -> d.uid + d.callsign).toList());
+        assertEquals(List.of(), shares.getLast().destinations());
+        String name = shares.getFirst().detail.child("fileshare").attr("filename");
+        assertEquals(".._pkg_.zip", name);
+    }
 }

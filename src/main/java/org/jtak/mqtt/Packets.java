@@ -154,7 +154,7 @@ public final class Packets {
 
     static boolean validTopic(String t) {
         return !t.isEmpty()
-                && t.length() <= MAX_TOPIC_BYTES
+                && t.getBytes(StandardCharsets.UTF_8).length <= MAX_TOPIC_BYTES
                 && t.indexOf('+') < 0
                 && t.indexOf('#') < 0
                 && t.indexOf('\0') < 0;

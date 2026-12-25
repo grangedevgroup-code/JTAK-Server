@@ -3,6 +3,7 @@ package org.jtak.store;
 import org.jtak.util.Json;
 
 import java.io.BufferedOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
@@ -253,10 +254,13 @@ public final class Collection {
     /** Rewrites the log with only the live records. */
     public synchronized void compact() throws IOException {
         Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
-        try (OutputStream w = new BufferedOutputStream(Files.newOutputStream(tmp))) {
+        try (FileOutputStream file = new FileOutputStream(tmp.toFile()); OutputStream w = new BufferedOutputStream(file)) {
             for (Map.Entry<String, Map<String, Object>> e : data.entrySet()) {
                 w.write(line(Json.map("k", e.getKey(), "v", e.getValue())));
             }
+            w.flush();
+            // Without this a power cut after the move can leave an empty file.
+            file.getFD().sync();
         }
         if (out != null) {
             out.close();

@@ -3,6 +3,7 @@ package org.jtak.fed;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
 
@@ -31,6 +33,7 @@ import org.jtak.Server;
 import org.jtak.TestPorts;
 import org.jtak.auth.Identity;
 import org.jtak.core.Client;
+import org.jtak.core.Message;
 import org.jtak.core.Missions;
 import org.jtak.cot.CotEvent;
 import org.jtak.http2.Grpc;
@@ -249,6 +252,46 @@ class FederatePeerTest {
         } finally {
             bystander.close();
             disabled(false);
+        }
+    }
+
+    // What a partner that takes Blue for one hop, Red for three and no alerts gets of an event.
+    private static FedProto.Event sent(CotEvent e, Client from, int hops, String feed, String... groups) {
+        Federation.Policy policy = new Federation.Policy("id", "peer", "", List.of(), List.of("Blue", "Red"), Map.of(), false, false, 3, Map.of("Blue", 1), true, false, false);
+        Client link = new Client("federate", "test", Identity.anonymous("Blue"), recorder(new ArrayList<>()), QUEUE);
+        Message m = new Message(e, from, Set.of(groups));
+        m.hops = hops;
+        m.feed = feed;
+        return server.federation.outEvent(new Federation.Session(link, "incoming", "v2", policy, null), m);
+    }
+
+    private static CotEvent of(String type) {
+        return CotEvent.create("OUT-1", type, 60);
+    }
+
+    @Test
+    void onlyEventsThePartnerMaySeeAreSent() throws Exception {
+        for (String type : List.of("t-x-c-t", "t-x-takp-v", "b-a-o-tbl", "t-x-d-d")) {
+            assertNull(sent(of(type), null, 0, "", "Blue"), type);
+        }
+        assertEquals(List.of("Blue", "Red"), sent(of("a-f-G"), null, 0, "", "Red", "Blue", "Green").groups);
+        assertEquals(List.of("Red"), sent(of("a-f-G"), null, 1, "", "Red", "Blue").groups, "Blue went further than one hop");
+        assertNull(sent(of("a-f-G"), null, 1, "", "Blue"));
+        assertNull(sent(of("a-f-G"), null, 3, "", "Red"), "an event went further than the partner's limit");
+
+        CotEvent gone = of("t-x-d-d");
+        gone.detail.add("link").attr("uid", "GONE-1").attr("type", "a-f-G");
+        FedProto.Event deletion = sent(gone, null, 0, "", "Blue");
+        assertEquals(List.of("GONE-1", FedProto.DELETE), List.of(deletion.contact.uid(), deletion.contact.operation()));
+        Client partner = new Client("federate", "test", Identity.anonymous("Blue"), recorder(new ArrayList<>()), QUEUE);
+        assertNull(sent(gone, partner, 0, "", "Blue"), "a partner removed a contact at another partner");
+
+        assertEquals("feed-1", sent(of("a-f-G"), null, 0, "feed-1", "Blue").feedUid);
+        server.federation.config.update(x -> x.put("allowDataFeedFederation", false));
+        try {
+            assertEquals("", sent(of("a-f-G"), null, 0, "feed-1", "Blue").feedUid);
+        } finally {
+            server.federation.config.update(x -> x.put("allowDataFeedFederation", true));
         }
     }
 

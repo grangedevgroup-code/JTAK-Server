@@ -35,6 +35,15 @@ public final class LogFile extends Handler {
         size = Files.size(file);
     }
 
+    // A log that cannot be rotated keeps growing, so no message is lost.
+    private void tryToRotate() {
+        try {
+            rotate();
+        } catch (IOException e) {
+            reportError("could not start a new log file", e, ErrorManager.GENERIC_FAILURE);
+        }
+    }
+
     private void rotate() throws IOException {
         out.close();
         try {
@@ -65,7 +74,7 @@ public final class LogFile extends Handler {
         try {
             byte[] b = getFormatter().format(r).getBytes(StandardCharsets.UTF_8);
             if (size > 0 && size + b.length > limit) {
-                rotate();
+                tryToRotate();
             }
             out.write(b);
             out.flush();
