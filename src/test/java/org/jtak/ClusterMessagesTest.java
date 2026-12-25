@@ -168,8 +168,10 @@ class ClusterMessagesTest {
         String more = "https://127.0.0.1:" + ServerTest.freePort();
         try (Node two = new Node(live.config.httpPort, hello("two", url))) {
             assertTrue(two.next("\"t\":\"members\"").contains("" + closedPort));
-            two.say("t", "members", "urls", List.of("", "http://plain.example", more, url));
+            String broken = "https://[broken";
+            two.say("t", "members", "urls", List.of("", "http://plain.example", more, url, broken));
             live.until(ADMIN, "/api/cluster", more);
+            live.until(ADMIN, "/api/cluster", "Expected closing bracket");
         }
         Map<String, Object> saved = live.server.config().cluster;
         assertEquals(List.of(url), Json.strings(saved, "members"));

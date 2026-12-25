@@ -533,6 +533,41 @@ class FederationRolTest {
         hasEverything("Op Branch", "Op Trunk", hash);
     }
 
+    @Test
+    void packagesReachDevicesNamedByIdAndUnknownFilesStayPlainEvents() throws Exception {
+        byte[] data = packageData(11);
+        String hash = sha256(data);
+        assertEquals(200, uploadPackage(data, hash, null).statusCode());
+        try (FederationTest.Tak te = new FederationTest.Tak(TCP.get("Echo"));
+                FederationTest.Tak tf = new FederationTest.Tak(TCP.get("Foxtrot"))) {
+            te.sa("ID-SENDER", "IdSender");
+            tf.sa("ID-RECEIVER", "IdReceiver");
+            FederationTest.await(() -> e.broker.byCallsign("IdReceiver") != null, 5000);
+            for (String sent : List.of(hash, "1".repeat(64))) {
+                org.jtak.cot.CotEvent share = share(sent, "IdSender", "IdReceiver");
+                share.detail.child("marti").child("dest").attr("callsign", "").attr("uid", "ID-RECEIVER");
+                share.detail.child("fileshare").attr("sizeInBytes", "unknown");
+                te.out.write(share.toXmlString().getBytes(StandardCharsets.UTF_8));
+                te.out.flush();
+                org.jtak.cot.CotEvent got = nextShare(tf);
+                assertNotNull(got, "the receiver never got the share of " + sent);
+                String size = got.detail.child("fileshare").attr("sizeInBytes");
+                assertEquals(sent.equals(hash) ? "5000" : "unknown", size);
+            }
+            assertTrue(f.files.exists(hash));
+        }
+    }
+
+    @Test
+    void aFederatedMissionKeepsItsInvitationRuleAndFilesStillToCome() throws Exception {
+        toFoxtrot("create", "mission", Json.map("name", "Closed Op", "inviteOnly", true));
+        String missing = "2".repeat(64);
+        contentChange("Closed Op", "ADD_CONTENT", List.of(missing, "not a hash"), List.of(""));
+        settle();
+        assertEquals(true, mission(f, "Closed Op").get("inviteOnly"));
+        assertEquals(List.of(missing), Json.objects(mission(f, "Closed Op"), "contents").stream().map(c -> c.get("hash")).toList());
+    }
+
     private static Rol.Program packageProgram(String op, String hash, String to, byte[] data) {
         Rol.Program p = new Rol.Program(op, "package", Json.map("sha256", hash, "filename", "../pkg?.zip", "senderCallsign", "Echo One", "senderUid", to), List.of("Blue"));
         return data == null ? p : p.withPayload(List.of(new FigProto.Blob(0, data, "pkg.zip")));

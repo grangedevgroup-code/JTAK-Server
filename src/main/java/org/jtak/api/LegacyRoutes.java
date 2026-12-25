@@ -32,10 +32,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 import java.util.zip.ZipEntry;
@@ -481,6 +483,7 @@ final class LegacyRoutes {
             }
         }
         Map<String, byte[]> out = new LinkedHashMap<>();
+        Set<String> names = new HashSet<>();
         long unpacked = 0;
         if (data.length > 4 && data[0] == 'P' && data[1] == 'K') {
             try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(data))) {
@@ -499,7 +502,7 @@ final class LegacyRoutes {
                         }
                         b.write(buf, 0, n);
                     }
-                    out.put(safeName(ze.getName()), b.toByteArray());
+                    out.put(Packages.freeName(safeName(ze.getName()), names), b.toByteArray());
                 }
             }
             if (!out.isEmpty()) {

@@ -21,6 +21,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -32,6 +33,7 @@ class MeshBridgeTest {
     private static final long RIDGE = 0x0a0b0c0dL;
     private static final long VIPER = 0x0a0b0c0eL;
     private static final long WAIT_MILLIS = 10_000;
+    private static final long NAME_WAIT_SECONDS = 40;
     private static final String ADMIN = LiveServer.ADMIN;
     private static final String TOPIC = "msh/US/2/e/LongFast/!1";
     private static final String STATUS = "/api/meshtastic";
@@ -233,6 +235,34 @@ class MeshBridgeTest {
                 live.until(ADMIN, STATUS, "\"upstreamState\":\"connected\"");
                 assertEquals(1, again.clients());
             }
+        }
+    }
+
+    @Test
+    void theServerTellsRadiosItsName() throws Exception {
+        int port = ServerTest.freePort();
+        try (Broker up = upstream(port);
+             LiveServer live = new LiveServer(c -> {
+                 c.name = "x".repeat(35) + "\u00e9 and more";
+                 c.meshtastic = settings("upstream", "mqtt://gate:open-sesame@127.0.0.1:" + port);
+             });
+             ServerTest.TakClient blair = live.device(LiveServer.BLUE, "M-BLAIR", "BLAIR")) {
+            live.until(ADMIN, STATUS, "\"upstreamState\":\"connected\"");
+            assertEquals(1, up.clients());
+            blair.send(LiveServer.event("OFF-GLOBE", "a-f-G", 120, 20));
+            for (Packets.Message m = published.poll(NAME_WAIT_SECONDS, TimeUnit.SECONDS); m != null; m = published.poll(NAME_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                Meshtastic.Packet p = Meshtastic.Envelope.parse(m.payload()).packet;
+                Meshtastic.Data d = Meshtastic.Data.parse(Meshtastic.crypt(KEY, p.id, p.from, p.encrypted));
+                if (d.portnum == Meshtastic.PORT_ATAK) {
+                    assertFalse(Meshtastic.TakPacket.parse(d.payload).deviceCallsign.equals("OFF-GLOBE"), "a position off the globe went to the radios");
+                    continue;
+                }
+                assertEquals(Meshtastic.PORT_NODEINFO, d.portnum);
+                Meshtastic.User u = Meshtastic.User.parse(d.payload);
+                assertEquals(List.of("!55667788", "x".repeat(35), "TAK"), List.of(u.id, u.longName, u.shortName));
+                return;
+            }
+            throw new AssertionError("the radios never heard the server's name");
         }
     }
 

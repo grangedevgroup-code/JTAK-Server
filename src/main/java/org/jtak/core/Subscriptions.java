@@ -31,6 +31,7 @@ public final class Subscriptions {
     // Reconnects wait from 5 seconds, doubling up to 5 minutes.
     private static final int MIN_BACKOFF_SECONDS = 5;
     private static final int MAX_BACKOFF_SECONDS = 300;
+    private static final int TLS_HANDSHAKE_TIMEOUT_MS = 15_000;
     private static final int COPY_BUFFER_BYTES = 8192;
     private static final Logger LOG = Logger.getLogger(Subscriptions.class.getName());
     public static final List<String> PROTOCOLS = List.of("tcp", "stcp", "tls", "ssl", "udp");
@@ -41,11 +42,9 @@ public final class Subscriptions {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /** One running subscription and its connection state. */
-    public static final class Link {
+    public static final class Link extends org.jtak.net.Stoppable {
         final Map<String, Object> cfg;
-        final AtomicBoolean stop = new AtomicBoolean();
         volatile Client client;
-        volatile Object socket;
         public volatile String state = "CONNECTING";
         public volatile String error = "";
 
@@ -135,12 +134,11 @@ public final class Subscriptions {
     }
 
     private static void stop(Link l) {
-        l.stop.set(true);
+        l.stop();
         Client c = l.client;
         if (c != null) {
             c.close();
         }
-        closeQuietly(l.socket);
     }
 
     private Identity identity(Map<String, Object> m) {
@@ -154,7 +152,7 @@ public final class Subscriptions {
     private void run(Link l) {
         long backoff = 0;
         String uid = Json.str(l.cfg, "uid", "");
-        while (!l.stop.get() && !closed.get()) {
+        while (!l.isStopped() && !closed.get()) {
             String proto = Json.str(l.cfg, "protocol", "tcp");
             String host = Json.str(l.cfg, "host", "");
             int port = (int) Json.num(l.cfg, "port", 0);
@@ -179,11 +177,11 @@ public final class Subscriptions {
                 l.error = "";
                 backoff = 0;
                 synchronized (done) {
-                    while (!done.get() && !l.stop.get()) {
+                    while (!done.get() && !l.isStopped()) {
                         done.wait(1000);
                     }
                 }
-                if (!l.stop.get()) {
+                if (!l.isStopped()) {
                     l.state = "RETRY_SCHEDULED";
                     l.error = "the connection closed";
                 }
@@ -199,11 +197,11 @@ public final class Subscriptions {
                 if (c != null) {
                     c.close();
                 }
-                closeQuietly(l.socket);
+                l.closeSocket();
             }
             backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
             try {
-                for (long waited = 0; waited < backoff * 10 && !l.stop.get(); waited++) {
+                for (long waited = 0; waited < backoff * 10 && !l.isStopped(); waited++) {
                     Thread.sleep(100);
                 }
             } catch (InterruptedException e) {
@@ -218,14 +216,16 @@ public final class Subscriptions {
         Socket s;
         if (proto.equals("tls") || proto.equals("ssl")) {
             SSLSocket ss = (SSLSocket) server.sslContext().getSocketFactory().createSocket();
-            l.socket = ss;
+            l.use(ss);
             ss.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
             ss.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
+            ss.setSoTimeout(TLS_HANDSHAKE_TIMEOUT_MS);
             ss.startHandshake();
+            ss.setSoTimeout(0);
             s = ss;
         } else {
             s = new Socket();
-            l.socket = s;
+            l.use(s);
             s.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         }
         s.setTcpNoDelay(true);
@@ -257,7 +257,7 @@ public final class Subscriptions {
 
     private Client.Sink udpSink(Link l, String host, int port) throws IOException {
         DatagramSocket ds = new DatagramSocket();
-        l.socket = ds;
+        l.use(ds);
         InetSocketAddress to = new InetSocketAddress(host, port);
         if (to.isUnresolved()) {
             ds.close();
@@ -296,13 +296,11 @@ public final class Subscriptions {
         closeQuietly(s);
     }
 
-    private static void closeQuietly(Object o) {
-        if (o instanceof AutoCloseable c) {
-            try {
-                c.close();
-            } catch (Exception e) {
-                LOG.log(Level.FINEST, "close failed", e);
-            }
+    private static void closeQuietly(Socket s) {
+        try {
+            s.close();
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "close failed", e);
         }
     }
 }

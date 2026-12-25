@@ -19,7 +19,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -242,6 +244,128 @@ class DurableStorageTest {
             StreamReader r = new StreamReader(parts, LARGE_EVENT_CHARS);
             assertEquals(event, new String(r.next().data(), StandardCharsets.UTF_8), "cut at " + cut);
             assertEquals(event, new String(r.next().data(), StandardCharsets.UTF_8), "after a cut at " + cut);
+        }
+    }
+
+    // Puts a folder where the data file belongs, so every save fails until the folder is gone.
+    private static Path blockSaving(Path file, Collection c) throws Exception {
+        Files.delete(file);
+        Path inTheWay = Files.createDirectories(file.resolve("in-the-way"));
+        assertThrows(IOException.class, c::compact);
+        return inTheWay;
+    }
+
+    private static void allowSaving(Path inTheWay) throws Exception {
+        Files.delete(inTheWay);
+        Files.delete(inTheWay.getParent());
+    }
+
+    @Test
+    void aChangeThatCouldNotBeSavedIsSavedWithTheNextOne() throws Exception {
+        Path file = dir.resolve("full.jsonl");
+        with(file, c -> {
+            c.put("old", Json.map("text", "old"));
+            c.put("gone", Json.map("text", "gone"));
+            Path inTheWay = blockSaving(file, c);
+            assertThrows(UncheckedIOException.class, () -> c.put("late", Json.map("text", "late")));
+            assertThrows(UncheckedIOException.class, () -> c.delete("gone"));
+            assertEquals("late", Json.str(c.get("late"), "text", ""), "the change stays in use");
+            allowSaving(inTheWay);
+            c.put("next", Json.map("text", "next"));
+        });
+        with(file, c -> assertEquals(List.of("old", "late", "next"), c.keys()));
+    }
+
+    @Test
+    void aChangeThatCouldNotBeSavedIsSavedWhenTheServerStops() throws Exception {
+        Path file = dir.resolve("stop.jsonl");
+        with(file, c -> {
+            Path inTheWay = blockSaving(file, c);
+            assertThrows(UncheckedIOException.class, () -> c.put("late", Json.map("text", "late")));
+            allowSaving(inTheWay);
+        });
+        with(file, c -> assertEquals(List.of("late"), c.keys()));
+        Collection full = new Collection(file);
+        blockSaving(file, full);
+        assertThrows(UncheckedIOException.class, () -> full.put("lost", Json.map("text", "lost")));
+        full.close();
+        try (var left = Files.list(dir)) {
+            assertEquals(List.of("stop.jsonl"), left.map(p -> p.getFileName().toString()).toList(), "a failed save leaves no temporary file");
+        }
+    }
+
+    @Test
+    void otherNodesHearOfAChangeThatCouldNotBeSavedHere() throws Exception {
+        Path file = dir.resolve("node.jsonl");
+        List<String> told = new java.util.ArrayList<>();
+        Collection.hook(dir, (collection, key, value, deleted) -> {
+            told.add(collection + " " + key + " " + deleted);
+            throw new IllegalStateException("the other node is away");
+        });
+        try {
+            with(file, c -> {
+                c.put("a", Json.map("text", "a"));
+                Path inTheWay = blockSaving(file, c);
+                assertThrows(UncheckedIOException.class, () -> c.delete("a"));
+                allowSaving(inTheWay);
+                c.applyRemote("b", Json.map("text", "b"), false);
+                c.applyRemote("b", null, true);
+            });
+        } finally {
+            Collection.hook(dir, null);
+        }
+        assertEquals(List.of("node.jsonl a false", "node.jsonl a true"), told);
+    }
+
+    @Test
+    void aDataFileBelongsToOneCollectionAndNeedsKeys() throws Exception {
+        Path file = dir.resolve("one.jsonl");
+        with(file, c -> {
+            assertThrows(IllegalStateException.class, () -> new Collection(file));
+            assertThrows(IllegalArgumentException.class, () -> c.put("", Json.map()));
+            assertFalse(c.updateIfPresent("none", r -> r));
+            c.close();
+            assertThrows(IllegalStateException.class, () -> c.put("late", Json.map()));
+        });
+        Files.writeString(file, "{\"k\":\"\",\"v\":{}}\nnot json\n\n{\"k\":\"kept\",\"v\":{}}");
+        with(file, c -> assertEquals(List.of("kept"), c.keys()));
+        Path folder = Files.createDirectories(dir.resolve("two.jsonl"));
+        assertThrows(IOException.class, () -> new Collection(folder));
+        Files.delete(folder);
+        with(folder, c -> assertEquals(0, c.size()));
+    }
+
+    @Test
+    void uploadsAreCheckedAndExpire() throws Exception {
+        Path folder = dir.resolve("uploads");
+        org.jtak.store.Files files = new org.jtak.store.Files(folder);
+        try {
+            Instant now = Instant.now();
+            String hash = files.put("same".getBytes(StandardCharsets.UTF_8)).hash();
+            assertEquals(hash, Json.str(files.record(Json.map("hash", hash)), "uid", ""), "an upload without a uid is named by its hash");
+            assertThrows(org.jtak.store.Files.TooLargeException.class, () -> files.put(new ByteArrayInputStream(new byte[2]), 1));
+            assertThrows(IllegalArgumentException.class, () -> files.blob("../../config.json"));
+            files.record(Json.map("uid", "over", "hash", "", "expiration", now.getEpochSecond() - 60));
+            files.record(Json.map("uid", "later", "hash", "", "expiration", now.getEpochSecond() + 60));
+            assertEquals(1, files.expire(now));
+            assertNull(files.get("over"));
+            files.record(Json.map("uid", "kept", "hash", "", "keywords", List.of("Keep"), "submitted", "2020-01-01T00:00:00Z"));
+            files.record(Json.map("uid", "aged", "hash", "", "submitted", "2020-01-01T00:00:00Z"));
+            files.record(Json.map("uid", "undated", "hash", "", "submitted", "long ago"));
+            Instant cutoff = now.minus(Duration.ofDays(1));
+            assertEquals(1, files.expireOlderThan(cutoff, null, List.of("keep"), h -> false));
+            assertNull(files.get("aged"));
+            assertEquals(1, files.expireOlderThan(cutoff));
+            assertNotNull(files.get("undated"));
+        } finally {
+            files.close();
+        }
+        org.jtak.store.Files again = new org.jtak.store.Files(folder);
+        try {
+            long highest = again.all().stream().mapToLong(m -> Json.num(m, "primaryKey", 0)).max().orElseThrow();
+            assertEquals(highest + 1, Json.num(again.record(Json.map("uid", "new", "hash", "")), "primaryKey", 0));
+        } finally {
+            again.close();
         }
     }
 }

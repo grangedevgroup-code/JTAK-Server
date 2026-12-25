@@ -190,12 +190,16 @@ public final class AgentFiles {
     /** Writes a result through a fresh temp file and a rename so links in the folder are never followed. */
     void writeResult(String id, Map<String, Object> result) throws IOException {
         Path tmp = Files.createTempFile(results(), ".res-", ".tmp");
-        Files.writeString(tmp, Json.write(result), StandardCharsets.UTF_8);
-        if (isRoot()) {
-            perms(tmp, "rw-r-----", group());
+        try {
+            Files.writeString(tmp, Json.write(result), StandardCharsets.UTF_8);
+            if (isRoot()) {
+                perms(tmp, "rw-r-----", group());
+            }
+            Files.move(tmp, results().resolve(id + ".json"), StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(tmp);
         }
-        Files.move(tmp, results().resolve(id + ".json"), StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE);
     }
 
     void trimResults(int keep) throws IOException {

@@ -415,6 +415,14 @@ class PagesTest {
     }
 
     @Test
+    void deviceLogsWithTheSameNameAreAllKept() throws Exception {
+        byte[] zip = MapPointsTest.zip(Map.of("monday/atak.log", "first day", "tuesday/atak.log", "second day"));
+        assertEquals(200, live.send(BLUE, "POST", "/Marti/ErrorLog?uid=TWICE", zip).statusCode());
+        live.get(ADMIN, "/Marti/ErrorLog?uid=TWICE", "\"atak.log\"", "\"atak-2.log\"");
+        live.expect(200, ADMIN, "DELETE", "/Marti/ErrorLog?id=ALL&uid=TWICE", null, "\"deleted\":2");
+    }
+
+    @Test
     void deviceLogsAreUnpackedListedAndDeleted() throws Exception {
         String logs = "/Marti/ErrorLog";
         String sent = "?uid=LOG-UID&callsign=LOGGER&platform=ATAK&majorVersion=5";

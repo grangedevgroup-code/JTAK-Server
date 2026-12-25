@@ -148,4 +148,42 @@ class FirewallTest {
         assertTrue(run("dry-open", "macos").startsWith("MACOS null"));
         run("dry-close", "macos");
     }
+
+    /** Changes the private /etc/pf.conf of the sandbox and shows it after each step. */
+    public static final class PacketFilterProgram {
+        private PacketFilterProgram() {
+        }
+
+        public static void main(String[] args) throws Exception {
+            if (!Files.exists(ChildJava.SANDBOX_MARK)) {
+                throw new IllegalStateException("refusing to change a real firewall");
+            }
+            Path conf = Path.of("/etc/pf.conf");
+            Files.writeString(conf, "block all\npass out");
+            Path data = Path.of(args[0]);
+            Installer installer = new Installer(new Installer.Layout(data, data, data, data, "openbsd"), false);
+            for (int i = 0; i < 2; i++) {
+                Firewall.open(installer, "openbsd", TCP, UDP);
+                System.out.println("OPEN\n" + Files.readString(conf) + "RULES\n" + Files.readString(Path.of("/etc/jtak-pf.conf")));
+            }
+            Firewall.close(installer, "openbsd");
+            System.out.println("CLOSED\n" + Files.readString(conf) + "RULES " + Files.exists(Path.of("/etc/jtak-pf.conf")));
+        }
+    }
+
+    @Test
+    void theOwnRulesOfAPacketFilterStayInPlace() throws Exception {
+        child = new ChildJava(dir.resolve("tools")).sandboxed().tool("pfctl", "echo 'Status: Enabled'");
+        String added = "block all\npass out\n# JTAK Server\nanchor \"jtak\"\nload anchor \"jtak\" from \"/etc/jtak-pf.conf\"\n";
+        String shown = child.run(PacketFilterProgram.class, Map.of(), dir.resolve("data").toString());
+        String rules = "pass in quick proto tcp to port { 8087:8089 8443 } keep state\npass in quick proto udp to port { 8087 } keep state\n";
+        assertEquals(3, shown.split(java.util.regex.Pattern.quote("OPEN\n" + added + "RULES\n"), -1).length, "the anchor was not added exactly once in " + shown);
+        assertTrue(shown.contains(rules) && shown.contains("CLOSED\nblock all\npass out\nRULES false"), shown);
+        List<String> calls = child.calls();
+        assertTrue(calls.containsAll(List.of("pfctl -nf /etc/pf.conf", "pfctl -f /etc/pf.conf", "pfctl -a jtak -f /etc/jtak-pf.conf", "pfctl -a jtak -F rules")), calls.toString());
+        child.tool("pfctl", "[ \"$1\" != -nf ] && echo 'Status: Enabled'");
+        String refused = child.run(PacketFilterProgram.class, Map.of(), dir.resolve("data").toString());
+        assertTrue(refused.contains("OPEN\nblock all\npass outRULES"), "rules the firewall refuses were kept in " + refused);
+        assertEquals(1, child.calls().stream().filter("pfctl -f /etc/pf.conf"::equals).count(), "only removing the rules reloads the firewall");
+    }
 }

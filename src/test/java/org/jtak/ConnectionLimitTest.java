@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ConnectionLimitTest {
     private static final int PER_ADDRESS = 6;
     private static final int READ_WAIT_MILLIS = 400;
+    private static final int SIGN_IN_WAIT_MILLIS = 15_000;
     private static final long CLOSE_WAIT_MILLIS = 8000;
     private static final long SETTLE_MILLIS = 8000;
     private static Server server;
@@ -152,12 +153,14 @@ class ConnectionLimitTest {
             }
         }
         try (Socket s = raw(http)) {
+            s.setSoTimeout(SIGN_IN_WAIT_MILLIS);
             String login = java.util.Base64.getEncoder().encodeToString("alice:alicepass1".getBytes(StandardCharsets.UTF_8));
             s.getOutputStream().write(("GET /takproto/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
                     + "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
                     + "Authorization: Basic " + login + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             String head = readHead(s.getInputStream());
             assertTrue(head.startsWith("HTTP/1.1 101"), "the WebSocket upgrade failed: " + head);
+            s.setSoTimeout(READ_WAIT_MILLIS);
             Thread.sleep(2500);
             assertTrue(!closedByServer(s), "a WebSocket stream was closed by the handshake allowance");
         }

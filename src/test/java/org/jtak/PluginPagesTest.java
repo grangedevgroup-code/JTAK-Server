@@ -29,6 +29,7 @@ class PluginPagesTest {
     private static final String NOBODY = LiveServer.NOBODY;
     private static final int START_MILLIS = 60_000;
     private static final long WAIT_MILLIS = 10_000;
+    private static final long PROBE_MILLIS = 500;
 
     private static ServerPlugins.Def host(LiveServer live, String name, String manifest) throws Exception {
         Path dir = live.server.dataDir.resolve("plugins").resolve(name);
@@ -102,6 +103,25 @@ class PluginPagesTest {
                 .get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
     }
 
+    /** Sends events until the interceptor is asked about one, since it is attached just after its connection opens. */
+    private static void waitUntilAsked(ServerTest.TakClient sender, ServerTest.WsClient asked, String type) throws Exception {
+        String seen = ServerTest.waitFor(() -> {
+            sender.send(LiveServer.event("PROBE", type, 1, 1));
+            return String.valueOf(asked.got.poll(PROBE_MILLIS, TimeUnit.MILLISECONDS));
+        }, "PROBE", WAIT_MILLIS);
+        assertTrue(seen.contains("PROBE"), "the interceptor was never asked");
+    }
+
+    /** The question about an event, past any probe that was still waiting. */
+    private static Map<String, Object> question(ServerTest.WsClient asked, String uid) throws Exception {
+        Object next = asked.got.poll(WAIT_MILLIS, TimeUnit.MILLISECONDS);
+        while (next != null && next.toString().contains("PROBE")) {
+            next = asked.got.poll(WAIT_MILLIS, TimeUnit.MILLISECONDS);
+        }
+        assertTrue(String.valueOf(next).contains(uid), "the interceptor was asked about " + next + " and not " + uid);
+        return Json.parseObject(next.toString());
+    }
+
     @Test
     void aBrokenInterceptorDoesNotStopMessages() throws Exception {
         try (LiveServer live = new LiveServer(c -> { });
@@ -112,13 +132,14 @@ class PluginPagesTest {
             ws.sendBinary(ByteBuffer.wrap(new byte[] {1}), true).get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
             ws.sendText("not json", true).get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
             ws.sendText("{\"id\":999}", true).get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
+            waitUntilAsked(blair, asked, "a-n-A");
             blair.send(LiveServer.event("UNASKED", "a-h-G", 1, 1));
             assertEquals("UNASKED", chief.next("a-h-G", WAIT_MILLIS).uid);
             blair.send(LiveServer.event("SLOW", "a-n-G", 1, 1));
             assertEquals("SLOW", chief.next("a-n-G", WAIT_MILLIS).uid, "an interceptor that never answers held a message back");
-            assertTrue(((String) asked.got.poll(WAIT_MILLIS, TimeUnit.MILLISECONDS)).contains("SLOW"));
+            question(asked, "SLOW");
             blair.send(LiveServer.event("SPOILED", "b-m-p-s-m", 1, 1));
-            Map<String, Object> question = Json.parseObject((String) asked.got.poll(WAIT_MILLIS, TimeUnit.MILLISECONDS));
+            Map<String, Object> question = question(asked, "SPOILED");
             assertEquals(List.of("Blue"), question.get("groups"));
             ws.sendText(LiveServer.json("id", question.get("id"), "action", "replace", "xml", "<event"), true).get(WAIT_MILLIS, TimeUnit.MILLISECONDS);
             CotEvent kept = chief.next("b-m-p-s-m", WAIT_MILLIS);

@@ -21,7 +21,6 @@ public final class Der {
     public static final int OCTET_STRING = 0x04;
     public static final int NULL = 0x05;
     public static final int OID = 0x06;
-    public static final int UTF8 = 0x0c;
     public static final int UTC_TIME = 0x17;
     public static final int GENERALIZED_TIME = 0x18;
     public static final int SEQUENCE = 0x30;
@@ -32,7 +31,7 @@ public final class Der {
     }
 
     public static byte[] tlv(int tag, byte[] value) {
-        ByteArrayOutputStream o = new ByteArrayOutputStream(value.length + 6);
+        ByteArrayOutputStream o = new ByteArrayOutputStream(value.length);
         o.write(tag);
         int n = value.length;
         if (n < 0x80) {
@@ -118,17 +117,10 @@ public final class Der {
         }
         int last = v[bytes - 1] & 0xff;
         int unused = Integer.numberOfTrailingZeros(last);
-        if (last == 0) {
-            unused = 0;
-        }
         byte[] b = new byte[bytes + 1];
         b[0] = (byte) unused;
         System.arraycopy(v, 0, b, 1, bytes);
         return tlv(BIT_STRING, b);
-    }
-
-    public static byte[] utf8(String s) {
-        return tlv(UTF8, s.getBytes(StandardCharsets.UTF_8));
     }
 
     public static byte[] explicit(int n, byte[] inner) {
@@ -190,19 +182,23 @@ public final class Der {
         }
 
         public String oidString() {
-            byte[] v = value();
             StringBuilder b = new StringBuilder();
-            b.append(v[0] / OID_FIRST_ARC_FACTOR).append('.').append(v[0] % OID_FIRST_ARC_FACTOR);
             long acc = 0;
-            for (int k = 1; k < v.length; k++) {
-                acc = (acc << 7) | (v[k] & 0x7f);
-                if ((v[k] & 0x80) == 0) {
-                    b.append('.').append(acc);
+            for (byte part : value()) {
+                acc = (acc << 7) | (part & 0x7f);
+                if ((part & 0x80) == 0) {
+                    b.append(b.isEmpty() ? firstTwoParts(acc) : "." + acc);
                     acc = 0;
                 }
             }
             return b.toString();
         }
+    }
+
+    // The first part of an object id is at most 2, so whatever is left belongs to the second.
+    private static String firstTwoParts(long number) {
+        long first = Math.min(number / OID_FIRST_ARC_FACTOR, 2);
+        return first + "." + (number - first * OID_FIRST_ARC_FACTOR);
     }
 
     /** Thrown on malformed DER. */

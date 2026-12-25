@@ -140,4 +140,17 @@ class OutsideUsersTest {
         live.server.directory.ldap().forget();
         assertEquals(401, page("/api/me", session, null).statusCode());
     }
+
+    @Test
+    void theDirectoryIsTriedFromTheSettingsPage() throws Exception {
+        live.expect(200, ADMIN, "POST", "/api/ldap/test", "{\"username\":\"alice\"}", "\"ok\":true", "Found alice", "\"admin\":false", "[\"Red\"]");
+        live.expect(200, ADMIN, "POST", "/api/ldap/test", "{\"username\":\"nobody\"}", "\"ok\":false", "No such user in the directory.");
+        live.expect(200, ADMIN, "POST", "/api/ldap/test", "{\"username\":\"alice\",\"password\":\"" + DirectoryServer.PASSWORD + "\"}", "\"ok\":true");
+        live.expect(200, ADMIN, "POST", "/api/ldap/test", "{\"username\":\"alice\",\"password\":\"wrong-pass\"}", "\"ok\":false",
+                "The directory refused that user name and password.");
+        live.expect(403, RED, "POST", "/api/ldap/test", "{\"username\":\"alice\"}");
+        live.expect(400, LDAP_USER, "POST", "/api/tokens", "{\"name\":\"mine\"}", "tokens need an account stored on this server");
+        ldap.close();
+        live.expect(200, ADMIN, "POST", "/api/ldap/test", "{\"username\":\"alice\"}", "\"ok\":false", "!No such user");
+    }
 }

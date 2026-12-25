@@ -234,4 +234,48 @@ class DataFolderTest {
         }
         assertFalse(Files.exists(AdminRequests.requests(dir)), "a direct command used the hand-off folder");
     }
+
+    // Reads what a program prints until a line has the text, and returns everything up to there.
+    private static String readUntil(java.io.BufferedReader printed, String text) throws IOException {
+        StringBuilder seen = new StringBuilder();
+        for (String line = printed.readLine(); line != null; line = printed.readLine()) {
+            seen.append(line).append('\n');
+            if (line.contains(text)) {
+                return seen.toString();
+            }
+        }
+        throw new AssertionError("the program ended after " + seen);
+    }
+
+    @Test
+    void theServerProgramRunsUntilItIsStopped(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        Process p = startJtak(dir, "run");
+        try (java.io.BufferedReader printed = p.inputReader(StandardCharsets.UTF_8)) {
+            String log = readUntil(printed, "started: tcp=0");
+            assertTrue(log.contains("created user admin, password saved in"), log);
+            assertTrue(Files.readString(dir.resolve("admin-password.txt")).startsWith("admin\n"));
+            assertThrows(DataFolderLock.InUseException.class, () -> new Server(dir, "test"));
+            p.destroy();
+            assertTrue(p.waitFor(CLI_TIMEOUT_SECONDS, TimeUnit.SECONDS), "the server did not stop");
+        } finally {
+            p.destroyForcibly();
+        }
+        try (Server s = new Server(dir, "test")) {
+            assertNotNull(s.directory.user("admin"), "the stopped server lost the account it made");
+        }
+    }
+
+    @Test
+    void aServerThatCannotOpenItsPortEndsAndSaysWhy(@TempDir Path dir) throws Exception {
+        try (java.net.ServerSocket taken = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            quietConfig(dir);
+            Config c = Config.load(dir.resolve("config.json"));
+            c.tcpPort = taken.getLocalPort();
+            c.save(dir.resolve("config.json"));
+            Cli ended = jtak(dir, "run");
+            assertTrue(ended.code() != 0, ended.output());
+            assertTrue(ended.output().contains(String.valueOf(taken.getLocalPort())), ended.output());
+        }
+    }
 }

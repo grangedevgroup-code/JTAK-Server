@@ -341,4 +341,41 @@ class MapPointsTest {
         assertEquals(400, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", "<iconset", "g/a.png", "a"))).statusCode());
         assertEquals("a", get("/Marti/api/icon/keep-1/g/a.png").body());
     }
+
+    @Test
+    void iconSetsThatCannotBeUsedSayWhy() throws Exception {
+        for (Map.Entry<String, byte[]> bad : Map.of(
+                "the zip has no iconset.xml", zip(Map.of("g/a.png", "a")),
+                "iconset.xml needs a uid", zip(Map.of("iconset.xml", "<iconset uid='../up'/>", "g/a.png", "a")),
+                "the zip has no iconset.xml ", "not a zip".getBytes(StandardCharsets.UTF_8)).entrySet()) {
+            HttpResponse<String> answer = send("POST", "/Marti/api/iconset", "root", bad.getValue());
+            assertEquals(400, answer.statusCode(), answer.body());
+            assertTrue(answer.body().contains(bad.getKey().strip()), answer.body());
+        }
+        Map<String, String> tooMany = new java.util.HashMap<>(Map.of("iconset.xml", "<iconset uid='big-1' name='Big'/>"));
+        for (int i = 0; i < 5000; i++) {
+            tooMany.put("g/" + i + ".png", "");
+        }
+        assertEquals(413, send("POST", "/Marti/api/iconset", "root", zip(tooMany)).statusCode());
+        assertFalse(Files.exists(dir.resolve("iconsets/big-1")));
+    }
+
+    @Test
+    void iconsAreFoundByTheirAddress() throws Exception {
+        String manifest = "<iconset uid='find-1' name=' '/>";
+        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", manifest, "g/a.svg", "<svg/>"))).statusCode());
+        assertTrue(listOf("/api/iconsets").stream().anyMatch(s -> "find-1".equals(s.get("name"))), "a set without a name shows its uid");
+        assertTrue(get("/Marti/api/iconset/all/uid").body().contains("find-1"));
+        assertEquals("/Marti/api/icon/find-1", get("/Marti/api/iconseturl/find-1").body());
+        assertEquals(404, get("/Marti/api/iconseturl/none-1").statusCode());
+        assertEquals("/Marti/api/icon/find-1/g/a.svg", get("/Marti/api/iconurl?iconsetpath=find-1/g/a.svg").body());
+        assertEquals("/Marti/api/icon/find-1/_/a.svg", get("/Marti/api/iconurl?iconsetpath=find-1/a.svg").body());
+        assertEquals("image/svg+xml", get("/Marti/api/icon/find-1/g/a.svg").headers().firstValue("content-type").orElse(""));
+        for (String missing : List.of("/Marti/api/icon/find-1/other/a.svg", "/Marti/api/icon/find-1/_/b.svg", "/Marti/api/icon/none-1/_/a.svg",
+                "/Marti/api/iconurl?iconsetpath=a", "/Marti/api/iconimage?iconsetpath=a/b/c/d", "/Marti/api/iconimage")) {
+            assertEquals(404, get(missing).statusCode(), missing);
+        }
+        assertEquals(400, get("/Marti/api/icon/find-1/g/a%3Fb.png").statusCode());
+        assertEquals(400, get("/Marti/api/iconimage?iconsetpath=find-1/../config.json").statusCode());
+    }
 }

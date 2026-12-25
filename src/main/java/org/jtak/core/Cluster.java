@@ -753,36 +753,39 @@ public final class Cluster {
             Throwable c = e.getCause() == null ? e : e.getCause();
             throw new IOException(c.getMessage() == null ? c.getClass().getSimpleName() : c.getMessage());
         }
-        sock.sendText(hello(), true).join();
-        Map<String, Object> peer;
         try {
-            peer = hello.get(HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
-            sock.abort();
-            throw new IOException("the node did not say hello");
-        }
-        Object lock = new Object();
-        Wire wire = new Wire() {
-            @Override
-            public void sendText(String s) throws IOException {
-                synchronized (lock) {
-                    try {
-                        sock.sendText(s, true).get(60, TimeUnit.SECONDS);
-                    } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
-                        throw new IOException("cluster send failed");
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("interrupted");
+            sock.sendText(hello(), true).join();
+            Map<String, Object> peer;
+            try {
+                peer = hello.get(HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+                throw new IOException("the node did not say hello");
+            }
+            Object lock = new Object();
+            Wire wire = new Wire() {
+                @Override
+                public void sendText(String s) throws IOException {
+                    synchronized (lock) {
+                        try {
+                            sock.sendText(s, true).get(60, TimeUnit.SECONDS);
+                        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+                            throw new IOException("cluster send failed");
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted");
+                        }
                     }
                 }
-            }
 
-            @Override
-            public void close() {
-                sock.abort();
-            }
-        };
-        run(wire, peer, true, target, incoming);
+                @Override
+                public void close() {
+                    sock.abort();
+                }
+            };
+            run(wire, peer, true, target, incoming);
+        } finally {
+            sock.abort();
+        }
     }
 
     private void dialAll() {
@@ -810,7 +813,7 @@ public final class Cluster {
                         dialOnce(target);
                         dialState.put(target, "disconnected");
                         delay = 1000;
-                    } catch (IOException e) {
+                    } catch (IOException | RuntimeException e) {
                         dialState.put(target, e.getMessage() == null ? "failed" : e.getMessage());
                     }
                     Thread.sleep(delay);

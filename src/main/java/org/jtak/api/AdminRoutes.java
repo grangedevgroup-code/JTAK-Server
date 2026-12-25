@@ -1,6 +1,7 @@
 package org.jtak.api;
 
 import org.jtak.Config;
+import org.jtak.SettingsSecrets;
 import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
 import org.jtak.core.Client;
@@ -27,8 +28,6 @@ import static org.jtak.api.Api.USER;
 /** The JSON API behind the web dashboard, plus sign-in and sign-out. */
 final class AdminRoutes {
     private static final int MAX_LOG_LINES = 500;
-    private static final Map<String, String> SECTION_SECRETS =
-            Map.of("oauth", "clientSecret", "cloudwatch", "secretAccessKey", "cluster", "secret", "telegram", "token");
     private static final int DEFAULT_LINK_MINUTES = 30;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(AdminRoutes.class.getName());
     private final Api api;
@@ -485,18 +484,10 @@ final class AdminRoutes {
     }
 
     // A section is replaced whole, so a secret the page was not shown is put back when the page leaves it out.
-    private static void keepSecret(Map<String, Object> sent, Map<String, Object> saved, String section, String secret) {
-        Object value = Json.obj(saved, section).get(secret);
-        if (value != null && sent.get(section) instanceof Map<?, ?>) {
-            Json.obj(sent, section).putIfAbsent(secret, value);
-        }
-    }
-
     private Response putConfig(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
         api.server.changeConfig(c -> {
-            Map<String, Object> saved = c.toJson();
-            SECTION_SECRETS.forEach((section, secret) -> keepSecret(m, saved, section, secret));
+            SettingsSecrets.restore(m, c.toJson());
             List<String> ldapUrls = c.ldapUrls;
             c.apply(m);
             Api.checkLdapAddress(ldapUrls, c, Json.obj(Json.obj(m, "auth"), "ldap").containsKey("bindPassword"));

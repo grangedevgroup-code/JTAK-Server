@@ -753,7 +753,7 @@ public final class MeshBridge {
                 send(r, d);
                 continue;
             }
-            if (e.lat == 0 && e.lon == 0) {
+            if (e.lat == 0 && e.lon == 0 || !org.jtak.util.Geo.isOnGlobe(e.lat, e.lon)) {
                 continue;
             }
             Instant last = r.lastSent.get(e.uid);

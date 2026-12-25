@@ -116,6 +116,54 @@ class TelegramTest {
         }
     }
 
+    @Test
+    void aBotServiceThatAnswersBadlyIsReportedAndTriedAgain() throws Exception {
+        LinkedBlockingQueue<String> answers = new LinkedBlockingQueue<>(List.of("not json", "{\"ok\":false,\"description\":\"bot SECRET123 was blocked\"}",
+                "{\"ok\":true,\"result\":{}}"));
+        HttpServer bot = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        bot.createContext("/", x -> {
+            x.getRequestBody().readAllBytes();
+            boolean isPoll = x.getRequestURI().getPath().endsWith("/getUpdates");
+            String answer = isPoll ? answers.poll() : "{\"ok\":true,\"result\":{\"username\":\"slow_bot\"}}";
+            if (answer == null) {
+                pause();
+            }
+            reply(x, answer == null ? "{\"ok\":true,\"result\":[7,{\"update_id\":1}]}" : answer);
+        });
+        bot.start();
+        Map<String, Object> settings = Json.map("enabled", true, "token", "SECRET123", "chatId", "5", "group", "Blue",
+                "apiUrl", "http://127.0.0.1:" + bot.getAddress().getPort() + "/");
+        java.util.Set<String> errors = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        try (LiveServer live = new LiveServer(c -> c.telegram = settings)) {
+            FederationTest.await(() -> {
+                Map<String, Object> status = live.server.telegram.status();
+                errors.add(Json.str(status, "error", ""));
+                return answers.isEmpty() && errors.size() > 3 && Json.str(status, "error", "").isEmpty();
+            }, 20_000);
+            assertEquals(java.util.Set.of("", "telegram getUpdates: HTTP 200", "telegram getUpdates: bot TOKEN was blocked",
+                    "telegram getUpdates: the answer has no list of messages"), errors);
+            assertEquals("slow_bot", live.server.telegram.status().get("bot"));
+            Config off = Config.load(live.dir.resolve("config.json"));
+            off.telegram = Json.map("enabled", false);
+            live.server.updateConfig(off);
+            FederationTest.await(() -> Boolean.FALSE.equals(live.server.telegram.status().get("running")), 5000);
+            assertEquals("", live.server.telegram.status().get("bot"), "the old bot is still named");
+            java.io.IOException refused = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> live.server.telegram.test("x"));
+            assertTrue(refused.getMessage().startsWith("turn on the Telegram bridge"), refused.getMessage());
+        } finally {
+            bot.stop(0);
+        }
+    }
+
+    // Holds an answer back a little, as a long poll does.
+    private static void pause() {
+        try {
+            TimeUnit.MILLISECONDS.sleep(200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     static void reply(com.sun.net.httpserver.HttpExchange x, String body) throws java.io.IOException {
         byte[] b = body.getBytes(StandardCharsets.UTF_8);
         x.getResponseHeaders().add("Content-Type", "application/json");

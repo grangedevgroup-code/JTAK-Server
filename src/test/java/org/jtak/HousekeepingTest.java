@@ -1,5 +1,8 @@
 package org.jtak;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.List;
@@ -73,6 +76,23 @@ class HousekeepingTest {
         assertNotNull(live.server.files.get("plain"));
         assertNotNull(live.server.missions.get("Kept"));
         assertNull(live.server.missions.get("Over"));
+    }
+
+    @Test
+    void namesOfAVpnAreAddedToTheCertificateOnce() throws Exception {
+        live.server.syncVpnNames();
+        assertEquals(List.of(), live.server.config().extraHostNames);
+        Map<String, Object> tailscale = Json.map("addresses", List.of("100.64.0.7", "127.0.0.1"), "dnsName", "box.net.ts");
+        Map<String, Object> zerotier = Json.map("networks", List.of(Json.map("addresses", List.of("10.9.8.7"))));
+        Path status = Files.createDirectories(live.server.agentFiles.results()).resolve("agent.json");
+        for (String alive : List.of("not a time", Instant.now().minusSeconds(3600).toString(), Instant.now().toString())) {
+            assertEquals(List.of(), live.server.config().extraHostNames);
+            Files.writeString(status, Json.write(Json.map("alive", alive, "vpn", Json.map("tailscale", tailscale, "zerotier", zerotier))));
+            live.server.syncVpnNames();
+        }
+        live.server.syncVpnNames();
+        assertEquals(List.of("100.64.0.7", "box.net.ts", "10.9.8.7"), live.server.config().extraHostNames);
+        assertEquals(live.server.config().extraHostNames, Config.load(live.dir.resolve("config.json")).extraHostNames);
     }
 
     @Test

@@ -39,8 +39,8 @@ public final class Collection {
     private static final ThreadLocal<Boolean> REMOTE = ThreadLocal.withInitial(() -> false);
 
     private OutputStream out;
-    // Set when a write failed partway, so the next record starts on a line of its own.
-    private boolean brokenLine;
+    // Set when a write failed, so the next one saves everything from memory again.
+    private boolean behind;
     private boolean closed;
     private int writes;
     private int skipped;
@@ -184,8 +184,11 @@ public final class Collection {
         Map<String, Object> v = copy(value);
         data.remove(key);
         data.put(key, v);
-        append(Json.map("k", key, "v", v));
-        changed(key, v, false);
+        try {
+            append(Json.map("k", key, "v", v));
+        } finally {
+            changed(key, v, false);
+        }
     }
 
     /** Reads, changes and writes back one record in a single step, starting from an empty record when missing. */
@@ -207,8 +210,11 @@ public final class Collection {
         if (data.remove(key) == null) {
             return false;
         }
-        append(Json.map("k", key, "d", true));
-        changed(key, null, true);
+        try {
+            append(Json.map("k", key, "d", true));
+        } finally {
+            changed(key, null, true);
+        }
         return true;
     }
 
@@ -216,22 +222,23 @@ public final class Collection {
         return Json.parseObject(Json.write(v));
     }
 
+    // A change that cannot be saved stays in memory and is saved with the next one.
     private void append(Map<String, Object> rec) {
         if (closed) {
             throw new IllegalStateException("the data file " + path + " is closed; restart the server");
         }
         try {
+            if (behind) {
+                compact();
+                return;
+            }
             if (out == null) {
                 out = openForAppend();
             }
-            if (brokenLine) {
-                out.write('\n');
-            }
             out.write(line(rec));
-            brokenLine = false;
             writes++;
         } catch (IOException e) {
-            brokenLine = true;
+            behind = true;
             throw new UncheckedIOException(e);
         }
         if (writes > 1000 && writes > data.size() * 4) {
@@ -254,6 +261,23 @@ public final class Collection {
     /** Rewrites the log with only the live records. */
     public synchronized void compact() throws IOException {
         Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+        try {
+            writeAll(tmp);
+            if (out != null) {
+                out.close();
+                out = null;
+            }
+            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            Files.deleteIfExists(tmp);
+            throw e;
+        }
+        writes = data.size();
+        behind = false;
+        out = openForAppend();
+    }
+
+    private void writeAll(Path tmp) throws IOException {
         try (FileOutputStream file = new FileOutputStream(tmp.toFile()); OutputStream w = new BufferedOutputStream(file)) {
             for (Map.Entry<String, Map<String, Object>> e : data.entrySet()) {
                 w.write(line(Json.map("k", e.getKey(), "v", e.getValue())));
@@ -262,17 +286,16 @@ public final class Collection {
             // Without this a power cut after the move can leave an empty file.
             file.getFD().sync();
         }
-        if (out != null) {
-            out.close();
-            out = null;
-        }
-        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        writes = data.size();
-        brokenLine = false;
-        out = openForAppend();
     }
 
     public synchronized void close() throws IOException {
+        if (behind && !closed) {
+            try {
+                compact();
+            } catch (IOException e) {
+                LOG.log(java.util.logging.Level.WARNING, "the last changes to " + path + " could not be saved; free some disk space", e);
+            }
+        }
         if (out != null) {
             out.close();
             out = null;

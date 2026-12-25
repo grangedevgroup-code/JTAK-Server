@@ -3,6 +3,7 @@ package org.jtak;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.jtak.LiveServer.ADMIN;
 import static org.jtak.LiveServer.BLUE;
@@ -19,6 +20,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
 
+import org.jtak.net.Stoppable;
 import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
 import org.jtak.util.Json;
@@ -111,5 +113,25 @@ class SubscriptionsOutTest {
         assertEquals(2, live.server.store("subscriptions-out.jsonl").values().size());
         live.server.subscriptions.start();
         assertEquals("STOPPED", ServerTest.waitFor(() -> Json.str(live.server.subscriptions.list().getFirst(), "state", ""), "STOPPED", WAIT_MS));
+    }
+
+    @Test
+    void aSubscriptionStoppedBeforeItConnectsStaysClosed() throws Exception {
+        Stoppable connection = new Stoppable();
+        connection.closeSocket();
+        try (Socket first = new Socket(); Socket second = new Socket()) {
+            connection.use(first);
+            assertFalse(first.isClosed() || connection.isStopped());
+            connection.stop();
+            assertTrue(first.isClosed() && connection.isStopped());
+            assertEquals("the connection was turned off", assertThrows(IOException.class, () -> connection.use(second)).getMessage());
+            assertTrue(second.isClosed(), "a connection opened after the stop stayed open");
+        }
+        Stoppable stubborn = new Stoppable();
+        stubborn.use(() -> {
+            throw new IOException("cannot close");
+        });
+        stubborn.stop();
+        assertTrue(stubborn.isStopped());
     }
 }

@@ -426,15 +426,6 @@ public final class Config {
 
     /** Settings safe to show to signed-in users, without passwords. */
     public Map<String, Object> publicJson() {
-        Map<String, Object> m = toJson();
-        Json.obj(m, "certificates").remove("password");
-        Json.obj(Json.obj(m, "auth"), "ldap").remove("bindPassword");
-        Json.obj(m, "email").remove("password");
-        Json.obj(m, "metrics").remove("token");
-        Json.obj(m, "oauth").remove("clientSecret");
-        Json.obj(m, "telegram").remove("token");
-        Json.obj(m, "cluster").remove("secret");
-        Json.obj(m, "cloudwatch").remove("secretAccessKey");
-        return m;
+        return SettingsSecrets.hide(toJson());
     }
 }

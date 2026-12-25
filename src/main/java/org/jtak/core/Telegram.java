@@ -195,6 +195,9 @@ public final class Telegram {
         if (cur != null) {
             stop(cur);
             run = null;
+            botName = "";
+            readError = "";
+            sendError = "";
         }
         if (!Json.bool(cfg, "enabled", false) || Json.str(cfg, "token", "").isBlank() || Json.str(cfg, "chatId", "").isBlank()) {
             return;
@@ -274,10 +277,14 @@ public final class Telegram {
         long offset = 0;
         long delay = 1000;
         while (!r.stop) {
-            Object res;
+            List<?> updates;
             try {
-                res = call(r, "getUpdates", Json.map("offset", offset, "timeout", LONG_POLL_SECONDS,
+                Object res = call(r, "getUpdates", Json.map("offset", offset, "timeout", LONG_POLL_SECONDS,
                         "allowed_updates", List.of("message", "edited_message")), Duration.ofSeconds(LONG_POLL_TIMEOUT_SECONDS));
+                if (!(res instanceof List<?> list)) {
+                    throw new IOException("telegram getUpdates: the answer has no list of messages");
+                }
+                updates = list;
                 readError = "";
                 delay = 1000;
             } catch (IOException e) {
@@ -293,10 +300,7 @@ public final class Telegram {
                 delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
                 continue;
             }
-            if (!(res instanceof List<?> ups)) {
-                continue;
-            }
-            for (Object o : ups) {
+            for (Object o : updates) {
                 if (!(o instanceof Map<?, ?> raw)) {
                     continue;
                 }

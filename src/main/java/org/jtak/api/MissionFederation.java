@@ -334,7 +334,7 @@ final class MissionFederation implements Rol.App {
     private boolean createMission(Map<String, Object> md, Rol.Incoming in) {
         String name = Json.str(md, "name", "").strip();
         String t = Json.str(md, "tool", "");
-        if (name.isEmpty() || name.length() > MissionRoutes.MAX_NAME_CHARS || !t.isEmpty() && !t.equals("public")) {
+        if (!MissionRoutes.validName(name) || !t.isEmpty() && !t.equals("public")) {
             return false;
         }
         Map<String, Object> m;

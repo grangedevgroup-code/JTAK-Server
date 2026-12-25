@@ -99,6 +99,9 @@ class ServerPluginsTest {
             for (Map.Entry<String, String> bad : Map.of("rate", "fast", "loud", "maybe", "mode", "medium", "city", " ", "size", "1").entrySet()) {
                 live.expect(400, ADMIN, "PUT", settings, LiveServer.json(bad.getKey(), bad.getValue()));
             }
+            for (String odd : List.of("NaN", "1d", "0x1p3", "Infinity")) {
+                assertEquals("Rate must be a number", plugins.saveSettings("show", Map.of("rate", odd)), odd);
+            }
             assertEquals("setting city is too long", plugins.saveSettings("show", Map.of("city", "x".repeat(9000))));
             assertEquals("no server plugin named none", plugins.saveSettings("none", Map.of()));
             assertNull(plugins.saveSettings("show", Map.of("rate", "", "loud", "true", "mode", "fast", "city", "Olympia", "pin", "1234")));
@@ -112,7 +115,11 @@ class ServerPluginsTest {
             assertTrue(plugins.setEnabled("show", false) && plugins.restart("show"));
             assertEquals("", plugins.httpAddr("show"));
             live.get(ADMIN, "/api/server-plugins", "\"disabled\"");
+            Path token = plugins.pluginDir("Show").resolve(".token");
+            Files.writeString(token, "damaged");
             assertTrue(plugins.setEnabled("show", true));
+            assertEquals("true", ServerTest.waitFor(() -> String.valueOf(!Files.readString(token).equals("damaged")), "true", START_MILLIS));
+            assertEquals(1, live.server.tokens.list(ServerPlugins.user("show")).size(), "the plugin kept its unusable token");
         }
     }
 

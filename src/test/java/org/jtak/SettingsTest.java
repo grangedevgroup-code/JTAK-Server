@@ -67,6 +67,42 @@ class SettingsTest {
     }
 
     @Test
+    void secretsInsideListsAndAddressesAreHiddenToo() throws Exception {
+        List<Map<String, Object>> rules = List.of(Json.map("domain", "a.example", "token", "saved-secret-1"), Json.map("domain", "a.example", "token", "saved-secret-2"),
+                Json.map("domain", "b.example"));
+        live.server.changeConfig(c -> {
+            c.registrationWhitelist = new ArrayList<>(rules);
+            c.meshtastic = Json.map("enabled", false, "upstream", "mqtt://gate:saved-secret@radio.example:1883",
+                    "channels", List.of(Json.map("name", "Team", "key", "c2F2ZWQtc2VjcmV0"), Json.map("name", "LongFast", "key", "AQ==")));
+        });
+        String shown = live.get(ADMIN, "/api/config", "!saved-secret", "!c2F2ZWQtc2VjcmV0", "mqtt://gate:********@radio.example:1883", "AQ==");
+        live.get(ADMIN, "/Marti/api/config", "!saved-secret", "!c2F2ZWQtc2VjcmV0");
+        live.expect(200, ADMIN, "PUT", "/api/config", shown, "saved");
+        assertEquals(rules, live.server.config().registrationWhitelist);
+        assertEquals("mqtt://gate:saved-secret@radio.example:1883", live.server.config().meshtastic.get("upstream"));
+        assertEquals(List.of("c2F2ZWQtc2VjcmV0", "AQ=="), Json.objects(live.server.config().meshtastic, "channels").stream().map(c -> c.get("key")).toList());
+        live.expect(400, ADMIN, "PUT", "/api/config", shown.replace("radio.example", "other.example"), "enter its password again");
+        live.expect(400, ADMIN, "PUT", "/api/config", shown.replace("\"Team\"", "\"Crew\""), "enter the key of the changed entry again");
+        live.expect(200, ADMIN, "PUT", "/api/config", "{\"meshtastic\":{\"upstream\":\"mqtt://gate:entered@other.example\"}}", "saved");
+        assertEquals("mqtt://gate:entered@other.example", live.server.config().meshtastic.get("upstream"));
+    }
+
+    @Test
+    void aSavedSecretIsNeverSentToANewServer() throws Exception {
+        Map<String, String> moved = Map.of("{\"email\":{\"host\":\"mail.other.example\"}}", "the email address changed, so enter its password again",
+                "{\"oauth\":{\"issuer\":\"https://other.example\"}}", "the oauth address changed, so enter its client secret again",
+                "{\"telegram\":{\"apiUrl\":\"https://other.example\"}}", "enter its token again",
+                "{\"cloudwatch\":{\"endpoint\":\"https://other.example\"}}", "enter its secret access key again");
+        for (Map.Entry<String, String> change : moved.entrySet()) {
+            live.expect(400, ADMIN, "PUT", "/api/config", change.getKey(), change.getValue());
+        }
+        assertEquals("", live.server.config().emailHost);
+        live.expect(200, ADMIN, "PUT", "/api/config", "{\"email\":{\"host\":\"mail.other.example\",\"password\":\"entered\"}}", "saved");
+        assertEquals("entered", live.server.config().emailPassword);
+        live.expect(200, ADMIN, "PUT", "/api/config", "{\"email\":{\"host\":\"mail.other.example\",\"port\":2525}}", "saved");
+    }
+
+    @Test
     void aNewLdapAddressNeedsItsPassword() throws Exception {
         String moved = "{\"auth\":{\"ldap\":{\"urls\":[\"ldaps://other.example\"]}}}";
         live.expect(400, ADMIN, "PUT", "/api/config", moved, "enter the bind password again");

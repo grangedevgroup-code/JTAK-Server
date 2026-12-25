@@ -188,6 +188,42 @@ class RecordingsTest {
         assertFalse(video.isRecording("roof") || camera.stream.isClosed());
     }
 
+    @Test
+    void aRecordingWhoseFolderDisappearsIsNotListed() throws Exception {
+        config.video.put("record", true);
+        FakeCamera camera = new FakeCamera(video.registry, "gone");
+        waitUntil(() -> camera.stream.readers() == 1);
+        camera.frame(FakeCamera.KEY_FRAME);
+        camera.frame(FakeCamera.OTHER_FRAME);
+        Path folder = recordings().resolve("gone");
+        waitUntil(() -> Files.isDirectory(folder));
+        try (var files = Files.list(folder)) {
+            for (Path file : files.toList()) {
+                Files.delete(file);
+            }
+        }
+        Files.delete(folder);
+        assertTrue(video.stopRecording("gone"));
+        waitUntil(() -> !video.isRecording("gone"));
+        assertFalse(camera.stream.isClosed());
+        assertTrue(video.recordings().stream().noneMatch(r -> "gone".equals(r.get("path"))));
+    }
+
+    @Test
+    void aCameraThatLeavesBeforeItsFirstPictureIsNotRecorded() throws Exception {
+        config.video.put("record", true);
+        FakeCamera camera = new FakeCamera(video.registry, "dark");
+        waitUntil(() -> camera.stream.readers() == 1);
+        video.registry.unpublish(camera.stream);
+        waitUntil(() -> !video.isRecording("dark"));
+        assertFalse(Files.exists(recordings().resolve("dark")));
+        Files.writeString(recordings().resolve("yard/cam/20200102-000000.mp4"), "video without readable details");
+        assertEquals(2, video.recordings().size());
+        for (String wrong : List.of("20200102-000000.mp4", "yard/cam/other.txt", "yard/cam/20200102-000000.mp4")) {
+            assertNull(video.findRecording(wrong), wrong);
+        }
+    }
+
     private static void waitUntil(java.util.function.BooleanSupplier done) throws InterruptedException {
         Instant end = Instant.now().plusSeconds(10);
         while (!done.getAsBoolean() && Instant.now().isBefore(end)) {

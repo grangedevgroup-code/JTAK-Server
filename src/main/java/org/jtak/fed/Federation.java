@@ -126,14 +126,12 @@ public final class Federation implements AutoCloseable {
     }
 
     /** An outgoing connection kept open while it is enabled. */
-    static final class Link {
+    static final class Link extends org.jtak.net.Stoppable {
         final String name;
         volatile Map<String, Object> cfg;
         volatile String state = "CONNECTING";
         volatile String error = "";
         volatile Session session;
-        volatile Socket socket;
-        final AtomicBoolean stop = new AtomicBoolean();
 
         Link(String name, Map<String, Object> cfg) {
             this.name = name;
@@ -297,15 +295,7 @@ public final class Federation implements AutoCloseable {
     }
 
     private void stopLink(Link l) {
-        l.stop.set(true);
-        Socket s = l.socket;
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException e) {
-                LOG.log(Level.FINE, "closing link " + l.name + " failed", e);
-            }
-        }
+        l.stop();
         Session ses = l.session;
         if (ses != null) {
             ses.client.close();
@@ -464,7 +454,7 @@ public final class Federation implements AutoCloseable {
 
     private void runLink(Link l) {
         long backoff = 0;
-        while (!l.stop.get() && !closed.get()) {
+        while (!l.isStopped() && !closed.get()) {
             Map<String, Object> o = l.cfg;
             String host = Json.str(o, "address", "");
             int port = (int) Json.num(o, "port", FedConfig.DEFAULT_V1_PORT);
@@ -480,7 +470,7 @@ public final class Federation implements AutoCloseable {
                     }
                 } else {
                     SSLSocket s = (SSLSocket) context().getSocketFactory().createSocket();
-                    l.socket = s;
+                    l.use(s);
                     s.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
                     s.setSoTimeout(READ_TIMEOUT_MS);
                     s.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
@@ -510,7 +500,7 @@ public final class Federation implements AutoCloseable {
                     backoff = 0;
                     serve(s, p, "OUTBOUND", l, peer);
                 }
-                if (!l.stop.get()) {
+                if (!l.isStopped()) {
                     l.state = "RETRY_SCHEDULED";
                     l.error = "the federate closed the connection";
                 }
@@ -520,12 +510,12 @@ public final class Federation implements AutoCloseable {
                 LOG.log(Level.FINE, "federation link " + l.name + " failed", e);
             } finally {
                 l.session = null;
-                closeQuietly(l.socket);
+                l.closeSocket();
             }
             long interval = Math.max(1, Json.num(o, "reconnectInterval", FedConfig.DEFAULT_RECONNECT_SECONDS));
             backoff = Math.min(Math.max(interval, backoff * 2), Math.max(interval, FedConfig.MAX_RECONNECT_SECONDS));
             try {
-                for (long waited = 0; waited < backoff * 10 && !l.stop.get(); waited++) {
+                for (long waited = 0; waited < backoff * 10 && !l.isStopped(); waited++) {
                     Thread.sleep(100);
                 }
             } catch (InterruptedException e) {

@@ -59,11 +59,9 @@ public final class Links {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /** One running link and its state. */
-    static final class Run {
+    static final class Run extends org.jtak.net.Stoppable {
         final Map<String, Object> cfg;
-        final AtomicBoolean stop = new AtomicBoolean();
         volatile Client client;
-        volatile Socket socket;
         volatile String state = "connecting";
         volatile String error = "";
         volatile Instant since = Instant.now();
@@ -289,22 +287,10 @@ public final class Links {
     }
 
     private static void stop(Run r) {
-        r.stop.set(true);
+        r.stop();
         Client c = r.client;
         if (c != null) {
             c.close();
-        }
-        closeSocket(r);
-    }
-
-    private static void closeSocket(Run r) {
-        Socket s = r.socket;
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException e) {
-                LOG.log(Level.FINEST, "link socket close failed", e);
-            }
         }
     }
 
@@ -345,11 +331,11 @@ public final class Links {
     private void run(Run r) {
         long backoff = 0;
         String name = Json.str(r.cfg, "name", "");
-        while (!r.stop.get() && !closed.get()) {
+        while (!r.isStopped() && !closed.get()) {
             r.attempts++;
             try {
                 session(r);
-                if (!r.stop.get()) {
+                if (!r.isStopped()) {
                     r.state = "retrying";
                     r.error = "the other server closed the connection";
                 }
@@ -363,10 +349,10 @@ public final class Links {
                 r.since = Instant.now();
                 LOG.log(Level.FINE, "server link " + name + " failed", e);
             }
-            closeSocket(r);
+            r.closeSocket();
             backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
             try {
-                for (long waited = 0; waited < backoff * 10 && !r.stop.get() && !closed.get(); waited++) {
+                for (long waited = 0; waited < backoff * 10 && !r.isStopped() && !closed.get(); waited++) {
                     Thread.sleep(100);
                 }
             } catch (InterruptedException e) {
@@ -411,7 +397,7 @@ public final class Links {
     private Socket connect(Run r, Target t) throws IOException, GeneralSecurityException {
         if (t.scheme().equals("tls")) {
             SSLSocket ss = (SSLSocket) context(r.cfg).getSocketFactory().createSocket();
-            r.socket = ss;
+            r.use(ss);
             ss.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
             ss.setEnabledProtocols(Tls.PROTOCOLS);
             javax.net.ssl.SSLParameters p = ss.getSSLParameters();
@@ -422,7 +408,7 @@ public final class Links {
             return ss;
         }
         Socket s = new Socket();
-        r.socket = s;
+        r.use(s);
         s.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         return s;
     }

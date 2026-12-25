@@ -607,7 +607,7 @@ final class FedV2 {
         String token = Json.str(o, "token", "");
         javax.net.ssl.SSLContext ctx = token.isEmpty() || token.equals("auto") ? fed.context() : fed.trustContext();
         SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket();
-        l.socket = s;
+        l.use(s);
         s.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         s.setSoTimeout(READ_TIMEOUT_MS);
         alpn(s);
@@ -717,7 +717,7 @@ final class FedV2 {
                 conn.closedFuture().thenRun(() -> failed.complete("the federate closed the connection"));
                 ses.client.onClose(() -> failed.complete("the link closed"));
                 String why = failed.join();
-                if (!l.stop.get()) {
+                if (!l.isStopped()) {
                     throw new IOException(why);
                 }
             } finally {

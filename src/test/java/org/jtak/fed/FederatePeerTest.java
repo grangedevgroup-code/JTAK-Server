@@ -186,6 +186,27 @@ class FederatePeerTest {
         }
     }
 
+    @Test
+    void missionMessagesThatMakeNoSenseChangeNothing() throws Exception {
+        List<FedProto.Provenance> ourselves = List.of(new FedProto.Provenance(server.config().nodeId, "Hotel"));
+        List<byte[]> messages = new ArrayList<>(List.of(new byte[] {(byte) 0xff, 1}));
+        for (String program : List.of("create mission {broken", "create", "", "dance mission\n{\"name\":\"Odd\"}", "dance resource\n{}", "dance package\n{}",
+                "create spaceship\n{\"name\":\"Odd\"}", "update mission\n{\"missionName\":\"Two\\nlines\",\"changeType\":\"ADD_CONTENT\"}", "create mission\n{\"name\":\"Two\\nlines\"}", "dance data_feed\n{}",
+                "delete mission\n{}", "assign mission\n{\"name\":\"Nowhere\"}", "update mission\n{\"changeType\":\"ODD\"}", "create mission\n{}")) {
+            messages.add(FigProto.encodeRol(new FigProto.Rol(program, List.of(), List.of("Partners"), List.of(), 3, 1)));
+        }
+        messages.add(FigProto.encodeRol(new FigProto.Rol("create mission\n{\"name\":\"Odd\"}", List.of(), List.of("Partners"), ourselves, 3, 1)));
+        messages.add(FigProto.encodeRol(new FigProto.Rol("create mission;", List.of(), List.of("Partners"), List.of(), 3, 1)));
+        int before = server.missions.all().size();
+        try (Http2 h = calls(v2)) {
+            for (byte[] message : messages) {
+                call(h, "ServerROLStream", message);
+            }
+        }
+        assertNull(server.missions.get("Odd"));
+        assertEquals(before, server.missions.all().size(), () -> server.missions.all().toString());
+    }
+
     private static void mission(String name, String tool) {
         server.missions.put(Json.map("name", name, "guid", name + "-guid", "tool", tool, "created", Instant.now().toString(),
                 "groups", new ArrayList<>(List.of("__ANON__")), "keywords", new ArrayList<>(), "expiration", -1L));

@@ -21,6 +21,7 @@ import org.junit.jupiter.api.io.TempDir;
 /** Installs and removes the service for every service manager, in a sandbox with made-up system tools. */
 class InstallCommandTest {
     private static final String NEXT = "--then--";
+    private static final long WAIT_MILLIS = 20_000;
 
     @TempDir
     Path dir;
@@ -224,6 +225,41 @@ class InstallCommandTest {
         contains(printed, "connected to Tailscale as tak.example.ts.net", "zerotier-cli join failed", "https://tak.example.ts.net:", "VPN names");
         assertFalse(printed.contains("tskey-auth-test"), printed);
         assertTrue(child.calls().contains("tailscale up --timeout=90s --authkey=tskey-auth-test --hostname=tak"));
+    }
+
+    /** Runs the control service in the sandbox, asks it for one thing and stops it. */
+    public static final class ControlServiceProgram {
+        private ControlServiceProgram() {
+        }
+
+        public static void main(String[] args) throws Exception {
+            if (!Files.exists(ChildJava.SANDBOX_MARK)) {
+                throw new IllegalStateException("refusing to control a real server");
+            }
+            Path data = Path.of(args[0]);
+            Thread service = new Thread(() -> {
+                try {
+                    System.out.println("ended with " + Main.execute(new String[] {"agent", "--data", data.toString()}));
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            service.start();
+            org.jtak.agent.AgentFiles files = new org.jtak.agent.AgentFiles(data);
+            ServerTest.waitFor(() -> String.valueOf(files.agentStatus() != null), "true", WAIT_MILLIS);
+            String id = files.request("restart", Map.of(), "test");
+            System.out.println(ServerTest.waitFor(() -> String.valueOf(files.readResult(id)), "restarted", WAIT_MILLIS));
+            service.interrupt();
+            service.join(WAIT_MILLIS);
+        }
+    }
+
+    @Test
+    void theControlServiceAnswersUntilItIsStopped() throws Exception {
+        child.tool("cat", "echo systemd").tool("systemctl", "").tool("nft", "");
+        String printed = child.run(ControlServiceProgram.class, Map.of("JAVA_TOOL_OPTIONS", "-Djtak.home=" + dir.resolve("home")), data().toString());
+        contains(printed, "ok=true", "restarted", "ended with 0");
+        assertTrue(child.calls().contains("systemctl restart jtak"));
     }
 
     @Test

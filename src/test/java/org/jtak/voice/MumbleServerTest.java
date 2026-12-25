@@ -379,24 +379,25 @@ class MumbleServerTest {
 
     @Test
     void numbersInVoicePacketsUseTheShortestForm() {
-        for (String[] c : new String[][] {{"127", "7f"}, {"128", "8080"}, {"16383", "bfff"}, {"16384", "c04000"}, {"2097151", "dfffff"},
-                {"2097152", "e0200000"}, {"268435455", "efffffff"}, {"268435456", "f010000000"}}) {
+        Map<Long, String> forms = Map.of(127L, "7f", 128L, "8080", 16383L, "bfff", 16384L, "c04000", 2097151L, "dfffff",
+                2097152L, "e0200000", 268435455L, "efffffff", 268435456L, "f010000000");
+        forms.forEach((number, form) -> {
             java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
-            MumbleVoice.appendVarint(b, Long.parseLong(c[0]));
-            assertEquals(c[1], java.util.HexFormat.of().formatHex(b.toByteArray()), c[0]);
-        }
+            MumbleVoice.appendVarint(b, number);
+            assertEquals(form, java.util.HexFormat.of().formatHex(b.toByteArray()), number.toString());
+        });
     }
 
     @Test
     void aPingIsAnsweredBeforeSignIn() throws Exception {
-        try (SSLSocket s = (SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", voicePort)) {
+        try (SSLSocket s = (SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", voicePort);
+             DataOutputStream out = new DataOutputStream(s.getOutputStream());
+             DataInputStream in = new DataInputStream(s.getInputStream())) {
             s.setSoTimeout((int) REPLY_MILLIS);
             byte[] ping = new Pb.Buf().uint(MumbleProtocol.Ping.TIMESTAMP, 77).toBytes();
-            DataOutputStream out = new DataOutputStream(s.getOutputStream());
             out.writeShort(MumbleProtocol.PING);
             out.writeInt(ping.length);
             out.write(ping);
-            DataInputStream in = new DataInputStream(s.getInputStream());
             assertEquals(MumbleProtocol.VERSION, in.readUnsignedShort());
             in.skipNBytes(in.readInt());
             assertEquals(MumbleProtocol.PING, in.readUnsignedShort());

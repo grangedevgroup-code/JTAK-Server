@@ -441,7 +441,7 @@ public final class ServerPlugins implements AutoCloseable {
             case "number" -> {
                 if (!v.isBlank()) {
                     try {
-                        Double.parseDouble(v.strip());
+                        new java.math.BigDecimal(v.strip());
                     } catch (NumberFormatException ex) {
                         return label + " must be a number";
                     }
