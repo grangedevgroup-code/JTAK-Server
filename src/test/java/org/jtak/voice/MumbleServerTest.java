@@ -378,6 +378,36 @@ class MumbleServerTest {
     }
 
     @Test
+    void numbersInVoicePacketsUseTheShortestForm() {
+        for (String[] c : new String[][] {{"127", "7f"}, {"128", "8080"}, {"16383", "bfff"}, {"16384", "c04000"}, {"2097151", "dfffff"},
+                {"2097152", "e0200000"}, {"268435455", "efffffff"}, {"268435456", "f010000000"}}) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            MumbleVoice.appendVarint(b, Long.parseLong(c[0]));
+            assertEquals(c[1], java.util.HexFormat.of().formatHex(b.toByteArray()), c[0]);
+        }
+    }
+
+    @Test
+    void aPingIsAnsweredBeforeSignIn() throws Exception {
+        try (SSLSocket s = (SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", voicePort)) {
+            s.setSoTimeout((int) REPLY_MILLIS);
+            byte[] ping = new Pb.Buf().uint(MumbleProtocol.Ping.TIMESTAMP, 77).toBytes();
+            DataOutputStream out = new DataOutputStream(s.getOutputStream());
+            out.writeShort(MumbleProtocol.PING);
+            out.writeInt(ping.length);
+            out.write(ping);
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            assertEquals(MumbleProtocol.VERSION, in.readUnsignedShort());
+            in.skipNBytes(in.readInt());
+            assertEquals(MumbleProtocol.PING, in.readUnsignedShort());
+            assertEquals(77, Pb.parse(in.readNBytes(in.readInt())).uint(MumbleProtocol.Ping.TIMESTAMP));
+            out.writeShort(MumbleProtocol.TEXT_MESSAGE);
+            out.writeInt(0);
+            assertEquals(-1, in.read(), "someone who did not sign in stayed connected");
+        }
+    }
+
+    @Test
     void requestsAreAnswered() throws Exception {
         server.directory.putGroup("Red", "Fire crews");
         server.voice.refreshChannels();

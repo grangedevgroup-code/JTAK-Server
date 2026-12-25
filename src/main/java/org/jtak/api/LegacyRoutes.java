@@ -118,14 +118,13 @@ final class LegacyRoutes {
                     "kyberPreKeyCount", Json.objects(b, "kyberPreKeys").size()));
         });
 
-        r.add("PUT", "/Marti/api/groups/active", USER, q -> setActive(q, Api.who(q).name(), activeBody(q)));
+        r.add("PUT", "/Marti/api/groups/active", USER, q -> setActive(q, Api.who(q), activeBody(q)));
         r.add("PUT", "/Marti/api/groups/activebits", USER, this::activeBits);
         r.add("PUT", "/Marti/api/groups/activeForce", ADMIN, q -> {
-            String user = q.query("username", "");
-            if (api.server.directory.user(user) == null) {
-                return Response.json(404, Json.map("error", "no such user"));
-            }
-            return setActive(q, user, activeBody(q));
+            String name = q.query("username", "");
+            Directory.User u = api.server.directory.user(name);
+            Identity user = u == null ? api.server.directory.signedIn(name, "") : api.server.directory.identity(u, "");
+            return user == null ? Response.json(404, Json.map("error", "no such user")) : setActive(q, user, activeBody(q));
         });
         r.add("GET", "/Marti/api/util/isLdapAdmin", USER, q -> Response.json(Api.who(q).admin()
                 && api.server.directory.ldap().enabled()));
@@ -262,14 +261,8 @@ final class LegacyRoutes {
             return Response.text(400, "Invalid port number");
         }
         Instant now = Instant.now();
-        String minS = p.getOrDefault("minimumStartTime", "");
-        String maxS = p.getOrDefault("maximumStartTime", "");
-        Instant start = time(minS, now.minus(Duration.ofDays(Math.max(1, api.config().historyDays))));
-        Instant end = time(maxS, now);
-        if (!minS.isBlank() && CotEvent.time(minS.strip()) == null
-                || !maxS.isBlank() && CotEvent.time(maxS.strip()) == null) {
-            return Response.text(400, "Invalid date format. An example of the  correct date format is: 2001-03-29T16:41:03.5Z");
-        }
+        Instant start = time(p.getOrDefault("minimumStartTime", ""), now.minus(Duration.ofDays(Math.max(1, api.config().historyDays))));
+        Instant end = time(p.getOrDefault("maximumStartTime", ""), now);
         int limit = (int) num(p, "maximumResults");
         if (limit <= 0 || limit > MAX_QUERY_ROWS) {
             limit = DEFAULT_QUERY_ROWS;
@@ -676,10 +669,9 @@ final class LegacyRoutes {
         return out;
     }
 
-    /** Switches groups on or off for a user and updates their connected devices. */
-    private Response setActive(Request q, String user, List<Map<String, Object>> body) {
-        Directory.User u = api.server.directory.user(user);
-        if (u == null) {
+    /** Switches groups on or off for a person and updates their connected devices. */
+    private Response setActive(Request q, Identity user, List<Map<String, Object>> body) {
+        if (user.anonymous()) {
             return Response.empty(200);
         }
         Map<String, Boolean> changes = new LinkedHashMap<>();
@@ -689,14 +681,13 @@ final class LegacyRoutes {
             if (!dir.equals("IN") && !dir.equals("OUT")) {
                 return Response.json(400, Json.map("error", "direction must be IN or OUT"));
             }
-            boolean member = dir.equals("IN") ? u.inGroups().contains(name) : u.outGroups().contains(name);
-            if (!member) {
-                return Response.json(403, Json.map("error", user + " is not in group " + name));
+            if (!user.memberships(dir).contains(name)) {
+                return Response.json(403, Json.map("error", user.name() + " is not in group " + name));
             }
             changes.put(name + "|" + dir, Json.bool(g, "active", true));
         }
-        api.server.directory.setActive(u.name(), changes);
-        LOG.info("group selection changed for " + u.name() + " by " + Api.who(q).name());
+        api.server.directory.setActive(user.name(), changes);
+        LOG.info("group selection changed for " + user.name() + " by " + Api.who(q).name());
         return Response.empty(200);
     }
 
@@ -712,19 +703,14 @@ final class LegacyRoutes {
             }
         }
         Identity id = Api.who(q);
-        Directory.User u = api.server.directory.user(id.name());
-        if (u == null) {
-            return Response.empty(200);
-        }
         List<String> names = api.server.directory.groupNames();
         List<Map<String, Object>> body = new ArrayList<>();
-        for (String g : u.inGroups()) {
-            body.add(Json.map("name", g, "direction", "IN", "active", bits.contains((long) names.indexOf(g))));
+        for (String direction : List.of("IN", "OUT")) {
+            for (String g : id.memberships(direction)) {
+                body.add(Json.map("name", g, "direction", direction, "active", bits.contains((long) names.indexOf(g))));
+            }
         }
-        for (String g : u.outGroups()) {
-            body.add(Json.map("name", g, "direction", "OUT", "active", bits.contains((long) names.indexOf(g))));
-        }
-        return setActive(q, u.name(), body);
+        return setActive(q, id, body);
     }
 
     private Response caDownload(Request q) throws Exception {

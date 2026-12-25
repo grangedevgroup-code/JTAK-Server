@@ -134,6 +134,7 @@ public final class Server implements AutoCloseable {
             this.oidc = new org.jtak.auth.Oidc(this::config, directory);
             this.broker = new Broker(this::config);
             directory.onUserChanged(this::refreshUser);
+            directory.onOutsideUserSwitched(name -> clientsOf(name).forEach(c -> c.identity(directory.switched(c.identity()))));
             this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));
             this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
             this.broker.qos(qos);
@@ -205,7 +206,7 @@ public final class Server implements AutoCloseable {
                     1,
                     CERTIFICATE_CHECK_EVERY.toMinutes(),
                     java.util.concurrent.TimeUnit.MINUTES);
-            jobs.scheduleAtFixedRate(org.jtak.core.Jobs.repeatable("scheduled jobs", this::scheduledJobs), 60 - java.time.LocalTime.now().getSecond(), 60,
+            jobs.scheduleAtFixedRate(org.jtak.core.Jobs.repeatable("scheduled jobs", () -> scheduledJobs(java.time.ZonedDateTime.now())), 60 - java.time.LocalTime.now().getSecond(), 60,
                     java.util.concurrent.TimeUnit.SECONDS);
             broker.addListener(history::record);
             loadServerCert();
@@ -365,8 +366,8 @@ public final class Server implements AutoCloseable {
         }
     }
 
-    private void scheduledJobs() {
-        java.time.ZonedDateTime now = java.time.ZonedDateTime.now();
+    // Starts the jobs that are due in this minute.
+    void scheduledJobs(java.time.ZonedDateTime now) {
         Config c = config;
         backgroundJobs.run("vpnnames");
         backgroundJobs.run("repeated");
@@ -622,14 +623,16 @@ public final class Server implements AutoCloseable {
         return listeners;
     }
 
+    private List<org.jtak.core.Client> clientsOf(String user) {
+        return broker.clients().stream().filter(c -> c.identity().name().equalsIgnoreCase(user) && !c.identity().anonymous()
+                && !c.kind.equals("federate") && !c.kind.equals("subscription")).toList();
+    }
+
     /** Gives a user's live connections their current groups, or closes them when the user is gone or disabled. */
     public void refreshUser(String name) {
         Directory.User u = directory.user(name);
-        for (org.jtak.core.Client c : broker.clients()) {
+        for (org.jtak.core.Client c : clientsOf(name)) {
             Identity id = c.identity();
-            if (!id.name().equalsIgnoreCase(name) || c.kind.equals("federate") || c.kind.equals("subscription")) {
-                continue;
-            }
             if (u != null && !u.disabled()) {
                 c.identity(c.certSerial.isEmpty() ? directory.refreshed(id)
                         : directory.certificateIdentity(u, c.certSerial));

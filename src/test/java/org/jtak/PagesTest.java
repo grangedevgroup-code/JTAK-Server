@@ -340,7 +340,7 @@ class PagesTest {
 
         String query = "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=QUERY-0";
         live.expect(400, ADMIN, "GET", query + "&port=x", null);
-        live.expect(400, ADMIN, "GET", query + "&port=9&minimumStartTime=yesterday", null);
+        live.expect(400, ADMIN, "GET", query + "&port=9&minimumStartTime=yesterday", null, "a time must look like");
         try (ServerSocket target = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
             String to = query + "&port=" + target.getLocalPort();
             assertEquals(2, sentEvents(target, to + "&replayMode=true&replaySpeed=100"));
@@ -361,6 +361,49 @@ class PagesTest {
         live.until(ADMIN, "/Marti/api/cot/search", "ERROR");
         live.expect(400, ADMIN, "POST", "/Marti/DBAdmin", "{}");
         live.expect(200, ADMIN, "POST", "/Marti/DBAdmin?action=vacuum", null, "Success");
+    }
+
+    @Test
+    void onlyTheNewestQueriesAreListed() throws Exception {
+        int closed = ServerTest.freePort();
+        for (int i = 0; i < 205; i++) {
+            live.get(ADMIN, "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=none&port=" + closed);
+        }
+        live.until(ADMIN, "/Marti/api/cot/search", "ERROR");
+        live.get(ADMIN, "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=none&port=" + closed);
+        int listed = live.get(ADMIN, "/Marti/api/cot/search").split("\"target\"", -1).length - 1;
+        assertTrue(listed > 150 && listed <= 205, listed + " queries are listed");
+    }
+
+    @Test
+    void theAuthorityCertificateIsHandedOutWhenAllowed() throws Exception {
+        live.server.federation.config.update(c -> c.put("caDownload", true));
+        try {
+            live.get(NOBODY, "/Marti/api/cadownload", "-----BEGIN CERTIFICATE-----");
+        } finally {
+            live.server.federation.config.update(c -> c.put("caDownload", false));
+        }
+    }
+
+    private static byte[] zipOf(int files, int bytesEach) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(out)) {
+            for (int i = 0; i < files; i++) {
+                z.putNextEntry(new java.util.zip.ZipEntry("log" + i + ".txt"));
+                z.write(new byte[bytesEach]);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    @Test
+    void deviceLogsCannotFillTheServer() throws Exception {
+        String logs = "/Marti/ErrorLog?uid=";
+        assertEquals(413, live.send(BLUE, "POST", logs + "LARGE", zipOf(5, 14 << 20)).statusCode());
+        live.expect(200, BLUE, "POST", logs + "FIRST", "the oldest log, soon removed");
+        assertEquals(200, live.send(BLUE, "POST", logs + "MANY", zipOf(5000, 1)).statusCode());
+        live.get(ADMIN, logs + "FIRST", "!FIRST");
+        live.expect(200, ADMIN, "DELETE", "/Marti/ErrorLog?id=ALL&uid=MANY", null, "\"deleted\":5000");
     }
 
     private static long sentEvents(ServerSocket target, String query) throws Exception {

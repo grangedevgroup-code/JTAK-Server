@@ -90,7 +90,6 @@ public final class Apk {
         int off = u16(b, 2);
         while (off + 8 <= b.length) {
             int type = u16(b, off);
-            int hsize = u16(b, off + 2);
             long size = u32(b, off + 4);
             if (size < 8 || off + size > b.length) {
                 break;

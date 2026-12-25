@@ -64,6 +64,13 @@ public record Identity(String name, boolean admin, Set<String> inGroups, Set<Str
         return switchedOff.stream().filter(k -> k.endsWith(end)).map(k -> k.substring(0, k.length() - end.length())).toList();
     }
 
+    /** Every group the person belongs to in one direction, turned off or not. */
+    public Set<String> memberships(String direction) {
+        Set<String> all = new LinkedHashSet<>(direction.equals("IN") ? inGroups : outGroups);
+        all.addAll(switchedOff(direction));
+        return all;
+    }
+
     /** The groups that can see what this person stores, which stay their own when all of them are turned off. */
     public List<String> storageGroups(String fallback) {
         for (Collection<String> groups : List.of(inGroups, switchedOff("IN"), outGroups, switchedOff("OUT"))) {

@@ -252,11 +252,15 @@ public final class Api {
         return null;
     }
 
-    /** The identity a session stands for now, or null when its local user was deleted or disabled. */
+    /** The identity a session stands for now, or null when its account is gone or disabled. */
     private Identity current(Identity id) {
         org.jtak.auth.Directory.User u = server.directory.user(id.name());
         if (u == null) {
-            return "password".equals(id.via()) ? null : id;
+            return switch (id.via()) {
+                case "password" -> null;
+                case "ldap" -> server.directory.refreshed(id);
+                default -> server.directory.switched(id);
+            };
         }
         return u.disabled() ? null : server.directory.identity(u, id.via());
     }

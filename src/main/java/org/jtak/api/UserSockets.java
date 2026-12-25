@@ -26,6 +26,7 @@ final class UserSockets {
     UserSockets(Server server) {
         this.server = server;
         server.directory.onUserChanged(name -> Thread.ofVirtual().name("sockets-" + name).start(() -> endChanged(name)));
+        server.directory.onOutsideUserSwitched(name -> end(name, open -> true));
         server.directory.onPasswordChanged(this::endPasswordSignIns);
     }
 

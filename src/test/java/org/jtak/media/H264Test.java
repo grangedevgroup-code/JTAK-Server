@@ -49,7 +49,7 @@ class H264Test {
             bits.append('1').append("0".repeat((8 - bits.length() % 8) % 8));
             int zeros = 0;
             for (int i = 0; i < bits.length(); i += 8) {
-                int b = Integer.parseInt(bits, i, i + 8, 2);
+                int b = bits.substring(i, i + 8).chars().reduce(0, (read, bit) -> read * 2 + bit - '0');
                 if (zeros == 2 && b <= 3) {
                     out.write(3);
                     zeros = 0;

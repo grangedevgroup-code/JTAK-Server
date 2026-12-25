@@ -3,6 +3,7 @@ package org.jtak.agent;
 import org.jtak.util.Json;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -21,12 +22,15 @@ final class Vpn {
     private static final int JOIN_TIMEOUT_SECONDS = 120;
     private static final int SCRIPT_TIMEOUT_SECONDS = 600;
     private static final int PACKAGE_TIMEOUT_SECONDS = 900;
+    private static final Duration DOWNLOAD_TIMEOUT = Duration.ofMinutes(5);
     // A fresh install gets this many checks, this far apart, for its command to appear.
     private static final int INSTALL_CHECKS = 30;
     private static final int INSTALL_CHECK_MS = 2000;
     // Joining a ZeroTier network gets this many checks, this far apart, for an address to be assigned.
     private static final int JOIN_CHECKS = 20;
     private static final int JOIN_CHECK_MS = 3000;
+    // The status of a private network whose owner has not let this node in yet.
+    private static final String NOT_AUTHORIZED = "ACCESS_DENIED";
 
     private Vpn() {
     }
@@ -129,14 +133,21 @@ final class Vpn {
     private static Path download(String url, String name) throws IOException, InterruptedException {
         HttpClient c = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
                 .connectTimeout(Duration.ofSeconds(STATUS_TIMEOUT_SECONDS)).build();
-        Path dir = Files.createTempDirectory("jtak-vpn-");
-        Path f = dir.resolve(name);
-        HttpResponse<Path> r = c.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(5)).build(),
-                HttpResponse.BodyHandlers.ofFile(f));
-        if (r.statusCode() != 200 || !r.uri().getScheme().equals("https")) {
-            throw new IOException("download of " + url + " failed with status " + r.statusCode());
+        Path f = Files.createTempDirectory("jtak-vpn-").resolve(name);
+        boolean complete = false;
+        try {
+            HttpResponse<Path> r = c.send(HttpRequest.newBuilder(URI.create(url)).timeout(DOWNLOAD_TIMEOUT).build(),
+                    HttpResponse.BodyHandlers.ofFile(f));
+            if (r.statusCode() != HttpURLConnection.HTTP_OK) {
+                throw new IOException("download of " + url + " failed with status " + r.statusCode());
+            }
+            complete = true;
+            return f;
+        } finally {
+            if (!complete) {
+                cleanup(f);
+            }
         }
-        return f;
     }
 
     private static void cleanup(Path f) {
@@ -158,25 +169,15 @@ final class Vpn {
     private static Agent.Run install(String os, String[] linux, String[][] freebsd, String winget, String msiUrl,
             String macPkgUrl) throws IOException, InterruptedException {
         switch (os) {
-            case "linux" -> {
-                Path script = download(linux[0], linux[1]);
-                try {
-                    return Agent.exec(
-                            SCRIPT_TIMEOUT_SECONDS,
-                            Agent.which("bash") != null && linux[1].contains("zerotier")
-                                    ? "bash"
-                                    : "sh",
-                            script.toString());
-                } finally {
-                    cleanup(script);
-                }
-            }
             case "freebsd", "dragonfly" -> {
-                Agent.Run last = null;
+                Agent.Run step = null;
                 for (String[] c : freebsd) {
-                    last = Agent.exec(SCRIPT_TIMEOUT_SECONDS, c);
+                    step = Agent.exec(SCRIPT_TIMEOUT_SECONDS, c);
+                    if (!step.ok()) {
+                        return step;
+                    }
                 }
-                return last;
+                return step;
             }
             case "openbsd", "netbsd" -> {
                 String pkg = freebsd[0][freebsd[0].length - 1];
@@ -215,12 +216,26 @@ final class Vpn {
                 }
             }
             default -> {
-                return new Agent.Run(1, "no installer for " + os);
+                Path script = download(linux[0], linux[1]);
+                try {
+                    return Agent.exec(
+                            SCRIPT_TIMEOUT_SECONDS,
+                            Agent.which("bash") != null && linux[1].contains("zerotier")
+                                    ? "bash"
+                                    : "sh",
+                            script.toString());
+                } finally {
+                    cleanup(script);
+                }
             }
         }
     }
 
-    private static String waitFor(java.util.function.Supplier<String> find) throws InterruptedException {
+    // The new command, which a finished installer may still be putting in place.
+    private static String waitFor(Agent.Run installed, java.util.function.Supplier<String> find) throws InterruptedException {
+        if (!installed.ok()) {
+            return find.get();
+        }
         for (int i = 0; i < INSTALL_CHECKS; i++) {
             String p = find.get();
             if (p != null) {
@@ -242,7 +257,7 @@ final class Vpn {
                             + (System.getProperty("os.arch").contains("aarch64") ? "arm64" : "amd64") + ".msi",
                     null);
             log.append(r.output());
-            cli = waitFor(Vpn::tailscaleCli);
+            cli = waitFor(r, Vpn::tailscaleCli);
             if (cli == null) {
                 return new Agent.Outcome(false, "Tailscale could not be installed", log.toString());
             }
@@ -288,7 +303,7 @@ final class Vpn {
                     "ZeroTier.ZeroTierOne", "https://download.zerotier.com/dist/ZeroTier%20One.msi",
                     "https://download.zerotier.com/dist/ZeroTier%20One.pkg");
             log.append(r.output());
-            cli = waitFor(Vpn::zerotierCli);
+            cli = waitFor(r, Vpn::zerotierCli);
             if (cli == null) {
                 return new Agent.Outcome(false, "ZeroTier could not be installed", log.toString());
             }
@@ -302,15 +317,21 @@ final class Vpn {
             return new Agent.Outcome(true, "left ZeroTier network " + network, log.toString());
         }
         String node = Json.str(zerotierStatus(), "node", "");
-        for (int i = 0; i < JOIN_CHECKS; i++) {
+        boolean denied = false;
+        for (int i = 0; i < JOIN_CHECKS && !denied; i++) {
             for (Map<String, Object> n : Json.objects(zerotierStatus(), "networks")) {
-                if (network.equalsIgnoreCase(Json.str(n, "id", "")) && "OK".equals(Json.str(n, "status", ""))
-                        && !Json.strings(n, "addresses").isEmpty()) {
+                if (!network.equalsIgnoreCase(Json.str(n, "id", ""))) {
+                    continue;
+                }
+                if ("OK".equals(Json.str(n, "status", "")) && !Json.strings(n, "addresses").isEmpty()) {
                     return new Agent.Outcome(true, "joined ZeroTier network " + network + " as "
                             + String.join(", ", Json.strings(n, "addresses")), log.toString());
                 }
+                denied = NOT_AUTHORIZED.equals(Json.str(n, "status", ""));
             }
-            Thread.sleep(JOIN_CHECK_MS);
+            if (!denied) {
+                Thread.sleep(JOIN_CHECK_MS);
+            }
         }
         return new Agent.Outcome(true, "joined ZeroTier network " + network + "; authorize node " + node
                 + " at https://my.zerotier.com/network/" + network + " if the network is private", log.toString());

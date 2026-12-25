@@ -3,13 +3,14 @@ package org.jtak.agent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import org.jtak.ChildJava;
 import org.jtak.util.Json;
@@ -28,16 +29,15 @@ class VpnTest {
 
     @TempDir
     Path dir;
+    private Path downloads;
     private ChildJava child;
+    private DownloadSite site;
 
     @BeforeEach
     void start() throws Exception {
-        child = new ChildJava(dir.resolve("tools"));
-    }
-
-    // A test that expects a missing tool must never reach a real one.
-    private static void needsMissing(String tool) {
-        assumeTrue(Agent.which(tool) == null, "a real " + tool + " is installed here");
+        downloads = Files.createDirectories(dir.resolve("downloads"));
+        child = new ChildJava(dir.resolve("tools")).sandboxed();
+        child.tool("sh", "exec /bin/sh \"$@\"");
     }
 
     /** Runs inside the child program. */
@@ -46,15 +46,27 @@ class VpnTest {
         }
 
         public static void main(String[] args) throws Exception {
+            if (!Files.exists(ChildJava.SANDBOX_MARK)) {
+                throw new IllegalStateException("refusing to set up a VPN outside the sandbox");
+            }
             Agent agent = new Agent(Path.of(args[0]), Path.of(args[0]));
-            Agent.Outcome o = switch (args[1]) {
+            Agent.Outcome o;
+            try {
+                o = outcome(agent, args);
+            } catch (IOException e) {
+                o = new Agent.Outcome(false, "stopped by " + e.getMessage(), "");
+            }
+            System.out.println(o.ok() + "|" + o.message() + "|" + o.output());
+        }
+
+        private static Agent.Outcome outcome(Agent agent, String... args) throws Exception {
+            return switch (args[1]) {
                 case "up" -> Vpn.tailscaleUp(agent, args[2], args[3]);
                 case "down" -> Vpn.tailscaleDown();
                 case "status" -> new Agent.Outcome(true, Json.write(Json.map("tailscale", Vpn.tailscaleStatus(), "zerotier", Vpn.zerotierStatus())),
                         Vpn.names(Json.map("tailscale", Vpn.tailscaleStatus(), "zerotier", Vpn.zerotierStatus())).toString());
                 default -> Vpn.zerotier(agent, args[1], args[2]);
             };
-            System.out.println(o.ok() + "|" + o.message() + "|" + o.output());
         }
     }
 
@@ -62,7 +74,8 @@ class VpnTest {
         String[] all = new String[args.length + 1];
         all[0] = dir.toString();
         System.arraycopy(args, 0, all, 1, args.length);
-        return child.run(Program.class, Map.of("JAVA_TOOL_OPTIONS", os.isEmpty() ? "-Dx=1" : "-Dos.name=" + os), all);
+        String options = (os.isEmpty() ? "" : "-Dos.name=" + os + " ") + (site == null ? "" : site.options()) + " -Djava.io.tmpdir=" + downloads;
+        return child.run(Program.class, Map.of("JAVA_TOOL_OPTIONS", options), all);
     }
 
     private static void contains(String text, String... parts) {
@@ -104,8 +117,6 @@ class VpnTest {
 
     @Test
     void missingToolsAreReported() throws Exception {
-        needsMissing("tailscale");
-        needsMissing("zerotier-cli");
         contains(run("", "down"), "false|Tailscale is not installed");
         contains(run("", "leave", NETWORK), "false|ZeroTier is not installed");
         contains(run("", "status"), "\"tailscale\":{\"installed\":false}", "\"zerotier\":{\"installed\":false}", "|[]");
@@ -118,9 +129,7 @@ class VpnTest {
 
     @Test
     void missingToolsAreInstalledWithTheSystemsPackages() throws Exception {
-        needsMissing("tailscale");
-        needsMissing("zerotier-cli");
-        child.tool("sh", "exec /bin/sh \"$@\"").tool("sysrc", "").tool("service", "").tool("rcctl", "");
+        child.tool("sysrc", "").tool("service", "").tool("rcctl", "");
         installs("pkg", "tailscale", "echo {}");
         contains(run("FreeBSD", "up", KEY, ""), "false|Tailscale did not connect");
         List<String> calls = child.calls();
@@ -137,5 +146,74 @@ class VpnTest {
         installs("winget", "tailscale", "echo {}");
         contains(run("Windows", "up", KEY, ""), "false|Tailscale did not connect");
         assertTrue(child.calls().getFirst().startsWith("winget install --id Tailscale.Tailscale -e --silent"));
+    }
+
+    // An install script that leaves the named tool behind.
+    private String leaves(String tool, String script) {
+        Path target = dir.resolve("tools").resolve(tool);
+        return "printf '%s\\n' '#!/bin/sh' '" + script + "' > '" + target + "'; /bin/chmod +x '" + target + "'\n";
+    }
+
+    private void nothingIsLeftBehind() throws IOException {
+        try (Stream<Path> left = Files.list(downloads)) {
+            assertEquals(List.of(), left.toList());
+        }
+    }
+
+    @Test
+    void linuxRunsTheInstallScriptsOfTheMakers() throws Exception {
+        try (DownloadSite s = new DownloadSite(dir.resolve("site"))) {
+            site = s;
+            s.page("https://tailscale.com/install.sh", leaves("tailscale", "echo {}"));
+            contains(run("Linux", "up", KEY, ""), "false|Tailscale did not connect");
+            assertTrue(child.calls().getFirst().startsWith("sh "));
+
+            contains(run("Linux", "join", NETWORK), "stopped by download of https://install.zerotier.com failed with status 404");
+            nothingIsLeftBehind();
+            child.tool("bash", "exec /bin/sh \"$@\"");
+            s.page("https://install.zerotier.com/", "echo no repository; exit 7\n");
+            contains(run("Linux", "join", NETWORK), "false|ZeroTier could not be installed|no repository");
+            s.page("https://install.zerotier.com/", leaves("zerotier-cli", "exit 3"));
+            contains(run("Linux", "join", NETWORK), "false|zerotier-cli join failed");
+            assertTrue(child.calls().stream().anyMatch(c -> c.startsWith("bash ") && c.endsWith("zerotier-install.sh")));
+            nothingIsLeftBehind();
+        }
+    }
+
+    @Test
+    void windowsAndMacUseTheMakersPackages() throws Exception {
+        try (DownloadSite s = new DownloadSite(dir.resolve("site"))) {
+            site = s;
+            String arch = System.getProperty("os.arch").contains("aarch64") ? "arm64" : "amd64";
+            s.page("https://pkgs.tailscale.com/stable/tailscale-setup-latest-" + arch + ".msi", "package");
+            s.page("https://download.zerotier.com/dist/ZeroTier%20One.pkg", "package");
+            child.tool("winget", "exit 1").tool("msiexec", leaves("tailscale", "echo {}"));
+            contains(run("Windows", "up", KEY, ""), "false|Tailscale did not connect");
+            List<String> calls = child.calls();
+            assertTrue(calls.get(1).startsWith("msiexec /i ") && calls.get(1).endsWith("setup.msi /qn /norestart"), calls.toString());
+
+            child.tool("installer", leaves("zerotier-cli", "exit 3"));
+            contains(run("Mac", "join", NETWORK), "false|zerotier-cli join failed");
+            assertTrue(child.calls().getFirst().endsWith("setup.pkg -target /"));
+            nothingIsLeftBehind();
+            child.remove("tailscale");
+            contains(run("Mac", "up", KEY, ""), "false|Tailscale could not be installed|install the Tailscale app from");
+        }
+    }
+
+    @Test
+    void aFailedPackageInstallShowsItsOwnError() throws Exception {
+        child.tool("pkg", "echo no space left; exit 1").tool("sysrc", "").tool("service", "echo unknown service; exit 1");
+        contains(run("FreeBSD", "up", KEY, ""), "false|Tailscale could not be installed|no space left");
+        assertEquals(List.of("pkg install -y tailscale"), child.calls());
+    }
+
+    @Test
+    void aNodeThatWaitsForApprovalIsToldWhereToGetIt() throws Exception {
+        child.tool("zerotier-cli", ZEROTIER.replace("\"OK\"", "\"ACCESS_DENIED\"").replace("{\"nwid\"", "{\"nwid\":\"other\"},{\"nwid\""));
+        contains(run("", "join", NETWORK), "true|joined ZeroTier network " + NETWORK + "; authorize node abcdef1234 at https://my.zerotier.com/network/" + NETWORK);
+        String count = dir.resolve("count").toString();
+        child.tool("zerotier-cli", "echo x >> '" + count + "'\n" + ZEROTIER.replace("\"OK\"", "\"'$([ $(/usr/bin/wc -l < " + count + ") -gt 4 ] && echo OK || echo REQUESTING_CONFIGURATION)'\""));
+        contains(run("", "join", NETWORK), "true|joined ZeroTier network " + NETWORK + " as 10.1.1.5, fd00::5");
     }
 }

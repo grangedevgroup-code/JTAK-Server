@@ -64,6 +64,15 @@ public final class MqttClient implements AutoCloseable {
         return connect(url, clientId, user, pass, (SSLSocketFactory) SSLSocketFactory.getDefault(), ACK_TIMEOUT_MS);
     }
 
+    // A socket that also checks that the certificate names the broker it connects to.
+    private static SSLSocket verifying(SSLSocketFactory secure) throws IOException {
+        SSLSocket s = (SSLSocket) secure.createSocket();
+        SSLParameters p = s.getSSLParameters();
+        p.setEndpointIdentificationAlgorithm("HTTPS");
+        s.setSSLParameters(p);
+        return s;
+    }
+
     static MqttClient connect(String url, String clientId, String user, String pass, SSLSocketFactory secure, int answerTimeoutMs)
             throws IOException {
         URI u;
@@ -94,15 +103,12 @@ public final class MqttClient implements AutoCloseable {
         if (port <= 0) {
             port = tls ? DEFAULT_TLS_PORT : DEFAULT_PORT;
         }
-        Socket s = tls ? secure.createSocket() : new Socket();
+        Socket s = tls ? verifying(secure) : new Socket();
         MqttClient c;
         try {
             s.connect(new InetSocketAddress(u.getHost(), port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
             s.setSoTimeout(answerTimeoutMs);
             if (s instanceof SSLSocket ss) {
-                SSLParameters p = ss.getSSLParameters();
-                p.setEndpointIdentificationAlgorithm("HTTPS");
-                ss.setSSLParameters(p);
                 ss.startHandshake();
             }
             c = new MqttClient(s, KEEP_ALIVE_SECONDS);

@@ -20,14 +20,17 @@ public final class ChildJava {
     private static final int NO_SANDBOX = 97;
     /** A file that exists only in the sandbox. */
     public static final Path SANDBOX_MARK = Path.of("/etc/jtak-test-sandbox");
+    // Installed programs that would reach a real network, so the sandbox hides them.
+    private static final List<String> REAL_TOOLS = List.of("/usr/bin/tailscale", "/usr/sbin/tailscale", "/usr/bin/zerotier-cli", "/usr/sbin/zerotier-cli");
     // Covers the system's folders with empty ones that only the child sees, and becomes root in there.
     private static final String SANDBOX = """
             for folder in /etc /run /usr/local /var/lib /var/log; do mount -t tmpfs none "$folder" || exit 97; done
+            for real in %s; do if [ -e "$real" ]; then mount --bind /dev/null "$real" || exit 97; fi; done
             echo root:x:0:0::/root:/bin/sh > /etc/passwd
             echo root:x:0: > /etc/group
             : > %s
             PATH="$1"; export PATH; shift; exec "$@"
-            """.formatted(SANDBOX_MARK);
+            """.formatted(String.join(" ", REAL_TOOLS), SANDBOX_MARK);
 
     private final Path tools;
     private boolean sandboxed;

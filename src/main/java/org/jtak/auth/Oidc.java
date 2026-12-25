@@ -447,7 +447,7 @@ public final class Oidc {
         for (String g : groups) {
             directory.ensureGroup(g);
         }
-        return new Identity(c.name(), c.admin(), groups, groups, "oauth");
+        return directory.effective(new Identity(c.name(), c.admin(), groups, groups, "oauth"));
     }
 
     static String random(int bytes) {

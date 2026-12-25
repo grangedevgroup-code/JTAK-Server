@@ -621,11 +621,7 @@ public final class Turn implements AutoCloseable {
             life = DEFAULT_LIFE;
         }
         Allocation a = new Allocation(key(from), user, from, relay, Instant.now().plus(life));
-        if (allocs.putIfAbsent(a.key, a) != null) {
-            relay.close();
-            fail(from, m, 437, "Allocation Mismatch", key);
-            return;
-        }
+        allocs.put(a.key, a);
         Thread.ofVirtual().name("turn-relay").start(() -> relayLoop(a));
         InetAddress ip = cfg.relayIp != null ? cfg.relayIp : socket.getLocalAddress();
         InetSocketAddress relayed = new InetSocketAddress(ip, relay.getLocalPort());

@@ -41,6 +41,8 @@ public final class Directory implements java.io.Closeable {
     private final Supplier<Config> config;
     private final List<java.util.function.Consumer<String>> passwordListeners =
             new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final List<java.util.function.Consumer<String>> outsideSwitchListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
     // Tells whether an account uses two-step sign-in, so its password alone gives no administrator rights.
     public volatile java.util.function.Predicate<String> usesSecondStep = name -> false;
     // The security event log, or null when this directory keeps none.
@@ -313,7 +315,12 @@ public final class Directory implements java.io.Closeable {
         return new Identity(id.name(), id.admin(), in, out, id.via(), removed);
     }
 
-    /** Switches a user's groups on or off; keys are name|IN or name|OUT. */
+    /** The same person with the groups that are switched on now. */
+    public Identity switched(Identity id) {
+        return effective(new Identity(id.name(), id.admin(), id.memberships("IN"), id.memberships("OUT"), id.via()));
+    }
+
+    /** Switches a person's groups on or off; keys are name|IN or name|OUT. */
     public void setActive(String user, Map<String, Boolean> changes) {
         inactive.update(key(user), m -> {
             java.util.TreeSet<String> off = new java.util.TreeSet<>(Json.strings(m, "off"));
@@ -327,7 +334,16 @@ public final class Directory implements java.io.Closeable {
             m.put("off", new java.util.ArrayList<>(off));
             return m;
         });
-        changed(user);
+        if (user(user) != null) {
+            changed(user);
+        } else {
+            outsideSwitchListeners.forEach(l -> l.accept(user));
+        }
+    }
+
+    /** Adds a callback that runs with the name of a person without a local account after their groups are switched. */
+    public void onOutsideUserSwitched(java.util.function.Consumer<String> l) {
+        outsideSwitchListeners.add(l);
     }
 
     /**
@@ -452,8 +468,8 @@ public final class Directory implements java.io.Closeable {
             return viaLdap;
         }
         Config c = config.get();
-        return new Identity(cn.isEmpty() ? "unknown" : cn, false, new LinkedHashSet<>(c.defaultGroups),
-                new LinkedHashSet<>(c.defaultGroups), "certificate");
+        return effective(new Identity(cn.isEmpty() ? "unknown" : cn, false, new LinkedHashSet<>(c.defaultGroups),
+                new LinkedHashSet<>(c.defaultGroups), "certificate"));
     }
 
     public void recordCert(X509Certificate cert, String user, String clientUid, String how) {
