@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -291,6 +292,43 @@ class FederationRolTest {
         toFoxtrot("update", "data_feed", buses);
         settle();
         assertEquals("BUS 7", Json.objects(mission(f, "Op Feeds"), "feeds").getFirst().get("filterCallsign"));
+    }
+
+    @Test
+    void filesAndFeedsAreRemovedOnlyWhenDeletesAreOn() throws Exception {
+        String mission = "Op Tidy";
+        toFoxtrot("create", "mission", Json.map("name", mission));
+        byte[] kept = "a file that is still stored".getBytes(StandardCharsets.UTF_8);
+        byte[] lost = "a file whose record is gone".getBytes(StandardCharsets.UTF_8);
+        fileToFoxtrot("create", Json.map("name", "kept.txt", "hash", sha256(kept), "uid", "TIDY-1"), kept);
+        fileToFoxtrot("create", Json.map("name", "lost.txt", "hash", sha256(lost), "uid", "TIDY-2"), lost);
+        contentChange(mission, "ADD_CONTENT", List.of(sha256(kept), sha256(lost)), List.of());
+        Map<String, Object> feed = Json.map("missionName", mission, "missionFeedUid", "MF-T", "dataFeedUid", "TIDY-FEED", "feedName", "Tidy");
+        toFoxtrot("create", "data_feed", feed);
+        settle();
+        assertEquals(List.of(2, 1), List.of(Json.objects(mission(f, mission), "contents").size(), Json.objects(mission(f, mission), "feeds").size()));
+
+        contentChange(mission, "REMOVE_CONTENT", List.of(sha256(kept)), List.of());
+        toFoxtrot("delete", "data_feed", feed);
+        settle();
+        assertEquals(List.of(2, 1), List.of(Json.objects(mission(f, mission), "contents").size(), Json.objects(mission(f, mission), "feeds").size()),
+                "a partner removed something although deletes are off");
+        allowDeletes(true);
+        try {
+            f.files.delete(Json.str(f.files.get(sha256(lost)), "uid", ""));
+            contentChange(mission, "REMOVE_CONTENT", List.of(sha256(kept).toUpperCase(java.util.Locale.ROOT), sha256(lost)), List.of());
+            toFoxtrot("delete", "data_feed", feed);
+            toFoxtrot("delete", "data_feed", feed);
+            settle();
+        } finally {
+            allowDeletes(false);
+        }
+        Map<String, Object> m = mission(f, mission);
+        assertEquals(List.of(), Json.objects(m, "contents"));
+        assertEquals(List.of(), Json.objects(m, "feeds"));
+        List<Object> changes = Json.objects(m, "changes").stream().map(c -> c.get("type")).toList();
+        assertEquals(2, Collections.frequency(changes, "REMOVE_CONTENT"), changes.toString());
+        assertEquals(1, Collections.frequency(changes, "DELETE_DATA_FEED"), changes.toString());
     }
 
     @Test

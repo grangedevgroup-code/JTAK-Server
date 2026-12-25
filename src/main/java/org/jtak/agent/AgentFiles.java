@@ -120,9 +120,13 @@ public final class AgentFiles {
         Agent.validate(action, args);
         String id = UUID.randomUUID().toString();
         Path tmp = Files.createTempFile(requests(), ".req-", ".tmp");
-        Files.writeString(tmp, Json.write(Json.map("id", id, "action", action, "args", args, "by", by,
-                "requested", Instant.now().toString())), StandardCharsets.UTF_8);
-        Files.move(tmp, requests().resolve(id + ".json"), StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.writeString(tmp, Json.write(Json.map("id", id, "action", action, "args", args, "by", by,
+                    "requested", Instant.now().toString())), StandardCharsets.UTF_8);
+            Files.move(tmp, requests().resolve(id + ".json"), StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
         return id;
     }
 

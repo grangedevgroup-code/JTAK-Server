@@ -69,6 +69,16 @@ public class PrivateFilesTest {
         assertThrows(java.io.IOException.class,
                 () -> PrivateFiles.replace(content(key, "new key", true), content(cert.resolve("inside a file"), "new cert", false)));
         assertEquals(List.of("old key", "old cert"), List.of(Files.readString(key), Files.readString(cert)));
+        Path fresh = dir.resolve("new.key");
+        Path folder = dir.resolve("folder.pem");
+        Files.createDirectories(folder.resolve("inside"));
+        assertThrows(java.io.IOException.class,
+                () -> PrivateFiles.replace(content(fresh, "new", true), content(key, "new key", true), content(folder, "new cert", false)));
+        assertEquals("old key", Files.readString(key), "the key was replaced without its certificate");
+        assertPrivate(key);
+        assertTrue(Files.notExists(fresh), "a new file stayed without the others");
+        Files.delete(folder.resolve("inside"));
+        Files.delete(folder);
         PrivateFiles.replace(content(key, "new key", true), content(cert, "new cert", false));
         assertEquals(List.of("new key", "new cert"), List.of(Files.readString(key), Files.readString(cert)));
         try (Stream<Path> all = Files.list(dir)) {

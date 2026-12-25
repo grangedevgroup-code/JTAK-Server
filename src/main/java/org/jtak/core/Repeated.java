@@ -19,6 +19,8 @@ import java.util.logging.Logger;
 public final class Repeated implements java.io.Closeable {
     // Repeated objects stay on maps for five minutes after each send unless their record says otherwise.
     private static final int DEFAULT_LIFETIME_SECONDS = 300;
+    // An object must outlive the minute until it is sent again.
+    private static final int SHORTEST_LIFETIME_SECONDS = 60;
     private static final Logger LOG = Logger.getLogger(Repeated.class.getName());
     private final Collection db;
     private final Broker broker;
@@ -33,8 +35,8 @@ public final class Repeated implements java.io.Closeable {
     public Map<String, Object> add(Message m, String creator) {
         CotEvent e = m.event;
         long life = Duration.between(e.start, e.stale).toSeconds();
-        if (life < 60) {
-            life = 300;
+        if (life < SHORTEST_LIFETIME_SECONDS) {
+            life = DEFAULT_LIFETIME_SECONDS;
         }
         Map<String, Object> rec = Json.map("uid", e.uid, "type", e.type, "callsign", e.callsign(), "xml", e.toXmlString(),
                 "groups", new ArrayList<>(m.groups), "everyone", m.everyone, "lifetimeSec", life,
@@ -55,7 +57,7 @@ public final class Repeated implements java.io.Closeable {
         del.detail.add("link").attr("uid", uid).attr("relation", "none").attr("type", Json.str(rec, "type", ""));
         del.detail.add("__forcedelete");
         Message m = new Message(del, null, new LinkedHashSet<>(Json.strings(rec, "groups")));
-        m.everyone = Json.bool(rec, "everyone", false) || Json.strings(rec, "groups").isEmpty();
+        m.everyone = Json.bool(rec, "everyone", false);
         m.noCache = true;
         broker.route(m);
         LOG.info("message no longer repeated uid=" + uid);
@@ -81,7 +83,7 @@ public final class Repeated implements java.io.Closeable {
         e.start = now;
         e.stale = now.plusSeconds(Json.num(rec, "lifetimeSec", DEFAULT_LIFETIME_SECONDS));
         Message m = new Message(e, null, new LinkedHashSet<>(Json.strings(rec, "groups")));
-        m.everyone = Json.bool(rec, "everyone", false) || Json.strings(rec, "groups").isEmpty();
+        m.everyone = Json.bool(rec, "everyone", false);
         m.noCache = true;
         return m;
     }
@@ -99,8 +101,8 @@ public final class Repeated implements java.io.Closeable {
     private void sendTo(Client c) {
         for (Map<String, Object> rec : db.values()) {
             Message m = message(rec);
-            if (m != null && (m.everyone || m.readableBy(c.identity()))) {
-                c.send(m);
+            if (m != null) {
+                broker.sendTo(c, m);
             }
         }
     }

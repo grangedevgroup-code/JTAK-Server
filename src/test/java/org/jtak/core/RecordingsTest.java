@@ -114,6 +114,19 @@ class RecordingsTest {
         assertTrue(LiveVideo.recordingVisible(person(false, "Red"), Json.map("groups", List.of())));
     }
 
+    @Test
+    void aStreamIsHiddenUntilItsGroupsAreKnown() {
+        Registry.Stream stream = new FakeCamera(video.registry, "gate").stream;
+        stream.removeMeta("groups", stream.meta("groups"));
+        assertFalse(LiveVideo.visible(null, stream) || LiveVideo.visible(person(false, "Blue"), stream));
+        assertTrue(LiveVideo.visible(person(true, "Red"), stream));
+        stream.setMeta("groups", List.of());
+        assertTrue(LiveVideo.visible(null, stream) && LiveVideo.visible(person(false, "Blue"), stream));
+        stream.setMeta("groups", List.of("Blue"));
+        assertTrue(LiveVideo.visible(person(false, "Blue"), stream) && LiveVideo.visible(person(true, "Red"), stream));
+        assertFalse(LiveVideo.visible(null, stream) || LiveVideo.visible(person(false, "Red"), stream));
+    }
+
     private static Identity person(boolean admin, String group) {
         return new Identity("pat", admin, Set.of(group), Set.of(group), "basic");
     }

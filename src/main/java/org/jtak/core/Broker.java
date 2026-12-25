@@ -559,6 +559,16 @@ public final class Broker {
         }
     }
 
+    /** Sends a message to one client when routing it now would reach that client. */
+    void sendTo(Client c, Message m) {
+        List<CotEvent.Dest> named = m.event.destinations().stream().filter(d -> d.isMission() || !d.uid.isEmpty() || !d.callsign.isEmpty()).toList();
+        boolean isForClient = named.isEmpty() ? c.wants(m) : recipients(m).contains(c);
+        java.util.function.BiPredicate<Message, Client> gate = deliveryFilter;
+        if (isForClient && m.readableBy(c.identity()) && (gate == null || gate.test(m, c))) {
+            deliver(c, m, new Message[] {m.hasRouting() ? null : m});
+        }
+    }
+
     private void notDelivered(Message m, CotEvent.Dest recipient) {
         for (java.util.function.BiConsumer<Message, CotEvent.Dest> l : undelivered) {
             try {

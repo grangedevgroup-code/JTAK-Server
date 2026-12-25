@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Command line requests handed to the running server through files in its data folder. */
 class AdminRequestsTest {
+    private static final int DROP_WAIT_MS = 5000;
     private static final Duration LONG_AGO = Duration.ofHours(1);
     private static LiveServer live;
 
@@ -54,9 +55,7 @@ class AdminRequestsTest {
             request("outside", "{\"id\":\"../../../config\",\"command\":\"user\"}"),
             Files.createDirectory(AdminRequests.requests(live.dir).resolve("folder.json")));
         assertTrue(userList().contains(LiveServer.ADMIN), "the server stopped answering");
-        for (Path p : bad) {
-            assertFalse(Files.exists(p), p + " was left behind");
-        }
+        assertEquals("[]", ServerTest.waitFor(() -> bad.stream().filter(Files::exists).toList().toString(), "[]", DROP_WAIT_MS), "bad requests were left behind");
         assertEquals(List.of(), answers());
     }
 

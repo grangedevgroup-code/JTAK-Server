@@ -548,15 +548,12 @@ public final class Directory implements java.io.Closeable {
         return rec != null && Json.bool(rec, "revoked", false);
     }
 
-    /** Imports users from an official UserAuthenticationFile.xml and returns how many were read. */
+    /** Imports the usable users of an official UserAuthenticationFile.xml and returns how many there were. */
     public int importUserFile(String xml) {
         Xml root = Xml.parse(xml);
         int n = 0;
         for (Xml u : root.all("User")) {
             String name = u.attr("identifier");
-            if (!validName(name)) {
-                continue;
-            }
             String pw = u.attr("password");
             List<String> in = new ArrayList<>();
             List<String> out = new ArrayList<>();
@@ -576,11 +573,13 @@ public final class Directory implements java.io.Closeable {
             boolean admin = u.attr("role").equals("ROLE_ADMIN");
             if (pw.isEmpty()) {
                 pw = user(name) != null ? null : Bcrypt.hash(java.util.UUID.randomUUID().toString());
-            } else if (!Bcrypt.isHash(pw) && pw.length() < 8) {
-                continue;
             }
-            putUser(name, pw, admin, in, out);
-            n++;
+            try {
+                putUser(name, pw, admin, in, out);
+                n++;
+            } catch (IllegalArgumentException e) {
+                LOG.warning(oneLine("did not import user " + name + " because " + e.getMessage()));
+            }
         }
         return n;
     }

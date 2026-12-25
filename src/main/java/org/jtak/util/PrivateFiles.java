@@ -51,9 +51,14 @@ public final class PrivateFiles {
     public record Content(Path file, byte[] data, boolean isPrivate) {
     }
 
-    // Replaces files that belong together, such as a key and its certificate, once all of their new content is on disk.
+    // Replaces files that belong together, such as a key and its certificate, or leaves all of them as they were.
     public static void replace(Content... files) throws IOException {
         Map<Path, Path> ready = new LinkedHashMap<>();
+        List<Content> old = new ArrayList<>();
+        for (int i = 0; i < files.length - 1; i++) {
+            old.add(new Content(files[i].file(), Files.exists(files[i].file()) ? Files.readAllBytes(files[i].file()) : null, files[i].isPrivate()));
+        }
+        int replaced = 0;
         try {
             for (Content c : files) {
                 Path dir = c.file().toAbsolutePath().getParent();
@@ -64,10 +69,29 @@ public final class PrivateFiles {
             }
             for (Map.Entry<Path, Path> e : ready.entrySet()) {
                 moveOver(e.getKey(), e.getValue());
+                replaced++;
             }
+        } catch (IOException e) {
+            putBack(old.subList(0, replaced), e);
+            throw e;
         } finally {
             for (Path tmp : ready.keySet()) {
                 Files.deleteIfExists(tmp);
+            }
+        }
+    }
+
+    // Restores files that were replaced before a later one failed, and removes those that did not exist.
+    private static void putBack(List<Content> files, IOException reason) {
+        for (Content c : files) {
+            try {
+                if (c.data() == null) {
+                    Files.deleteIfExists(c.file());
+                } else {
+                    replace(c);
+                }
+            } catch (IOException e) {
+                reason.addSuppressed(e);
             }
         }
     }

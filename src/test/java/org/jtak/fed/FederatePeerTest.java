@@ -255,6 +255,49 @@ class FederatePeerTest {
         }
     }
 
+    private static Federation.Policy policy(Map<String, Object> config, String id, String caFingerprint, String... linkGroups) {
+        return new FedPolicies(server, server.federation).policy(config, id, id, caFingerprint, List.of(linkGroups));
+    }
+
+    @Test
+    void theClosestSettingsDecideWhatAPartnerSees() {
+        Map<String, Object> config = Json.map("groups", List.of("Main"), "federateCAs",
+                List.of(Json.map("fingerprint", "AA:BB", "inboundGroups", List.of("From CA"), "outboundGroups", List.of("To CA"), "maxHops", 2)), "federates",
+                List.of(Json.map("id", "known", "name", "Known partner", "inboundGroups", List.of("In"), "outboundGroups", List.of("Near", "Far", "Free"), "maxHops", 3,
+                        "groupMap", Json.map("Theirs", List.of("Ours", "Shared")), "useGroupHopLimiting", true, "groupHopLimits", Json.map("Near", 1, "Far", 2, "Free", 0),
+                        "noAlerts", true, "noArchive", true)));
+        Federation.Policy stranger = policy(config, "stranger", "");
+        assertEquals(List.of(List.of("Main"), List.of("Main"), 4), List.of(stranger.in(), stranger.out(), stranger.maxHops()));
+        assertEquals(List.of("Link"), policy(config, "stranger", "", "Link").out());
+        Federation.Policy ofAuthority = policy(config, "stranger", "aabb", "Link");
+        assertEquals(List.of(List.of("From CA"), List.of("To CA"), 2), List.of(ofAuthority.in(), ofAuthority.out(), ofAuthority.maxHops()));
+        Federation.Policy known = policy(config, "known", "aabb");
+        assertEquals(List.of("Known partner", List.of("In"), 3), List.of(known.name(), known.in(), known.maxHops()));
+        assertTrue(known.noAlerts() && known.noArchive() && !known.disabled());
+        assertTrue(server.directory.groupNames().containsAll(List.of("From CA", "To CA", "In", "Near")), "a partner's group was not created");
+
+        Message m = new Message(of("a-f-G"), null, Set.of("Near", "Far", "Free", "Main"));
+        assertEquals(List.of("Near", "Far", "Free"), FedPolicies.outboundGroups(known, m, 1));
+        assertEquals(List.of("Far", "Free"), FedPolicies.outboundGroups(known, m, 2));
+        assertEquals(List.of("Free"), FedPolicies.outboundGroups(known, m, 3));
+        assertNull(FedPolicies.outboundGroups(known, new Message(of("a-f-G"), null, Set.of("Near")), 2));
+        assertEquals(List.of(), FedPolicies.outboundGroups(known, new Message(of("a-f-G"), null, Set.of("Main")), 1));
+    }
+
+    @Test
+    void theGroupsOfAPartnerAreMappedToOurs() {
+        Map<String, Object> partner = Json.map("id", "known", "inboundGroups", List.of("In"), "groupMap", Json.map("Theirs", List.of("Ours", "Shared")));
+        Map<String, Object> config = Json.map("federates", List.of(partner));
+        FedPolicies policies = new FedPolicies(server, server.federation);
+        assertEquals(Set.of("In"), policies.inboundGroups(policy(config, "known", ""), List.of()));
+        assertEquals(Set.of("Ours", "Shared", "In"), policies.inboundGroups(policy(config, "known", ""), List.of("Theirs", "In", "Unknown")));
+        assertNull(policies.inboundGroups(policy(config, "known", ""), List.of("Unknown")), "an event from an unknown group was let in");
+        partner.put("fallbackWhenNoGroupMappings", true);
+        assertEquals(Set.of("In"), policies.inboundGroups(policy(config, "known", ""), List.of("Unknown")));
+        partner.put("automaticGroupMapping", true);
+        assertEquals(Set.of("Unknown"), policies.inboundGroups(policy(config, "known", ""), List.of("Unknown")));
+    }
+
     // What a partner that takes Blue for one hop, Red for three and no alerts gets of an event.
     private static FedProto.Event sent(CotEvent e, Client from, int hops, String feed, String... groups) {
         Federation.Policy policy = new Federation.Policy("id", "peer", "", List.of(), List.of("Blue", "Red"), Map.of(), false, false, 3, Map.of("Blue", 1), true, false, false);

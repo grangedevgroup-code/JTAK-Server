@@ -24,7 +24,7 @@ class DeliveryTest {
     private final Broker broker = new Broker(() -> config);
 
     /** A connection that keeps the ids of the events written to it. */
-    private static final class Received implements Client.Sink {
+    static final class Received implements Client.Sink {
         final List<String> ids = new CopyOnWriteArrayList<>();
 
         @Override
@@ -49,6 +49,10 @@ class DeliveryTest {
     }
 
     private Client device(String uid, Received sink) {
+        return device(broker, uid, sink);
+    }
+
+    static Client device(Broker broker, String uid, Received sink) {
         Client c = new Client("tcp", "test", new Identity(uid, false, TEAM, TEAM, "tcp"), sink, 100);
         broker.register(c);
         CotEvent position = CotEvent.create(uid, "a-f-G-U-C", 60);
@@ -57,7 +61,7 @@ class DeliveryTest {
         return c;
     }
 
-    private static void await(java.util.function.BooleanSupplier done, String what) throws InterruptedException {
+    static void await(java.util.function.BooleanSupplier done, String what) throws InterruptedException {
         Instant end = Instant.now().plus(Duration.ofSeconds(10));
         while (!done.getAsBoolean()) {
             assertTrue(Instant.now().isBefore(end), what);
