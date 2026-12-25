@@ -215,6 +215,10 @@ public final class CotEvent {
             this.mission = mission;
             this.missionGuid = missionGuid;
         }
+
+        public boolean isMission() {
+            return !mission.isEmpty() || !missionGuid.isEmpty();
+        }
     }
 
     public List<Dest> destinations() {

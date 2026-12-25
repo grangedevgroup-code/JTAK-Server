@@ -259,7 +259,7 @@ final class MissionNotices {
                 if (id.admin()) {
                     role = Missions.OWNER;
                 }
-                if (!Missions.allows(role, "MISSION_WRITE")) {
+                if (!Missions.allows(role, "MISSION_WRITE") || !missions.fed.mayWrite(msg, m)) {
                     continue;
                 }
             }

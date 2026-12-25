@@ -419,6 +419,7 @@ final class OpsRoutes {
             return Response.text(404, "no such token");
         }
         api.server.tokens.delete(q.param("id"));
+        api.sockets.endTokenSignIns(Json.str(t, "user", ""));
         return Response.empty(204);
     }
 }

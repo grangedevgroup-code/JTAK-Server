@@ -1,5 +1,6 @@
 package org.jtak.net;
 
+import org.jtak.TestPorts;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -242,7 +243,7 @@ class ConnectionGuardTest {
 
     @Test
     void aStoppedPortCanBeOpenedAgainAtOnce() throws Exception {
-        int port = org.jtak.TestPorts.freeTcpAndUdpPort();
+        int port = TestPorts.free();
         for (int round = 0; round < REOPEN_ROUNDS; round++) {
             try (org.jtak.http.HttpServer web = org.jtak.http.HttpServer.plain("127.0.0.1", port,
                     q -> org.jtak.http.Response.text(200, "here"), () -> 0, ConnectionGuard.uncapped())) {

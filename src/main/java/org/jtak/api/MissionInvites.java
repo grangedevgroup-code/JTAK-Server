@@ -29,19 +29,9 @@ final class MissionInvites {
         this.missions = missions;
     }
 
-    // The signed-in user of the device with this uid, or its last one while it is offline, or an empty string when unknown.
-    String deviceUser(String uid) {
-        Client c = api.server.broker.byUid(uid);
-        if (c != null) {
-            return c.identity().anonymous() ? "" : c.identity().name();
-        }
-        History.Entry last = api.server.history.latest(uid);
-        return last == null ? "" : last.user();
-    }
-
     boolean inviteMatches(Map<String, Object> inv, String uid, Identity id) {
         String invitee = Json.str(inv, "invitee", "");
-        String owner = deviceUser(uid);
+        String owner = api.deviceUser(uid);
         if (!owner.isEmpty() && id != null && !id.name().equalsIgnoreCase(owner)) {
             return false;
         }

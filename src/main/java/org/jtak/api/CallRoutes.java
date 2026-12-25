@@ -55,7 +55,7 @@ final class CallRoutes {
         }
         Identity id = Api.who(q);
         String host = q.header("host");
-        return WebSocket.accept(q, null, 64 << 10, ws -> {
+        return api.sockets.accept(q, 64 << 10, ws -> {
             Calls.Conn c = calls.join(id, host);
             Thread reader = Thread.ofVirtual().start(() -> {
                 try {

@@ -1,5 +1,6 @@
 package org.jtak.net;
 
+import org.jtak.TestPorts;
 import org.junit.jupiter.api.Test;
 
 import java.net.DatagramPacket;
@@ -63,10 +64,7 @@ class TurnTest {
 
     @Test
     void bindingAllocateAndRelay() throws Exception {
-        int relayPort;
-        try (DatagramSocket probe = new DatagramSocket(0)) {
-            relayPort = probe.getLocalPort();
-        }
+        int relayPort = TestPorts.free();
         try (Turn t =
                         Turn.listen(
                                 "127.0.0.1",

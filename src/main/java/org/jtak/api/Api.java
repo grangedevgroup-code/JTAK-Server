@@ -47,12 +47,14 @@ public final class Api {
     record Session(Identity identity, Instant expires) {
     }
 
+    final UserSockets sockets;
     final DeviceProfileRoutes profiles = new DeviceProfileRoutes(this);
     final ProfileItemRoutes profileItems = new ProfileItemRoutes(this);
 
     public Api(Server server) {
         this.server = server;
         server.directory.onPasswordChanged(this::endSessions);
+        this.sockets = new UserSockets(server);
         new MartiRoutes(this).register(router);
         new SyncRoutes(this).register(router);
         new MissionRoutes(this).register(router);
@@ -402,6 +404,16 @@ public final class Api {
             throw new org.jtak.http.HttpException(400, "a time must look like 2026-01-31T12:00:00Z");
         }
         return t;
+    }
+
+    // The signed-in user of the device with this uid, or its last one while it is offline, or an empty string when unknown.
+    String deviceUser(String uid) {
+        org.jtak.core.Client c = server.broker.byUid(uid);
+        if (c != null) {
+            return c.identity().anonymous() ? "" : c.identity().name();
+        }
+        History.Entry last = server.history.latest(uid);
+        return last == null ? "" : last.user();
     }
 
     /** A message the server sends for a caller, which only the caller's groups can see. */

@@ -317,7 +317,7 @@ public final class Calls implements AutoCloseable {
             case "signal" -> signal(c, m, raw.length());
             case "decline" -> {
                 Room room = rooms.get(roomId);
-                if (room != null) {
+                if (room != null && room.invited.contains(c.user)) {
                     for (Conn o : room.members) {
                         send(o, Json.map("t", "declined", "room", roomId, "user", c.user));
                     }

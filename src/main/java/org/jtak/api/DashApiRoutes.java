@@ -384,7 +384,7 @@ final class DashApiRoutes {
     }
 
     private Response logStream(Request q) {
-        return WebSocket.accept(q, null, MAX_LOG_SOCKET_MESSAGE_BYTES, ws -> {
+        return api.sockets.accept(q, MAX_LOG_SOCKET_MESSAGE_BYTES, ws -> {
             Thread reader = Thread.ofVirtual().start(() -> {
                 try {
                     while (ws.read() != null) {

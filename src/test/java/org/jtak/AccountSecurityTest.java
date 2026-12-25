@@ -56,7 +56,7 @@ class AccountSecurityTest {
         c.bind = "127.0.0.1";
         c.address = "127.0.0.1";
         c.tcpPort = ServerTest.freePort();
-        c.udpPort = TestPorts.freeTcpAndUdpPort();
+        c.udpPort = TestPorts.free();
         c.tlsPort = ServerTest.freePort();
         http = ServerTest.freePort();
         c.httpPort = http;

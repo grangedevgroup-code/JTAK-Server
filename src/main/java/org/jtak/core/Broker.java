@@ -534,7 +534,7 @@ public final class Broker {
         boolean direct = false;
         List<Client> targets = new ArrayList<>();
         for (CotEvent.Dest d : dests) {
-            if (!d.mission.isEmpty() || !d.missionGuid.isEmpty()) {
+            if (d.isMission()) {
                 direct = true;
                 continue;
             }

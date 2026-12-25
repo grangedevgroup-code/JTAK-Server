@@ -449,7 +449,7 @@ public final class Missions implements java.io.Closeable {
         return db.values().stream().anyMatch(m -> find(list(m, "contents"), "hash", hash) != null);
     }
 
-    /** Deletes missions past their expiration time or idle longer than the given days. */
+    /** Deletes missions past their expiration time or idle longer than the given days, keeping those without a readable date. */
     public synchronized List<String> expire(int idleDays) {
         List<String> gone = new ArrayList<>();
         long now = Instant.now().getEpochSecond();
@@ -457,12 +457,9 @@ public final class Missions implements java.io.Closeable {
             long exp = Json.num(m, "expiration", -1);
             boolean expired = exp > 0 && exp < now;
             if (!expired && idleDays > 0 && !isBuiltIn(m)) {
-                String last = Json.str(m, "created", Instant.now().toString());
-                List<Map<String, Object>> ch = list(m, "changes");
-                if (!ch.isEmpty()) {
-                    last = Json.str(ch.getLast(), "timestamp", last);
-                }
-                expired = Instant.parse(last).isBefore(Instant.now().minus(Duration.ofDays(idleDays)));
+                Instant last = lastActivity(m, true, false);
+                boolean isKnown = !last.equals(Instant.EPOCH);
+                expired = isKnown && last.isBefore(Instant.now().minus(Duration.ofDays(idleDays)));
             }
             if (expired) {
                 String name = Json.str(m, "name", "");

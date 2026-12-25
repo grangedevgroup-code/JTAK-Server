@@ -9,12 +9,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
 
 import javax.net.ssl.SSLContext;
@@ -24,6 +28,10 @@ import javax.net.ssl.SSLSocket;
 
 import org.jtak.Config;
 import org.jtak.Server;
+import org.jtak.TestPorts;
+import org.jtak.auth.Identity;
+import org.jtak.core.Client;
+import org.jtak.core.Missions;
 import org.jtak.cot.CotEvent;
 import org.jtak.http2.Grpc;
 import org.jtak.http2.Http2;
@@ -40,6 +48,7 @@ class FederatePeerTest {
     private static final int TIMEOUT_MS = 10_000;
     private static final int CALL_SECONDS = 10;
     private static final int MAX_MESSAGE = 1 << 20;
+    private static final int QUEUE = 100;
     private static final int OVERSIZED = 1 << 30;
     private static final String SERVICE = "/com.atakmap.FederatedChannel/";
     private static final byte[] EMPTY = new byte[0];
@@ -93,9 +102,7 @@ class FederatePeerTest {
     }
 
     private static int freePort() throws IOException {
-        try (java.net.ServerSocket s = new java.net.ServerSocket(0)) {
-            return s.getLocalPort();
-        }
+        return TestPorts.free();
     }
 
     private static void await(BooleanSupplier ok, String what) throws InterruptedException {
@@ -173,6 +180,75 @@ class FederatePeerTest {
                 missions.closeSend();
                 assertTrue(FigProto.decodeRol(missions.recv()).program().contains("Waiting"));
             }
+        }
+    }
+
+    private static void mission(String name, String tool) {
+        server.missions.put(Json.map("name", name, "guid", name + "-guid", "tool", tool, "created", Instant.now().toString(),
+                "groups", new ArrayList<>(List.of("__ANON__")), "keywords", new ArrayList<>(), "expiration", -1L));
+    }
+
+    private static Client.Sink recorder(List<String> shown) {
+        return new Client.Sink() {
+            @Override
+            public void write(byte[] data, boolean protobuf) {
+                shown.add(new String(data, StandardCharsets.UTF_8));
+            }
+
+            @Override
+            public void flush() {
+                // Nothing is buffered.
+            }
+
+            @Override
+            public void close() {
+                // Nothing is open.
+            }
+        };
+    }
+
+    private static byte[] missionEvent(String uid, String attribute, String mission, String... marks) {
+        FedProto.Event f = new FedProto.Event();
+        f.event = CotEvent.create(uid, "a-h-G", 60);
+        if (!attribute.isEmpty()) {
+            f.event.detail.add("marti").add("dest").attr(attribute, mission);
+        }
+        f.groups.add("__ANON__");
+        f.missionGuids.addAll(List.of(marks));
+        return FedProto.encode(f);
+    }
+
+    @Test
+    void plainEventsFollowThePartnersMissionRules() throws Exception {
+        String id = FedConfig.norm(CertAuthority.fingerprint(cert.cert()));
+        server.federation.config.update(x -> FedConfig.list(x, "federates")
+                .add(Json.map("id", id, "name", "peer", "missions", Json.map("Closed", false))));
+        server.federation.apply();
+        mission("Open", "public");
+        mission("Closed", "public");
+        mission("Checklist", "ExCheck");
+        List<String> shown = new CopyOnWriteArrayList<>();
+        Client bystander = new Client("tcp", "test", Identity.anonymous("__ANON__"), recorder(shown), QUEUE);
+        server.broker.register(bystander);
+        try (Http2 h = calls(v2)) {
+            call(h, "SendOneEvent", missionEvent("BY-NAME", "mission", "Open"));
+            call(h, "SendOneEvent", missionEvent("BY-ID", "mission-guid", "Open-guid"));
+            call(h, "SendOneEvent", missionEvent("BY-MARK", "", "", "Open-guid"));
+            call(h, "SendOneEvent", missionEvent("NAMED-AND-MARK", "mission", "Open", "Closed-guid"));
+            call(h, "SendOneEvent", missionEvent("NO-NAME", "mission", "Closed"));
+            call(h, "SendOneEvent", missionEvent("NO-ID", "mission-guid", "Closed-guid"));
+            call(h, "SendOneEvent", missionEvent("NO-MARK", "", "", "Closed-guid", "no-such-guid"));
+            call(h, "SendOneEvent", missionEvent("NO-TOOL", "mission", "Checklist"));
+            call(h, "SendOneEvent", missionEvent("PLAIN", "", ""));
+            await(() -> shown.stream().anyMatch(x -> x.contains("PLAIN")), "an event without a mission did not arrive");
+            assertEquals(List.of("BY-NAME", "BY-ID", "BY-MARK", "NAMED-AND-MARK"),
+                    Missions.list(server.missions.get("Open"), "items").stream().map(i -> i.get("uid")).toList());
+            assertEquals(List.of(), Missions.list(server.missions.get("Closed"), "items"));
+            assertEquals(List.of(), Missions.list(server.missions.get("Checklist"), "items"));
+            assertEquals(1, shown.stream().filter(x -> x.contains("a-h-G")).count(), "a mission event was shown to everyone in " + shown);
+        } finally {
+            bystander.close();
+            disabled(false);
         }
     }
 

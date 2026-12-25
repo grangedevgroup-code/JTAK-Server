@@ -2,6 +2,7 @@ package org.jtak.voice;
 
 import org.jtak.Config;
 import org.jtak.Server;
+import org.jtak.TestPorts;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -66,7 +67,7 @@ class MumbleServerTest {
         c.httpsPort = 0;
         c.enrollPort = 0;
         c.multicastEnabled = false;
-        voicePort = org.jtak.TestPorts.freeTcpAndUdpPort();
+        voicePort = TestPorts.free();
         http = c.httpPort;
         c.voice = new java.util.LinkedHashMap<>(Json.map("enabled", true, "port", voicePort, "welcome", "Test voice"));
         c.calls = new java.util.LinkedHashMap<>(Json.map("turnPort", -1));
@@ -89,9 +90,7 @@ class MumbleServerTest {
     }
 
     static int freePort() throws IOException {
-        try (java.net.ServerSocket s = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            return s.getLocalPort();
-        }
+        return TestPorts.free();
     }
 
     @AfterAll

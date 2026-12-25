@@ -127,7 +127,7 @@ final class TlsRoutes {
         List<Packages.Entry> extra = new java.util.ArrayList<>(api.profiles.entriesFor(enrollment, null,
                 api.profiles.clientGroups(q, q.query("clientUid", "")), cutoff));
         extra.addAll(api.profileItems.entries(enrollment, null, api.profiles.clientGroups(q, q.query("clientUid", "")),
-                q.query("clientUid", ""), cutoff));
+                api.profiles.profileDevice(q), cutoff));
         extra.addAll(api.pluginRoutes.profileApks(enrollment, cutoff));
         if (!enrollment) {
             if (extra.isEmpty()) {

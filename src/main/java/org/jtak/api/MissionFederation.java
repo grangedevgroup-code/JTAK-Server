@@ -268,6 +268,12 @@ final class MissionFederation implements Rol.App {
         return mg.isEmpty() || mg.stream().anyMatch(groups::contains);
     }
 
+    /** Whether an event's sender may change a mission, which only limits other servers. */
+    boolean mayWrite(Message sent, Map<String, Object> m) {
+        return !sent.from.kind.equals("federate")
+                || accepts(m, List.copyOf(sent.groups)) && api.server.federation.missionAllowed(sent.from, MissionRoutes.name(m));
+    }
+
     // The federate as a reader that sees only what its traffic's local groups may see.
     private static Identity reader(Rol.Incoming in) {
         return new Identity("federate:" + in.from(), false, new LinkedHashSet<>(in.groups()),

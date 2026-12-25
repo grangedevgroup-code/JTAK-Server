@@ -61,9 +61,7 @@ class ServerTest {
     static int enroll;
 
     static int freePort() throws IOException {
-        try (ServerSocket s = new ServerSocket(0)) {
-            return s.getLocalPort();
-        }
+        return TestPorts.free();
     }
 
     @BeforeAll
@@ -71,7 +69,7 @@ class ServerTest {
         System.setProperty("jtak.localAgent", "false");
         dir = Files.createTempDirectory("jtak-test");
         tcp = freePort();
-        udp = TestPorts.freeTcpAndUdpPort();
+        udp = TestPorts.free();
         tls = freePort();
         http = freePort();
         https = freePort();

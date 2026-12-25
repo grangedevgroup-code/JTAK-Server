@@ -389,7 +389,7 @@ final class PluginRoutes {
                 types.add(t.strip());
             }
         }
-        return WebSocket.accept(q, null, 8 << 20, ws -> {
+        return api.sockets.accept(q, 8 << 20, ws -> {
             Interceptor i = new Interceptor(id.name(), types, timeout, ws);
             interceptors.add(i);
             LOG.info("message interceptor attached for " + id.name());

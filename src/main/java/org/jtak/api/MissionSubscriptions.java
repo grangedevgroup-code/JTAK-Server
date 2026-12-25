@@ -153,7 +153,7 @@ final class MissionSubscriptions {
         if (!raw.isEmpty() && role.isEmpty()) {
             return MissionRoutes.error(400, "invalid role");
         }
-        String deviceUser = missions.invites.deviceUser(target);
+        String deviceUser = api.deviceUser(target);
         m = missions.ms().update(MissionRoutes.name(m), x -> {
             List<Map<String, Object>> subs = Missions.list(x, "subs");
             List<Map<String, Object>> invites = Missions.list(x, "invites");
@@ -203,7 +203,7 @@ final class MissionSubscriptions {
             } else if (r != null) {
                 role = r.toString();
             }
-            role = Missions.normalizeRole(role);
+            role = role.isBlank() ? "" : Missions.normalizeRole(role);
             String uid = e.get("clientUid") == null ? "" : e.get("clientUid").toString();
             String user = e.get("username") == null ? "" : e.get("username").toString();
             if (role.isEmpty()) {

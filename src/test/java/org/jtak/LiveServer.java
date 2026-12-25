@@ -42,7 +42,7 @@ final class LiveServer implements AutoCloseable {
         config.bind = "127.0.0.1";
         config.address = "127.0.0.1";
         config.tcpPort = ServerTest.freePort();
-        config.udpPort = TestPorts.freeTcpAndUdpPort();
+        config.udpPort = TestPorts.free();
         config.tlsPort = ServerTest.freePort();
         config.httpPort = ServerTest.freePort();
         config.httpsPort = ServerTest.freePort();

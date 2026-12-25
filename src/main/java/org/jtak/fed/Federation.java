@@ -663,6 +663,12 @@ public final class Federation implements AutoCloseable {
         return new FedHub.Peer(c.callsign.isEmpty() ? c.remote : c.callsign, "", "", "");
     }
 
+    /** Whether a federate connection may exchange the mission with this name. */
+    public boolean missionAllowed(Client c, String mission) {
+        Session ses = sessions.get(c);
+        return ses == null || rol().missionAllowed(ses.policy, mission);
+    }
+
     /** The direction of a federate connection, or null for anything else. */
     String directionOf(Client c) {
         Session ses = sessions.get(c);
@@ -758,6 +764,21 @@ public final class Federation implements AutoCloseable {
         }
     }
 
+    /** Addresses an event to the missions its sender marked it for, so it does not go to everyone. */
+    private void addressToMissions(CotEvent e, List<String> guids) {
+        if (guids.isEmpty() || e.destinations().stream().anyMatch(CotEvent.Dest::isMission)) {
+            return;
+        }
+        Xml marti = e.detail.child("marti");
+        if (marti == null) {
+            marti = e.detail.add("marti");
+        }
+        for (String guid : guids) {
+            Map<String, Object> m = server.missions.byGuid(guid);
+            marti.add("dest").attr("mission", m == null ? "" : Json.str(m, "name", "")).attr("mission-guid", guid);
+        }
+    }
+
     private void incoming(Session ses, FedProto.Event f, String own) {
         for (FedProto.Provenance pv : f.provenance) {
             if (own.equals(pv.serverId())) {
@@ -782,6 +803,7 @@ public final class Federation implements AutoCloseable {
                 ses.client.dropped.incrementAndGet();
                 return;
             }
+            addressToMissions(f.event, f.missionGuids);
             server.broker.receiveFederated(ses.client, f.event, groups, Math.max(1, f.currentHops), p.noArchive());
         }
     }

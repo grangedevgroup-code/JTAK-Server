@@ -24,6 +24,7 @@ public final class WebSocket implements AutoCloseable {
     public static final int CLOSE_GOING_AWAY = 1001;
     public static final int CLOSE_PROTOCOL_ERROR = 1002;
     public static final int CLOSE_UNSUPPORTED_DATA = 1003;
+    public static final int CLOSE_POLICY_VIOLATION = 1008;
     public static final int CLOSE_TOO_BIG = 1009;
     public static final int CLOSE_TRY_AGAIN_LATER = 1013;
     // A frame's 7-bit length holds sizes up to 125, and 126 or 127 mean a 16-bit or 64-bit length follows.

@@ -118,7 +118,7 @@ final class StreamSocketRoutes {
     private Response stream(Request q) {
         Identity id = Api.who(q);
         String format = q.query("format", "");
-        return WebSocket.accept(q, null, 64 << 10, ws -> {
+        return api.sockets.accept(q, 64 << 10, ws -> {
             BlockingQueue<Message> queue = new ArrayBlockingQueue<>(1024);
             Consumer<Message> tap = m -> {
                 if (m.visibleTo(id)) {

@@ -442,6 +442,15 @@ final class DeviceProfileRoutes {
         return out;
     }
 
+    /** The device a profile is asked for, or an empty string when it belongs to someone else. */
+    String profileDevice(Request q) {
+        String uid = q.query("clientUid", "");
+        String owner = api.deviceUser(uid);
+        Identity caller = Api.who(q);
+        boolean mayAsk = owner.isEmpty() || caller != null && (caller.admin() || caller.name().equalsIgnoreCase(owner));
+        return mayAsk ? uid : "";
+    }
+
     /** The groups a device sees, from its live connection or else from the signed-in account. */
     Set<String> clientGroups(Request q, String clientUid) {
         Client c = clientUid == null || clientUid.isEmpty() ? null : api.server.broker.byUid(clientUid);
@@ -489,7 +498,7 @@ final class DeviceProfileRoutes {
                         false,
                         tool,
                         clientGroups(q, q.query("clientUid", "")),
-                        q.query("clientUid", ""),
+                        profileDevice(q),
                         cutoff(q)));
         if (!want.isEmpty()) {
             entries.removeIf(e -> !want.contains(e.name()));
