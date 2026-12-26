@@ -40,6 +40,8 @@ function livePlayer(path, codec, note) {
       }
     };
     sb.addEventListener("updateend", () => {
+      // The last update may be reported after the video was stopped, when its buffer is gone.
+      if (ms.readyState !== "open") return;
       if (sb.buffered.length) {
         const end = sb.buffered.end(sb.buffered.length - 1);
         if (end - video.currentTime > VIDEO_MAX_LAG_SECONDS) video.currentTime = end - VIDEO_CATCH_UP_SECONDS;

@@ -145,6 +145,32 @@ class DashboardVideoTest extends BrowserTest {
         }
     }
 
+    /** The browser may report the last update of a buffer after the video was stopped, which must not end in a script error. */
+    @Test
+    void aStoppedVideoIgnoresWhatItsBufferStillReports() throws Exception {
+        try (TestCamera camera = new TestCamera(live, BLUE, "late/cam", "H264")) {
+            camera.filmWall();
+            live.until(ADMIN, "/api/video/streams", "late/cam");
+            page();
+            browser.run("""
+                    {
+                      const real = MediaSource.prototype.addSourceBuffer;
+                      window.buffers = [];
+                      MediaSource.prototype.addSourceBuffer = function (type) {
+                        const made = real.call(this, type);
+                        buffers.push(made);
+                        return made;
+                      };
+                    }
+                    """);
+            browser.clickInRow("late/cam", "Watch");
+            browser.untilTrue("buffers.length === 1 && " + PLAYS);
+            browser.clickInRow("late/cam", "Watch");
+            browser.untilTrue("buffers.length === 2 && " + PLAYS);
+            browser.run("buffers[0].dispatchEvent(new Event('updateend')); null");
+        }
+    }
+
     private void refusedVideo(String reason) throws Exception {
         browser.shows("#main .error", reason);
     }
