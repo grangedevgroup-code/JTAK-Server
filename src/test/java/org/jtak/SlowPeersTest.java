@@ -18,6 +18,7 @@ import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
 import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
+import org.jtak.util.Closing;
 import org.junit.jupiter.api.Test;
 
 /** Devices and browsers that sign in, stop reading, and must still lose their access at once. */
@@ -26,6 +27,8 @@ class SlowPeersTest {
     private static final int DEVICES = 6;
     private static final int REMARK_CHARS = 64 << 10;
     private static final int SETTLED_MS = 300;
+    // A WebSocket close frame without a reason, masked with zeros as every frame of a client must be.
+    private static final byte[] GOODBYE_FRAME = {(byte) 0x88, (byte) 0x80, 0, 0, 0, 0};
 
     private static SSLSocket connect(LiveServer live, int port, CertAuthority.Issued own) throws Exception {
         SSLSocket s = (SSLSocket) Tls.context(own.key(), new X509Certificate[] {own.cert()}, List.of(live.server.ca.cert()))
@@ -81,6 +84,8 @@ class SlowPeersTest {
                 assertEquals("0", ServerTest.waitFor(() -> "" + connected(live, BLUE).size(), "0", WAIT_MS), "someone without an account is still connected");
                 long tookMs = Duration.ofNanos(System.nanoTime() - begin).toMillis();
                 assertTrue(tookMs < WAIT_MS, "it took " + tookMs + " ms to end the connections");
+                // A browser answers a goodbye that still reached it, which lets the server close the connection.
+                Closing.quietly(() -> browser.getOutputStream().write(GOODBYE_FRAME));
                 for (SSLSocket s : stuck) {
                     assertTrue(isEnded(s), "a connection is still open");
                 }
@@ -94,9 +99,9 @@ class SlowPeersTest {
         }
     }
 
-    private static boolean isEnded(SSLSocket s) throws IOException {
-        s.setSoTimeout(WAIT_MS);
+    private static boolean isEnded(SSLSocket s) {
         try {
+            s.setSoTimeout(WAIT_MS);
             s.getInputStream().transferTo(java.io.OutputStream.nullOutputStream());
             return true;
         } catch (java.net.SocketTimeoutException e) {
