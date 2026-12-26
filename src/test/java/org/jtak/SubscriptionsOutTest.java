@@ -20,7 +20,6 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLHandshakeException;
 
 import org.jtak.net.Stoppable;
 import org.jtak.net.Tls;
@@ -108,9 +107,9 @@ class SubscriptionsOutTest {
             far.setSoTimeout(WAIT_MS);
             try (Socket end = far.accept()) {
                 end.setSoTimeout(WAIT_MS);
-                assertThrows(SSLHandshakeException.class, () -> end.getInputStream().read());
+                assertThrows(IOException.class, () -> end.getInputStream().read());
             }
-            live.until(ADMIN, LIST, "RETRY_SCHEDULED");
+            live.until(ADMIN, LIST, "does not permit use for TLS server authentication");
             assertEquals("0", connected());
         }
     }

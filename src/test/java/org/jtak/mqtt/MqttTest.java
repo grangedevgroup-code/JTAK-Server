@@ -21,6 +21,7 @@ import org.jtak.auth.SignIn;
 import org.jtak.net.ConnectionGuard;
 import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
+import org.jtak.util.Closing;
 import org.jtak.util.HeldMemory;
 import org.jtak.util.Interruptible;
 import org.jtak.util.MemoryBudget;
@@ -493,9 +494,11 @@ class MqttTest {
                 broker.publish("big", large);
             }
             assertTrue(log.has("too slow"), "every message was kept for a client that never reads");
-            stuck.send(encode(Packets.PINGREQ, 0));
-            long end = System.currentTimeMillis() + WAIT_MS;
+            long end = System.currentTimeMillis() + 2 * WAIT_MS;
+            // macOS still takes a few messages into its own buffers after the first one was dropped, so both sides go on until they are full.
             while (broker.clients() > 0 && System.currentTimeMillis() < end) {
+                broker.publish("big", large);
+                Closing.quietly(() -> stuck.send(encode(Packets.PINGREQ, 0)));
                 Thread.sleep(20);
             }
             assertEquals(0, broker.clients(), "a client that never reads was kept");

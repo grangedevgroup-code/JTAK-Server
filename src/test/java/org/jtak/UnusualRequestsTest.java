@@ -1,5 +1,6 @@
 package org.jtak;
 
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -96,7 +97,9 @@ class UnusualRequestsTest {
 
     @Test
     void inputsShowTheirKindAndWhyTheyFail() throws Exception {
-        try (ServerSocket taken = new ServerSocket(0); ServerSocket other = new ServerSocket(0)) {
+        // macOS only refuses a port that is taken at the very address the server wants.
+        InetAddress local = InetAddress.getLoopbackAddress();
+        try (ServerSocket taken = new ServerSocket(0, 1, local); ServerSocket other = new ServerSocket(0, 1, local)) {
             live.expect(200, chief, "POST", INPUTS, json("name", "busy", "port", taken.getLocalPort()));
             live.until(chief, INPUTS + "/busy", "\"error\"");
             live.expect(200, chief, "POST", FEEDS, json("name", "busy feed", "port", ServerTest.freePort(), "auth", "X509"), "\"auth\":\"X_509\"", "\"protocol\":\"tls\"");

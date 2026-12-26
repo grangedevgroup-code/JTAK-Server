@@ -485,6 +485,8 @@ class ClusterMessagesTest {
             drain(in);
         }); Node two = new Node(live.config.httpPort, hello("two", ""))) {
             two.say("t", "members", "urls", List.of(odd.url()));
+            // The second connection sends more than 64 MB, which takes a slow computer a while.
+            Interruptible.pauseUntil(Duration.ofMillis(4 * WAIT_MILLIS), () -> odd.connections.get() >= 3);
             live.until(ADMIN, "/api/cluster", "odd again-name");
             assertTrue(odd.connections.get() >= 3, "only " + odd.connections + " connections were made");
             assertFalse(live.server.cluster.callsignElsewhere("FAR-9") != null, "a device of a node that left is still listed");
