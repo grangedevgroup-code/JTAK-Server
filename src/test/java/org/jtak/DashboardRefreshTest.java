@@ -66,6 +66,41 @@ class DashboardRefreshTest extends BrowserTest {
         browser.shows("pre.log", "written after the gap");
     }
 
+    /** Signs in and makes the list of device logs, which the log page waits for, arrive long after the first refresh is due. */
+    private void theRestOfTheLogPageIsSlow() throws Exception {
+        signIn(ADMIN);
+        repeatFaster();
+        browser.run("""
+                {
+                  const real = window.fetch;
+                  window.logRequests = 0;
+                  window.fetch = async (address, options) => {
+                    if (String(address).startsWith("/api/logs")) logRequests++;
+                    if (String(address).startsWith("/Marti/ErrorLog")) await new Promise((done) => setTimeout(done, 1500));
+                    return real(address, options);
+                  };
+                }
+                """);
+    }
+
+    @Test
+    void theLogIsKeptUpToDateWhenTheRestOfThePageIsSlow() throws Exception {
+        theRestOfTheLogPageIsSlow();
+        open("logs");
+        Logger.getLogger("org.jtak").info("written after the page was drawn");
+        browser.shows("pre.log", "written after the page was drawn");
+    }
+
+    @Test
+    void aPageThatIsLeftBeforeItIsDrawnAsksForNothingMore() throws Exception {
+        theRestOfTheLogPageIsSlow();
+        browser.run("location.hash = '#/logs'");
+        browser.untilTrue("logRequests > 0");
+        open("help");
+        browser.run("new Promise((done) => setTimeout(done, 2000))");
+        assertEquals(1, ((Number) browser.run("logRequests")).intValue());
+    }
+
     /** A slow answer must not be asked for again meanwhile, because both answers would add the same lines. */
     @Test
     void theLogShowsEachLineOnceWhenTheServerIsSlow() throws Exception {

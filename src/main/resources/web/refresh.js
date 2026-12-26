@@ -6,13 +6,19 @@ import { h, message } from "./dom.js";
  */
 export function keepFresh(element, everyMs, load, leave = () => {}) {
   const notice = h("div", { role: "status", hidden: true });
+  const address = location.hash;
   let isLoading = false;
+  let wasShown = false;
   const timer = setInterval(async () => {
-    if (!document.body.contains(element)) {
+    const isShown = document.body.contains(element);
+    // The rest of a slow page may take longer than the first wait, so an element that is not there yet is not gone.
+    if (!isShown && !wasShown && location.hash === address) return;
+    if (!isShown) {
       clearInterval(timer);
       leave();
       return;
     }
+    wasShown = true;
     // A slow answer must arrive before the next question, or both would add the same lines.
     if (isLoading) return;
     isLoading = true;
