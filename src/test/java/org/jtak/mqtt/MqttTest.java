@@ -329,7 +329,7 @@ class MqttTest {
 
     @Test
     void signInDetailsComeFromTheAddress() throws Exception {
-        broker.auth = (id, user, pass, remote) -> user.equals("mesh user") && pass.equals("p@ss") ? SignIn.NOBODY : null;
+        broker.auth = (user, pass) -> user.equals("mesh user") && pass.equals("p@ss") ? SignIn.NOBODY : null;
         try (MqttClient c = MqttClient.connect("tcp://mesh%20user:p%40ss@127.0.0.1:" + port, "one", "", "")) {
             c.subscribe("a/#");
             broker.publish("a/b", new byte[] {5});
@@ -347,7 +347,7 @@ class MqttTest {
 
     @Test
     void aClientWhoseAccountChangedDuringItsSignInIsNotLetIn() throws Exception {
-        broker.auth = (id, user, pass, remote) -> new SignIn(user, () -> false);
+        broker.auth = (user, pass) -> new SignIn(user, () -> false);
         assertThrows(IOException.class, () -> client(port));
         Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> broker.clients() == 0);
         assertEquals(0, broker.clients());
@@ -518,7 +518,7 @@ class MqttTest {
     @Test
     void givenSignInDetailsWinOverThoseInTheAddress() throws Exception {
         List<String> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
-        broker.auth = (id, user, pass, remote) -> {
+        broker.auth = (user, pass) -> {
             seen.add(user + "/" + pass);
             return SignIn.NOBODY;
         };
@@ -531,7 +531,7 @@ class MqttTest {
 
     @Test
     void oneAccountIsDisconnectedAndOthersStay() throws Exception {
-        broker.auth = (id, user, pass, remote) -> new SignIn(user, () -> true);
+        broker.auth = (user, pass) -> new SignIn(user, () -> true);
         try (MqttClient ann = MqttClient.connect("mqtt://Ann:x@127.0.0.1:" + port, "a", "", ""); MqttClient bo = MqttClient.connect("mqtt://bo:x@127.0.0.1:" + port, "b", "", "")) {
             Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> broker.clients() == 2);
             broker.disconnect("ann");
@@ -544,7 +544,7 @@ class MqttTest {
 
     @Test
     void aClientThatSignsInWhileTheBrokerClosesIsLetGo() throws Exception {
-        broker.auth = (client, user, password, remote) -> {
+        broker.auth = (user, password) -> {
             broker.close();
             return SignIn.NOBODY;
         };

@@ -39,18 +39,18 @@ public final class Client {
 
     /** Where a client's messages go as the bytes that TAK devices read. */
     public interface Sink extends MessageSink {
-        void write(byte[] data, boolean protobuf) throws IOException;
+        void write(byte[] data) throws IOException;
 
         @Override
         default void write(Message m, boolean protobuf) throws IOException {
-            write(protobuf ? m.protoFrame() : m.xml(), protobuf);
+            write(protobuf ? m.protoFrame() : m.xml());
         }
     }
 
     /** For a client that only stands for where events come from. */
     public static final Sink NOWHERE = new Sink() {
         @Override
-        public void write(byte[] data, boolean protobuf) {
+        public void write(byte[] data) {
             // Nothing is listening.
         }
 

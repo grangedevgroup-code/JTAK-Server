@@ -103,10 +103,11 @@ class RestoreTest {
         write(data, "jtak.log", "the open log");
         write(data, "jtak-agent.log", "the open log of the control service");
         write(data, AdminRequests.FOLDER + "/requests/one.json", "a command that waits for the server");
-        try (DataFolderLock lock = DataFolderLock.acquire(data)) {
+        DataFolderLock lock = DataFolderLock.acquire(data);
+        try (lock) {
             Restore.prepare(backup(SAVED), data);
             Restore.finish(data);
-            assertFalse(DataFolderLock.isFree(data), "the restore let go of " + lock);
+            assertFalse(DataFolderLock.isFree(data), "the restore let go of the data folder");
         }
         assertEquals("the open log", Files.readString(data.resolve("jtak.log")));
         assertEquals("the open log of the control service", Files.readString(data.resolve("jtak-agent.log")));
@@ -282,15 +283,17 @@ class RestoreTest {
         assumeFalse(Proc.isAdministrator(), "root can move every folder");
         Path data = data();
         write(data, "lost+found/part", "kept by the system");
-        try (LockedFolder locked = LockedFolder.closed(data.resolve("lost+found"))) {
+        LockedFolder keptBySystem = LockedFolder.closed(data.resolve("lost+found"));
+        try (keptBySystem) {
             Restore.prepare(backup(SAVED), data);
             Restore.finish(data);
-            assertTrue(Files.exists(data.resolve("lost+found")), "moved " + locked);
+            assertTrue(Files.exists(data.resolve("lost+found")), "the folder of the system was moved");
         }
         assertEquals("saved settings", Files.readString(data.resolve("config.json")));
-        try (LockedFolder locked = LockedFolder.closed(data.resolve("certs"))) {
+        LockedFolder certificates = LockedFolder.closed(data.resolve("certs"));
+        try (certificates) {
             Restore.prepare(backup(SAVED), data);
-            assertThrows(java.nio.file.AccessDeniedException.class, () -> Restore.finish(data), () -> "went on without " + locked);
+            assertThrows(java.nio.file.AccessDeniedException.class, () -> Restore.finish(data), "went on without the certificates");
         }
         Restore.finish(data);
         assertEquals("saved key", Files.readString(data.resolve("certs/ca.p12")));

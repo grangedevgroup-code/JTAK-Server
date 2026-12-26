@@ -27,7 +27,7 @@ class BrokerTest {
         Identity id = new Identity("anonymous", false, Set.of("__ANON__"), Set.of("__ANON__"), kind);
         return new Client(kind, "test", id, new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) {
+            public void write(byte[] data) {
                 // Test sink drops writes.
             }
 
@@ -50,7 +50,7 @@ class BrokerTest {
         Identity id = new Identity("anonymous", false, Set.of("__ANON__"), Set.of("__ANON__"), kind);
         return new Client(kind, "test", id, new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) {
+            public void write(byte[] data) {
                 // Events arrive through the message write below.
             }
 
@@ -297,7 +297,7 @@ class BrokerTest {
 
     static final Client.Sink SILENT = new Client.Sink() {
         @Override
-        public void write(byte[] data, boolean protobuf) {
+        public void write(byte[] data) {
             // Test sink drops writes.
         }
 
@@ -354,7 +354,7 @@ class BrokerTest {
             Client stranger = signedIn("bo");
             Client closing = new Client("tls", "test", signedIn("ann").identity(), new Client.Sink() {
                 @Override
-                public void write(byte[] data, boolean protobuf) {
+                public void write(byte[] data) {
                     // This device takes no messages.
                 }
 

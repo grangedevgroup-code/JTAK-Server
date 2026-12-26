@@ -19,6 +19,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLHandshakeException;
 
 import org.jtak.net.Stoppable;
 import org.jtak.net.Tls;
@@ -95,6 +97,22 @@ class SubscriptionsOutTest {
         }
         assertTrue(live.server.subscriptions.remove("OUT-UDP"));
         assertFalse(live.server.subscriptions.has("OUT-UDP") || live.server.subscriptions.remove("OUT-UDP"));
+    }
+
+    @Test
+    void aUserCertificateCannotPoseAsAServer() throws Exception {
+        CertAuthority.Issued user = live.server.ca.issueClient("walter", Duration.ofDays(1));
+        SSLContext posing = Tls.context(user.key(), new X509Certificate[] {user.cert()}, List.of(live.server.ca.cert()));
+        try (ServerSocket far = posing.getServerSocketFactory().createServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            assertNull(add("POSING", "tls", far.getLocalPort(), "Blue"));
+            far.setSoTimeout(WAIT_MS);
+            try (Socket end = far.accept()) {
+                end.setSoTimeout(WAIT_MS);
+                assertThrows(SSLHandshakeException.class, () -> end.getInputStream().read());
+            }
+            live.until(ADMIN, LIST, "RETRY_SCHEDULED");
+            assertEquals("0", connected());
+        }
     }
 
     @Test
@@ -204,7 +222,7 @@ class SubscriptionsOutTest {
                 end.setSoTimeout(WAIT_MS);
                 assertEquals(-1, end.getInputStream().read(), "the connection stayed open");
             }
-            assertEquals("null", ServerTest.waitFor(() -> String.valueOf(live.server.broker.byUid("LEAVING")), "null", WAIT_MS));
+            assertEquals("true", ServerTest.waitFor(() -> Boolean.toString(live.server.broker.byUid("LEAVING") == null), "true", WAIT_MS));
         }
     }
 }

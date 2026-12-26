@@ -398,7 +398,7 @@ public final class Links {
     private static Client.Sink sink(Socket s, OutputStream out, Object writeLock, String direction) {
         return new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) throws IOException {
+            public void write(byte[] data) throws IOException {
                 if (direction.equals("in")) {
                     return;
                 }

@@ -45,7 +45,9 @@ class DashboardAccountTest extends BrowserTest {
 
     @AfterAll
     void stopMail() throws IOException {
-        smtp.close();
+        if (smtp != null) {
+            smtp.close();
+        }
     }
 
     private void addUser(String name) throws Exception {

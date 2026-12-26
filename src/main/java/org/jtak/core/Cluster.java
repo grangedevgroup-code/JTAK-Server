@@ -882,18 +882,22 @@ public final class Cluster {
     }
 
     private synchronized void addMember(String url) {
-        if (url.equals(nodeUrl()) || allMembers().contains(url)) {
+        if (!isNewNode(url)) {
             return;
         }
         saveAddress("members", url);
     }
 
     private synchronized boolean addDial(String url) {
-        if (url.equals(nodeUrl()) || allMembers().contains(url) || !NODE_URL.matcher(url).matches()) {
+        if (!isNewNode(url)) {
             return false;
         }
         saveAddress("dial", url);
         return true;
+    }
+
+    private boolean isNewNode(String url) {
+        return NODE_URL.matcher(url).matches() && !url.equals(nodeUrl()) && !allMembers().contains(url);
     }
 
     private void editCluster(java.util.function.Consumer<Map<String, Object>> change) throws IOException {

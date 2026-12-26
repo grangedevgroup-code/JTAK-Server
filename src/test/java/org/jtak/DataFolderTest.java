@@ -204,7 +204,7 @@ class DataFolderTest {
     /** A device whose messages nobody looks at. */
     private static final class Unread implements Client.Sink {
         @Override
-        public void write(byte[] data, boolean protobuf) {
+        public void write(byte[] data) {
             assertTrue(data.length > 0);
         }
 
@@ -283,8 +283,8 @@ class DataFolderTest {
         assertTrue(restore.output().contains("takes effect when JTAK Server starts"), restore.output());
         Process server = startJtak(dir);
         try {
-            Cli users = jtak(dir, "user", "list");
-            assertEquals(0, users.code(), users.output());
+            String users = ServerTest.waitFor(() -> jtak(dir, "user", "list").output(), "bob", TimeUnit.SECONDS.toMillis(CLI_TIMEOUT_SECONDS));
+            assertTrue(users.contains("bob"), "the server did not restore the accounts: " + users);
         } finally {
             server.destroy();
             assertTrue(server.waitFor(CLI_TIMEOUT_SECONDS, TimeUnit.SECONDS), "the server did not stop");
@@ -299,29 +299,32 @@ class DataFolderTest {
     void aDataFolderOfAnotherAccountIsExplained(@TempDir Path dir) throws Exception {
         quietConfig(dir);
         Files.createDirectories(dir.resolve("db"));
-        try (LockedFolder locked = LockedFolder.readOnly(dir.resolve("db"))) {
+        LockedFolder database = LockedFolder.readOnly(dir.resolve("db"));
+        try (database) {
             Cli run = jtak(dir, "run");
             assertEquals(1, run.code(), run.output());
-            assertTrue(run.output().contains("may not change " + dir.resolve("db")), locked + " " + run.output());
+            assertTrue(run.output().contains("may not change " + dir.resolve("db")), run.output());
             assertTrue(run.output().contains("Make it the owner"), run.output());
         }
-        try (LockedFolder locked = LockedFolder.closed(dir)) {
+        LockedFolder everything = LockedFolder.closed(dir);
+        try (everything) {
             Cli run = jtak(dir, "run");
             assertEquals(1, run.code(), run.output());
-            assertTrue(run.output().contains("may not change " + dir + ","), locked + " " + run.output());
+            assertTrue(run.output().contains("may not change " + dir + ","), run.output());
         }
     }
 
     // Answers one command in place of the server, as a program that took over the server's account could.
     private static Cli answered(Path dir, Map<String, Object> answer, String... args) throws Exception {
-        try (DataFolderLock lock = DataFolderLock.acquire(dir)) {
+        DataFolderLock lock = DataFolderLock.acquire(dir);
+        try (lock) {
             Process command = startJtak(dir, args);
             String id = Json.str(Json.parseObject(waitingRequest(dir, command)), "id", "");
             Files.delete(AdminRequests.requests(dir).resolve(id + ".json"));
             Path unfinished = Files.writeString(AdminRequests.results(dir).resolve(id + ".part"), Json.write(answer));
             Files.move(unfinished, AdminRequests.results(dir).resolve(id + ".json"));
             Cli result = finish(command);
-            assertFalse(DataFolderLock.isFree(dir), "the test lost " + lock);
+            assertFalse(DataFolderLock.isFree(dir), "the test lost its lock on the data folder");
             return result;
         }
     }

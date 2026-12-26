@@ -147,7 +147,7 @@ public final class StreamServer implements AutoCloseable {
             OutputStream out = new BufferedOutputStream(s.getOutputStream(), 16 * 1024);
             Client.Sink sink = new Client.Sink() {
                 @Override
-                public void write(byte[] data, boolean protobuf) throws IOException {
+                public void write(byte[] data) throws IOException {
                     out.write(data);
                 }
 

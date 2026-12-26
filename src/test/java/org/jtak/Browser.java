@@ -67,6 +67,8 @@ final class Browser implements AutoCloseable {
     // The browser counts time from here.
     private static final Instant BROWSER_EPOCH = Instant.parse("1601-01-01T00:00:00Z");
     private final Path profile;
+    /** Where a test may let pages save files, which goes away with the browser. */
+    final Path downloads;
     private final WebSocket socket;
     private final AtomicInteger lastId = new AtomicInteger();
     private final Map<Long, CompletableFuture<Map<String, Object>>> answers = new ConcurrentHashMap<>();
@@ -85,9 +87,11 @@ final class Browser implements AutoCloseable {
         Path program = program();
         assumeTrue(program != null, "no Chromium browser is installed; set JTAK_BROWSER to the path of one");
         profile = Files.createTempDirectory("jtak-browser");
+        downloads = Files.createDirectory(profile.resolve("saved by pages"));
         skipPasswordCheck();
+        // Without the flooding switch a browser ignores every change of page after the first 200 in ten seconds.
         List<String> command = new ArrayList<>(List.of(program.toString(), "--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + profile, "--no-first-run",
-                "--no-default-browser-check", "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio",
+                "--no-default-browser-check", "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio", "--disable-ipc-flooding-protection",
                 "--password-store=basic", "--use-mock-keychain", "--window-size=1400,900", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "about:blank"));
         if ("root".equals(System.getProperty("user.name"))) {
             command.add("--no-sandbox");

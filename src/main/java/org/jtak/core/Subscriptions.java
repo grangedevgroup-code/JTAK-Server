@@ -222,7 +222,7 @@ public final class Subscriptions {
         OutputStream out = s.getOutputStream();
         return new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) throws IOException {
+            public void write(byte[] data) throws IOException {
                 out.write(data);
             }
 
@@ -248,7 +248,7 @@ public final class Subscriptions {
         }
         return new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) throws IOException {
+            public void write(byte[] data) throws IOException {
                 if (data.length > MAX_UDP_PAYLOAD_BYTES) {
                     l.error = "an event was too large to send over UDP and was left out";
                     return;

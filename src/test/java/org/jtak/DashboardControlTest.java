@@ -59,7 +59,9 @@ class DashboardControlTest extends BrowserTest {
 
     @AfterAll
     void stopReleases() {
-        releases.stop(0);
+        if (releases != null) {
+            releases.stop(0);
+        }
     }
 
     @BeforeEach
@@ -228,10 +230,11 @@ class DashboardControlTest extends BrowserTest {
         String none = "0 static subscription(s)";
         browser.fill(none, "Name", "recorder");
         browser.fill(none, "Protocol", "udp");
-        browser.fill(none, "Address", "bad address!");
+        // This is refused without asking a name server, which can take minutes on a Mac.
+        browser.fill(none, "Address", "[bad address");
         browser.fill(none, "Port", TestPorts.free());
         browser.click("Add static subscription");
-        shows("cannot resolve bad address!");
+        shows("cannot resolve [bad address");
         browser.clickInRow("recorder", "Delete");
         shows("No static subscriptions.");
         browser.fill(none, "Name", "recorder");

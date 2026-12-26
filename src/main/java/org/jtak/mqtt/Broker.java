@@ -40,7 +40,7 @@ public final class Broker implements AutoCloseable {
 
     /** Signs a client in, or gives null to refuse it. */
     public interface Auth {
-        SignIn signIn(String clientId, String user, String pass, String remote);
+        SignIn signIn(String user, String pass);
     }
 
     public volatile Auth auth;
@@ -230,7 +230,7 @@ public final class Broker implements AutoCloseable {
             return null;
         }
         Auth a = auth;
-        SignIn who = a == null ? SignIn.NOBODY : a.signIn(clientId, user, pass, org.jtak.util.Hosts.remoteOf(c));
+        SignIn who = a == null ? SignIn.NOBODY : a.signIn(user, pass);
         if (who == null) {
             raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 5}));
             LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + org.jtak.util.Hosts.remoteOf(c));

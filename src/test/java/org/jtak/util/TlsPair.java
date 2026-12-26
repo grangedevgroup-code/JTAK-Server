@@ -85,7 +85,7 @@ public final class TlsPair implements AutoCloseable {
 
     /** Whether the near end is closed, waiting for another thread that may still be closing it. */
     public boolean isNearEnded() throws InterruptedException {
-        for (int waited = 0; !near.isClosed() && waited < TimeUnit.SECONDS.toMillis(WAIT_SECONDS); waited += CLOSING_STEP_MS) {
+        for (long waited = 0; !near.isClosed() && waited < TimeUnit.SECONDS.toMillis(WAIT_SECONDS); waited += CLOSING_STEP_MS) {
             TimeUnit.MILLISECONDS.sleep(CLOSING_STEP_MS);
         }
         return near.isClosed();

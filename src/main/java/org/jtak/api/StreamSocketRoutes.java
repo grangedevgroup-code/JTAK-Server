@@ -53,7 +53,7 @@ final class StreamSocketRoutes {
             AtomicInteger ending = new AtomicInteger(WebSocket.CLOSE_TRY_AGAIN_LATER);
             Client c = new Client("websocket", remote, id, new Client.Sink() {
                 @Override
-                public void write(byte[] data, boolean protobuf) throws IOException {
+                public void write(byte[] data) throws IOException {
                     ws.sendBinary(data);
                 }
 

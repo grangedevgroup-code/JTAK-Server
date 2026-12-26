@@ -45,7 +45,9 @@ class DashboardCallsTest extends BrowserTest {
 
     @AfterAll
     void stopGuest() throws Exception {
-        guest.close();
+        if (guest != null) {
+            guest.close();
+        }
     }
 
     @AfterEach

@@ -154,8 +154,11 @@ class PartnerAccessTest {
             assertEquals(List.of("Plain"), old.policy.in(), "the older protocol took an added certificate as the authority of " + s);
         }
         nobodyLeft("the partner did not leave");
-        try (Http2 h = Http2.client(connect(v2, cert, trusted.cert())); Grpc.ClientCall events = events(h, "")) {
-            assertEquals(List.of("Plain"), onlySession().policy.in(), "the newer protocol took an added certificate as the authority of " + events);
+        try (Http2 h = Http2.client(connect(v2, cert, trusted.cert()))) {
+            Grpc.ClientCall events = events(h, "");
+            try (events) {
+                assertEquals(List.of("Plain"), onlySession().policy.in(), "the newer protocol took an added certificate as the authority");
+            }
         }
     }
 
@@ -321,7 +324,7 @@ class PartnerAccessTest {
     private static Client.Sink nowhere() {
         return new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) {
+            public void write(byte[] data) {
                 // Nothing reads this client.
             }
 

@@ -145,7 +145,7 @@ class ChatStoreTest {
             CountDownLatch release = new CountDownLatch(1);
             Client slow = DeliveryTest.device(broker, "ANN", new DeliveryTest.Received() {
                 @Override
-                public void write(byte[] data, boolean protobuf) {
+                public void write(byte[] data) {
                     Interruptible.finished(release::await);
                 }
             });

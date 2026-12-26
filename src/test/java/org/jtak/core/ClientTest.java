@@ -89,7 +89,7 @@ class ClientTest {
         List<String> written = new CopyOnWriteArrayList<>();
         Client c = client("tcp", new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) {
+            public void write(byte[] data) {
                 written.add(CotEvent.parse(data).uid);
                 firstArrived.countDown();
                 Interruptible.finished(goOn::await);

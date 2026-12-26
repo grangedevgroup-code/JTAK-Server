@@ -419,13 +419,13 @@ class ClusterMessagesTest {
     }
 
     /** A node that this server dials, which does whatever a test wants with each connection in turn. */
-    private final class Dialed implements AutoCloseable {
+    private static final class Dialed implements AutoCloseable {
         private final HttpServer server;
         private final AtomicInteger connections = new AtomicInteger();
 
-        Dialed(Response.Upgrade... turns) throws Exception {
-            CertAuthority.Issued own = live.server.ca.issueServer("dialed", List.of("127.0.0.1"), Duration.ofDays(1));
-            server = HttpServer.tls("127.0.0.1", 0, Tls.context(own.key(), new X509Certificate[] {own.cert()}, List.of(live.server.ca.cert())), HttpServer.ClientAuth.NONE, q -> {
+        Dialed(CertAuthority authority, Response.Upgrade... turns) throws Exception {
+            CertAuthority.Issued own = authority.issueServer("dialed", List.of("127.0.0.1"), Duration.ofDays(1));
+            server = HttpServer.tls("127.0.0.1", 0, Tls.context(own.key(), new X509Certificate[] {own.cert()}, List.of(authority.cert())), HttpServer.ClientAuth.NONE, q -> {
                 int turn = connections.getAndIncrement();
                 Response r = org.jtak.http.WebSocket.accept(q, null, FRAME_LIMIT, ws -> { });
                 r.upgrade = (socket, in, out) -> turns[Math.min(turn, turns.length - 1)].run(socket, in, out);
@@ -470,7 +470,7 @@ class ClusterMessagesTest {
     @Test
     void aDialedNodeMaySplitItsMessagesAndIsDialedAgainWhenItBreaks() throws Exception {
         String here = json("t", "here", "uid", "FAR-9", "name", "FAR", "on", true);
-        try (Dialed odd = new Dialed((socket, in, out) -> {
+        try (Dialed odd = new Dialed(live.server.ca, (socket, in, out) -> {
             frame(out, WHOLE_TEXT, hello("odd", ""));
             frame(out, START_OF_TEXT, here.substring(0, 5));
             frame(out, END_OF_TEXT, here.substring(5));
@@ -494,7 +494,7 @@ class ClusterMessagesTest {
     @Test
     void aNodeThatStopsReadingIsLetGo() throws Exception {
         CountDownLatch full = new CountDownLatch(1);
-        try (Dialed deaf = new Dialed((socket, in, out) -> {
+        try (Dialed deaf = new Dialed(live.server.ca, (socket, in, out) -> {
             frame(out, WHOLE_TEXT, hello("deaf", ""));
             Interruptible.succeeded(() -> full.await(WAIT_MILLIS, TimeUnit.MILLISECONDS));
             frame(out, RESERVED_BITS, "x");
@@ -521,6 +521,16 @@ class ClusterMessagesTest {
             }
         }
         assertEquals(List.of(url), Json.strings(live.server.config().cluster, "members"));
+    }
+
+    @Test
+    void onlyTheAddressOfAServerIsKept() throws Exception {
+        for (String odd : List.of("http://plain.example", "https://node.example/path", "https://user:password@node.example", "https://node.example\nWARNING: forged")) {
+            try (Node other = new Node(live.config.httpPort, hello("odd", odd))) {
+                other.next("\"t\":\"members\"");
+            }
+        }
+        assertEquals(List.of(), Json.strings(live.server.config().cluster, "members"));
     }
 
     @Test
@@ -579,7 +589,7 @@ class ClusterMessagesTest {
         try (java.net.ServerSocket silent = new java.net.ServerSocket(0)) {
             dialedAndSeen("https://127.0.0.1:" + silent.getLocalPort(), "the node did not answer");
         }
-        try (Dialed shy = new Dialed((socket, in, out) -> drain(in))) {
+        try (Dialed shy = new Dialed(live.server.ca, (socket, in, out) -> drain(in))) {
             dialedAndSeen(shy.url(), "the node did not say hello");
         }
     }
@@ -593,7 +603,7 @@ class ClusterMessagesTest {
         }
         CountDownLatch test = new CountDownLatch(1);
         CountDownLatch again = new CountDownLatch(1);
-        try (Dialed deaf = new Dialed((socket, in, out) -> {
+        try (Dialed deaf = new Dialed(live.server.ca, (socket, in, out) -> {
             frame(out, WHOLE_TEXT, hello("deaf", ""));
             Interruptible.succeeded(() -> test.await(WAIT_MILLIS, TimeUnit.MILLISECONDS));
         }, (socket, in, out) -> {
@@ -667,7 +677,7 @@ class ClusterMessagesTest {
         org.jtak.store.Collection missions = org.jtak.store.Collection.find(live.dir.resolve("db"), "missions.jsonl");
         CountDownLatch isHeld = new CountDownLatch(1);
         CountDownLatch isEnded = new CountDownLatch(1);
-        try (Dialed flood = new Dialed((socket, in, out) -> {
+        try (Dialed flood = new Dialed(live.server.ca, (socket, in, out) -> {
             frame(out, WHOLE_TEXT, hello("flood", ""));
             Interruptible.succeeded(() -> isHeld.await(WAIT_MILLIS, TimeUnit.MILLISECONDS));
             try {
@@ -763,7 +773,7 @@ class ClusterMessagesTest {
 
     @Test
     void aConnectedNodeIsListedOnceAndLeftBehindByAMove() throws Exception {
-        try (LiveServer other = new LiveServer(c -> c.address = "localhost"); Dialed steady = new Dialed((socket, in, out) -> {
+        try (LiveServer other = new LiveServer(c -> c.address = "localhost"); Dialed steady = new Dialed(live.server.ca, (socket, in, out) -> {
             frame(out, WHOLE_TEXT, hello("steady", ""));
             drain(in);
         }); Node two = new Node(live.config.httpPort, hello("two", ""))) {

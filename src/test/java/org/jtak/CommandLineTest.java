@@ -34,6 +34,7 @@ class CommandLineTest {
     private static final int WRONG_USE = 2;
     // What a terminal sends for Ctrl and D.
     private static final String END_OF_INPUT = "\u0004";
+    private static final Path TERMINAL = Path.of("/usr/bin/script");
 
     @TempDir
     private Path dir;
@@ -277,18 +278,27 @@ class CommandLineTest {
         }
     }
 
+    // The system's program that runs a command in a terminal takes the command in its own way on a Mac.
+    private static Process inTerminal(List<String> command) throws IOException {
+        List<String> whole = new ArrayList<>(List.of(TERMINAL.toString()));
+        if (System.getProperty("os.name").startsWith("Mac")) {
+            whole.addAll(List.of("-qe", "/dev/null"));
+            whole.addAll(command);
+        } else {
+            whole.addAll(List.of("-qec", "'" + String.join("' '", command) + "'", "/dev/null"));
+        }
+        return new ProcessBuilder(whole).redirectErrorStream(true).start();
+    }
+
     /** A terminal asks for the password without showing it. */
     @Test
     void aPasswordCanBeTypedInATerminal() throws Exception {
-        Path terminal = Path.of("/usr/bin/script");
-        assumeTrue(Files.isExecutable(terminal), "this system has no program that makes a terminal");
+        assumeTrue(Files.isExecutable(TERMINAL), "this system has no program that makes a terminal");
         List<String> command = new ArrayList<>(ChildJava.java());
         command.addAll(List.of("-Djdk.console=java.base", "-cp", System.getProperty("java.class.path"), Main.class.getName(), "--data", dir.toString(), "user", "add", "typed"));
-        Process program = new ProcessBuilder(terminal.toString(), "-qec", "'" + String.join("' '", command) + "'", "/dev/null").redirectErrorStream(true).start();
-        assertFalse(typed(program, "Typed-pass-2026\n", OK).contains("Typed-pass-2026"), "the password was shown");
+        assertFalse(typed(inTerminal(command), "Typed-pass-2026\n", OK).contains("Typed-pass-2026"), "the password was shown");
         command.set(command.size() - 1, "nobody");
-        Process ended = new ProcessBuilder(terminal.toString(), "-qec", "'" + String.join("' '", command) + "'", "/dev/null").redirectErrorStream(true).start();
-        String refused = typed(ended, END_OF_INPUT, FAILED);
+        String refused = typed(inTerminal(command), END_OF_INPUT, FAILED);
         assertTrue(refused.contains("needs a password"), refused);
         run(OK, "typed", "user", "list");
         try (Server server = new Server(dir, "test")) {

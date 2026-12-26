@@ -68,7 +68,7 @@ class DashboardExtrasTest extends BrowserTest {
 
     @Test
     void connectionPackagesAreDownloaded() throws Exception {
-        browser.call("Browser.setDownloadBehavior", "behavior", "allow", "downloadPath", dir.toString());
+        browser.call("Browser.setDownloadBehavior", "behavior", "allow", "downloadPath", browser.downloads.toString());
         page("connect");
         for (String button : List.of("Package with certificate", "Enrollment package", "Unencrypted TCP package")) {
             long before = packages();
@@ -78,7 +78,7 @@ class DashboardExtrasTest extends BrowserTest {
     }
 
     private long packages() throws IOException {
-        try (var files = Files.list(dir)) {
+        try (var files = Files.list(browser.downloads)) {
             return files.filter(f -> f.toString().endsWith(".zip")).count();
         }
     }

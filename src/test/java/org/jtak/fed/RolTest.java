@@ -96,7 +96,7 @@ class RolTest {
     private static Client.Sink nowhere() {
         return new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) {
+            public void write(byte[] data) {
                 // The messages of these tests do not go this way.
             }
 

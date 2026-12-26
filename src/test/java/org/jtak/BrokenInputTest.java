@@ -104,16 +104,19 @@ class BrokenInputTest {
         return new String(input, StandardCharsets.UTF_8);
     }
 
+    private static Class<?> parameterType(Object value) {
+        if (value instanceof Integer) {
+            return int.class;
+        }
+        return value instanceof MemoryBudget.Room ? MemoryBudget.Room.class : value.getClass();
+    }
+
     // Runs a parser that only its own package may call, where a number is the input's length and further values are fixed.
     private static Reader hidden(String type, String method, Class<?> inputType, Object... more) throws ReflectiveOperationException {
         Class<?>[] parameters = new Class<?>[1 + more.length];
         parameters[0] = inputType;
         for (int i = 0; i < more.length; i++) {
-            parameters[i + 1] = switch (more[i]) {
-                case Integer number -> int.class;
-                case MemoryBudget.Room room -> MemoryBudget.Room.class;
-                default -> more[i].getClass();
-            };
+            parameters[i + 1] = parameterType(more[i]);
         }
         Method m = Class.forName("org.jtak." + type).getDeclaredMethod(method, parameters);
         m.setAccessible(true);

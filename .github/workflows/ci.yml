@@ -13,27 +13,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-        java: [temurin]
-        include:
-          - os: ubuntu-24.04-arm
-            java: microsoft
-          - os: macos-latest
-            java: microsoft
-          - os: windows-11-arm
-            java: microsoft
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+        machine:
+          - {os: ubuntu-latest, java: temurin}
+          - {os: ubuntu-24.04-arm, java: microsoft}
+          - {os: macos-15-intel, java: temurin}
+          - {os: macos-latest, java: microsoft}
+          - {os: windows-latest, java: temurin}
+          - {os: windows-11-arm, java: microsoft}
+        part: [1, 2, 3]
+    runs-on: ${{ matrix.machine.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: ${{ matrix.java }}
+          distribution: ${{ matrix.machine.java }}
           java-version: '25'
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - run: ./gradlew test --console=plain
+        env:
+          JTAK_TEST_PART: ${{ matrix.part }}/3
 
   package:
     runs-on: ubuntu-latest

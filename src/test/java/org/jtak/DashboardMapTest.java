@@ -660,8 +660,8 @@ class DashboardMapTest extends BrowserTest {
             press("Full screen");
             String isFull = "document.fullscreenElement === document.querySelector('.map-stage')";
             browser.untilTrue(isFull + " || !!document.querySelector('.map-notice')?.innerText");
-            boolean isService = System.getProperty("os.name").startsWith("Windows") && Boolean.FALSE.equals(browser.run(isFull));
-            assumeFalse(isService, "on Windows a browser fills the screen only in the session of somebody at the computer");
+            boolean needsSomebody = !System.getProperty("os.name").startsWith("Linux") && Boolean.FALSE.equals(browser.run(isFull));
+            assumeFalse(needsSomebody, "on Windows and macOS a browser fills the screen only in the session of somebody at the computer");
             browser.untilTrue(isFull);
             browser.shows(PANEL, "Hotel");
             browser.click("Exit full screen");

@@ -37,12 +37,22 @@ public final class Failures {
 
     // Java names only the file in these, and leaves the rest to the kind of failure.
     private static String reasonOfFile(FileSystemException failure) {
-        return failure.getMessage() + switch (failure) {
-            case NoSuchFileException e -> " does not exist";
-            case AccessDeniedException e -> " cannot be opened or changed without permission";
-            case FileAlreadyExistsException e -> " already exists";
-            case DirectoryNotEmptyException e -> " is a folder that is not empty";
-            default -> " failed with " + failure.getClass().getSimpleName();
-        };
+        return failure.getMessage() + " " + problemWithFile(failure);
+    }
+
+    private static String problemWithFile(FileSystemException failure) {
+        if (failure instanceof NoSuchFileException) {
+            return "does not exist";
+        }
+        if (failure instanceof AccessDeniedException) {
+            return "cannot be opened or changed without permission";
+        }
+        if (failure instanceof FileAlreadyExistsException) {
+            return "already exists";
+        }
+        if (failure instanceof DirectoryNotEmptyException) {
+            return "is a folder that is not empty";
+        }
+        return "failed with " + failure.getClass().getSimpleName();
     }
 }

@@ -462,7 +462,7 @@ class ServerPluginsTest {
             assumeTrue(Files.isExecutable(Path.of("/bin/sh")), "the programs of this test are shell scripts");
             Path folder = Files.createDirectories(live.server.plugins.pluginDir("scripts"));
             for (String name : List.of("run.sh", "odd\\run.sh")) {
-                assertTrue(Files.writeString(folder.resolve(name), "#!/bin/sh\necho this is $0\n").toFile().setExecutable(true));
+                assertTrue(Files.writeString(folder.resolve(name), "#!/bin/sh\nprintf '%s\\n' \"this is $0\"\n").toFile().setExecutable(true));
             }
             for (String command : List.of("./run.sh", "odd\\run.sh", folder.resolve("run.sh").toString())) {
                 apply(live, new ServerPlugins.Def("scripts", command, List.of(), "", Map.of(), false, List.of(), true));

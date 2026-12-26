@@ -221,7 +221,7 @@ public final class MeshBridge {
         if (port > 0) {
             Broker b = new Broker();
             b.guard = guard;
-            b.auth = (id, user, pass, remote) -> signIn(r, user, pass);
+            b.auth = (user, pass) -> signIn(r, user, pass);
             b.onPublish = m -> inbound(r, m);
             try {
                 r.brokerPort = b.listen(config.get().bind, port);

@@ -83,6 +83,12 @@ tasks.test {
     }
     maxHeapSize = "1g"
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+    // CI spreads the test classes over several computers, each of which runs one part, such as 2/3.
+    System.getenv("JTAK_TEST_PART")?.let { chosen ->
+        val (part, parts) = chosen.split("/").map(String::toInt)
+        inputs.property("part", chosen)
+        exclude { !it.isDirectory && it.name.substringBefore('.').substringBefore('$').hashCode().mod(parts) != part - 1 }
+    }
     systemProperty("junit.jupiter.execution.timeout.default", "3 m")
     systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
     systemProperty("junit.jupiter.execution.timeout.threaddump.enabled", "true")

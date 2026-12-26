@@ -225,7 +225,7 @@ class FederatePeerTest {
     static Client.Sink recorder(List<String> shown) {
         return new Client.Sink() {
             @Override
-            public void write(byte[] data, boolean protobuf) {
+            public void write(byte[] data) {
                 shown.add(new String(data, StandardCharsets.UTF_8));
             }
 

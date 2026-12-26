@@ -293,7 +293,7 @@ class DashboardStatesTest extends BrowserTest {
         browser.clickInRow("(not identified)", "Disconnect");
         Browser.until(() -> browser.questions.contains("Disconnect 10.0.0.1:5?"), "only " + browser.questions);
         expected("404", "/api/clients/1");
-        browser.problems.removeIf(problem -> problem.startsWith("script error"));
+        Browser.until(() -> browser.problems.removeIf(problem -> problem.startsWith("script error") && problem.contains("no such connection")), "the page did not report the refusal, only " + browser.problems);
     }
 
     /** The rules that keep others from framing the dashboard must not keep a plugin's page out of it. */

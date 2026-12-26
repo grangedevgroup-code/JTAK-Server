@@ -44,7 +44,7 @@ class MeshBridgeTest {
 
     private Broker upstream(int port) throws Exception {
         Broker b = new Broker();
-        b.auth = (id, user, pass, remote) -> user.equals("gate") && pass.equals("open-sesame") ? SignIn.NOBODY : null;
+        b.auth = (user, pass) -> user.equals("gate") && pass.equals("open-sesame") ? SignIn.NOBODY : null;
         b.onPublish = published::add;
         b.listen("127.0.0.1", port);
         return b;

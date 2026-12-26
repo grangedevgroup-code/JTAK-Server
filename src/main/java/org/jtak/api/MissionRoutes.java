@@ -830,7 +830,6 @@ final class MissionRoutes {
     }
 
     private Response paged(Request q) {
-        Identity id = Api.who(q);
         boolean includePw = !"false".equals(q.query("passwordProtected"));
         String nameFilter = q.query("nameFilter", "").toLowerCase(Locale.ROOT);
         String uidFilter = q.query("uidFilter", "");

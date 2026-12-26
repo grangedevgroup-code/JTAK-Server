@@ -52,7 +52,7 @@ class MeshFailuresTest {
         int port = TestPorts.free();
         BlockingQueue<Packets.Message> sent = new LinkedBlockingQueue<>();
         try (org.jtak.mqtt.Broker upstream = new org.jtak.mqtt.Broker()) {
-            upstream.auth = (id, user, pass, remote) -> SignIn.NOBODY;
+            upstream.auth = (user, pass) -> SignIn.NOBODY;
             upstream.onPublish = sent::add;
             upstream.listen("127.0.0.1", port);
             MeshBridge.Run run = mesh.new Run(OPEN_CHANNEL);

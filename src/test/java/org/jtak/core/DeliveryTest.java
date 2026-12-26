@@ -28,7 +28,7 @@ class DeliveryTest {
         final List<String> ids = new CopyOnWriteArrayList<>();
 
         @Override
-        public void write(byte[] data, boolean protobuf) {
+        public void write(byte[] data) {
             ids.add(CotEvent.parse(data).uid);
         }
 
