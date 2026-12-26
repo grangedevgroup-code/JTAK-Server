@@ -1,15 +1,13 @@
 package org.jtak.core;
 
+import org.jtak.util.Closing;
 import org.jtak.util.Json;
+import org.jtak.util.LineFile;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.time.Instant;
+import java.time.InstantSource;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
@@ -21,13 +19,14 @@ import java.util.logging.Logger;
 public final class Audit {
     private static final Logger LOG = Logger.getLogger(Audit.class.getName());
     private static final DateTimeFormatter MONTH = DateTimeFormatter.ofPattern("yyyy-MM").withZone(ZoneOffset.UTC);
-    private static final ThreadLocal<String[]> CONTEXT = new ThreadLocal<>();
+    private static final ThreadLocal<String[]> CONTEXT = ThreadLocal.withInitial(() -> new String[] {"", ""});
     private static final int ACTOR = 0;
     private static final int FROM = 1;
 
+    InstantSource clock = InstantSource.system();
     private final Path dir;
     private String month = "";
-    private FileChannel out;
+    private LineFile out;
 
     public Audit(Path dir) {
         this.dir = dir;
@@ -35,13 +34,12 @@ public final class Audit {
 
     // Names the account and address that this thread's events come from until the context is cleared.
     public static void context(String actor, String from) {
-        CONTEXT.set(new String[] {actor == null ? "" : actor, from == null ? "" : from});
+        CONTEXT.set(new String[] {actor, from});
     }
 
     // Names the account acting on this thread, keeping the address already set.
     public static void actor(String actor) {
-        String[] c = CONTEXT.get();
-        context(actor, c == null ? "" : c[FROM]);
+        context(actor, CONTEXT.get()[FROM]);
     }
 
     public static void clearContext() {
@@ -52,32 +50,24 @@ public final class Audit {
     public void record(String event, Map<String, Object> detail) {
         String[] c = CONTEXT.get();
         Map<String, Object> line = new LinkedHashMap<>();
-        line.put("time", Instant.now().toString());
+        line.put("time", clock.instant().toString());
         line.put("event", event);
-        line.put("actor", c == null || c[ACTOR].isEmpty() ? "server" : c[ACTOR]);
-        line.put("from", c == null ? "" : c[FROM]);
+        line.put("actor", c[ACTOR].isEmpty() ? "server" : c[ACTOR]);
+        line.put("from", c[FROM]);
         line.putAll(detail);
-        write(Json.write(line) + "\n");
-    }
-
-    // Records an event that has no details besides who and where.
-    public void record(String event) {
-        record(event, Map.of());
+        write(Json.write(line));
     }
 
     private synchronized void write(String line) {
         try {
-            String now = MONTH.format(Instant.now());
+            String now = MONTH.format(clock.instant());
             if (out == null || !now.equals(month)) {
                 open(now);
             }
-            ByteBuffer b = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
-            while (b.hasRemaining()) {
-                out.write(b);
-            }
-            out.force(false);
+            out.append(line);
+            out.force();
         } catch (IOException e) {
-            LOG.log(Level.SEVERE, "could not write the audit log in " + dir + ": " + line.strip(), e);
+            LOG.log(Level.SEVERE, "could not write the audit log in " + dir + "; free some disk space: " + line, e);
         }
     }
 
@@ -87,7 +77,7 @@ public final class Audit {
         if (!Files.exists(file)) {
             org.jtak.util.PrivateFiles.write(file, new byte[0]);
         }
-        out = FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+        out = new LineFile(file);
         month = now;
     }
 
@@ -97,13 +87,7 @@ public final class Audit {
     }
 
     public synchronized void close() {
-        if (out != null) {
-            try {
-                out.close();
-            } catch (IOException e) {
-                LOG.log(Level.FINE, "could not close the audit log", e);
-            }
-            out = null;
-        }
+        Closing.quietly(out);
+        out = null;
     }
 }

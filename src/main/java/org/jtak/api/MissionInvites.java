@@ -17,10 +17,18 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Stream;
+import java.util.function.BiPredicate;
 
 /** The mission API's invitations. */
 final class MissionInvites {
-    private static final List<String> INVITE_TYPES = List.of("clientuid", "callsign", "username", "group", "team");
+    // The kinds of invitation and how each one knows a connected device it is meant for.
+    private static final Map<String, BiPredicate<Client, String>> INVITED = Map.of(
+            "clientuid", (device, invitee) -> device.uid.equals(invitee),
+            "callsign", (device, invitee) -> device.callsign.equalsIgnoreCase(invitee),
+            "username", (device, invitee) -> device.identity().name().equalsIgnoreCase(invitee),
+            "group", (device, invitee) -> device.identity().allGroups().contains(invitee),
+            "team", (device, invitee) -> device.team.equalsIgnoreCase(invitee));
     private final Api api;
     private final MissionRoutes missions;
 
@@ -32,13 +40,13 @@ final class MissionInvites {
     boolean inviteMatches(Map<String, Object> inv, String uid, Identity id) {
         String invitee = Json.str(inv, "invitee", "");
         String owner = api.deviceUser(uid);
-        if (!owner.isEmpty() && id != null && !id.name().equalsIgnoreCase(owner)) {
+        if (!owner.isEmpty() && !id.name().equalsIgnoreCase(owner)) {
             return false;
         }
         switch (Json.str(inv, "type", "").toLowerCase(Locale.ROOT)) {
             case "clientuid" -> {
                 String bound = Json.str(inv, "username", "");
-                boolean user = bound.isEmpty() || id != null && !id.anonymous() && id.name().equalsIgnoreCase(bound);
+                boolean user = bound.isEmpty() || !id.anonymous() && id.name().equalsIgnoreCase(bound);
                 return invitee.equals(uid) && user;
             }
             case "callsign" -> {
@@ -46,10 +54,10 @@ final class MissionInvites {
                 return d != null && d.event().callsign().equalsIgnoreCase(invitee);
             }
             case "username" -> {
-                return id != null && !id.anonymous() && id.name().equalsIgnoreCase(invitee);
+                return !id.anonymous() && id.name().equalsIgnoreCase(invitee);
             }
             case "group" -> {
-                return id != null && (id.allGroups().contains(invitee) || missions.identityGroups(id).contains(invitee));
+                return api.isIn(id, invitee);
             }
             case "team" -> {
                 History.Entry d = api.server.history.latest(uid);
@@ -100,7 +108,7 @@ final class MissionInvites {
                     "creatorUid", creator, "created", Instant.now().toString()));
         }
         for (Map<String, Object> inv : invites) {
-            if (!INVITE_TYPES.contains(Json.str(inv, "type", "").toLowerCase(Locale.ROOT))) {
+            if (!INVITED.containsKey(Json.str(inv, "type", "").toLowerCase(Locale.ROOT))) {
                 return MissionRoutes.error(400, "invalid invitation type " + Json.str(inv, "type", ""));
             }
             if (!mayGrant(q, m, Json.str(inv, "role", ""))) {
@@ -130,22 +138,14 @@ final class MissionInvites {
 
     private void deliverInvite(Map<String, Object> m, Map<String, Object> inv) {
         String role = MissionRoutes.first(Json.str(inv, "role", ""), Missions.normalizeRole(Json.str(m, "defaultRole", "")));
-        String type = Json.str(inv, "type", "").toLowerCase(Locale.ROOT);
+        BiPredicate<Client, String> isInvited = INVITED.get(Json.str(inv, "type", "").toLowerCase(Locale.ROOT));
         String invitee = Json.str(inv, "invitee", "");
         for (Client c : api.server.broker.clients()) {
             String uid = c.uid;
             if (uid.isEmpty()) {
                 continue;
             }
-            boolean match = switch (type) {
-                case "clientuid" -> uid.equals(invitee);
-                case "callsign" -> c.callsign.equalsIgnoreCase(invitee);
-                case "username" -> c.identity().name().equalsIgnoreCase(invitee);
-                case "group" -> c.identity().allGroups().contains(invitee);
-                case "team" -> c.team.equalsIgnoreCase(invitee);
-                default -> false;
-            };
-            if (match) {
+            if (isInvited.test(c, invitee)) {
                 CotEvent e = missions.notices.missionEvent(m, "t-x-m-i", "INVITE", Json.str(inv, "creatorUid", ""));
                 Xml mn = e.detail.child("mission");
                 mn.attr("token", missions.ms().signToken(uid, "", m));
@@ -167,13 +167,7 @@ final class MissionInvites {
         Identity id = Api.who(q);
         String uid = q.query("clientUid", "");
         List<Map<String, Object>> data = new ArrayList<>();
-        for (Map<String, Object> m : missions.ms().all()) {
-            if (only != null && only.name() != null && !MissionRoutes.name(m).equalsIgnoreCase(only.name())) {
-                continue;
-            }
-            if (only != null && only.guid() != null && !only.guid().equals(Json.str(m, "guid", ""))) {
-                continue;
-            }
+        for (Map<String, Object> m : only == null ? missions.ms().all() : Stream.ofNullable(missions.find(only)).toList()) {
             boolean listsOthers = uid.isEmpty() && MissionRoutes.visible(id, m) && missions.mayRead(q, m);
             if (uid.isEmpty() && !MissionRoutes.visible(id, m)) {
                 continue;

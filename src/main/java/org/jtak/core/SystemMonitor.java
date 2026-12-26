@@ -1,6 +1,9 @@
 package org.jtak.core;
 
+import org.jtak.util.Hosts;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.Proc;
 
 import java.io.File;
 import java.io.IOException;
@@ -22,7 +25,9 @@ import java.util.concurrent.TimeUnit;
 
 /** Reads CPU, memory, GPU, network, disk, temperature and process figures for the host. */
 public final class SystemMonitor {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(SystemMonitor.class.getName());
     // Reported for a value this system cannot measure.
+    private static final int NVIDIA_WAIT_SECONDS = 2;
     private static final double NOT_AVAILABLE = -1;
     private static final double BYTES_PER_MIB = 1024 * 1024;
     private static final double MIN_RATE_INTERVAL_SECONDS = 0.001;
@@ -68,7 +73,8 @@ public final class SystemMonitor {
                 "hostname", hostname());
     }
 
-    private static double pct(double v) {
+    /** A share of 1 as a percentage, which the system gives as a negative number or none when it does not know it. */
+    static double percent(double v) {
         return v < 0 || Double.isNaN(v) ? NOT_AVAILABLE : org.jtak.util.Numbers.round(v * 100, 1);
     }
 
@@ -94,12 +100,7 @@ public final class SystemMonitor {
         if (!h.isEmpty()) {
             return h;
         }
-        try {
-            return java.net.InetAddress.getLocalHost().getHostName();
-        } catch (IOException e) {
-            // A host without a resolvable name reports an empty name.
-            return "";
-        }
+        return Hosts.ownName();
     }
 
     private Map<String, Object> cpu() {
@@ -110,8 +111,14 @@ public final class SystemMonitor {
                 break;
             }
         }
+        return Json.map("model", model, "cores", os.getAvailableProcessors(), "systemPercent", percent(os.getCpuLoad()),
+                "processPercent", percent(os.getProcessCpuLoad()), "load", load(read(root.resolve("proc/loadavg")), os.getSystemLoadAverage()));
+    }
+
+    /** The load of the last 1, 5 and 15 minutes, or only the average Java knows, which is negative when it knows none. */
+    static List<Double> load(String text, double average) {
         List<Double> load = new ArrayList<>();
-        String[] la = read(root.resolve("proc/loadavg")).split("\\s+");
+        String[] la = text.split("\\s+");
         if (la.length >= 3) {
             for (int i = 0; i < 3; i++) {
                 try {
@@ -122,11 +129,10 @@ public final class SystemMonitor {
                 }
             }
         }
-        if (load.isEmpty() && os.getSystemLoadAverage() >= 0) {
-            load.add(org.jtak.util.Numbers.round(os.getSystemLoadAverage(), 2));
+        if (load.isEmpty() && average >= 0) {
+            load.add(org.jtak.util.Numbers.round(average, 2));
         }
-        return Json.map("model", model, "cores", os.getAvailableProcessors(), "systemPercent", pct(os.getCpuLoad()),
-                "processPercent", pct(os.getProcessCpuLoad()), "load", load);
+        return load;
     }
 
     private Map<String, Object> memory() {
@@ -181,25 +187,18 @@ public final class SystemMonitor {
         return out;
     }
 
-    private List<Map<String, Object>> nvidia() {
+    List<Map<String, Object>> nvidia() {
         List<Map<String, Object>> out = new ArrayList<>();
         if (nvidiaMissing) {
             return out;
         }
         try {
-            Process p = new ProcessBuilder(nvidiaTool,
-                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-                    "--format=csv,noheader,nounits").redirectErrorStream(true).start();
-            p.getOutputStream().close();
-            if (!p.waitFor(2, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
+            Proc.Result r = Interruptible.call(() -> Proc.run(NVIDIA_WAIT_SECONDS, nvidiaTool,
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"));
+            if (!r.ok()) {
                 return out;
             }
-            String text = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (p.exitValue() != 0) {
-                return out;
-            }
-            for (String line : text.split("\n")) {
+            for (String line : r.output().split("\n")) {
                 String[] f = line.split(",");
                 if (f.length < 5) {
                     continue;
@@ -210,8 +209,6 @@ public final class SystemMonitor {
             }
         } catch (IOException e) {
             nvidiaMissing = true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
         return out;
     }
@@ -278,7 +275,7 @@ public final class SystemMonitor {
     private List<Map<String, Object>> network() {
         List<Map<String, Object>> out = new ArrayList<>();
         long now = System.nanoTime();
-        double secs = lastNetNanos == 0 ? 0 : (now - lastNetNanos) / 1e9;
+        double secs = Math.max(MIN_RATE_INTERVAL_SECONDS, (now - lastNetNanos) / 1e9);
         Map<String, long[]> seen = new HashMap<>();
         for (String line : read(root.resolve("proc/net/dev")).split("\n")) {
             int colon = line.indexOf(':');
@@ -299,8 +296,8 @@ public final class SystemMonitor {
                 continue;
             }
             long[] prev = lastNet.get(name);
-            long rxRate = prev == null || secs <= 0 ? -1 : Math.round(Math.max(0, rx - prev[0]) / secs);
-            long txRate = prev == null || secs <= 0 ? -1 : Math.round(Math.max(0, tx - prev[1]) / secs);
+            long rxRate = prev == null ? -1 : Math.round(Math.max(0, rx - prev[0]) / secs);
+            long txRate = prev == null ? -1 : Math.round(Math.max(0, tx - prev[1]) / secs);
             seen.put(name, new long[] {rx, tx});
             out.add(Json.map("name", name, "state", read(root.resolve("sys/class/net").resolve(name).resolve("operstate")),
                     "speedMbps", readLong(root.resolve("sys/class/net").resolve(name).resolve("speed")), "rxBytes", rx, "txBytes", tx,
@@ -342,12 +339,13 @@ public final class SystemMonitor {
         long now = System.nanoTime();
         long readRate = -1;
         long writeRate = -1;
-        if (read >= 0 && written >= 0 && lastIo != null) {
+        boolean isKnown = read >= 0 && written >= 0;
+        if (isKnown && lastIo != null) {
             double secs = Math.max(MIN_RATE_INTERVAL_SECONDS, (now - lastIoNanos) / 1e9);
             readRate = Math.round(Math.max(0, read - lastIo[0]) / secs);
             writeRate = Math.round(Math.max(0, written - lastIo[1]) / secs);
         }
-        if (read >= 0 && written >= 0) {
+        if (isKnown) {
             lastIo = new long[] {read, written};
             lastIoNanos = now;
         }
@@ -382,8 +380,7 @@ public final class SystemMonitor {
                 }
             }
         } catch (IOException e) {
-            // Temperature readings are optional, so the list keeps what was read.
-            return out;
+            LOG.log(java.util.logging.Level.FINE, "some temperatures could not be read", e);
         }
         out.sort((a, b) -> (Json.str(a, "sensor", "") + " " + Json.str(a, "label", ""))
                 .compareTo(Json.str(b, "sensor", "") + " " + Json.str(b, "label", "")));

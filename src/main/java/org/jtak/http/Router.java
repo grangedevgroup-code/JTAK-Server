@@ -29,6 +29,11 @@ public final class Router {
         return routes;
     }
 
+    /** True for a part of a pattern that stands for any text, such as {name}. */
+    public static boolean isParameter(String segment) {
+        return segment.startsWith("{");
+    }
+
     private static String[] split(String path) {
         String p = path.startsWith("/") ? path.substring(1) : path;
         return p.isEmpty() ? new String[0] : p.split("/", -1);
@@ -79,7 +84,7 @@ public final class Router {
             if (k >= segs.length) {
                 return -1;
             }
-            if (ps.startsWith("{") && ps.endsWith("}")) {
+            if (isParameter(ps)) {
                 if (segs[k].isEmpty()) {
                     return -1;
                 }

@@ -11,7 +11,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
-
 import org.jtak.ChildJava;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +64,7 @@ class VpnTest {
                 case "down" -> Vpn.tailscaleDown();
                 case "status" -> new Agent.Outcome(true, Json.write(Json.map("tailscale", Vpn.tailscaleStatus(), "zerotier", Vpn.zerotierStatus())),
                         Vpn.names(Json.map("tailscale", Vpn.tailscaleStatus(), "zerotier", Vpn.zerotierStatus())).toString());
+                case "addresses" -> new Agent.Outcome(true, "", Vpn.addressesOn(args[2], java.time.Duration.ofMillis(1)).toString());
                 default -> Vpn.zerotier(agent, args[1], args[2]);
             };
         }
@@ -215,5 +215,122 @@ class VpnTest {
         String count = dir.resolve("count").toString();
         child.tool("zerotier-cli", "echo x >> '" + count + "'\n" + ZEROTIER.replace("\"OK\"", "\"'$([ $(/usr/bin/wc -l < " + count + ") -gt 4 ] && echo OK || echo REQUESTING_CONFIGURATION)'\""));
         contains(run("", "join", NETWORK), "true|joined ZeroTier network " + NETWORK + " as 10.1.1.5, fd00::5");
+    }
+
+    /** Prints which commands the child program finds. */
+    public static final class Paths {
+        private Paths() {
+        }
+
+        public static void main(String[] args) {
+            System.out.println("[" + Vpn.tailscaleCli() + "|" + Vpn.zerotierCli() + "]");
+        }
+    }
+
+    @Test
+    void windowsProgramsAreFoundInTheirFolders() throws Exception {
+        String programs = dir.resolve("Programs").toString();
+        Map<String, String> windows = Map.of("ProgramFiles", programs, "ProgramData", programs);
+        contains(child.run(Paths.class, windows), "[null|null]");
+        List<String> names = List.of("\\Tailscale\\tailscale.exe", "\\ZeroTier\\One\\zerotier-one_x86.exe");
+        for (String name : names) {
+            assertTrue(Files.writeString(Path.of(programs + name), "#!/bin/sh\necho \"called with $*\"\nexit 1\n").toFile().setExecutable(true));
+        }
+        contains(child.run(Paths.class, windows), "[" + programs + names.get(0) + "|" + programs + names.get(1) + "]");
+        contains(child.run(Program.class, windows, dir.toString(), "leave", NETWORK), "false|zerotier-cli leave failed|called with -q leave " + NETWORK);
+    }
+
+    @Test
+    void anInstalledProgramMayTakeAWhileToAppear() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger looks = new java.util.concurrent.atomic.AtomicInteger();
+        java.time.Duration pause = java.time.Duration.ofMillis(1);
+        Agent.Run installed = new Agent.Run(0, "");
+        assertEquals("/usr/bin/late", Vpn.waitFor(installed, () -> looks.incrementAndGet() < 5 ? null : "/usr/bin/late", pause));
+        assertEquals(null, Vpn.waitFor(installed, () -> null, pause));
+        assertEquals(null, Vpn.waitFor(new Agent.Run(1, "failed"), () -> null, java.time.Duration.ofHours(1)), "a failed install was waited for");
+    }
+
+    @Test
+    void aDownloadFolderWithSomethingElseInItIsKept() throws Exception {
+        Path download = Files.writeString(downloads.resolve("setup.sh"), "");
+        Path other = Files.writeString(downloads.resolve("someone-elses.txt"), "keep");
+        Vpn.cleanup(download);
+        assertFalse(Files.exists(download));
+        assertEquals("keep", Files.readString(other));
+    }
+
+    @Test
+    void aZerotierNetworkIsAskedAgainUntilItAnswers() throws Exception {
+        String later = "[ \"$2\" = listnetworks ] && [ ! -e '" + dir + "/asked' ] && { : > '" + dir + "/asked'; echo '[{\"nwid\":\"" + NETWORK + "\",\"status\":\"REQUESTING_CONFIGURATION\"}]'; exit 0; }\n";
+        child.tool("zerotier-cli", later + ZEROTIER);
+        contains(run("", "join", NETWORK), "true|joined ZeroTier network " + NETWORK + " as 10.1.1.5, fd00::5");
+        assertEquals(2, child.calls().stream().filter("zerotier-cli -j listnetworks"::equals).count());
+    }
+
+    @Test
+    void joiningWaitsUntilTheNetworkGivesAnAddress() throws Exception {
+        Path asked = dir.resolve("asked");
+        String waiting = "[{\"nwid\":\"" + NETWORK + "\",\"status\":\"REQUESTING_CONFIGURATION\",\"assignedAddresses\":[]}]";
+        child.tool("zerotier-cli", "if [ \"$*\" = '-j listnetworks' ] && [ ! -e " + asked + " ]; then : > " + asked + "; echo '" + waiting + "'; exit; fi; " + ZEROTIER);
+        contains(run("", "join", NETWORK), "true|joined ZeroTier network " + NETWORK + " as 10.1.1.5, fd00::5");
+        assertTrue(Files.exists(asked), "the first answer was never asked for");
+    }
+
+    @Test
+    void bsdSystemsStartTheirNewServices() throws Exception {
+        for (String tool : List.of("pkgin", "cp", "pkg_add")) {
+            child.tool(tool, "");
+        }
+        child.tool("rcctl", "[ $1 = enable ]");
+        child.tool("grep", "exit 0");
+        contains(run("OpenBSD", "up", KEY, ""), "false|Tailscale could not be installed");
+        assertTrue(child.calls().containsAll(List.of("pkg_add -I tailscale", "rcctl enable tailscaled", "rcctl start tailscaled")));
+        contains(run("NetBSD", "up", KEY, ""), "false|Tailscale could not be installed");
+        assertTrue(child.calls().containsAll(List.of("pkgin -y install tailscale", "cp /usr/pkg/share/examples/rc.d/tailscaled /etc/rc.d/")));
+        contains(run("NetBSD", "join", NETWORK), "false|ZeroTier could not be installed");
+        assertTrue(child.calls().containsAll(List.of("pkgin -y install zerotier", "cp /usr/pkg/share/examples/rc.d/zerotier /etc/rc.d/")));
+    }
+
+    @Test
+    void windowsWithoutWingetGetsThePackageForItsProcessor() throws Exception {
+        try (DownloadSite s = new DownloadSite(dir.resolve("site"))) {
+            site = s;
+            s.page("https://pkgs.tailscale.com/stable/tailscale-setup-latest-arm64.msi", "package");
+            child.tool("msiexec", leaves("tailscale", "echo {}"));
+            contains(run("Windows -Dos.arch=aarch64", "up", KEY, ""), "false|Tailscale did not connect");
+            assertTrue(child.calls().getFirst().startsWith("msiexec /i "));
+            child.remove("tailscale");
+            s.page("https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi", "package");
+            contains(run("Windows -Dos.arch=amd64", "up", KEY, ""), "false|Tailscale did not connect");
+        }
+    }
+
+    @Test
+    void eachInstallScriptRunsInTheShellItWasWrittenFor() throws Exception {
+        try (DownloadSite s = new DownloadSite(dir.resolve("site"))) {
+            site = s;
+            child.tool("bash", "exec /bin/sh \"$@\"");
+            s.page("https://tailscale.com/install.sh", leaves("tailscale", "echo {}"));
+            contains(run("Linux", "up", KEY, ""), "false|Tailscale did not connect");
+            assertTrue(child.calls().getFirst().startsWith("sh "));
+            // Only the system's own bash is left, which is not in the folders this program looks in by itself.
+            child.remove("bash");
+            s.page("https://install.zerotier.com/", leaves("zerotier-cli", "exit 3"));
+            contains(run("Linux", "join", NETWORK), "false|zerotier-cli join failed");
+        }
+    }
+
+    @Test
+    void aNetworkThatNeverGivesAnAddressIsGivenUp() throws Exception {
+        child.tool("zerotier-cli", "case \"$*\" in '-j listnetworks') echo '[{\"nwid\":\"" + NETWORK + "\",\"status\":\"OK\",\"assignedAddresses\":[]}]';; *) echo '{}';; esac");
+        contains(run("", "addresses", NETWORK), "true||[]");
+        assertEquals(20, child.calls().stream().filter("zerotier-cli -j listnetworks"::equals).count());
+    }
+
+    @Test
+    void addressesOfThisComputerOnlyAreLeftOut() {
+        java.util.Map<String, Object> status = org.jtak.util.Json.map("tailscale", org.jtak.util.Json.map("addresses", List.of(" ", "127.0.0.1", "::1", "100.64.0.9")),
+                "zerotier", org.jtak.util.Json.map("networks", List.of(org.jtak.util.Json.map("addresses", List.of("::12", "12.7.0.1")))));
+        assertEquals(List.of("100.64.0.9", "::12", "12.7.0.1"), Vpn.names(status));
     }
 }

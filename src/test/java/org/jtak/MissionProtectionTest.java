@@ -256,6 +256,26 @@ class MissionProtectionTest {
     }
 
     @Test
+    void leavingEndsATokenThatWasMadeForSomeoneElse() throws Exception {
+        List<String> everyone = List.of(server.config().anonymousGroup);
+        for (String name : List.of("rory", "gwen")) {
+            server.directory.putUser(name, name + "pass12", false, everyone, everyone);
+        }
+        String mission = "/Marti/api/missions/LEAVE";
+        ok(call("PUT", mission + "?creatorUid=RORY-DEVICE&password=First-2026&defaultRole=MISSION_READONLY_SUBSCRIBER", ServerTest.basic("rory", "rorypass12"), null));
+        String joining = mission + "/subscription?uid=%s&password=First-2026";
+        String gwen = ok(call("PUT", joining.formatted("GWEN-DEVICE"), ServerTest.basic("gwen", "gwenpass12"), null));
+        String guest = ok(call("PUT", joining.formatted("GUEST-DEVICE"), null, null));
+        String ofGwen = "Bearer " + Json.str(Json.obj(Json.parseObject(gwen), "data"), "token", "");
+        String ofGuest = "Bearer " + Json.str(Json.obj(Json.parseObject(guest), "data"), "token", "");
+        ok(call("DELETE", mission + "/subscription?uid=GUEST-DEVICE", ofGuest, null));
+        ok(call("GET", mission, ofGuest, null));
+        assertEquals(403, call("PUT", mission + "/keywords", ofGuest, "[\"new\"]").statusCode(), "a token gave more than the usual role");
+        ok(call("DELETE", mission + "/subscription?uid=GWEN-DEVICE", ofGwen, null));
+        assertEquals(401, call("GET", mission, ofGwen, null).statusCode(), "the token of a removed member still opens the mission");
+    }
+
+    @Test
     void readingASettingLeavesItAlone() throws Exception {
         makeMission("SETTINGS", "&password=Keep-2026");
         ok(call("PUT", "/Marti/api/missions/SETTINGS/keywords", OWNER, "[\"alpha\"]"));
@@ -297,7 +317,7 @@ class MissionProtectionTest {
     void readingNeverInvitesOrUnlinks() throws Exception {
         makeMission("READER", "");
         ok(call("PUT", "/Marti/api/missions/READER/parent/OPEN", OWNER, null));
-        ok(call("POST", "/Marti/api/missions/READER/externaldata", OWNER, "{\"id\":\"x\"}"));
+        assertEquals(201, call("POST", "/Marti/api/missions/READER/externaldata", OWNER, "{\"id\":\"x\"}").statusCode());
         String before = Json.write(server.missions.get("READER"));
         for (String page : List.of("/invite/group/Blue", "/parent/OPEN", "/externaldata", "/externaldata/x", "/expiration?expiration=5",
                 "/keywords/x", "/password?password=x", "/role?clientUid=X", "/contents")) {
@@ -410,5 +430,26 @@ class MissionProtectionTest {
             b.header("Authorization", auth);
         }
         return HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** Such an entry was saved as if it had happened in 1970. */
+    @Test
+    void aLogEntryWithoutAReadableTimeGetsTheTimeItArrived() throws Exception {
+        String entries = "/Marti/api/missions/logs/entries";
+        for (String name : List.of("TIMED-A", "TIMED-B")) {
+            assertEquals(201, call("PUT", "/Marti/api/missions/" + name + "?creatorUid=o-1", OWNER, null).statusCode());
+        }
+        String both = "\"missionNames\":[\"TIMED-A\",\"TIMED-B\"],\"creatorUid\":\"o-1\"";
+        String before = java.time.Instant.now().minusSeconds(1).toString();
+        assertEquals(201, call("PUT", entries, OWNER, "{" + both + ",\"content\":\"odd\",\"dtg\":\"yesterday noon\"}").statusCode());
+        Map<String, Object> odd = org.jtak.core.Missions.list(server.missions.get("TIMED-B"), "logs").getFirst();
+        assertTrue(Json.str(odd, "dtg", "").compareTo(before) > 0, odd.toString());
+        String id = Json.str(odd, "id", "");
+        assertEquals(200, call("PUT", entries, OWNER, "{" + both + ",\"id\":\"" + id + "\",\"content\":\"moved\",\"dtg\":\"2026-12-24T10:00:00Z\"}").statusCode());
+        assertEquals(200, call("PUT", entries, OWNER, "{" + both + ",\"id\":\"" + id + "\",\"content\":\"again\",\"dtg\":\"soon\"}").statusCode());
+        for (String name : List.of("TIMED-A", "TIMED-B")) {
+            Map<String, Object> log = org.jtak.core.Missions.list(server.missions.get(name), "logs").getFirst();
+            assertEquals("again 2026-12-24T10:00:00Z", log.get("content") + " " + log.get("dtg"));
+        }
     }
 }

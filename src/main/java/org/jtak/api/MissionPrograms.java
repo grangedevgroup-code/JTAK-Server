@@ -4,6 +4,8 @@ import org.jtak.cot.CotEvent;
 import org.jtak.fed.FigProto;
 import org.jtak.fed.Rol;
 import org.jtak.store.Files;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 
 import java.io.IOException;
@@ -29,7 +31,7 @@ final class MissionPrograms {
     }
 
     static String rolTime(String iso) {
-        Instant t = iso == null || iso.isEmpty() ? null : CotEvent.time(iso);
+        Instant t = CotEvent.timeOrNull(iso);
         return t == null ? "" : ROL_TIME.format(t);
     }
 
@@ -56,7 +58,8 @@ final class MissionPrograms {
         return md;
     }
 
-    Rol.Program resource(Map<String, Object> res, List<String> groups, boolean withContent) {
+    /** The file itself and what is known about it. */
+    Rol.Program resource(Map<String, Object> res, List<String> groups) {
         Map<String, Object> rr = new LinkedHashMap<>();
         rr.put("id", 0);
         rr.put("filename", Json.str(res, "name", ""));
@@ -82,17 +85,15 @@ final class MissionPrograms {
             rr.put("altitude", Json.dbl(res, "alt", 0));
         }
         Rol.Program p = new Rol.Program("create", "resource", rr, groups);
-        if (withContent) {
-            byte[] data = read(Json.str(res, "hash", ""));
-            if (data != null) {
-                p = p.withPayload(List.of(new FigProto.Blob(1, data, Json.str(res, "name", ""))));
-            }
+        byte[] data = read(Json.str(res, "hash", ""));
+        if (data != null) {
+            p = p.withPayload(List.of(new FigProto.Blob(1, data, Json.str(res, "name", ""))));
         }
         return p;
     }
 
     byte[] read(String hash) {
-        if (!Files.validHash(hash) || !federation.files().exists(hash)) {
+        if (!federation.files().exists(hash)) {
             return null;
         }
         try {
@@ -110,7 +111,7 @@ final class MissionPrograms {
             List<String> uids) {
         Map<String, Object> mud = new LinkedHashMap<>();
         mud.put("content", Json.map("hashes", hashes, "uids", uids));
-        mud.put("creatorUid", creator == null ? "" : creator);
+        mud.put("creatorUid", creator);
         mud.put("changeType", change);
         mud.put("missionName", MissionRoutes.name(m));
         mud.put("missionCreatorUid", Json.str(m, "creatorUid", ""));
@@ -135,7 +136,7 @@ final class MissionPrograms {
         }
         le.put("contentHashes", Json.strings(l, "contentHashes"));
         le.put("keywords", Json.strings(l, "keywords"));
-        Instant created = CotEvent.time(Json.str(l, "created", ""));
+        Instant created = CotEvent.timeOrNull(Json.str(l, "created", ""));
         Map<String, Object> lu = new LinkedHashMap<>();
         lu.put("id", Json.str(l, "id", ""));
         lu.put("logEntry", le);
@@ -149,7 +150,10 @@ final class MissionPrograms {
     Rol.Program feedProgram(Map<String, Object> m, Map<String, Object> mf, String op) {
         Map<String, Object> def = api.server.inputs.find(Json.str(mf, "dataFeedUid", ""), true);
         if (def == null) {
-            return null;
+            if (!op.equals("delete")) {
+                return null;
+            }
+            def = Map.of();
         }
         Map<String, Object> md = new LinkedHashMap<>();
         md.put("type", "DataFeedMetadata");
@@ -176,7 +180,7 @@ final class MissionPrograms {
     static Rol.Program layerProgram(Map<String, Object> m, Map<String, Object> l, String creator, String kind) {
         Map<String, Object> mu = new LinkedHashMap<>();
         mu.put("missionName", MissionRoutes.name(m));
-        mu.put("creatorUid", creator == null ? "" : creator);
+        mu.put("creatorUid", creator);
         mu.put("mission", Json.map("name", MissionRoutes.name(m)));
         mu.put("mapLayer", l);
         mu.put("type", kind);
@@ -199,7 +203,7 @@ final class MissionPrograms {
             if (data.length > (long) api.config().maxUploadMB << 20) {
                 return false;
             }
-            String got = MissionFederation.sha256(data);
+            String got = Digests.sha256Hex(data);
             if (!hash.isEmpty() && !got.equals(hash)) {
                 MissionFederation.LOG.warning("federated file " + Json.str(rr, "name", "") + " from " + in.from() + " does not match its hash");
                 return false;
@@ -210,7 +214,7 @@ final class MissionPrograms {
             try {
                 federation.files().put(data);
             } catch (IOException e) {
-                MissionFederation.LOG.warning("could not save a federated file from " + in.from() + ": " + e.getMessage());
+                MissionFederation.LOG.warning("could not save a federated file from " + in.from() + ": " + Failures.reason(e));
                 return false;
             }
             String uid = Json.str(rr, "uid", "");
@@ -254,11 +258,13 @@ final class MissionPrograms {
             if (!Json.strings(rr, "keywords").isEmpty()) {
                 upd.put("keywords", Json.strings(rr, "keywords"));
             }
-            for (String f : List.of("name", "mimeType", "tool")) {
-                if (!Json.str(rr, f, "").isEmpty()) {
-                    upd.put(f, f.equals("name") ? SyncRoutes.safeName(Json.str(rr, f, "")) : Json.str(rr, f, ""));
+            Map<String, String> texts = Map.of("name", SyncRoutes.safeName(Json.str(rr, "name", "")),
+                    "mimeType", Json.str(rr, "mimeType", ""), "tool", Json.str(rr, "tool", ""));
+            texts.forEach((field, text) -> {
+                if (!text.isEmpty()) {
+                    upd.put(field, text);
                 }
-            }
+            });
             if (upd.equals(res)) {
                 return false;
             }

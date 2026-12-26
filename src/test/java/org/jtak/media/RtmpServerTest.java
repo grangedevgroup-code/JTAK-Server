@@ -1,13 +1,5 @@
 package org.jtak.media;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -20,12 +12,34 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.jtak.Config;
+import org.jtak.TestPorts;
+import org.jtak.auth.Directory;
+import org.jtak.auth.SignIn;
+import org.jtak.core.LiveVideo;
+import org.jtak.net.ConnectionGuard;
+import org.jtak.store.Collection;
+import org.jtak.util.HeldMemory;
+import org.jtak.util.Interruptible;
+import org.jtak.util.Json;
+import org.jtak.util.MemoryBudget;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** The RTMP video port, with a publisher that writes its own chunks. */
 class RtmpServerTest {
@@ -38,6 +52,9 @@ class RtmpServerTest {
     private static final int AMF3 = 17;
     private static final int AMF0 = 20;
     private static final int MAX_PENDING = 200;
+    private static final int LARGE_PICTURE_BYTES = 300_000;
+    // The time a stream waits for sound before it starts without it.
+    private static final int AUDIO_WAIT_MS = 2100;
     private static final byte[] SPS = {0x67, 0x42, (byte) 0xc0, 0x1e, 1};
     private static final byte[] PPS = {0x68, 2};
     private static final byte[] AAC_SETUP = {(byte) 0xaf, 0, 0x11, (byte) 0x90};
@@ -76,6 +93,10 @@ class RtmpServerTest {
 
     private static byte[] videoSetup() {
         return join(bytes(0x17, 0, 0, 0, 0, 1, 0x42, 0xc0, 0x1e, 0xff, 0xe1, 0, SPS.length), SPS, bytes(1, 0, PPS.length), PPS);
+    }
+
+    private static byte[] largeFrame() {
+        return join(bytes(0x17, 1, 0, 0, 0, 0, LARGE_PICTURE_BYTES >> 16, LARGE_PICTURE_BYTES >> 8, LARGE_PICTURE_BYTES, 0x65), new byte[LARGE_PICTURE_BYTES - 1]);
     }
 
     private static byte[] frame(boolean isKey, int... nal) {
@@ -168,7 +189,7 @@ class RtmpServerTest {
             if (!publish || !user.equals("cam") || !pass.equals("a b")) {
                 throw new RtspServer.Unauthorized();
             }
-            return user;
+            return new SignIn(user, () -> true);
         };
         try (Publisher p = new Publisher(port)) {
             assertEquals("NetStream.Publish.Start", p.publish("live?user=cam&pass=a%20b", "uav"));
@@ -212,6 +233,22 @@ class RtmpServerTest {
             p.send(AMF3, 0, join(bytes(0), Amf.encode("play", 1.0, null, "cam")));
             assertEquals("NetStream.Play.Failed", p.status());
         }
+    }
+
+    /** The stream starts with the first picture, which can be long after the sign-in. */
+    @Test
+    void aCameraThatLostAccessBeforeItsFirstPictureIsTurnedAway() throws Exception {
+        AtomicBoolean allowed = new AtomicBoolean(true);
+        server.auth = (user, pass, publish, path, remote) -> new SignIn(user, allowed::get);
+        try (Publisher p = new Publisher(port)) {
+            assertEquals("NetStream.Publish.Start", p.publish("live", "late?user=cam&pass=x"));
+            allowed.set(false);
+            p.send(AUDIO, 0, AAC_SETUP);
+            p.send(VIDEO, 0, videoSetup());
+            p.send(VIDEO, 1, frame(true, 0x65, 1));
+            assertTrue(p.isEnded(), "a camera without access started a stream");
+        }
+        assertNull(stream("live/late", false));
     }
 
     @Test
@@ -334,11 +371,191 @@ class RtmpServerTest {
     }
 
     @Test
+    void unfinishedMessagesHoldMemoryAndHaveALimit() throws Exception {
+        long before = MemoryBudget.SERVER.used();
+        int almostAll = (16 << 20) - 1;
+        server.auth = (user, pass, publish, path, remote) -> new SignIn(user, () -> true);
+        try (Publisher camera = new Publisher(port)) {
+            assertEquals("NetStream.Publish.Start", camera.publish("live", "large"));
+            camera.write(bytes(2, 0, 0, 0, 0, 0, 4, SET_CHUNK_SIZE, 0, 0, 0, 0, 0, almostAll >> 16, almostAll >> 8, almostAll));
+            byte[] unfinished = join(bytes(4, 0, 0, 0, 0xff, 0xff, 0xff, VIDEO, 1, 0, 0, 0), new byte[almostAll - 1]);
+            camera.write(unfinished);
+            long until = System.currentTimeMillis() + TIMEOUT_MS;
+            while (MemoryBudget.SERVER.used() - before < almostAll && System.currentTimeMillis() < until) {
+                Thread.sleep(10);
+            }
+            assertTrue(MemoryBudget.SERVER.used() - before >= almostAll, "an unfinished message counts for " + (MemoryBudget.SERVER.used() - before));
+            HeldMemory.assertHeldBySignedIn(almostAll);
+            assertThrows(IOException.class, () -> {
+                for (int stream = 5; stream < 60; stream++) {
+                    unfinished[0] = (byte) stream;
+                    camera.write(unfinished);
+                }
+            }, "any number of unfinished messages was kept");
+        }
+        assertNull(stream("live/large", false));
+        assertEquals(before, MemoryBudget.SERVER.used());
+    }
+
+    @Test
+    void picturesThatWaitForSoundHoldMemoryUntilTheStreamStarts() throws Exception {
+        long before = MemoryBudget.SERVER.used();
+        server.auth = (user, pass, publish, path, remote) -> new SignIn(user, () -> true);
+        try (Publisher camera = new Publisher(port)) {
+            assertEquals("NetStream.Publish.Start", camera.publish("live", "waiting"));
+            camera.send(VIDEO, 0, videoSetup());
+            camera.send(VIDEO, 1, largeFrame());
+            HeldMemory.assertHeldBySignedIn(LARGE_PICTURE_BYTES);
+            camera.send(AUDIO, 2, AAC_SETUP);
+            camera.send(VIDEO, 3, frame(true, 0x65, 1));
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() == before);
+            assertEquals(before, MemoryBudget.SERVER.used(), "a stream that started still holds its first pictures");
+            assertNotNull(stream("live/waiting", true));
+        }
+    }
+
+    @Test
     void framesWaitingForASetupHaveALimit() throws Exception {
         RtmpServer.Conn c = reading(new byte[0]);
         c.hold(new RtmpServer.Message(VIDEO, 0, 1, new byte[32 << 20]));
         assertThrows(IOException.class, () -> c.hold(new RtmpServer.Message(VIDEO, 0, 1, new byte[1])));
         assertEquals(1, c.pending.size());
         assertFalse(c.hasAudio);
+        c.memory.close();
+    }
+
+    @Test
+    void aCameraWhoseAccountChangedIsDisconnected() throws Exception {
+        AtomicBoolean allowed = new AtomicBoolean(true);
+        server.auth = (user, pass, publish, path, remote) -> new SignIn(user, user.equals("cam") ? allowed::get : () -> true);
+        try (Publisher changed = new Publisher(port); Publisher other = new Publisher(port)) {
+            assertEquals("NetStream.Publish.Start", changed.publish("live", "one?user=cam&pass=x"));
+            assertEquals("NetStream.Publish.Start", other.publish("live", "two?user=other&pass=x"));
+            other.send(AUDIO, 0, AAC_SETUP);
+            other.send(VIDEO, 0, videoSetup());
+            server.dropOutdated("cam");
+            allowed.set(false);
+            changed.send(AUDIO, 0, AAC_SETUP);
+            server.dropOutdated("CAM");
+            assertTrue(changed.isEnded(), "the camera of the changed account stayed connected");
+            other.send(VIDEO, 1, frame(true, 0x65, 1));
+            assertNotNull(stream("live/two", true), "another camera was disconnected as well");
+        }
+    }
+
+    @Test
+    void soundWithoutAChannelCountIsStereoAndAnUnknownRateIsLeftOut() throws Exception {
+        try (Publisher stereo = new Publisher(port); Publisher odd = new Publisher(port)) {
+            stereo.publish("live", "stereo");
+            stereo.send(AUDIO, 0, bytes(0xaf, 0, 0x11, 0x80));
+            stereo.send(VIDEO, 0, videoSetup());
+            stereo.send(VIDEO, 1, frame(true, 0x65, 1));
+            assertTrue(stream("live/stereo", true).desc.tracks.get(1).lines.stream().anyMatch(line -> line.startsWith("a=rtpmap:") && line.endsWith("/2")));
+            odd.publish("live", "odd");
+            odd.send(AUDIO, 0, bytes(0xaf, 0, 0x17, 0x90));
+            odd.send(VIDEO, 0, videoSetup());
+            Thread.sleep(AUDIO_WAIT_MS);
+            odd.send(VIDEO, AUDIO_WAIT_MS, frame(true, 0x65, 1));
+            assertEquals(1, stream("live/odd", true).desc.tracks.size(), "sound with an unknown rate was offered");
+        }
+    }
+
+    @Test
+    void commandsWithMissingOrOddValuesAreAnswered() throws Exception {
+        RtmpServer.Conn c = reading(new byte[0]);
+        c.media(new RtmpServer.Message(VIDEO, 0, 1, frame(true, 0x65, 1)));
+        assertTrue(c.pending.isEmpty(), "a picture was kept before the camera named its stream");
+        for (List<Object> odd : List.of(List.<Object>of(), List.<Object>of(5.0), List.<Object>of("connect"), List.<Object>of("connect", "one", "app"),
+                List.<Object>of("connect", 1.0, Map.of("app", 7.0)), List.<Object>of("connect", 1.0, Map.of("app", "live", "tcUrl", "rtmp://a b/live")),
+                List.<Object>of("connect", 1.0, Map.of("app", "/live/", "tcUrl", "rtmp://host/live?&user&pass=x=y")))) {
+            assertTrue(c.command(1, odd), odd + " ended the connection");
+        }
+        assertEquals("live", c.app);
+        assertEquals(Map.of("user", "", "pass", "x=y"), c.query);
+        assertFalse(c.command(1, java.util.Arrays.asList("publish", 2.0, null, 9.0)) && c.path.isEmpty(), "a stream without a name was not refused or named after its folder");
+        c.media(new RtmpServer.Message(VIDEO, 0, 1, new byte[0]));
+        assertTrue(c.pending.isEmpty(), "an empty message was kept");
+        assertTrue(c.handle(new RtmpServer.Message(SET_CHUNK_SIZE, 0, 0, new byte[2])));
+        assertEquals(4, c.inChunk, "a cut chunk size was used");
+        for (int size : new int[] {0, Integer.MAX_VALUE}) {
+            byte[] body = ByteBuffer.allocate(4).putInt(size).array();
+            assertThrows(IOException.class, () -> c.handle(new RtmpServer.Message(SET_CHUNK_SIZE, 0, 0, body)), "a chunk size of " + size + " was accepted");
+        }
+        assertTrue(c.handle(new RtmpServer.Message(AMF3, 0, 0, new byte[0])));
+    }
+
+    @Test
+    void aNewPasswordEndsWhatACameraSendsWithTheOldOne(@TempDir Path dir) throws Exception {
+        Config config = new Config();
+        config.bind = "127.0.0.1";
+        config.video.putAll(Json.map("rtspPort", TestPorts.free(), "rtpPort", 0, "rtmpPort", TestPorts.free()));
+        try (Directory users = new Directory(dir, () -> config)) {
+            users.putUser("cam", "first-pass", false, List.of("Blue"), List.of("Blue"));
+            LiveVideo video = new LiveVideo(() -> config, users, null, new Collection(dir.resolve("videos.jsonl")), () -> "127.0.0.1", dir.resolve("recordings"), ConnectionGuard.uncapped());
+            video.start();
+            try (Publisher camera = new Publisher(video.rtmpPort())) {
+                assertEquals("NetStream.Publish.Start", camera.publish("live", "one?user=cam&pass=first-pass"));
+                video.dropOutdated("cam");
+                camera.send(AUDIO, 0, AAC_SETUP);
+                camera.send(VIDEO, 0, videoSetup());
+                camera.send(VIDEO, 1, frame(true, 0x65, 1));
+                long until = System.currentTimeMillis() + TIMEOUT_MS;
+                while (video.registry.get("live/one") == null && System.currentTimeMillis() < until) {
+                    Thread.sleep(10);
+                }
+                assertNotNull(video.registry.get("live/one"), "a camera with the right password was cut off");
+                assertTrue(users.setPassword("cam", "second-pass"));
+                video.dropOutdated("cam");
+                assertTrue(camera.isEnded(), "a camera with the old password kept sending");
+            } finally {
+                video.close();
+            }
+        }
+    }
+
+    private RtmpServer.Conn started(String path, boolean hasSound) throws IOException {
+        RtmpServer.Conn c = reading(new byte[0]);
+        assertTrue(c.command(1, java.util.Arrays.asList("publish", 2.0, null, path)));
+        if (hasSound) {
+            c.media(new RtmpServer.Message(AUDIO, 0, 1, AAC_SETUP));
+        }
+        c.media(new RtmpServer.Message(VIDEO, 0, 1, videoSetup()));
+        return c;
+    }
+
+    @Test
+    void manyPicturesDoNotWaitForSound() throws Exception {
+        RtmpServer.Conn c = started("quick", false);
+        for (int i = 0; i < MAX_PENDING; i++) {
+            assertNull(registry.get("quick"), "the stream started after " + i + " pictures without waiting for its sound");
+            c.media(new RtmpServer.Message(VIDEO, i, 1, frame(i == 0, 0x65, 1)));
+        }
+        assertNotNull(registry.get("quick"));
+    }
+
+    @Test
+    void messagesWithoutMediaAreLeftOut() throws Exception {
+        RtmpServer.Conn c = started("odd-parts", true);
+        c.media(new RtmpServer.Message(VIDEO, 1, 1, frame(true, 0x65, 1)));
+        Registry.Stream s = registry.get("odd-parts");
+        long before = s.packetsIn.get();
+        for (byte[] video : new byte[][] {bytes(0x27, 1, 0, 0), bytes(0x17, 2, 0, 0, 0)}) {
+            c.media(new RtmpServer.Message(VIDEO, 2, 1, video));
+        }
+        for (byte[] sound : new byte[][] {bytes(0xaf, 1), bytes(0x2f, 1, 7), AAC_SETUP}) {
+            c.media(new RtmpServer.Message(AUDIO, 2, 1, sound));
+        }
+        assertEquals(before, s.packetsIn.get());
+        c.media(new RtmpServer.Message(VIDEO, 3, 1, join(bytes(0x17, 1, 0, 0, 0, 0, 0, 0, SPS.length), SPS, bytes(0, 0, 0, 2, 0x65, 1))));
+        assertEquals(before + 2, s.packetsIn.get(), "a key frame with its own settings got them twice");
+        c.media(new RtmpServer.Message(AUDIO, 3, 1, bytes(0xaf, 1, 7)));
+        assertEquals(before + 3, s.packetsIn.get());
+        RtmpServer.Conn silent = started("silent", false);
+        for (int i = 0; i <= MAX_PENDING; i++) {
+            silent.media(new RtmpServer.Message(VIDEO, i, 1, frame(i == 0, 0x65, 1)));
+        }
+        long seen = registry.get("silent").packetsIn.get();
+        silent.media(new RtmpServer.Message(AUDIO, 3, 1, bytes(0xaf, 1, 7)));
+        assertEquals(seen, registry.get("silent").packetsIn.get(), "sound was sent on a stream that has none");
     }
 }

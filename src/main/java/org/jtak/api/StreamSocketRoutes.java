@@ -10,15 +10,16 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.http.WebSocket;
 import org.jtak.proto.TakProto;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
+import org.jtak.util.Outbox;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
 
@@ -28,6 +29,8 @@ import static org.jtak.api.Api.USER;
 /** CoT over WebSockets: the TAK protocol endpoint and a live message feed for plugins and the dashboard. */
 final class StreamSocketRoutes {
     private static final Logger LOG = Logger.getLogger(StreamSocketRoutes.class.getName());
+    private static final int MAX_WAITING = 1024;
+    private static final Duration LONGEST_WAIT = Duration.ofSeconds(1);
 
     private final Api api;
 
@@ -45,7 +48,9 @@ final class StreamSocketRoutes {
         Identity id = Api.who(q);
         int max = api.config().maxMessageBytes;
         String remote = q.remote;
-        return WebSocket.accept(q, null, max, ws -> {
+        String serial = q.clientCert == null ? "" : q.clientCert.getSerialNumber().toString(16);
+        return api.sockets.acceptDevice(q, max, ws -> {
+            AtomicInteger ending = new AtomicInteger(WebSocket.CLOSE_TRY_AGAIN_LATER);
             Client c = new Client("websocket", remote, id, new Client.Sink() {
                 @Override
                 public void write(byte[] data, boolean protobuf) throws IOException {
@@ -58,19 +63,25 @@ final class StreamSocketRoutes {
 
                 @Override
                 public void close() {
-                    ws.close(1000);
+                    ws.close(ending.get());
                 }
             }, api.config().queueLength);
+            c.certSerial = serial;
             c.switchToProtobuf();
             if (!api.server.broker.register(c)) {
-                ws.close(org.jtak.http.WebSocket.CLOSE_TRY_AGAIN_LATER);
+                return;
+            }
+            ending.set(WebSocket.CLOSE_NORMAL);
+            // The account may have changed after its groups were read and before the broker knew the connection.
+            if (api.sockets.hasOtherRights(id, serial)) {
+                c.close();
                 return;
             }
             try {
                 WebSocket.Message m;
-                while ((m = ws.read()) != null && !c.isClosed()) {
+                while ((m = ws.read()) != null) {
                     if (m.text()) {
-                        ws.close(org.jtak.http.WebSocket.CLOSE_UNSUPPORTED_DATA);
+                        ws.close(WebSocket.CLOSE_UNSUPPORTED_DATA);
                         break;
                     }
                     for (CotEvent e : decode(m.data(), max)) {
@@ -109,7 +120,7 @@ final class StreamSocketRoutes {
                 }
             }
         } catch (IOException | RuntimeException e) {
-            LOG.fine("dropped a malformed WebSocket message: " + e.getMessage());
+            LOG.fine("dropped a malformed WebSocket message: " + Failures.reason(e));
         }
         return out;
     }
@@ -119,38 +130,27 @@ final class StreamSocketRoutes {
         Identity id = Api.who(q);
         String format = q.query("format", "");
         return api.sockets.accept(q, 64 << 10, ws -> {
-            BlockingQueue<Message> queue = new ArrayBlockingQueue<>(1024);
+            Outbox<Message> outbox = new Outbox<>(MAX_WAITING);
             Consumer<Message> tap = m -> {
                 if (m.visibleTo(id)) {
-                    queue.offer(m);
+                    outbox.offer(m);
                 }
             };
             api.server.broker.addListener(tap);
-            Thread reader = Thread.ofVirtual().start(() -> {
-                try {
-                    while (ws.read() != null) {
-                        continue;
-                    }
-                } catch (IOException e) {
-                    LOG.finest("stream reader ended");
-                }
-                ws.close(1000);
-            });
             try {
-                while (!ws.isClosed()) {
-                    Message m = queue.poll(1, TimeUnit.SECONDS);
-                    if (m != null) {
-                        ws.sendText(format.equals("xml") ? new String(m.xml(), java.nio.charset.StandardCharsets.UTF_8)
-                                : Json.write(view(m, format.equals("full"))));
-                    }
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                ws.converse(ignored -> { }, () -> {
+                    Message m = outbox.poll(LONGEST_WAIT);
+                    return m == null ? null : written(m, format);
+                });
             } finally {
                 api.server.broker.removeListener(tap);
-                reader.interrupt();
+                outbox.close();
             }
         });
+    }
+
+    private static String written(Message m, String format) {
+        return format.equals("xml") ? new String(m.xml(), java.nio.charset.StandardCharsets.UTF_8) : Json.write(view(m, format.equals("full")));
     }
 
     static Map<String, Object> view(Message m, boolean full) {

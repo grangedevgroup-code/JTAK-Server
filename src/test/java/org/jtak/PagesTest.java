@@ -80,7 +80,7 @@ class PagesTest {
         live.expect(200, ADMIN, "PUT", inputs + "/config", json("latestSA", false, "archive", false), "\"latestSA\":false", "\"archive\":false");
         live.expect(200, ADMIN, "PUT", inputs + "/config", json("latestSA", true, "archive", true), "\"archive\":true");
         live.expect(400, ADMIN, "PUT", inputs + "/config", "x");
-        assertTrue(live.server.config().sendLatestSa && live.server.config().historyDays > 0);
+        assertTrue(live.server.config().sendLatestSa && live.server.config().saveHistory);
     }
 
     @Test
@@ -103,7 +103,9 @@ class PagesTest {
         live.get(RED, feeds + "/stats", "FEED-1");
         live.get(RED, feeds + "/stats/FEED-1", "FEED-1");
         live.get(RED, feeds + "/bounds/11,19,9,21", "FEED-1");
-        live.get(RED, feeds + "/bounds/1,19,0,21", "!FEED-1");
+        for (String away : List.of("1,19,0,21", "11,19,10.5,21", "11,20.5,9,21", "11,19,9,19.5")) {
+            live.get(RED, feeds + "/bounds/" + away, "!FEED-1");
+        }
         live.expect(400, RED, "GET", feeds + "/bounds/a,b,c,d", null);
         live.expect(400, RED, "GET", feeds + "/bounds/1,2", null);
         String around = "19,9;21,9;21,11;19,11";
@@ -332,7 +334,8 @@ class PagesTest {
         live.get(BLUE, "/Marti/api/cot?uids=QUERY-H,,none", "QUERY-H");
         live.get(RED, "/Marti/api/cot?uids=QUERY-H", "!QUERY-H");
         live.get(BLUE, "/Marti/api/cot/search/QUERY-H", "QUERY-H");
-        live.get(BLUE, "/Marti/api/cot/search/date?start=bad", "QUERY-H");
+        live.get(BLUE, "/Marti/api/cot/search/date", "QUERY-H");
+        live.expect(400, BLUE, "GET", "/Marti/api/cot/search/date?start=bad", null, "a time must look like");
         live.expect(400, BLUE, "GET", "/Marti/api/cot/search/date?start=2026-01-01T00:00:00Z&end=2025-01-01T00:00:00Z", null);
         for (String bad : List.of("x", "-5")) {
             live.expect(400, BLUE, "GET", "/Marti/LatestKML?secago=" + bad, null);
@@ -341,13 +344,27 @@ class PagesTest {
         String query = "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=QUERY-0";
         live.expect(400, ADMIN, "GET", query + "&port=x", null);
         live.expect(400, ADMIN, "GET", query + "&port=9&minimumStartTime=yesterday", null, "a time must look like");
+        live.server.config().hardened = true;
+        try {
+            live.expect(400, ADMIN, "GET", query + "&port=9", null, "only TLS connections, so the connection to tcp://127.0.0.1:9 stays closed");
+        } finally {
+            live.server.config().hardened = false;
+        }
         try (ServerSocket target = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
             String to = query + "&port=" + target.getLocalPort();
             assertEquals(2, sentEvents(target, to + "&replayMode=true&replaySpeed=100"));
             assertEquals(1, sentEvents(target, to + "&latestByUid=true"));
+            assertEquals(2, sentEvents(target, to + "&maximumResults=many&replaySpeed=fast"));
             assertEquals(1, sentEvents(target, to + "&searchArea=rectangle&rectangleTop=10.5&rectangleBottom=9&rectangleLeft=19&rectangleRight=21"));
             assertEquals(1, sentEvents(target, to + "&searchArea=circle&centerLatitude=12&centerLongitude=20&radius=100"));
-            assertEquals(0, sentEvents(target, to + "&searchArea=circle&centerLatitude=x&centerLongitude=20&radius=100"));
+            assertEquals(1, sentEvents(target, to + "&maximumResults=1&searchArea=circle&centerLatitude=10&centerLongitude=20&radius=100"),
+                    "the limit was applied before the area");
+            assertEquals(0, sentEvents(target, to + "&searchArea=rectangle&rectangleTop=90&rectangleBottom=-90&rectangleLeft=170&rectangleRight=-170"));
+            assertEquals(2, sentEvents(target, to + "&searchArea=rectangle&rectangleTop=90&rectangleBottom=-90&rectangleLeft=19&rectangleRight=-170"));
+            for (String bad : List.of("x", "", "NaN")) {
+                live.expect(400, ADMIN, "GET", to + "&searchArea=circle&centerLongitude=20&radius=100&centerLatitude=" + bad, null,
+                        "centerLatitude must be a number");
+            }
             assertEquals(0, sentEvents(target, to + "&cotType=a-u"));
         }
         try (DatagramSocket target = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
@@ -366,8 +383,9 @@ class PagesTest {
     @Test
     void onlyTheNewestQueriesAreListed() throws Exception {
         int closed = ServerTest.freePort();
+        String token = live.token(ADMIN);
         for (int i = 0; i < 205; i++) {
-            live.get(ADMIN, "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=none&port=" + closed);
+            live.get(token, "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=none&port=" + closed);
         }
         live.until(ADMIN, "/Marti/api/cot/search", "ERROR");
         live.get(ADMIN, "/Marti/CotQueryServlet?hostName=127.0.0.1&uid=none&port=" + closed);
@@ -478,6 +496,24 @@ class PagesTest {
     }
 
     @Test
+    void aDeletedGroupLosesItsMembers() throws Exception {
+        live.expect(204, ADMIN, "POST", "/api/groups", json("name", "Night", "description", "Late shift"));
+        live.server.directory.putUser("owl", LiveServer.PASSWORD, false, List.of("Night", "Blue"), List.of("Night"));
+        try (ServerTest.TakClient owl = live.device("owl", "OWL-1", "OWL")) {
+            live.expect(204, ADMIN, "DELETE", "/api/groups/Night", null);
+            live.get(ADMIN, "/api/groups", "!Night");
+            assertEquals(List.of("Blue"), live.server.directory.user("owl").inGroups());
+            assertEquals(List.of(), live.server.directory.user("owl").outGroups());
+            String left = ServerTest.waitFor(() -> "in Night: " + live.server.broker.clients().stream()
+                    .filter(c -> c.identity().inGroups().contains("Night")).count(), "in Night: 0", WAIT_MILLIS);
+            assertEquals("in Night: 0", left);
+            assertFalse(owl.socket.isClosed());
+        }
+        String everyone = live.server.config().anonymousGroup;
+        live.expect(400, ADMIN, "DELETE", "/api/groups/" + everyone, null, "cannot be deleted");
+    }
+
+    @Test
     void adminPagesReportAndChangeTheServer() throws Exception {
         live.expect(204, ADMIN, "POST", "/api/groups", json("name", "Temp", "description", "Short lived"));
         live.get(ADMIN, "/api/groups", "Short lived");
@@ -508,7 +544,8 @@ class PagesTest {
     @Test
     void connectionCodesPackagesAndLinksAreForTheirOwner() throws Exception {
         String code = "/api/connect/qr";
-        live.expect(200, BLUE, "POST", code, json("kind", "atak", "host", "tak.example.org"), "tak.example.org", "svg xmlns", BLUE);
+        live.expect(200, BLUE, "POST", code, json("kind", "atak", "host", "tak.example.org"), "tak.example.org", "svg xmlns", BLUE,
+                "\"trusted\":false");
         for (String kind : List.of("itak", "itak-tcp", "dashboard")) {
             live.expect(200, BLUE, "POST", code, json("kind", kind, "host", "2001:db8::1"), "2001:db8::1");
         }
@@ -562,12 +599,32 @@ class PagesTest {
         live.get(ADMIN, "/Marti/api/qos/ratelimit/delivery/active", "\"data\":7");
         live.expect(200, ADMIN, "PUT", "/Marti/api/qos/delivery/enable", "false");
 
+        live.expect(200, ADMIN, "PUT", "/Marti/api/qos/read/set", "[{\"clientThresholdCount\":500,\"reportingRateLimitSeconds\":7}]", "7");
+        live.expect(200, ADMIN, "PUT", "/Marti/api/qos/read/enable", "true");
+        live.get(ADMIN, "/Marti/api/qos/ratelimit/read/active", "\"data\":-1");
+        live.expect(200, ADMIN, "PUT", "/Marti/api/qos/read/enable", "false");
+
         String security = "/Marti/api/security/config";
         live.expect(400, ADMIN, "PUT", security, json("validityDays", 0));
         live.expect(200, ADMIN, "PUT", security, json("validityDays", 90, "x509addAnon", false), "90", "\"x509addAnon\":false");
         live.get(ADMIN, "/Marti/api/security/verifyConfig", "Successfully");
         live.get(ADMIN, "/Marti/api/cachedInputConfig", "stdssl", "stdtcp", "stdudp");
         live.get(NOBODY, "/Marti/api/security/isSecure", "true");
+        org.jtak.Config ports = live.server.config();
+        int[] kept = {ports.tlsPort, ports.httpsPort, ports.enrollPort};
+        try {
+            ports.enrollPort = 0;
+            live.get(ADMIN, security, "\"enableEnrollment\":false");
+            ports.httpsPort = 0;
+            live.get(NOBODY, "/Marti/api/security/isSecure", "false");
+            ports.tlsPort = 0;
+            live.get(NOBODY, "/Marti/api/security/isSecure", "false");
+        } finally {
+            ports.tlsPort = kept[0];
+            ports.httpsPort = kept[1];
+            ports.enrollPort = kept[2];
+        }
+        live.get(ADMIN, security, "\"enableEnrollment\":true");
 
         String sign = "/Marti/api/authentication/config";
         live.expect(200, ADMIN, "POST", sign, null, "No LDAP server");
@@ -778,6 +835,7 @@ class PagesTest {
                 CotEvent offer = device.next("b-f-t-r", WAIT_MILLIS);
                 assertNotNull(offer, to + " got no offer");
                 String url = offer.detail.child("fileshare").attr("senderUrl");
+                assertTrue(url.startsWith("https://127.0.0.1:" + live.config.httpsPort + "/"), url);
                 assertEquals("second", live.unzip(BLUE, url.replaceFirst("^https?://[^/]+", "")).get("map.xml"));
             }
         }
@@ -787,5 +845,93 @@ class PagesTest {
         live.expect(404, ADMIN, "GET", profiles + "/Field/file/" + id, null);
         live.expect(200, ADMIN, "DELETE", profiles + "/Field", null);
         live.expect(404, ADMIN, "DELETE", profiles + "/Field", null);
+    }
+
+    @Test
+    void aDamagedLogArchiveIsKeptAsItCame() throws Exception {
+        byte[] whole = zipOf(3, 5000);
+        assertEquals(200, live.send(BLUE, "POST", "/Marti/ErrorLog?uid=CUT", java.util.Arrays.copyOf(whole, whole.length / 2)).statusCode());
+        live.get(ADMIN, "/Marti/ErrorLog?uid=CUT", "\"log-", "!log0.txt");
+        live.expect(200, ADMIN, "DELETE", "/Marti/ErrorLog?id=ALL&uid=CUT", null, "\"deleted\":1");
+    }
+
+    @Test
+    void injectorsAreFoundByUidAndText() throws Exception {
+        String inject = "/Marti/api/injectors/cot/uid";
+        for (String bad : List.of(json("toInject", "<a/>"), json("uid", "TWO", "toInject", "<a>" + "x".repeat(9000) + "</a>"))) {
+            live.expect(400, ADMIN, "POST", inject, bad, "expected uid and toInject");
+        }
+        live.expect(200, ADMIN, "POST", inject, json("uid", "TWO", "toInject", "<contact note='kept'/>"));
+        live.expect(200, ADMIN, "POST", inject, json("uid", "TWO", "toInject", "<second/>"));
+        live.expect(200, ADMIN, "POST", inject, json("uid", "OTHER", "toInject", "<third/>"));
+        live.get(BLUE, inject + "/TWO", "second", "!third");
+        try (ServerTest.TakClient sender = live.device(BLUE, "INJ-C", "INJC")) {
+            sender.send(event("TWO", "a-n-G", 1, 1));
+            live.until(BLUE, "/api/cot/history?uid=TWO&xml=true", "second");
+        }
+        live.get(BLUE, "/api/cot/history?uid=TWO&xml=true", "TWO-call", "!note");
+        live.expect(404, ADMIN, "DELETE", inject + "?uid=TWO&toInject=none", null, "no injector matched");
+        live.expect(200, ADMIN, "DELETE", inject + "?uid=TWO&toInject=" + enc("<second/>"), null);
+        live.get(BLUE, inject, "!second", "kept", "third");
+        live.expect(200, ADMIN, "DELETE", inject + "?uid=TWO", null);
+        live.expect(200, ADMIN, "DELETE", inject + "/OTHER", null);
+    }
+
+    @Test
+    void namesAndTransfersKeepToTheirRules() throws Exception {
+        String hash = Json.str(Json.parseObject(live.expect(200, BLUE, "POST", "/Marti/sync/upload?name=quotes.txt", "quoted text")), "Hash", "");
+        String name = "/Marti/api/sync/metadata/" + hash + "/name";
+        for (String[] each : new String[][] {{"\"", "_"}, {"\"half", "_half"}, {"half\"", "half_"}, {"\"whole\"", "whole"}, {"\"\"", "whole"}}) {
+            live.expect(200, BLUE, "PUT", name, each[0]);
+            assertEquals(each[1], live.server.files.get(hash).get("name"), each[0]);
+        }
+        String transfer = "/Marti/api/xmpp/transfer/";
+        for (String bad : List.of("bad%24uid/a.txt", "X-9/bad%24name", "X-9/.hidden")) {
+            live.expect(400, BLUE, "PUT", transfer + bad, "x", "cannot start with a dot");
+        }
+        live.expect(200, NOBODY, "PUT", transfer + "X-9/open.txt", "first");
+        live.expect(200, RED, "PUT", transfer + "X-9/open.txt", "second");
+        live.expect(200, RED, "PUT", transfer + "X-9/open.txt", "third");
+        live.expect(403, BLUE, "PUT", transfer + "X-9/open.txt", "fourth", "another user");
+        live.expect(200, ADMIN, "PUT", transfer + "X-9/open.txt", "fifth");
+        live.get(BLUE, transfer + "X-9/open.txt", "fifth");
+        String layers = "/Marti/api/maplayers";
+        live.expect(200, ADMIN, "POST", layers, json("name", "Plain", "uid", "P1", "url", "https://192.0.2.1/{z}"));
+        live.expect(200, ADMIN, "POST", layers, json("name", "Shown", "uid", "P2", "defaultLayer", true, "url", "https://192.0.2.1/{z}"));
+        live.expect(200, ADMIN, "PUT", layers, json("name", "Shown", "uid", "P2", "defaultLayer", true, "url", "https://192.0.2.1/{z}"));
+        live.get(BLUE, layers + "/P2", "\"defaultLayer\":true");
+        for (String uid : List.of("P1", "P2")) {
+            live.expect(200, ADMIN, "DELETE", layers + "/" + uid, null);
+        }
+    }
+
+    @Test
+    void aDownloadLinkEndsInTime() throws Exception {
+        org.jtak.api.Api api = live.server.api();
+        String made = live.expect(200, LiveServer.ADMIN, "POST", "/api/package/link", LiveServer.json("type", "tcp", "minutes", 5, "plain", true));
+        String late = ServerTest.between(made, "/dl/", "\"");
+        org.jtak.api.ApiTestAccess.clock(api, java.time.InstantSource.offset(java.time.InstantSource.system(), java.time.Duration.ofMinutes(6)));
+        try {
+            live.expect(404, LiveServer.NOBODY, "GET", "/dl/" + late, null, "has expired or was already used");
+        } finally {
+            org.jtak.api.ApiTestAccess.clock(api, java.time.InstantSource.system());
+        }
+    }
+
+    @Test
+    void theStorageListTellsWhatIsNotInUse() throws Exception {
+        Files.writeString(live.dir.resolve("db/left-over.jsonl"), "{}\n");
+        Files.writeString(live.dir.resolve("db/note.txt"), "not a store");
+        Files.writeString(live.dir.resolve("loose.txt"), "not a folder");
+        live.get(LiveServer.ADMIN, "/api/storage", "{\"name\":\"left-over\",\"bytes\":3,\"records\":-1}", "!note", "!loose.txt");
+        live.expect(200, LiveServer.ADMIN, "POST", "/api/storage/compact", "{}", "\"compacted\":");
+        assertEquals("{}\n", Files.readString(live.dir.resolve("db/left-over.jsonl")));
+    }
+
+    @Test
+    void aGroupCountsEveryoneWhoReadsOrWritesInIt() throws Exception {
+        live.expect(200, LiveServer.ADMIN, "POST", "/api/users", LiveServer.json("name", "reader", "password", LiveServer.PASSWORD, "inGroups", List.of(), "outGroups", List.of("Readers")));
+        live.expect(200, LiveServer.ADMIN, "POST", "/api/users", LiveServer.json("name", "writer", "password", LiveServer.PASSWORD, "inGroups", List.of("Readers"), "outGroups", List.of()));
+        live.get(LiveServer.ADMIN, "/api/groups", "\"name\":\"Readers\"", "\"members\":2");
     }
 }

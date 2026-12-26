@@ -33,19 +33,25 @@ final class WebRoutes {
     }
 
     static Response asset(String path) throws IOException {
-        if (path == null || path.isEmpty() || path.contains("..") || path.contains("\\") || path.startsWith("/")) {
+        if (path.isEmpty() || path.contains("..") || path.contains("\\") || path.startsWith("/")) {
             return Response.text(404, "not found");
         }
+        byte[] content = content(path);
+        if (content == null) {
+            return Response.text(404, "not found");
+        }
+        String ext = path.substring(path.lastIndexOf('.') + 1);
+        return Response.bytes(200, TYPES.getOrDefault(ext, "application/octet-stream"), content)
+                .header("Content-Security-Policy", CSP)
+                .header("X-Frame-Options", "DENY")
+                .header("Referrer-Policy", "no-referrer")
+                .header("Cache-Control", "no-cache");
+    }
+
+    // A dashboard file, or null when there is none with that name.
+    private static byte[] content(String path) throws IOException {
         try (InputStream in = WebRoutes.class.getResourceAsStream("/web/" + path)) {
-            if (in == null) {
-                return Response.text(404, "not found");
-            }
-            String ext = path.substring(path.lastIndexOf('.') + 1);
-            return Response.bytes(200, TYPES.getOrDefault(ext, "application/octet-stream"), in.readAllBytes())
-                    .header("Content-Security-Policy", CSP)
-                    .header("X-Frame-Options", "DENY")
-                    .header("Referrer-Policy", "no-referrer")
-                    .header("Cache-Control", "no-cache");
+            return in == null ? null : in.readAllBytes();
         }
     }
 }

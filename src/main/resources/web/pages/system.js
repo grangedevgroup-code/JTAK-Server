@@ -1,5 +1,6 @@
 import { h, kv, panel, table } from "../dom.js";
 import { fmtBytes, fmtRate } from "../format.js";
+import { keepFresh } from "../refresh.js";
 import { LIVE_REFRESH_MS, api } from "../session.js";
 
 // Percent used that turns a meter amber or red, and the temperature that counts as hot.
@@ -40,18 +41,7 @@ export async function systemPanels() {
   const host = h("div", { class: "system" });
   const refresh = async () => host.replaceChildren(...systemGrids(await api("GET", "/api/system")));
   await refresh();
-  const poll = setInterval(async () => {
-    if (!document.body.contains(host)) {
-      clearInterval(poll);
-      return;
-    }
-    try {
-      await refresh();
-    } catch (ex) {
-      clearInterval(poll);
-    }
-  }, LIVE_REFRESH_MS);
-  return host;
+  return h("div", null, keepFresh(host, LIVE_REFRESH_MS, refresh), host);
 }
 
 function systemGrids(system) {
@@ -61,9 +51,9 @@ function systemGrids(system) {
     h(
       "div",
       { class: "grid" },
-      networkPanel(system.network),
-      graphicsPanel(system.gpus),
-      temperaturePanel(system.temperatures),
+      networkPanel(system.network || []),
+      graphicsPanel(system.gpus || []),
+      temperaturePanel(system.temperatures || []),
     ),
   ];
 }
@@ -95,7 +85,7 @@ function resourceMeters({ cpu, memory, disk, gpus }) {
       fmtBytes(disk.usedBytes) + " of " + fmtBytes(disk.totalBytes),
     ),
   ];
-  for (const g of gpus) {
+  for (const g of gpus || []) {
     meters.push(meter(g.name + " load", g.busyPercent, g.busyPercent + "%"));
     if (g.memoryTotalBytes > 0)
       meters.push(
@@ -110,14 +100,15 @@ function resourceMeters({ cpu, memory, disk, gpus }) {
 }
 
 function hostPanel({ hostname, os, cpu, disk }) {
-  const loadWindows = cpu.load.length === 3 ? " (1, 5, 15 min)" : "";
+  const load = cpu.load || [];
+  const loadWindows = load.length === 3 ? " (1, 5, 15 min)" : "";
   return panel(
     "Host",
     kv([
       ["Host name", hostname],
       ["Operating system", os],
       ["Processor", cpu.model || cpu.cores + " cores"],
-      ["Load average", cpu.load.length ? cpu.load.map((x) => x.toFixed(2)).join(", ") + loadWindows : "n/a"],
+      ["Load average", load.length ? load.map((x) => x.toFixed(2)).join(", ") + loadWindows : "n/a"],
       ["Disk reads", fmtRate(disk.readBytesPerSecond)],
       ["Disk writes", fmtRate(disk.writeBytesPerSecond)],
       ["Free disk space", fmtBytes(disk.freeBytes)],

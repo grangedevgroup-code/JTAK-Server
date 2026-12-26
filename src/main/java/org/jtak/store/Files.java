@@ -1,14 +1,17 @@
 package org.jtak.store;
 
+import org.jtak.util.Digests;
 import org.jtak.util.Json;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.DigestOutputStream;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -20,8 +23,13 @@ import java.util.function.Predicate;
 
 /** Enterprise sync files: content stored once by SHA-256 with metadata records keyed by uid. */
 public final class Files implements java.io.Closeable {
+    private static final int COPY_BUFFER_BYTES = 64 * 1024;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Files.class.getName());
     private static final java.time.Duration RECORD_TIME = java.time.Duration.ofHours(1);
+    // Gives devices time to fetch content they were told about just before it was replaced.
+    private static final java.time.Duration REPLACED_CONTENT_TIME = java.time.Duration.ofDays(1);
+    // When content was replaced in seconds since 1970, on the record that keeps it for a mission.
+    private static final String REPLACED = "replaced";
     private final Path blobs;
     // Content stored so recently that its record may not be written yet.
     private final Map<String, Instant> unrecorded = new java.util.concurrent.ConcurrentHashMap<>();
@@ -33,6 +41,11 @@ public final class Files implements java.io.Closeable {
     public Files(Path dir) throws IOException {
         this.blobs = dir.resolve("blobs");
         java.nio.file.Files.createDirectories(blobs);
+        try (DirectoryStream<Path> unfinished = java.nio.file.Files.newDirectoryStream(blobs, "upload-*.tmp")) {
+            for (Path upload : unfinished) {
+                java.nio.file.Files.deleteIfExists(upload);
+            }
+        }
         this.meta = new Collection(dir.resolve("files.jsonl"));
         long max = 0;
         for (Map<String, Object> m : meta.values()) {
@@ -69,29 +82,41 @@ public final class Files implements java.io.Closeable {
     public record Stored(String hash, long size) {
     }
 
+    /** A free name for a file that is still being received, which the next start deletes when it was left behind. */
+    public Path newUpload() {
+        return blobs.resolve("upload-" + UUID.randomUUID() + ".tmp");
+    }
+
+    /** Something that is written into a file. */
+    public interface Content {
+        void writeTo(OutputStream out) throws IOException;
+    }
+
     /** Streams content into the blob store and returns its hash. */
     public Stored put(InputStream in, long limit) throws IOException {
-        Path tmp = blobs.resolve("upload-" + UUID.randomUUID() + ".tmp");
-        MessageDigest md;
-        try {
-            md = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
-        long size = 0;
-        try {
-            try (OutputStream out = java.nio.file.Files.newOutputStream(tmp)) {
-                byte[] buf = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    size += n;
-                    if (size > limit) {
-                        throw new TooLargeException();
-                    }
-                    md.update(buf, 0, n);
-                    out.write(buf, 0, n);
+        return put(out -> {
+            byte[] buf = new byte[COPY_BUFFER_BYTES];
+            long size = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                size += n;
+                if (size > limit) {
+                    throw new TooLargeException();
                 }
+                out.write(buf, 0, n);
             }
+        });
+    }
+
+    /** Writes content into the blob store and returns its hash. */
+    public Stored put(Content content) throws IOException {
+        Path tmp = newUpload();
+        MessageDigest md = Digests.sha256();
+        try {
+            try (OutputStream out = new DigestOutputStream(new BufferedOutputStream(java.nio.file.Files.newOutputStream(tmp), COPY_BUFFER_BYTES), md)) {
+                content.writeTo(out);
+            }
+            long size = java.nio.file.Files.size(tmp);
             String hash = HexFormat.of().formatHex(md.digest());
             Path dest = blob(hash);
             java.nio.file.Files.createDirectories(dest.getParent());
@@ -145,6 +170,7 @@ public final class Files implements java.io.Closeable {
             if (meta.get(oldHash) == null) {
                 old.put("uid", oldHash);
                 old.put("primaryKey", nextKey.incrementAndGet());
+                old.put(REPLACED, Instant.now().getEpochSecond());
                 meta.put(oldHash, old);
             }
             return;
@@ -211,11 +237,11 @@ public final class Files implements java.io.Closeable {
     /** Deletes a record and its content when nothing else refers to it. */
     public boolean delete(String uid) throws IOException {
         Map<String, Object> m = meta.get(uid);
-        if (m == null || !meta.delete(uid)) {
+        if (m == null) {
             return false;
         }
-        String hash = Json.str(m, "hash", "");
-        dropIfUnused(hash);
+        meta.delete(uid);
+        dropIfUnused(Json.str(m, "hash", ""));
         return true;
     }
 
@@ -232,12 +258,18 @@ public final class Files implements java.io.Closeable {
         }
     }
 
-    /** Removes records whose expiration time has passed and returns how many went. */
+    // True for replaced content that no mission lists any more.
+    private boolean isLeftOver(Map<String, Object> m, Instant now) {
+        long replaced = Json.num(m, REPLACED, 0);
+        return replaced > 0 && Instant.ofEpochSecond(replaced).plus(REPLACED_CONTENT_TIME).isBefore(now) && !stillListed.test(Json.str(m, "hash", ""));
+    }
+
+    /** Removes records whose expiration time has passed and replaced content nothing lists, and returns how many went. */
     public int expire(Instant now) throws IOException {
         List<String> gone = new ArrayList<>();
         for (Map<String, Object> m : meta.values()) {
             long exp = Json.num(m, "expiration", -1);
-            if (exp > 0 && exp * 1000 < now.toEpochMilli()) {
+            if (exp > 0 && exp * 1000 < now.toEpochMilli() || isLeftOver(m, now)) {
                 gone.add(Json.str(m, "uid", ""));
             }
         }

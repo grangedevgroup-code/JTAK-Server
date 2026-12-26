@@ -1,10 +1,14 @@
 package org.jtak.net;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -15,6 +19,10 @@ import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.jtak.util.Closing;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryShare;
+import org.jtak.util.Turns;
 
 // Caps the connections open per address and in total, and closes connections that stall before they are ready.
 public final class ConnectionGuard {
@@ -24,6 +32,12 @@ public final class ConnectionGuard {
     private static final long RESERVED_DESCRIPTORS = 1024;
     // Fraction of a small descriptor limit kept free, as a divisor, so a limit of 1024 still admits 768 connections.
     private static final long RESERVED_SHARE_DIVISOR = 4;
+    /** The size of the buffers of a connection, which nobody has to sign in for. */
+    public static final int BUFFER_BYTES = 16 << 10;
+    // About what a connection takes with its buffers and encryption while nothing is sent.
+    private static final long CONNECTION_BYTES = 80 << 10;
+    // A client that needs longer than this to say something makes room for new ones when the server is full.
+    private static final Duration REPLACED_AFTER = Duration.ofSeconds(5);
     private static final long WARNING_GAP_MILLIS = 10_000;
     private static final long MIN_CHECK_MILLIS = 10;
     private static final long MAX_CHECK_MILLIS = 1000;
@@ -31,6 +45,9 @@ public final class ConnectionGuard {
     private static final long LAST_ACCEPT_RETRY_MILLIS = 1000;
     private static final long STOP_WAIT_SECONDS = 5;
     private static final long NANOS_PER_MILLI = 1_000_000;
+    // Long enough for a radio link of 1200 bits per second to take one chunk.
+    private static final long WRITE_ALLOWANCE_MILLIS = 120_000;
+    private static final int WRITE_CHUNK_BYTES = 16 * 1024;
     private static final long MILLIS_PER_SECOND = 1000;
 
     private final IntSupplier perAddress;
@@ -40,13 +57,18 @@ public final class ConnectionGuard {
     private final AtomicInteger open = new AtomicInteger();
     private final Map<ServerSocket, CountDownLatch> accepting = new ConcurrentHashMap<>();
     private final Map<Socket, Long> due = new ConcurrentHashMap<>();
+    // Connections that nobody has signed in on, with the time each was last heard from.
+    private final Map<Socket, Long> strangers = new ConcurrentHashMap<>();
     private final AtomicLong refused = new AtomicLong();
     private final AtomicLong lastWarning = new AtomicLong();
     private boolean watching;
+    volatile long writeAllowanceMillis = WRITE_ALLOWANCE_MILLIS;
+    volatile Duration replacedAfter = REPLACED_AFTER;
+    volatile long memory = Runtime.getRuntime().maxMemory();
     // Told why a connection was refused, at most once per warning gap.
     public volatile Consumer<String> onRefused;
 
-    // A total of zero follows the file descriptor limit, and a negative total or a per-address of zero means no cap.
+    // A total of zero follows the file descriptor limit and the memory, and a negative total or a per-address of zero means no cap.
     public ConnectionGuard(IntSupplier perAddress, IntSupplier total, IntSupplier handshakeSeconds) {
         this.perAddress = perAddress;
         this.total = total;
@@ -77,47 +99,60 @@ public final class ConnectionGuard {
         if (ended == null) {
             return;
         }
-        try {
-            if (!ended.await(STOP_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                LOG.warning("port " + listener.getLocalPort() + " is still closing");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (!Interruptible.succeeded(() -> ended.await(STOP_WAIT_SECONDS, TimeUnit.SECONDS))) {
+            LOG.warning("port " + listener.getLocalPort() + " is still closing");
         }
     }
 
     private void acceptAll(ServerSocket listener, String name, Thread.Builder threads, Consumer<Socket> serve) {
         long retry = 0;
         while (!listener.isClosed()) {
-            Socket s;
             try {
-                s = listener.accept();
+                acceptNext(listener, threads, serve);
                 retry = 0;
-            } catch (IOException e) {
+            } catch (IOException | OutOfMemoryError e) {
                 if (listener.isClosed()) {
                     return;
                 }
                 retry = Math.clamp(retry * 2, FIRST_ACCEPT_RETRY_MILLIS, LAST_ACCEPT_RETRY_MILLIS);
                 LOG.log(Level.WARNING, name + " could not accept a connection, retrying in " + retry + " ms", e);
-                if (!pause(retry)) {
+                if (!Interruptible.pause(retry)) {
                     return;
                 }
-                continue;
             }
-            if (!admit(s)) {
-                closeQuietly(s);
-                continue;
-            }
+        }
+    }
+
+    // Serves the next connection, or closes it when the system refuses its thread, which Java reports as an OutOfMemoryError.
+    private void acceptNext(ServerSocket listener, Thread.Builder threads, Consumer<Socket> serve) throws IOException {
+        Socket s = listener.accept();
+        if (!admit(s)) {
+            Closing.quietly(s);
+            return;
+        }
+        boolean isStarted = false;
+        try {
             expect(s);
+            strangers.put(s, System.nanoTime());
             threads.start(() -> {
                 try {
                     serve.accept(s);
                 } finally {
-                    ready(s);
-                    release(s);
+                    end(s);
                 }
             });
+            isStarted = true;
+        } finally {
+            if (!isStarted) {
+                end(s);
+                Closing.quietly(s);
+            }
         }
+    }
+
+    private void end(Socket s) {
+        signedIn(s);
+        release(s);
     }
 
     // Counts a new connection, or counts nothing and returns false when it would pass a cap.
@@ -128,12 +163,29 @@ public final class ConnectionGuard {
         int capHere = perAddress.getAsInt();
         long capAll = totalCap();
         boolean overHere = capHere > 0 && fromHere > capHere;
-        if (overHere || capAll > 0 && all > capAll) {
+        boolean isFull = capAll > 0 && all > capAll;
+        // Half of the places are kept for clients that sign in, unless an operator has set how many connections there may be.
+        long capStrangers = total.getAsInt() == 0 ? Math.max(1, capAll / 2) : Long.MAX_VALUE;
+        if (overHere || (isFull || strangers.size() >= capStrangers) && !closeLongestSilent()) {
             release(s);
-            warnRefused(from, overHere, overHere ? capHere : capAll);
+            String why = "the server has its maximum of " + (isFull ? capAll + " connections" : capStrangers + " connections without a sign-in")
+                    + " (limits.maxConnections, or what its memory and open file limit allow)";
+            warnRefused(overHere ? from.getHostAddress() + " has its maximum of " + capHere + " connections (limits.maxConnectionsPerAddress)" : why);
             return false;
         }
         return true;
+    }
+
+    // Closes the connection without a sign-in that has been silent the longest, or returns false when all of them are recent.
+    private boolean closeLongestSilent() {
+        long now = System.nanoTime();
+        Map.Entry<Socket, Long> longest = strangers.entrySet().stream().min(Comparator.comparingLong(e -> e.getValue() - now)).orElse(null);
+        boolean isClosing = longest != null && now - longest.getValue() >= replacedAfter.toNanos()
+                && strangers.remove(longest.getKey(), longest.getValue());
+        if (isClosing) {
+            Thread.ofVirtual().name("connection-guard").start(() -> Closing.quietly(longest.getKey()));
+        }
+        return isClosing;
     }
 
     private void release(Socket s) {
@@ -152,8 +204,14 @@ public final class ConnectionGuard {
         if (set != 0) {
             return Math.max(0, set);
         }
-        return ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.UnixOperatingSystemMXBean u
+        long byMemory = capForMemory(memory);
+        long byDescriptors = ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.UnixOperatingSystemMXBean u
                 ? capForDescriptors(u.getMaxFileDescriptorCount()) : 0;
+        return byDescriptors > 0 ? Math.min(byDescriptors, byMemory) : byMemory;
+    }
+
+    static long capForMemory(long bytes) {
+        return Math.max(1, MemoryShare.of(bytes, MemoryShare.CONNECTIONS_PERCENT) / CONNECTION_BYTES);
     }
 
     // The connection cap for a descriptor limit, keeping a quarter of it free up to RESERVED_DESCRIPTORS.
@@ -167,9 +225,41 @@ public final class ConnectionGuard {
 
     // Closes the socket unless ready is called for it within the handshake allowance.
     public void expect(Socket s) {
-        long millis = Math.max(1, handshakeSeconds.getAsInt()) * MILLIS_PER_SECOND;
+        expect(s, Math.max(1, handshakeSeconds.getAsInt()) * MILLIS_PER_SECOND);
+    }
+
+    private void expect(Socket s, long millis) {
         due.put(s, System.nanoTime() + millis * NANOS_PER_MILLI);
         watch();
+    }
+
+    // Output that ends the connection when the other side stops reading, so nobody holds one open by never taking a reply.
+    public OutputStream limited(Socket s, OutputStream out) {
+        Turns turns = new Turns();
+        return new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                write(new byte[] {(byte) b}, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] data, int from, int length) throws IOException {
+                for (int sent = 0; sent < length; sent += WRITE_CHUNK_BYTES) {
+                    expect(s, writeAllowanceMillis);
+                    try {
+                        out.write(data, from + sent, Math.min(WRITE_CHUNK_BYTES, length - sent));
+                    } finally {
+                        ready(s);
+                    }
+                    turns.next();
+                }
+            }
+
+            @Override
+            public void flush() throws IOException {
+                out.flush();
+            }
+        };
     }
 
     // Ends the handshake allowance for a connection that has proven it is a working client.
@@ -177,23 +267,34 @@ public final class ConnectionGuard {
         due.remove(s);
     }
 
+    // Keeps a connection whose client has signed in, also when the server is full.
+    public void signedIn(Socket s) {
+        ready(s);
+        strangers.remove(s);
+    }
+
+    // Notes a sign of life from a connection that nobody has to sign in on.
+    public void heardFrom(Socket s) {
+        strangers.computeIfPresent(s, (known, last) -> System.nanoTime());
+    }
+
     private synchronized void watch() {
         if (!watching) {
             watching = true;
-            Thread.ofVirtual().name("connection-guard").start(this::closeStalled);
+            Thread.ofVirtual().name("connection-guard").start(Interruptible.loop(this::closeStalled));
         }
     }
 
-    private void closeStalled() {
+    private void closeStalled() throws InterruptedException {
         long check = Math.clamp(handshakeSeconds.getAsInt() * MILLIS_PER_SECOND / 4, MIN_CHECK_MILLIS, MAX_CHECK_MILLIS);
-        while (pause(check)) {
+        while (true) {
+            Thread.sleep(check);
             long now = System.nanoTime();
-            for (Map.Entry<Socket, Long> e : due.entrySet()) {
-                if (now - e.getValue() >= 0 && due.remove(e.getKey(), e.getValue())) {
-                    LOG.fine("closed a stalled connection from " + e.getKey().getInetAddress());
-                    closeQuietly(e.getKey());
-                }
-            }
+            // A connection that became ready in this moment is no longer listed and stays open.
+            List<Socket> stalled = due.entrySet().stream().filter(e -> now - e.getValue() >= 0)
+                    .filter(e -> due.remove(e.getKey(), e.getValue())).map(Map.Entry::getKey).toList();
+            stalled.forEach(s -> LOG.fine("closing a stalled connection from " + s.getInetAddress()));
+            Closing.all(stalled, Closing::quietly);
             synchronized (this) {
                 if (due.isEmpty()) {
                     watching = false;
@@ -201,43 +302,18 @@ public final class ConnectionGuard {
                 }
             }
         }
-        synchronized (this) {
-            watching = false;
-        }
     }
 
-    private void warnRefused(InetAddress from, boolean overHere, long cap) {
+    private void warnRefused(String why) {
         long count = refused.incrementAndGet();
         long now = System.currentTimeMillis();
-        long last = lastWarning.get();
-        if (now - last >= WARNING_GAP_MILLIS && lastWarning.compareAndSet(last, now)) {
-            String why = overHere
-                    ? from.getHostAddress() + " has its maximum of " + cap + " connections (limits.maxConnectionsPerAddress)"
-                    : "the server has its maximum of " + cap + " connections (limits.maxConnections)";
+        long last = lastWarning.getAndUpdate(before -> now - before >= WARNING_GAP_MILLIS ? now : before);
+        if (now - last >= WARNING_GAP_MILLIS) {
             LOG.warning("refused a connection because " + why + "; " + count + " refused so far");
             Consumer<String> tell = onRefused;
             if (tell != null) {
                 tell.accept(why + "; " + count + " refused so far");
             }
-        }
-    }
-
-    // Waits, returning false when the thread is interrupted.
-    private static boolean pause(long millis) {
-        try {
-            Thread.sleep(millis);
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-    }
-
-    static void closeQuietly(Socket s) {
-        try {
-            s.close();
-        } catch (IOException e) {
-            LOG.log(Level.FINE, "could not close a socket", e);
         }
     }
 }

@@ -59,6 +59,8 @@ class CronTest {
         waits("5,10-12 * * * *", SUNDAY_NOON.plusMinutes(6));
         fires("10-30/10 * * * *", SUNDAY_NOON.plusMinutes(20));
         waits("10-30/10 * * * *", SUNDAY_NOON.plusMinutes(40));
+        fires("0 0 ?/2 * *", SUNDAY_NOON.withDayOfMonth(3).withHour(0));
+        waits("0 0 ?/2 * *", SUNDAY_NOON.withDayOfMonth(4).withHour(0));
     }
 
     @Test
@@ -87,6 +89,9 @@ class CronTest {
         refused("soon * * * *", "bad value soon");
         refused("*/0 * * * *", "bad step in */0");
         refused("*/x * * * *", "bad step in */x");
+        for (String seconds : new String[] {"\"0", "60", "soon"}) {
+            assertThrows(IllegalArgumentException.class, () -> Cron.validate(seconds + " 30 2 * * *"), seconds);
+        }
     }
 
     private static void refused(String schedule, String reason) {

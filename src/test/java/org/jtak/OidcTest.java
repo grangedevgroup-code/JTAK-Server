@@ -309,4 +309,49 @@ class OidcTest {
         HttpResponse<String> back2 = get("/login/redirect?code=good-code&state=" + st2, "Cookie", "jtak_oidc=" + st2);
         assertTrue(back2.body().contains("url=/\"") && !back2.body().contains("evil"), back2.body());
     }
+
+    private static Map<String, Object> webKey(String kid, KeyPair key, Object... more) {
+        RSAPublicKey pub = (RSAPublicKey) key.getPublic();
+        Map<String, Object> jwk = Json.map("kty", "RSA", "n", b64(unsigned(pub.getModulus(), 256)), "e", b64(pub.getPublicExponent().toByteArray()));
+        if (!kid.isEmpty()) {
+            jwk.put("kid", kid);
+        }
+        jwk.putAll(Json.map(more));
+        return jwk;
+    }
+
+    @Test
+    void onlyUsableSigningKeysOfTheProviderCount() throws Exception {
+        String keys = Json.write(Json.map("keys", List.of(webKey("enc", stranger, "use", "enc"), Json.map("kty", "oct", "kid", "shared", "k", "AAAA"),
+                Json.map("kty", "EC", "crv", "P-256", "kid", "bent", "x", "AQ", "y", "AQ"), Json.map("kty", "RSA", "n", "***", "e", "AQAB"), webKey("", rsa))));
+        idp.createContext("/odd-jwks", x -> reply(x, keys));
+        Config c = new Config();
+        c.oauth.putAll(Json.map("enabled", true, "issuer", issuer, "jwksUrl", issuer + "/odd-jwks", "clientId", "jtak"));
+        org.jtak.auth.Oidc oidc = new org.jtak.auth.Oidc(() -> c, null);
+        for (String kid : List.of("", "a key it never named")) {
+            assertEquals("pat", oidc.verify(jwt("RS256", kid, rsa.getPrivate(), claims("pat", List.of()))).get("preferred_username"));
+        }
+        for (String kid : List.of("enc", "")) {
+            String forged = jwt("RS256", kid, stranger.getPrivate(), claims("pat", List.of()));
+            org.junit.jupiter.api.Assertions.assertThrows(java.security.GeneralSecurityException.class, () -> oidc.verify(forged), "a key for encryption signed someone in");
+        }
+        String token = jwt("RS256", "", rsa.getPrivate(), claims("pat", List.of()));
+        String cut = token.substring(0, token.lastIndexOf('.') + 1) + "AAAA";
+        org.junit.jupiter.api.Assertions.assertThrows(java.security.GeneralSecurityException.class, () -> oidc.verify(cut));
+        c.oauth.put("jwksUrl", issuer + "/jwks");
+        assertEquals("pat", oidc.verify(token).get("preferred_username"), "a token that names no key was not checked against the named ones");
+    }
+
+    @Test
+    void aProviderWithoutItsAddressesIsReported() throws Exception {
+        Config c = new Config();
+        c.oauth.putAll(Json.map("enabled", true, "publicKeys", List.of(pem(rsa)), "clientId", "jtak"));
+        org.jtak.auth.Oidc oidc = new org.jtak.auth.Oidc(() -> c, null);
+        assertEquals("the identity provider has no sign-in address",
+                org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> oidc.start("https://here/", "/")).getMessage());
+        assertEquals("the identity provider has no token address",
+                org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> oidc.exchange("code", "verifier", "https://here/")).getMessage());
+        assertEquals(null, oidc.finish(null));
+        assertEquals(null, oidc.finish("never started"));
+    }
 }

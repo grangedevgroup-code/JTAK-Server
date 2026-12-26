@@ -7,9 +7,11 @@ import java.util.Map;
 
 /** A cron schedule with minute, hour, day, month and weekday fields, and an optional seconds field first. */
 public final class Cron {
+    private static final int PARTS_WITH_SECONDS = 6;
     private static final int LAST_WEEKDAY = 6;
     private static final int SUNDAY_AS_SEVEN = 7;
     // Allowed values of the five cron fields, minute, hour, day of month, month and day of week.
+    private static final int[] SECOND = {0, 59};
     private static final int[] MINUTE = {0, 59};
     private static final int[] HOUR = {0, 23};
     private static final int[] DAY_OF_MONTH = {1, 31};
@@ -48,8 +50,8 @@ public final class Cron {
     }
 
     public static Cron parse(String expr) {
-        String[] f = expr.strip().split("\\s+");
-        if (f.length == 6) {
+        String[] f = parts(expr);
+        if (f.length == PARTS_WITH_SECONDS) {
             f = java.util.Arrays.copyOfRange(f, 1, 6);
         }
         if (f.length != 5) {
@@ -61,10 +63,19 @@ public final class Cron {
                 field(f[4], DAY_OF_WEEK[0], DAY_OF_WEEK[1]));
     }
 
-    /** True when the schedule is off or valid; otherwise throws with the reason. */
+    private static String[] parts(String expr) {
+        return expr.strip().split("\\s+");
+    }
+
+    /** Throws with the reason when the schedule is neither off nor valid. */
     public static void validate(String expr) {
-        if (!off(expr)) {
-            parse(expr);
+        if (off(expr)) {
+            return;
+        }
+        parse(expr);
+        String[] parts = parts(expr);
+        if (parts.length == PARTS_WITH_SECONDS) {
+            field(parts[0], SECOND[0], SECOND[1]);
         }
     }
 

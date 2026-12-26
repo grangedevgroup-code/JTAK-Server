@@ -51,6 +51,11 @@ class RepeatedTest {
         assertEquals((long) FIVE_MINUTES, repeated.add(m, "chief").get("lifetimeSec"), "an object would vanish before it is sent again");
     }
 
+    // The objects of this test that a device got, without the positions that devices send each other.
+    private static List<String> objects(DeliveryTest.Received device) {
+        return device.ids.stream().filter(id -> id.startsWith("FOR-")).sorted().toList();
+    }
+
     @Test
     void repeatedObjectsReachOnlyTheirAudience() throws Exception {
         repeat("FOR-ALL", Set.of(), true, "");
@@ -59,17 +64,21 @@ class RepeatedTest {
         repeat("FOR-REMY", TEAM, false, "REMY");
         DeliveryTest.Received remy = new DeliveryTest.Received();
         DeliveryTest.Received blair = new DeliveryTest.Received();
-        DeliveryTest.device(broker, "REMY", remy);
-        DeliveryTest.device(broker, "BLAIR", blair);
+        Client toRemy = DeliveryTest.device(broker, "REMY", remy);
+        Client toBlair = DeliveryTest.device(broker, "BLAIR", blair);
         DeliveryTest.await(() -> remy.ids.containsAll(List.of("FOR-ALL", "FOR-TEAM", "FOR-REMY")) && blair.ids.containsAll(List.of("FOR-ALL", "FOR-TEAM")), "a repeated object was not sent on connecting");
         remy.ids.clear();
         blair.ids.clear();
         repeated.repeatAll();
-        DeliveryTest.await(() -> remy.ids.size() == 3 && blair.ids.size() == 2, "a repeated object was not sent again");
-        assertEquals(Set.of("FOR-ALL", "FOR-TEAM", "FOR-REMY"), Set.copyOf(remy.ids));
-        assertEquals(Set.of("FOR-ALL", "FOR-TEAM"), Set.copyOf(blair.ids), "a device got an object that is not for it");
+        Message last = new Message(CotEvent.create("LAST", "a-n-G", 60), null, TEAM);
+        assertTrue(toRemy.send(last) && toBlair.send(last));
+        DeliveryTest.await(() -> remy.ids.contains("LAST") && blair.ids.contains("LAST"), "nothing more was sent");
+        assertEquals(List.of("FOR-ALL", "FOR-REMY", "FOR-TEAM"), objects(remy));
+        assertEquals(List.of("FOR-ALL", "FOR-TEAM"), objects(blair), "a device got an object that is not for it");
         assertTrue(repeated.remove("FOR-NOBODY"));
         assertFalse(repeated.remove("FOR-NOBODY"));
-        assertEquals(2, blair.ids.size(), "a device was told about an object it could not see");
+        assertTrue(toBlair.send(new Message(CotEvent.create("END", "a-n-G", 60), null, TEAM)));
+        DeliveryTest.await(() -> blair.ids.contains("END"), "nothing more was sent");
+        assertEquals("END", blair.ids.get(blair.ids.indexOf("LAST") + 1), "a device was told about an object it could not see");
     }
 }

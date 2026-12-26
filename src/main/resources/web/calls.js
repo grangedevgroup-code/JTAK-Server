@@ -33,6 +33,8 @@ const CALL = {
   grid: null,
   delay: 1000,
   tone: null,
+  // Goes up with every call that starts or ends, so a call whose camera is ready too late can tell.
+  attempt: 0,
 };
 
 function callSend(msg) {
@@ -60,14 +62,21 @@ export function connectCalls() {
   };
   ws.onclose = () => {
     CALL.ws = null;
-    if (!session.me) return;
     setTimeout(connectCalls, CALL.delay);
     CALL.delay = Math.min(CALL.delay * 2, CALL_RECONNECT_MAX_MS);
   };
 }
 
+// A browser can keep a page that was left, which would look reachable to callers although nobody sees it.
+window.addEventListener("pagehide", stopCalls);
+window.addEventListener("pageshow", (ev) => {
+  if (ev.persisted) connectCalls();
+});
+
 export function stopCalls() {
+  CALL.attempt++;
   endCall();
+  if (CALL.ringing) CALL.ringing.close();
   if (CALL.ws) {
     const ws = CALL.ws;
     CALL.ws = null;
@@ -79,11 +88,7 @@ export function stopCalls() {
 function ringTone(on) {
   if (CALL.tone) {
     clearInterval(CALL.tone.timer);
-    try {
-      CALL.tone.ctx.close();
-    } catch (ex) {
-      // The ring tone may already be closed.
-    }
+    CALL.tone.ctx.close();
     CALL.tone = null;
   }
   if (!on) return;
@@ -116,6 +121,7 @@ function onCallMessage(m) {
     case "hello":
       CALL.id = m.id;
       CALL.ice = m.ice || [];
+      rejoinCall();
       break;
     case "presence":
       CALL.online = m.users || [];
@@ -127,6 +133,9 @@ function onCallMessage(m) {
         return;
       }
       incomingCall(m);
+      break;
+    case "ring-end":
+      if (CALL.ringing && CALL.ringing.room === m.room) CALL.ringing.close();
       break;
     case "peers":
       for (const p of m.peers || []) startPeer(p.id, p.user, true);
@@ -151,7 +160,8 @@ function onCallMessage(m) {
 }
 
 function incomingCall(m) {
-  if (CALL.ringing) CALL.ringing.close();
+  // Only one call rings at a time, so an earlier caller is told that nobody answers.
+  if (CALL.ringing) CALL.ringing.decline();
   ringTone(true);
   let timer = 0;
   const box = h("div", { class: "call-ring", role: "alertdialog", "aria-label": "Incoming call" });
@@ -161,26 +171,17 @@ function incomingCall(m) {
     clearTimeout(timer);
     CALL.ringing = null;
   };
-  timer = setTimeout(() => {
+  const decline = () => {
     callSend({ t: "decline", room: m.room });
     close();
-  }, CALL_RING_MS);
+  };
+  timer = setTimeout(decline, CALL_RING_MS);
   box.append(
     h("b", null, (m.video ? "Video call from " : "Voice call from ") + m.from),
     h(
       "div",
       { class: "actions" },
-      h(
-        "button",
-        {
-          type: "button",
-          onclick: () => {
-            callSend({ t: "decline", room: m.room });
-            close();
-          },
-        },
-        "Decline",
-      ),
+      h("button", { type: "button", onclick: decline }, "Decline"),
       " ",
       h(
         "button",
@@ -197,7 +198,7 @@ function incomingCall(m) {
     ),
   );
   document.body.append(box);
-  CALL.ringing = { close };
+  CALL.ringing = { close, decline, room: m.room };
 }
 
 async function getMedia(video) {
@@ -214,7 +215,6 @@ async function getMedia(video) {
 }
 
 export async function startCall(users, video) {
-  if (!users.length) return;
   if (!window.isSecureContext) {
     callNote(HTTPS_NOTE);
     return;
@@ -222,35 +222,56 @@ export async function startCall(users, video) {
   const b = new Uint8Array(CALL_ID_BYTES);
   crypto.getRandomValues(b);
   const room = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-  callSend({ t: "ring", room, to: users, video });
-  await joinCall(room, video);
+  await joinCall(room, video, { t: "ring", room, to: users, video });
 }
 
-async function joinCall(room, video) {
+// Whoever starts a call rings only when their own camera is ready, so an attempt that is dropped before disturbs nobody.
+async function joinCall(room, video, ring) {
   if (CALL.room) endCall();
   if (!window.isSecureContext) {
     callNote(HTTPS_NOTE);
     callSend({ t: "decline", room });
     return;
   }
+  const attempt = ++CALL.attempt;
+  let media;
   try {
-    CALL.local = await getMedia(video);
+    media = await getMedia(video);
   } catch (ex) {
     callNote("The microphone is not available: " + ex.message);
     callSend({ t: "decline", room });
     return;
   }
+  // The person may have started another call or signed out while the browser asked for the camera.
+  if (attempt !== CALL.attempt) {
+    stopTracks(media);
+    callSend({ t: "decline", room });
+    return;
+  }
+  CALL.local = media;
   CALL.room = room;
   CALL.video = video;
   showCallOverlay();
+  if (ring) callSend(ring);
   callSend({ t: "join", room });
 }
 
+// After the connection to the server was lost, the others are called again under this page's new id.
+function rejoinCall() {
+  if (!CALL.room) return;
+  for (const id of [...CALL.peers.keys()]) dropPeer(id);
+  callSend({ t: "join", room: CALL.room });
+}
+
+function stopTracks(stream) {
+  for (const track of stream.getTracks()) track.stop();
+}
+
 function endCall() {
-  if (!CALL.room && !CALL.local) return;
+  if (!CALL.room) return;
   callSend({ t: "leave" });
   for (const id of [...CALL.peers.keys()]) dropPeer(id);
-  for (const s of [CALL.local, CALL.screen]) if (s) for (const t of s.getTracks()) t.stop();
+  for (const s of [CALL.local, CALL.screen]) if (s) stopTracks(s);
   CALL.local = null;
   CALL.screen = null;
   CALL.room = "";
@@ -263,13 +284,10 @@ function startPeer(id, user, offer) {
   if (CALL.peers.has(id) || !CALL.local) return;
   const pc = new RTCPeerConnection({ iceServers: CALL.ice });
   const tile = callTile(user, false);
-  const peer = { pc, user, tile, polite: CALL.id > id, making: false, ignore: false, started: offer };
+  const peer = { pc, user, tile, polite: CALL.id > id, making: false, answering: false, ignore: false, started: offer };
   CALL.peers.set(id, peer);
   for (const t of CALL.local.getTracks()) pc.addTrack(t, CALL.local);
-  if (CALL.screen) {
-    const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-    if (sender) sender.replaceTrack(CALL.screen.getVideoTracks()[0]);
-  }
+  if (CALL.screen) showScreen(pc);
   pc.ontrack = (ev) => {
     tile.video.srcObject = ev.streams[0];
   };
@@ -302,10 +320,14 @@ async function onSignal(from, user, data) {
   peer.started = true;
   try {
     if (data.description) {
-      const collision = data.description.type === "offer" && (peer.making || pc.signalingState !== "stable");
+      // An offer that follows an answer still being applied is no collision, because the answer makes the connection stable.
+      const isStable = pc.signalingState === "stable" || peer.answering;
+      const collision = data.description.type === "offer" && (peer.making || !isStable);
       peer.ignore = !peer.polite && collision;
       if (peer.ignore) return;
+      peer.answering = data.description.type === "answer";
       await pc.setRemoteDescription(data.description);
+      peer.answering = false;
       if (data.description.type === "offer") {
         await pc.setLocalDescription();
         callSend({ t: "signal", to: from, data: { description: pc.localDescription } });
@@ -335,13 +357,12 @@ function callTile(name, local) {
   const video = h("video", { autoplay: true, playsinline: true });
   video.muted = local;
   const el = h("div", { class: "call-tile" + (local ? " me" : "") }, video, h("span", { class: "who" }, name));
-  if (CALL.grid) CALL.grid.append(el);
+  CALL.grid.append(el);
   layoutTiles();
   return { el, video };
 }
 
 function layoutTiles() {
-  if (!CALL.grid) return;
   const n = CALL.grid.children.length;
   let columns = 3;
   if (n <= 1) columns = 1;
@@ -349,12 +370,19 @@ function layoutTiles() {
   CALL.grid.style.gridTemplateColumns = "repeat(" + columns + ", minmax(0, 1fr))";
 }
 
-function videoSender(p) {
-  return p.pc.getSenders().find((s) => s.track && s.track.kind === "video");
+function videoSender(pc) {
+  return pc.getSenders().find((s) => s.track && s.track.kind === "video");
+}
+
+// Sends the shared screen in place of the camera, or beside the voice when there is no camera.
+function showScreen(pc) {
+  const track = CALL.screen.getVideoTracks()[0];
+  const camera = videoSender(pc);
+  if (camera) camera.replaceTrack(track);
+  else pc.addTrack(track, CALL.local);
 }
 
 function showCallOverlay() {
-  if (CALL.overlay) CALL.overlay.remove();
   CALL.grid = h("div", { class: "call-grid" });
   const ownTile = callTile("You", true);
   ownTile.video.srcObject = CALL.local;
@@ -403,12 +431,12 @@ function showCallOverlay() {
 function shareButton(ownTile) {
   const stopShare = () => {
     if (!CALL.screen) return;
-    for (const t of CALL.screen.getTracks()) t.stop();
+    stopTracks(CALL.screen);
     CALL.screen = null;
-    const cameraTrack = CALL.local && CALL.local.getVideoTracks()[0];
-    for (const p of CALL.peers.values()) {
-      const s = videoSender(p);
-      if (s) s.replaceTrack(cameraTrack || null);
+    const cameraTrack = CALL.local.getVideoTracks()[0];
+    for (const { pc } of CALL.peers.values()) {
+      if (cameraTrack) videoSender(pc).replaceTrack(cameraTrack);
+      else pc.removeTrack(videoSender(pc));
     }
     ownTile.video.srcObject = CALL.local;
     share.textContent = "Share screen";
@@ -423,18 +451,21 @@ function shareButton(ownTile) {
           callNote("This browser cannot share its screen.");
           return;
         }
+        const room = CALL.room;
+        let screen;
         try {
-          CALL.screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
+          screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
         } catch (ex) {
           return;
         }
-        const track = CALL.screen.getVideoTracks()[0];
-        track.onended = stopShare;
-        for (const p of CALL.peers.values()) {
-          const s = videoSender(p);
-          if (s) s.replaceTrack(track);
-          else p.pc.addTrack(track, CALL.screen);
+        // The call may have ended, or another choice may have come first, while the person chose what to share.
+        if (CALL.room !== room || CALL.screen) {
+          stopTracks(screen);
+          return;
         }
+        CALL.screen = screen;
+        CALL.screen.getVideoTracks()[0].onended = stopShare;
+        for (const { pc } of CALL.peers.values()) showScreen(pc);
         ownTile.video.srcObject = CALL.screen;
         share.textContent = "Stop sharing";
       },
@@ -531,8 +562,8 @@ export async function callSettingsPanel() {
           onsubmit: async (e) => {
             e.preventDefault();
             try {
-              await changeConfig((next) => {
-                next.calls = Object.assign({}, calls, {
+              await changeConfig(cfg, (next) => {
+                next.calls = Object.assign({}, next.calls, {
                   disabled: !on.checked,
                   turnPort: Number(port.value) || 0,
                   relayPorts: ports.value.trim(),

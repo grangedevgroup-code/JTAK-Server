@@ -13,7 +13,7 @@ export async function pageMapLayers() {
 function mapLayerListPanel(list, note) {
   const save = async (layer, change) => {
     try {
-      await api("PUT", "/Marti/api/maplayers", Object.assign({}, layer, change));
+      await api("PUT", "/Marti/api/maplayers", Object.assign({ uid: layer.uid }, change));
       route();
     } catch (ex) {
       flash(note, "error", ex.message);

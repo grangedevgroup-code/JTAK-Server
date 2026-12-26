@@ -4,6 +4,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.util.List;
+import java.util.stream.Stream;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 import org.jtak.fed.FedConfig;
 import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
@@ -12,14 +22,6 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-
-import java.io.IOException;
-import java.net.SocketTimeoutException;
-import java.security.cert.X509Certificate;
-import java.time.Duration;
-import java.util.List;
-import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SSLSocket;
 
 /** Tries to join the federation ports with the certificate of an ordinary user. */
 @Timeout(60)
@@ -56,6 +58,7 @@ class FederationAccessTest {
         assertFalse(staysOpen(user, v1Port, null), "federation v1 let a user in");
         assertFalse(staysOpen(user, v2Port, "h2"), "federation v2 let a user in");
         assertEquals(0, server.federation.connectedCount());
+        assertEquals(2, refusals("walter"), "both refusals belong in the audit log");
     }
 
     @Test
@@ -69,6 +72,16 @@ class FederationAccessTest {
         server.directory.recordCert(site.cert(), "second-site", "", "test");
         server.directory.revoke(site.cert().getSerialNumber().toString(16));
         assertFalse(staysOpen(site, v1Port, null), "a revoked certificate still joined");
+    }
+
+    private static long refusals(String name) throws IOException {
+        long found = 0;
+        try (Stream<Path> months = Files.list(server.audit.dir())) {
+            for (Path month : months.toList()) {
+                found += Files.readAllLines(month).stream().filter(line -> line.contains("federation.refused") && line.contains(name) && line.contains("a user certificate of this server")).count();
+            }
+        }
+        return found;
     }
 
     private static boolean staysOpen(CertAuthority.Issued id, int port, String protocol) throws Exception {

@@ -43,6 +43,16 @@ class AmfTest {
     }
 
     @Test
+    void longListsAndObjectsAreCutOff() {
+        int limit = 1024;
+        byte[] list = join(new byte[] {10}, ByteBuffer.allocate(4).putInt(limit + 1).array(), new byte[] {5}.clone(), new byte[limit * 9]);
+        java.util.Map<String, Object> many = new java.util.HashMap<>();
+        java.util.stream.IntStream.rangeClosed(0, limit).forEach(i -> many.put("k" + i, i));
+        assertEquals(limit, ((Map<?, ?>) Amf.decode(Amf.encode(many)).getFirst()).size());
+        assertEquals(limit, ((List<?>) Amf.decode(list).getFirst()).size());
+    }
+
+    @Test
     void readingStopsAtTheFirstDamagedValue() {
         byte[] deep = new byte[200];
         for (int i = 0; i < deep.length; i += 5) {

@@ -13,6 +13,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.zip.GZIPInputStream;
+import org.jtak.util.Failures;
+import org.jtak.util.HeaderText;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
 
 /** gRPC calls over HTTP/2 streams, with messages passed as already encoded protobuf bytes. */
 public final class Grpc {
@@ -37,12 +41,21 @@ public final class Grpc {
         public final int code;
 
         public Status(int code, String message) {
-            super(message == null || message.isEmpty() ? "gRPC status " + code : message);
+            super(message.isEmpty() ? "gRPC status " + code : message);
             this.code = code;
         }
     }
 
-    static byte[] read(InputStream in, int max, String encoding) throws IOException {
+    static byte[] read(InputStream in, int max, String encoding, MemoryBudget.Room memory) throws IOException {
+        try {
+            memory.holdOne(0);
+            return readMessage(in, max, encoding, memory);
+        } catch (MemoryBudget.ShortException e) {
+            throw new Status(RESOURCE_EXHAUSTED, e.getMessage());
+        }
+    }
+
+    private static byte[] readMessage(InputStream in, int max, String encoding, MemoryBudget.Room memory) throws IOException {
         byte[] head = in.readNBytes(5);
         if (head.length == 0) {
             return null;
@@ -54,7 +67,7 @@ public final class Grpc {
         if (n > max) {
             throw new Status(RESOURCE_EXHAUSTED, "message of " + n + " bytes is over the limit");
         }
-        byte[] body = in.readNBytes((int) n);
+        byte[] body = memory.read(in, (int) n);
         if (body.length < n) {
             throw new EOFException("truncated gRPC message");
         }
@@ -65,7 +78,7 @@ public final class Grpc {
             throw new Status(UNIMPLEMENTED, "compressed message with unsupported encoding " + encoding);
         }
         try (InputStream z = new GZIPInputStream(new ByteArrayInputStream(body))) {
-            byte[] out = z.readNBytes(max + 1);
+            byte[] out = memory.read(z, max + 1);
             if (out.length > max) {
                 throw new Status(RESOURCE_EXHAUSTED, "message is over the limit");
             }
@@ -81,19 +94,6 @@ public final class Grpc {
         out[4] = (byte) msg.length;
         System.arraycopy(msg, 0, out, 5, msg.length);
         return out;
-    }
-
-    private static String percentEncode(String s) {
-        StringBuilder b = new StringBuilder();
-        for (byte c : s.getBytes(StandardCharsets.UTF_8)) {
-            int v = c & 0xff;
-            if (v < 0x20 || v > 0x7e || v == '%') {
-                b.append('%').append(String.format("%02X", v));
-            } else {
-                b.append((char) v);
-            }
-        }
-        return b.toString();
     }
 
     private static Status statusOf(List<Hpack.Field> h) {
@@ -117,8 +117,9 @@ public final class Grpc {
     }
 
     /** The server side of one call. */
-    public static final class ServerCall {
+    public static final class ServerCall implements AutoCloseable {
         private final Http2.Stream stream;
+        private final MemoryBudget.Holding memory;
         private final int max;
         private final String encoding;
         private boolean started;
@@ -128,6 +129,19 @@ public final class Grpc {
             this.stream = stream;
             this.max = max;
             this.encoding = Http2.header(stream.requestHeaders(), "grpc-encoding");
+            this.memory = MemoryBudget.SERVER.holdingOfStranger(() -> stream.reset(Http2.CANCEL));
+        }
+
+        /** Lets the call and its connection use all of the memory for requests, because the client has signed in. */
+        public void signedIn() {
+            memory.signedIn();
+            stream.signedIn();
+        }
+
+        /** Gives back the memory of the last message. */
+        @Override
+        public void close() {
+            memory.close();
         }
 
         public String path() {
@@ -140,7 +154,12 @@ public final class Grpc {
 
         /** The next message from the client, or null once it has finished sending. */
         public byte[] recv() throws IOException {
-            return read(stream.input(), max, encoding);
+            return read(stream.input(), max, encoding, memory);
+        }
+
+        /** Treats the client as having finished sending, so that whoever waits for its next message goes on. */
+        public void stopReceiving() {
+            stream.endRemote();
         }
 
         public synchronized void send(byte[] msg) throws IOException {
@@ -162,6 +181,7 @@ public final class Grpc {
                 return;
             }
             finished = true;
+            close();
             List<Hpack.Field> t = new ArrayList<>();
             if (!started) {
                 t.addAll(Http2.fields(":status", "200", "content-type", "application/grpc+proto"));
@@ -169,7 +189,7 @@ public final class Grpc {
             }
             t.add(new Hpack.Field("grpc-status", Integer.toString(code)));
             if (message != null && !message.isEmpty()) {
-                t.add(new Hpack.Field("grpc-message", percentEncode(message)));
+                t.add(new Hpack.Field("grpc-message", HeaderText.encode(message, "")));
             }
             try {
                 stream.sendHeaders(t, true);
@@ -182,7 +202,7 @@ public final class Grpc {
             if (e instanceof Status s) {
                 finish(s.code, s.getMessage());
             } else {
-                finish(UNKNOWN, e.getMessage());
+                finish(UNKNOWN, Failures.reason(e));
             }
         }
 
@@ -196,12 +216,14 @@ public final class Grpc {
     public static final class ClientCall implements AutoCloseable {
         private final Http2.Stream stream;
         private final int max;
+        private final MemoryBudget.Holding memory;
         private String encoding;
         private boolean checked;
 
         private ClientCall(Http2.Stream stream, int max) {
             this.stream = stream;
             this.max = max;
+            this.memory = MemoryBudget.SERVER.holding(() -> stream.reset(Http2.CANCEL));
         }
 
         /** Starts a call to a method path such as /package.Service/Method. */
@@ -239,7 +261,7 @@ public final class Grpc {
                 }
                 encoding = Http2.header(h, "grpc-encoding");
             }
-            byte[] m = read(stream.input(), max, encoding);
+            byte[] m = read(stream.input(), max, encoding, memory);
             if (m != null) {
                 return m;
             }
@@ -256,14 +278,10 @@ public final class Grpc {
             return null;
         }
 
-        /** Completes when the call or its connection ends. */
-        public CompletableFuture<Void> ended() {
-            return stream.ended();
-        }
-
         @Override
         public void close() {
             stream.reset(Http2.CANCEL);
+            memory.close();
         }
     }
 
@@ -326,16 +344,13 @@ public final class Grpc {
             }
         });
         try {
-            return f.get(seconds, TimeUnit.SECONDS);
+            return Interruptible.answer(f, seconds, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             c.close();
             throw new Status(DEADLINE_EXCEEDED, path + " timed out");
-        } catch (ExecutionException e) {
-            throw e.getCause() instanceof IOException io ? io : new IOException(e.getCause());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (IOException e) {
             c.close();
-            throw new IOException("interrupted");
+            throw e;
         }
     }
 }

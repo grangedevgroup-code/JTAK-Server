@@ -79,4 +79,41 @@ class FedHubPagesTest {
         rule.put("filter", "all");
         assertTrue(HubAccess.passes(hub, rule, Set.of("Red")));
     }
+
+    @Test
+    void missionsGoOnlyWhereARuleLeads() throws Exception {
+        var hub = live.server.federation.hub();
+        Map<String, Object> policy = Json.map("enabled", true, "nodes", List.of(Json.map("id", "ours", "type", "ca", "caFingerprint", "aa", "interconnected", true),
+                        Json.map("id", "partners", "type", "ca", "caFingerprint", "bb"), Json.map("id", "guests", "type", "ca", "caFingerprint", "cc")),
+                "edges", List.of(Json.map("from", "guests", "to", "ours"), Json.map("from", "ours", "to", "partners", "types", List.of("a-*")), Json.map("from", "partners", "to", "ours")));
+        hub.setPolicy(policy);
+        assertTrue(HubAccess.allowsMission(hub, "aa", "aa"), "servers of a connected group could not share");
+        assertFalse(HubAccess.allowsMission(hub, "bb", "bb"), "servers of a separate group could share");
+        assertTrue(HubAccess.allowsMission(hub, "bb", "aa") && HubAccess.allowsMission(hub, "cc", "aa"));
+        assertFalse(HubAccess.allowsMission(hub, "aa", "bb"), "a rule for positions let a mission through");
+        assertFalse(HubAccess.allowsMission(hub, "aa", "cc") || HubAccess.allowsMission(hub, "aa", "dd"));
+        policy.put("rules", List.of(Json.map("from", "Server one", "to", "elsewhere"), Json.map("from", "Server one", "to", "*", "types", List.of("a-*"))));
+        hub.setPolicy(policy);
+        assertFalse(HubAccess.allowsMission(hub, "aa", "cc"));
+        policy.put("rules", List.of(Json.map("from", "Server one", "to", "Server two")));
+        hub.setPolicy(policy);
+        assertTrue(HubAccess.allowsMission(hub, "aa", "cc"));
+    }
+
+    @Test
+    void deletingATokenLeavesTheOthersWorking() throws Exception {
+        String policy = Json.write(Json.map("enabled", true, "nodes", List.of(Json.map("id", "root", "type", "ca", "caFingerprint", "AA"), Json.map("id", "partners", "type", "token"))));
+        live.expect(200, ADMIN, "PUT", POLICY, policy);
+        Map<String, Object> first = Json.parseObject(live.expect(200, ADMIN, "POST", TOKENS, "{\"name\":\"first\"}"));
+        Map<String, Object> second = Json.parseObject(live.expect(200, ADMIN, "POST", TOKENS, "{\"name\":\"second\"}"));
+        live.expect(200, ADMIN, "DELETE", TOKENS + "/" + Json.str(first, "id", ""), "");
+        var hub = live.server.federation.hub();
+        assertFalse(HubAccess.tokenAllowed(hub, claims(Json.str(first, "token", ""))));
+        assertTrue(HubAccess.tokenAllowed(hub, claims(Json.str(second, "token", ""))));
+        try (ServerTest.TakClient device = live.device(BLUE, "HUB-DEVICE", "HUBDEVICE")) {
+            device.send(LiveServer.event("HUB-POINT", "a-n-G", 1, 2));
+            live.until(BLUE, "/Marti/GetCotData?uid=HUB-POINT", "HUB-POINT");
+            assertEquals("[]", live.expect(200, ADMIN, "GET", "/api/fedhub/connections", ""), "a device is listed as a server");
+        }
+    }
 }

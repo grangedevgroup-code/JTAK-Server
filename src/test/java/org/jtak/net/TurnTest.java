@@ -71,12 +71,13 @@ class TurnTest {
                                 0,
                                 new Turn.Settings(
                                         "jtak",
-                                        SECRET,
+                                        user -> SECRET,
                                         InetAddress.getLoopbackAddress(),
                                         relayPort,
                                         relayPort,
                                         2,
-                                        ip -> true));
+                                        ip -> true),
+                                Duration.ofMillis(50));
                 DatagramSocket client = new DatagramSocket(0, InetAddress.getLoopbackAddress());
                 DatagramSocket peer = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
             client.setSoTimeout(3000);
@@ -200,12 +201,21 @@ class TurnTest {
                             cred);
             assertEquals(Turn.SUCCESS, gone.cls);
             assertEquals(0, t.allocations());
+
+            Turn.Msg second = call(client, server, authed(Turn.ALLOCATE, cred, nonce).add(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0}), cred);
+            assertEquals(Turn.SUCCESS, second.cls);
+            t.allocationOf("alice").expires = java.time.Instant.EPOCH;
+            long end = System.currentTimeMillis() + 5000;
+            while (t.allocations() > 0 && System.currentTimeMillis() < end) {
+                Thread.onSpinWait();
+            }
+            assertEquals(0, t.allocations(), "a relay whose time was over stayed open");
         }
     }
 
     @Test
     void loopbackPeersAreRefusedByDefault() throws Exception {
-        try (Turn t = Turn.listen("127.0.0.1", 0, new Turn.Settings("jtak", SECRET, null, 0, 0, 0, null))) {
+        try (Turn t = Turn.listen("127.0.0.1", 0, new Turn.Settings("jtak", user -> SECRET, null, 0, 0, 0, null))) {
             assertTrue(!t.peerAllowed(InetAddress.getLoopbackAddress()));
             assertTrue(!t.peerAllowed(InetAddress.getByName("169.254.1.1")));
             assertTrue(t.peerAllowed(InetAddress.getByName("192.0.2.7")));

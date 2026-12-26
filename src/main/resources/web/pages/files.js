@@ -1,7 +1,7 @@
 import { field, flash, h, panel, table } from "../dom.js";
 import { fmtSize, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api, requireUploaded } from "../session.js";
+import { api, requireAccepted } from "../session.js";
 
 export async function pageDataPackages() {
   const list = await api("GET", "/api/files");
@@ -27,7 +27,6 @@ async function uploadPanel() {
           onsubmit: async (e) => {
             e.preventDefault();
             const f = file.files[0];
-            if (!f) return;
             try {
               const r = await fetch("/api/files?" + new URLSearchParams({ name: f.name }), {
                 method: "POST",
@@ -35,7 +34,7 @@ async function uploadPanel() {
                 headers: { "Content-Type": f.type || "application/octet-stream" },
                 body: f,
               });
-              await requireUploaded(r);
+              await requireAccepted(r);
               route();
             } catch (ex) {
               flash(note, "error", ex.message);
@@ -62,7 +61,7 @@ async function uploadPanel() {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ uploadSizeLimit: Number(limit.value) }),
               });
-              if (!r.ok) throw new Error((await r.text()) || "save failed");
+              await requireAccepted(r);
               route();
             } catch (ex) {
               flash(note, "error", ex.message);

@@ -4,20 +4,16 @@ import org.jtak.auth.Identity;
 import org.jtak.core.Calls;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
-import org.jtak.http.Router;
 import org.jtak.http.WebSocket;
+import org.jtak.http.Router;
 import org.jtak.util.Json;
 
-import java.io.IOException;
-import java.util.concurrent.TimeUnit;
-import java.util.logging.Logger;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.SIGNED_IN;
 
 /** Dashboard voice and video calls, and the status of the Mumble voice server. */
 final class CallRoutes {
-    private static final Logger LOG = Logger.getLogger(CallRoutes.class.getName());
 
     private final Api api;
 
@@ -48,6 +44,14 @@ final class CallRoutes {
         return new Response(204);
     }
 
+    private static String nextFor(WebSocket ws, Calls.Conn c) throws InterruptedException {
+        if (c.isBehind()) {
+            ws.close(WebSocket.CLOSE_TRY_AGAIN_LATER);
+            return null;
+        }
+        return c.next();
+    }
+
     private Response socket(Request q) {
         Calls calls = api.server.calls;
         if (!calls.enabled()) {
@@ -57,31 +61,10 @@ final class CallRoutes {
         String host = q.header("host");
         return api.sockets.accept(q, 64 << 10, ws -> {
             Calls.Conn c = calls.join(id, host);
-            Thread reader = Thread.ofVirtual().start(() -> {
-                try {
-                    WebSocket.Message m;
-                    while ((m = ws.read()) != null) {
-                        if (m.text()) {
-                            calls.message(c, m.asText());
-                        }
-                    }
-                } catch (IOException e) {
-                    LOG.finest("call socket reader ended");
-                }
-                ws.close(1000);
-            });
             try {
-                while (!ws.isClosed()) {
-                    String out = c.out.poll(1, TimeUnit.SECONDS);
-                    if (out != null) {
-                        ws.sendText(out);
-                    }
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                ws.converse(m -> calls.message(c, m.asText()), () -> nextFor(ws, c));
             } finally {
                 calls.leave(c);
-                reader.interrupt();
             }
         });
     }

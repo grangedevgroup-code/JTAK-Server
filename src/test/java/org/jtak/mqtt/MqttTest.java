@@ -11,13 +11,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
+import org.jtak.auth.SignIn;
+import org.jtak.net.ConnectionGuard;
 import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
+import org.jtak.util.HeldMemory;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Outbox;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,16 +36,20 @@ import static org.jtak.mqtt.Packets.str;
 import static org.jtak.mqtt.Packets.u16;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** The MQTT broker and client, with each other and with programs that answer badly. */
 @Timeout(60)
 class MqttTest {
+    private static final int STUCK_CLIENTS = 40;
     private static final int WAIT_MS = 10_000;
     private static final int PACKET_LIMIT = 1 << 20;
+    private static final int LARGE_MESSAGE_BYTES = 200 << 10;
     private static final int CLEAN_SESSION = 0x02;
     private static final int REFUSED_FILTER = 0x80;
+    private static final int KEEP_ALIVE_SECONDS = 60;
     private static final byte[] ACCEPTED = encode(Packets.CONNACK, 0, new byte[] {0, 0});
     @TempDir
     Path dir;
@@ -74,13 +85,13 @@ class MqttTest {
         }
 
         void expect(int kind, byte[] body) throws IOException {
-            Packets.Packet p = Packets.read(in, PACKET_LIMIT);
+            Packets.Packet p = Packets.read(in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
             assertEquals(kind, p.kind());
             assertArrayEquals(body, p.body());
         }
 
         void expectEnd() {
-            assertThrows(IOException.class, () -> Packets.read(in, PACKET_LIMIT), "the connection should have ended");
+            assertThrows(IOException.class, () -> Packets.read(in, PACKET_LIMIT, MemoryBudget.UNLIMITED), "the connection should have ended");
         }
 
         @Override
@@ -213,22 +224,80 @@ class MqttTest {
     }
 
     @Test
+    void anUnfinishedFirstMessageHoldsMemoryUntilItsConnectionEnds() throws Exception {
+        long before = MemoryBudget.SERVER.used();
+        byte[] whole = encode(Packets.CONNECT, 0, new byte[LARGE_MESSAGE_BYTES]);
+        try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            socket.getOutputStream().write(whole, 0, whole.length - 1);
+            Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> MemoryBudget.SERVER.used() - before >= LARGE_MESSAGE_BYTES);
+            assertTrue(MemoryBudget.SERVER.used() - before >= LARGE_MESSAGE_BYTES, "holds only " + (MemoryBudget.SERVER.used() - before));
+            HeldMemory.assertHeldByStrangers(LARGE_MESSAGE_BYTES);
+        }
+        try (Line radio = connected("radio")) {
+            radio.socket.getOutputStream().write(whole, 0, whole.length - 1);
+            HeldMemory.assertHeldBySignedIn(LARGE_MESSAGE_BYTES);
+        }
+        Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> MemoryBudget.SERVER.used() == before);
+        assertEquals(before, MemoryBudget.SERVER.used(), "a connection that ended still holds memory");
+    }
+
+    /** Half of the places are for clients that have not signed in yet. */
+    @Test
+    void clientsThatSignedInMayTakeEveryPlace() throws Exception {
+        Broker small = new Broker();
+        small.guard = new ConnectionGuard(() -> 0, () -> 4, () -> 60);
+        int smallPort = small.listen("127.0.0.1", 0);
+        List<Line> clients = new ArrayList<>();
+        try {
+            for (int number = 0; number < 4; number++) {
+                Line client = new Line(new Socket(InetAddress.getLoopbackAddress(), smallPort));
+                clients.add(client);
+                client.send(hello("MQTT", 4, CLEAN_SESSION, 60, str("client " + number))).expect(Packets.CONNACK, new byte[] {0, 0});
+                client.send(encode(Packets.PINGREQ, 0)).expect(Packets.PINGRESP, new byte[0]);
+            }
+            for (Line client : clients) {
+                client.send(encode(Packets.PINGREQ, 0)).expect(Packets.PINGRESP, new byte[0]);
+            }
+        } finally {
+            for (Line client : clients) {
+                client.close();
+            }
+            small.close();
+        }
+    }
+
+    /** The client promised to send something every second. */
+    @Test
+    void aClientThatFallsSilentIsLetGoAfterItsOwnTime() throws Exception {
+        long start = System.nanoTime();
+        try (Line quick = device().send(hello("MQTT", 4, CLEAN_SESSION, 1, str("quick"))); Line patient = device().send(hello("MQTT", 4, CLEAN_SESSION, 0, str("patient")))) {
+            quick.expect(Packets.CONNACK, new byte[] {0, 0});
+            patient.expect(Packets.CONNACK, new byte[] {0, 0});
+            quick.expectEnd();
+            Duration silent = Duration.ofNanos(System.nanoTime() - start);
+            assertTrue(silent.toMillis() >= 1000 && silent.toMillis() < WAIT_MS / 2, "it was let go after " + silent);
+            patient.send(encode(Packets.PINGREQ, 0)).expect(Packets.PINGRESP, new byte[0]);
+        }
+    }
+
+    @Test
     void packetsThatAreCutOffOrTooLargeAreRefused() {
         byte[] whole = encode(Packets.PUBLISH, 0, str("topic"), new byte[300]);
         for (int length : new int[] {0, 1, 2, 10}) {
-            assertThrows(IOException.class, () -> Packets.read(new ByteArrayInputStream(whole, 0, length), PACKET_LIMIT));
+            assertThrows(IOException.class, () -> Packets.read(new ByteArrayInputStream(whole, 0, length), PACKET_LIMIT, MemoryBudget.UNLIMITED));
         }
-        IOException e = assertThrows(IOException.class, () -> Packets.read(new ByteArrayInputStream(whole), 100));
+        IOException e = assertThrows(IOException.class, () -> Packets.read(new ByteArrayInputStream(whole), 100, MemoryBudget.UNLIMITED));
         assertEquals("mqtt: packet too large", e.getMessage());
     }
 
     @Test
     void topicsAndFiltersFollowTheRules() {
         assertTrue(Packets.validFilter("a/+/c/#") && Packets.validFilter("+") && Packets.validFilter("#"));
-        for (String bad : new String[] {"", "a/#/b", "a+", "a\0b"}) {
+        for (String bad : new String[] {"", "a/#/b", "a+", "a\0b", "a".repeat(70_000)}) {
             assertTrue(!Packets.validFilter(bad), bad);
         }
         assertTrue(!Packets.validTopic("é".repeat(40_000)), "a topic's length counts in bytes");
+        assertTrue(!Packets.match("#", "$SYS/load") && !Packets.match("+/load", "$SYS/load") && Packets.match("$SYS/#", "$SYS/load"), "the broker's own topics are only for those who name them");
         assertTrue(!Packets.match("a/b/c", "a/b") && !Packets.match("a/b", "a/b/c") && Packets.match("a/#", "a"));
     }
 
@@ -260,7 +329,7 @@ class MqttTest {
 
     @Test
     void signInDetailsComeFromTheAddress() throws Exception {
-        broker.auth = (id, user, pass, remote) -> user.equals("mesh user") && pass.equals("p@ss");
+        broker.auth = (id, user, pass, remote) -> user.equals("mesh user") && pass.equals("p@ss") ? SignIn.NOBODY : null;
         try (MqttClient c = MqttClient.connect("tcp://mesh%20user:p%40ss@127.0.0.1:" + port, "one", "", "")) {
             c.subscribe("a/#");
             broker.publish("a/b", new byte[] {5});
@@ -277,19 +346,29 @@ class MqttTest {
     }
 
     @Test
+    void aClientWhoseAccountChangedDuringItsSignInIsNotLetIn() throws Exception {
+        broker.auth = (id, user, pass, remote) -> new SignIn(user, () -> false);
+        assertThrows(IOException.class, () -> client(port));
+        Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> broker.clients() == 0);
+        assertEquals(0, broker.clients());
+    }
+
+    @Test
     void addressesThatCannotWorkAreExplained() {
         for (String url : new String[] {"mqtt://bad host", "mqtt:nohost"}) {
             assertEquals("mqtt: invalid broker URL", assertThrows(IOException.class, () -> MqttClient.connect(url, "x", "", "")).getMessage());
         }
         IOException e = assertThrows(IOException.class, () -> MqttClient.connect("http://127.0.0.1", "x", "", ""));
         assertTrue(e.getMessage().contains("unsupported scheme http"), e.getMessage());
+        IOException noScheme = assertThrows(IOException.class, () -> MqttClient.connect("//127.0.0.1", "x", "", ""));
+        assertEquals("mqtt: unsupported scheme  (use mqtt:// or mqtts://)", noScheme.getMessage());
     }
 
     @Test
     void theClientAnswersEveryDeliveryLevel() throws Exception {
         try (ServerSocket ss = listener()) {
             CompletableFuture<Void> server = serve(ss, l -> {
-                assertEquals(Packets.CONNECT, Packets.read(l.in, PACKET_LIMIT).kind());
+                assertEquals(Packets.CONNECT, Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED).kind());
                 l.send(ACCEPTED, encode(Packets.PUBLISH, 1 << 1, str("t"), u16(1), new byte[] {1})).expect(Packets.PUBACK, u16(1));
                 l.send(encode(Packets.PUBLISH, 2 << 1, str("t"), u16(2), new byte[] {2})).expect(Packets.PUBREC, u16(2));
                 l.send(encode(Packets.PUBREL, 2, u16(2))).expect(Packets.PUBCOMP, u16(2));
@@ -319,11 +398,11 @@ class MqttTest {
     void aRefusedOrInterruptedSubscriptionIsReported() throws Exception {
         try (ServerSocket ss = listener()) {
             serve(ss, l -> {
-                Packets.read(l.in, PACKET_LIMIT);
+                Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
                 l.send(ACCEPTED);
-                byte[] request = Packets.read(l.in, PACKET_LIMIT).body();
+                byte[] request = Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED).body();
                 l.send(encode(Packets.SUBACK, 0, new byte[] {request[0], request[1], (byte) REFUSED_FILTER}));
-                Packets.read(l.in, PACKET_LIMIT);
+                Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
             });
             try (MqttClient c = client(ss.getLocalPort())) {
                 assertEquals("mqtt: subscription to secret refused", assertThrows(IOException.class, () -> c.subscribe("secret")).getMessage());
@@ -343,12 +422,12 @@ class MqttTest {
         SSLSocketFactory trusting = tls.getSocketFactory();
         try (ServerSocket ss = tls.getServerSocketFactory().createServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             serve(ss, l -> {
-                Packets.read(l.in, PACKET_LIMIT);
+                Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
                 l.send(ACCEPTED).in.readAllBytes();
             });
-            MqttClient.connect("mqtts://localhost:" + ss.getLocalPort(), "x", "", "", trusting, WAIT_MS).close();
+            MqttClient.connect("mqtts://localhost:" + ss.getLocalPort(), "x", "", "", trusting, WAIT_MS, KEEP_ALIVE_SECONDS).close();
             CompletableFuture<Void> refused = serve(ss, l -> l.in.readAllBytes());
-            assertThrows(IOException.class, () -> MqttClient.connect("mqtts://127.0.0.1:" + ss.getLocalPort(), "x", "", "", trusting, WAIT_MS));
+            assertThrows(IOException.class, () -> MqttClient.connect("mqtts://127.0.0.1:" + ss.getLocalPort(), "x", "", "", trusting, WAIT_MS, KEEP_ALIVE_SECONDS));
             refused.handle((ok, e) -> null).get(WAIT_MS / 2, TimeUnit.MILLISECONDS);
         }
     }
@@ -359,8 +438,156 @@ class MqttTest {
         try (ServerSocket ss = listener()) {
             CompletableFuture<Void> closed = serve(ss, l -> l.in.readAllBytes());
             SSLSocketFactory usual = (SSLSocketFactory) SSLSocketFactory.getDefault();
-            assertThrows(IOException.class, () -> MqttClient.connect("mqtts://127.0.0.1:" + ss.getLocalPort(), "x", "", "", usual, shortWaitMs));
+            assertThrows(IOException.class, () -> MqttClient.connect("mqtts://127.0.0.1:" + ss.getLocalPort(), "x", "", "", usual, shortWaitMs, KEEP_ALIVE_SECONDS));
             closed.get(WAIT_MS / 2, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static MqttClient hurried(int port, int answerTimeoutMs, int keepAliveSeconds) throws IOException {
+        return MqttClient.connect("mqtt://127.0.0.1:" + port, "test", "", "", (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault(), answerTimeoutMs, keepAliveSeconds);
+    }
+
+    @Test
+    void aQuietClientShowsThatItIsStillThere() throws Exception {
+        try (ServerSocket ss = listener()) {
+            CompletableFuture<Void> served = serve(ss, l -> {
+                Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
+                l.send(ACCEPTED).expect(Packets.PINGREQ, new byte[0]);
+            });
+            try (MqttClient c = hurried(ss.getLocalPort(), WAIT_MS, 1)) {
+                served.get(WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+                assertFalse(c.isClosed() && c.error().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void aSubscriptionNobodyAnswersIsGivenUp() throws Exception {
+        try (ServerSocket ss = listener()) {
+            serve(ss, l -> {
+                Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
+                l.send(ACCEPTED);
+                assertEquals(Packets.SUBSCRIBE, Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED).kind());
+                l.expectEnd();
+            });
+            int shortWaitMs = 300;
+            try (MqttClient c = hurried(ss.getLocalPort(), shortWaitMs, KEEP_ALIVE_SECONDS)) {
+                assertEquals("mqtt: no acknowledgement from the broker", assertThrows(IOException.class, () -> c.subscribe("a")).getMessage());
+            }
+        }
+    }
+
+    @Test
+    void anAddressWithoutAPortUsesTheUsualOne() {
+        assertThrows(IOException.class, () -> MqttClient.connect("mqtt://192.0.2.1.invalid", "x", "", ""));
+        assertThrows(IOException.class, () -> MqttClient.connect("mqtts://192.0.2.1.invalid", "x", "", ""));
+    }
+
+    /** One client that never reads must not hold what everybody else is sent, nor its own thread for ever. */
+    @Test
+    void aClientThatNeverReadsIsLetGo() throws Exception {
+        try (Line stuck = connected("stuck"); org.jtak.util.KeptLog log = new org.jtak.util.KeptLog(Broker.class)) {
+            stuck.send(encode(Packets.SUBSCRIBE, 2, u16(1), str("big"), new byte[] {0})).expect(Packets.SUBACK, new byte[] {0, 1, 0});
+            byte[] large = new byte[PACKET_LIMIT / 2];
+            for (int i = 0; i < 2000 && !log.has("too slow"); i++) {
+                broker.publish("big", large);
+            }
+            assertTrue(log.has("too slow"), "every message was kept for a client that never reads");
+            stuck.send(encode(Packets.PINGREQ, 0));
+            long end = System.currentTimeMillis() + WAIT_MS;
+            while (broker.clients() > 0 && System.currentTimeMillis() < end) {
+                Thread.sleep(20);
+            }
+            assertEquals(0, broker.clients(), "a client that never reads was kept");
+        }
+    }
+
+    @Test
+    void anAnswerNobodyWaitsForIsIgnored() throws Exception {
+        try (ServerSocket ss = listener()) {
+            serve(ss, l -> {
+                Packets.read(l.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
+                l.send(ACCEPTED, encode(Packets.PUBACK, 0, u16(9)), encode(Packets.PINGRESP, 0), encode(Packets.PUBLISH, 0, str("t"), new byte[] {3})).expectEnd();
+            });
+            try (MqttClient c = client(ss.getLocalPort())) {
+                assertArrayEquals(new byte[] {3}, c.messages.poll(WAIT_MS, TimeUnit.MILLISECONDS).payload());
+            }
+        }
+    }
+
+    @Test
+    void givenSignInDetailsWinOverThoseInTheAddress() throws Exception {
+        List<String> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        broker.auth = (id, user, pass, remote) -> {
+            seen.add(user + "/" + pass);
+            return SignIn.NOBODY;
+        };
+        for (String address : List.of("mqtt://sam:secret@127.0.0.1:", "mqtt://sam@127.0.0.1:")) {
+            MqttClient.connect(address + port, "one", "", "").close();
+            MqttClient.connect(address + port, "two", "bo", "given").close();
+        }
+        assertEquals(List.of("sam/secret", "bo/given", "sam/", "bo/given"), seen);
+    }
+
+    @Test
+    void oneAccountIsDisconnectedAndOthersStay() throws Exception {
+        broker.auth = (id, user, pass, remote) -> new SignIn(user, () -> true);
+        try (MqttClient ann = MqttClient.connect("mqtt://Ann:x@127.0.0.1:" + port, "a", "", ""); MqttClient bo = MqttClient.connect("mqtt://bo:x@127.0.0.1:" + port, "b", "", "")) {
+            Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> broker.clients() == 2);
+            broker.disconnect("ann");
+            Interruptible.pauseUntil(Duration.ofMillis(WAIT_MS), () -> broker.clients() == 1);
+            assertEquals(1, broker.clients());
+            assertFalse(ann == bo);
+        }
+        new Broker().close();
+    }
+
+    @Test
+    void aClientThatSignsInWhileTheBrokerClosesIsLetGo() throws Exception {
+        broker.auth = (client, user, password, remote) -> {
+            broker.close();
+            return SignIn.NOBODY;
+        };
+        try (Line d = device().send(hello("MQTT", 4, CLEAN_SESSION, 60, str("late")))) {
+            assertThrows(IOException.class, () -> {
+                d.expect(Packets.CONNACK, new byte[] {0, 0});
+                Packets.read(d.in, PACKET_LIMIT, MemoryBudget.UNLIMITED);
+            }, "the client is still connected");
+        }
+    }
+
+    /** The same packet is sent again and again, so that the test itself needs little memory. */
+    @Test
+    void manyClientsThatNeverReadDoNotUseUpTheMemory() throws Exception {
+        byte[] large = new byte[broker.maxPacket];
+        long queued = 0;
+        List<Broker.Session> sessions = new ArrayList<>();
+        try (ServerSocket far = new ServerSocket(0, STUCK_CLIENTS, InetAddress.getLoopbackAddress())) {
+            for (int i = 0; i < STUCK_CLIENTS; i++) {
+                Broker.Session stuck = new Broker.Session(new Socket(far.getInetAddress(), far.getLocalPort()), "stuck", "", SignIn.NOBODY);
+                while (stuck.out.offer(new Outbox.Sized<>(large, large.length))) {
+                    queued += large.length;
+                }
+                sessions.add(stuck);
+            }
+        }
+        sessions.forEach(Broker.Session::close);
+        assertTrue(queued > 0 && queued < Runtime.getRuntime().maxMemory() / 2, queued + " bytes wait for clients that never read");
+    }
+
+    /** A message waits for room in the queue of a slow client, which never comes once the client is gone. */
+    @Test
+    void nothingWaitsForAClientThatIsGone() throws Exception {
+        try (ServerSocket far = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Broker.Session gone = new Broker.Session(new Socket(far.getInetAddress(), far.getLocalPort()), "gone", "", SignIn.NOBODY);
+            while (gone.out.offer(new Outbox.Sized<>(ACCEPTED, ACCEPTED.length))) {
+                continue;
+            }
+            gone.close();
+            java.time.Instant began = java.time.Instant.now();
+            gone.send(ACCEPTED);
+            assertTrue(java.time.Duration.between(began, java.time.Instant.now()).toMillis() < 1000, "sending to a client that is gone takes long");
+            assertEquals(0, gone.out.size());
         }
     }
 }

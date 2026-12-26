@@ -5,7 +5,10 @@ import org.jtak.http.HttpServer;
 import org.jtak.http.Response;
 import org.jtak.net.Tls;
 import org.jtak.pki.Acme;
+import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 import org.jtak.util.PrivateFiles;
 
@@ -74,7 +77,7 @@ public final class LetsEncrypt {
         List<String> out = new ArrayList<>();
         for (String d : Json.strings(cfg(), "domains")) {
             String n = d.strip().toLowerCase(Locale.ROOT);
-            if (n.matches("(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z][a-z0-9-]{0,62}") && !out.contains(n)) {
+            if (n.matches("(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?") && !out.contains(n)) {
                 out.add(n);
             }
         }
@@ -83,7 +86,7 @@ public final class LetsEncrypt {
 
     /** The key authorization for an http-01 token while a request is running, or null. */
     public String challenge(String token) {
-        return token == null ? null : challenges.get(token);
+        return challenges.get(token);
     }
 
     private void useNextKey() throws IOException {
@@ -130,21 +133,18 @@ public final class LetsEncrypt {
         }
     }
 
+    /** Whether devices that trust only public authorities accept this server under a name. */
+    public boolean covers(String host) {
+        X509Certificate c = current;
+        return c != null && org.jtak.util.Hosts.isDnsName(host) && Tls.Keys.covers(c, List.of(new javax.net.ssl.SNIHostName(host)));
+    }
+
     private boolean needed() {
         X509Certificate c = current;
         if (c == null || c.getNotAfter().toInstant().isBefore(Instant.now().plus(Duration.ofDays(RENEW_BEFORE_DAYS)))) {
             return true;
         }
-        for (String d : domains()) {
-            try {
-                if (!Tls.Keys.covers(c, List.of(new javax.net.ssl.SNIHostName(d)))) {
-                    return true;
-                }
-            } catch (IllegalArgumentException e) {
-                return true;
-            }
-        }
-        return false;
+        return !domains().stream().allMatch(d -> Tls.Keys.covers(c, List.of(new javax.net.ssl.SNIHostName(d))));
     }
 
     private static KeyPair ecKey() throws GeneralSecurityException {
@@ -192,6 +192,12 @@ public final class LetsEncrypt {
         return ctx;
     }
 
+    /** The address of the certificate authority in these settings, which is Let's Encrypt unless they name another. */
+    public static String directory(Map<String, Object> settings) {
+        String named = Json.str(settings, "directory", "").strip();
+        return named.isEmpty() ? Acme.LETS_ENCRYPT : named;
+    }
+
     /** Requests a certificate when one is due, or always when forced, returning an error message or empty. */
     public String renew(boolean force) {
         if (!enabled()) {
@@ -222,13 +228,12 @@ public final class LetsEncrypt {
                     }, () -> 0, guard);
                     helper.start();
                 } catch (IOException e) {
-                    return fail("port " + port + " is needed for Let's Encrypt validation: " + e.getMessage());
+                    return fail("port " + port + " is needed for Let's Encrypt validation: " + Failures.reason(e));
                 }
             }
-            String dir = Json.str(cfg(), "directory", "").strip();
             Acme acme =
                     new Acme(
-                            dir.isEmpty() ? Acme.LETS_ENCRYPT : dir,
+                            directory(cfg()),
                             accountKey(),
                             Json.str(cfg(), "email", ""),
                             trust());
@@ -251,14 +256,10 @@ public final class LetsEncrypt {
             LOG.info("Let's Encrypt certificate installed for " + names + ", expires " + current.getNotAfter().toInstant());
             return "";
         } catch (IOException | GeneralSecurityException | RuntimeException e) {
-            return fail(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            return fail(Failures.reason(e));
         } finally {
             if (helper != null) {
-                try {
-                    helper.close();
-                } catch (Exception e) {
-                    LOG.log(Level.FINE, "challenge listener close failed", e);
-                }
+                Closing.quietly(helper);
             }
             running = false;
         }
@@ -276,20 +277,8 @@ public final class LetsEncrypt {
                 "lastTry", lastTry == null ? "" : lastTry.toString());
         X509Certificate c = current;
         if (c != null) {
-            List<String> names = new ArrayList<>();
-            try {
-                if (c.getSubjectAlternativeNames() != null) {
-                    for (List<?> san : c.getSubjectAlternativeNames()) {
-                        if (san.size() > 1 && Integer.valueOf(2).equals(san.get(0))) {
-                            names.add(String.valueOf(san.get(1)));
-                        }
-                    }
-                }
-            } catch (java.security.cert.CertificateParsingException e) {
-                LOG.fine("could not read certificate names");
-            }
             out.put("expires", c.getNotAfter().toInstant().toString());
-            out.put("names", names);
+            out.put("names", CertAuthority.dnsNamesOf(c));
             out.put("issuer", c.getIssuerX500Principal().getName());
         }
         return out;

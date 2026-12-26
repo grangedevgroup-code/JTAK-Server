@@ -1,7 +1,7 @@
 import { btn, field, h, panel, table } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api, requireUploaded, session } from "../session.js";
+import { api, requireAccepted, session } from "../session.js";
 
 function xmlText(node, name) {
   const c = node.getElementsByTagName(name)[0];
@@ -137,7 +137,6 @@ function uploadTemplatePanel(act) {
           onsubmit: (e) => {
             e.preventDefault();
             const f = csv.files[0];
-            if (!f) return;
             act(async () => {
               const r = await fetch(
                 "/Marti/api/excheck/template?clientUid=JTAK-WEB-" +
@@ -153,7 +152,7 @@ function uploadTemplatePanel(act) {
                   body: f,
                 },
               );
-              await requireUploaded(r);
+              await requireAccepted(r);
             }, "Template saved.");
           },
         },

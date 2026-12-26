@@ -32,8 +32,8 @@ async function voiceSettingsPanel() {
           onsubmit: async (e) => {
             e.preventDefault();
             try {
-              await changeConfig((next) => {
-                next.voice = Object.assign({}, voice, {
+              await changeConfig(cfg, (next) => {
+                next.voice = Object.assign({}, next.voice, {
                   enabled: on.checked,
                   port: Number(port.value) || DEFAULT_PORT.voice,
                   anonymous: guests.checked,
@@ -127,7 +127,7 @@ export async function pageVoice() {
                   : "",
             ],
           ],
-          v.users,
+          v.users || [],
           "Nobody is on voice.",
         ),
         btn("Refresh", { onclick: route }),

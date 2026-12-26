@@ -10,12 +10,10 @@ import java.util.Map;
 /** Session descriptions (RFC 8866) as RTSP publishers send them and players read them. */
 public final class Sdp {
     private static final int MAX_PAYLOAD_TYPE = 127;
-    // Static RTP payload types and their codecs, where the audio ones run on an 8 kHz clock and the rest on 90 kHz.
+    // Static RTP payload types and their codecs.
     private static final Map<Integer, String> STATIC_CODECS =
             Map.of(0, "PCMU", 8, "PCMA", 14, "MPA", 26, "JPEG", 32, "MPV", 33, "MP2T");
-    private static final java.util.Set<Integer> EIGHT_KHZ_TYPES = java.util.Set.of(0, 8, 9);
-    private static final int AUDIO_CLOCK_HZ = 8000;
-    private static final int VIDEO_CLOCK_HZ = 90000;
+
     private Sdp() {
     }
 
@@ -24,8 +22,6 @@ public final class Sdp {
         public String media = "";
         public int payloadType;
         public String codec = "";
-        public int clockRate;
-        public int channels;
         public final Map<String, String> fmtp = new LinkedHashMap<>();
         public String control = "";
         public final List<String> lines = new ArrayList<>();
@@ -75,7 +71,7 @@ public final class Sdp {
                 Track t = tracks.get(i);
                 b.append("m=").append(t.media).append(" 0 RTP/AVP ").append(t.payloadType).append("\r\n");
                 for (String l : t.lines) {
-                    if (!l.startsWith("a=control:") && !l.startsWith("a=range")) {
+                    if (!l.startsWith("a=range")) {
                         b.append(l).append("\r\n");
                     }
                 }
@@ -122,10 +118,7 @@ public final class Sdp {
             } else if (key == 'a' && val.startsWith("rtpmap:")) {
                 String[] f = val.substring(7).trim().split("\\s+");
                 if (f.length == 2) {
-                    String[] parts = f[1].split("/");
-                    cur.codec = parts[0].toUpperCase(Locale.ROOT);
-                    cur.clockRate = parts.length > 1 ? parseInt(parts[1]) : 0;
-                    cur.channels = parts.length > 2 ? parseInt(parts[2]) : 0;
+                    cur.codec = f[1].split("/", -1)[0].toUpperCase(Locale.ROOT);
                 }
                 cur.lines.add(line);
             } else if (key == 'a' && val.startsWith("fmtp:")) {
@@ -148,21 +141,10 @@ public final class Sdp {
             throw new IllegalArgumentException("the description has no media");
         }
         for (Track t : d.tracks) {
-            if (t.clockRate == 0) {
-                t.clockRate = EIGHT_KHZ_TYPES.contains(t.payloadType) ? AUDIO_CLOCK_HZ : VIDEO_CLOCK_HZ;
-            }
             if (t.codec.isEmpty()) {
                 t.codec = STATIC_CODECS.getOrDefault(t.payloadType, "");
             }
         }
         return d;
-    }
-
-    private static int parseInt(String s) {
-        try {
-            return Integer.parseInt(s.strip());
-        } catch (NumberFormatException e) {
-            return 0;
-        }
     }
 }

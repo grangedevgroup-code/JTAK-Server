@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.jtak.auth.Accounts;
+import org.jtak.http.TestRequests;
+import org.jtak.http.Response;
 import org.jtak.auth.Bcrypt;
 import org.jtak.core.Client;
 import org.jtak.pki.CertAuthority;
@@ -32,6 +34,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 /** Tries to get past two-step sign-in, password changes and account removal. */
@@ -343,5 +346,60 @@ class AccountSecurityTest {
         if (Files.getFileStore(file).supportsFileAttributeView("posix")) {
             assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
         }
+    }
+
+    private static int signIn(String from, String path, Map<String, Object> body) throws Exception {
+        return answer(from, path, body).status;
+    }
+
+    private static Response answer(String from, String path, Map<String, Object> body) throws Exception {
+        return server.api().handle(TestRequests.from(from, "POST", path, Map.of("content-type", "application/json"), Json.write(body).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String challenge(String from) throws Exception {
+        Response r = answer(from, "/api/login", Json.map("username", ADMIN, "password", PASSWORD));
+        return Json.str(Json.parseObject(new String(r.body, StandardCharsets.UTF_8)), "challenge", "");
+    }
+
+    /** Someone who knows a password must not be able to try every code from ever new addresses. */
+    @Test
+    void wrongCodesAreCountedForTheAccountFromEveryAddress() throws Exception {
+        String secret = server.accounts.get(ADMIN).totp();
+        String last = "";
+        for (int tries = 0; tries < 20; tries++) {
+            String from = "2001:db8:" + tries + ":0:0:0:0:1";
+            last = tries % 5 == 0 ? challenge(from) : last;
+            assertEquals(401, signIn(from, "/api/login/verify", Json.map("challenge", last, "code", "000000")), "try " + tries);
+        }
+        String fresh = challenge("2001:db8:99:0:0:0:0:1");
+        String right = Accounts.totp(secret, Instant.now().getEpochSecond() / 30);
+        assertEquals(429, signIn("2001:db8:99:0:0:0:0:1", "/api/login/verify", Json.map("challenge", fresh, "code", right)), "the account took a code after 20 wrong ones");
+    }
+
+    /** Changes the password in the middle of the next sign-in, after the old one was checked. */
+    private static void changePasswordDuringSignIn(String user) {
+        java.util.function.Predicate<String> usual = server.directory.usesSecondStep;
+        server.directory.usesSecondStep = name -> {
+            if (name.equals(user)) {
+                server.directory.usesSecondStep = usual;
+                server.directory.setPassword(user, "changedpass" + user);
+            }
+            return usual.test(name);
+        };
+    }
+
+    @Test
+    void aTokenAskedForWhileThePasswordChangesIsNotGiven() throws Exception {
+        server.directory.putUser("racer", "racerpass1", false, GROUPS, GROUPS);
+        changePasswordDuringSignIn("racer");
+        HttpResponse<String> grant = call("POST", "/oauth/token?grant_type=password&username=racer&password=racerpass1", "", "");
+        assertEquals(401, grant.statusCode(), grant.body());
+        server.directory.setPassword("racer", "racerpass1");
+        changePasswordDuringSignIn("racer");
+        HttpResponse<String> access = call("GET", "/token/access", ServerTest.basic("racer", "racerpass1"), null);
+        assertEquals(401, access.statusCode(), access.body());
+        List<Map<String, Object>> kept = org.jtak.store.Collection.find(server.dataDir.resolve("db"), "oauth-tokens.jsonl").values().stream()
+                .filter(token -> "racer".equals(token.get("user"))).toList();
+        assertEquals(List.of(), kept, "a token of the old password was kept");
     }
 }

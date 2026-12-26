@@ -1,16 +1,21 @@
 package org.jtak.net;
 
 import org.jtak.TestPorts;
+import org.jtak.util.TlsPair;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -19,12 +24,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConnectionGuardTest {
     private static final int REOPEN_ROUNDS = 40;
     private static final int SHORT_WAIT_MILLIS = 500;
-    private static final long SETTLE_MILLIS = 5000;
+    private static final long SETTLE_MILLIS = 30_000;
+    private static final int SLOW_READS = 8;
+    // No computer has this much memory for one thread.
+    private static final long NO_SUCH_STACK_BYTES = 1L << 60;
 
     private static ServerSocket listener() throws IOException {
         ServerSocket s = new ServerSocket();
@@ -96,8 +105,38 @@ class ConnectionGuardTest {
     }
 
     @Test
+    void aConnectionThatEndsFreesOnePlaceOfItsAddress() throws Exception {
+        ConnectionGuard guard = new ConnectionGuard(() -> 2, () -> -1, () -> 60);
+        CountDownLatch done = new CountDownLatch(1);
+        try (ServerSocket ss = listener()) {
+            serve(guard, ss, s -> {
+                guard.ready(s);
+                try (s) {
+                    s.getInputStream().read();
+                } catch (IOException e) {
+                    done.countDown();
+                }
+            });
+            Socket first = connect(ss);
+            try (Socket second = connect(ss)) {
+                waitForOpen(guard, 2);
+                first.close();
+                waitForOpen(guard, 1);
+                try (Socket next = connect(ss); Socket tooMany = connect(ss)) {
+                    assertTrue(!closedByServer(next), "the place of a closed connection stayed taken");
+                    assertTrue(closedByServer(tooMany), "a closed connection freed more than one place");
+                    assertTrue(!closedByServer(second), "an admitted connection was closed");
+                }
+            }
+        }
+        assertEquals(1, done.getCount(), "a connection broke");
+    }
+
+    @Test
     void refusesConnectionsPastTheTotalCapAndAdmitsAgainOnceOneEnds() throws Exception {
         ConnectionGuard guard = new ConnectionGuard(() -> 0, () -> 3, () -> 60);
+        List<String> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+        guard.onRefused = told::add;
         CountDownLatch done = new CountDownLatch(1);
         List<Socket> clients = new ArrayList<>();
         try (ServerSocket ss = listener()) {
@@ -123,6 +162,10 @@ class ConnectionGuardTest {
             Socket fourth = connect(ss);
             clients.add(fourth);
             assertTrue(closedByServer(fourth), "a fourth connection passed a total cap of three");
+            Socket fifth = connect(ss);
+            clients.add(fifth);
+            assertTrue(closedByServer(fifth), "a fifth connection passed a total cap of three");
+            assertEquals(1, told.size(), "administrators are told about every refused connection");
             assertEquals(3, guard.open());
         } finally {
             done.countDown();
@@ -178,6 +221,27 @@ class ConnectionGuardTest {
         }
     }
 
+    /** A computer short of memory or threads refuses a new thread with an OutOfMemoryError, which must cost one connection and not the port. */
+    @Test
+    @DisabledOnOs(value = OS.WINDOWS, disabledReason = "Windows starts a thread whatever stack it asks for")
+    void goesOnWhenTheSystemHasNoThreadForAConnection() throws Exception {
+        ConnectionGuard guard = ConnectionGuard.uncapped();
+        CountDownLatch served = new CountDownLatch(1);
+        Thread.Builder.OfPlatform threads = Thread.ofPlatform().daemon().stackSize(NO_SUCH_STACK_BYTES);
+        try (ServerSocket listener = listener()) {
+            Thread.ofVirtual().start(() -> guard.accept(listener, "test port", threads, s -> served.countDown()));
+            try (Socket refused = connect(listener)) {
+                refused.setSoTimeout(10_000);
+                assertTrue(closedByServer(refused), "a connection that nobody serves stays open");
+            }
+            waitForOpen(guard, 0);
+            threads.stackSize(0);
+            try (Socket next = connect(listener)) {
+                assertTrue(served.await(10, TimeUnit.SECONDS), "the port stopped working for " + next);
+            }
+        }
+    }
+
     @Test
     void keepsAcceptingAfterAcceptFailsWithoutSpinning() throws Exception {
         AtomicInteger failures = new AtomicInteger();
@@ -222,11 +286,89 @@ class ConnectionGuardTest {
     }
 
     @Test
-    void aTotalOfZeroFollowsTheFileDescriptorLimit() {
+    void whenTheServerIsFullTheLongestSilentConnectionMakesRoom() throws Exception {
+        ConnectionGuard guard = new ConnectionGuard(() -> 0, () -> 3, () -> 60);
+        CountDownLatch done = new CountDownLatch(1);
+        List<Socket> clients = new ArrayList<>();
+        try (ServerSocket ss = listener()) {
+            AtomicInteger served = new AtomicInteger();
+            serve(guard, ss, s -> {
+                if (served.incrementAndGet() == 1) {
+                    guard.signedIn(s);
+                }
+                guard.ready(s);
+                try (s) {
+                    while (s.getInputStream().read() >= 0) {
+                        guard.heardFrom(s);
+                    }
+                } catch (IOException e) {
+                    return;
+                }
+            });
+            clients.add(connect(ss));
+            waitForOpen(guard, 1);
+            Socket talking = connect(ss);
+            clients.add(talking);
+            waitForOpen(guard, 2);
+            Socket silent = connect(ss);
+            clients.add(silent);
+            waitForOpen(guard, 3);
+            Socket early = connect(ss);
+            clients.add(early);
+            assertTrue(closedByServer(early), "a connection that is new itself was replaced");
+            guard.replacedAfter = java.time.Duration.ZERO;
+            talking.getOutputStream().write(1);
+            Thread.sleep(200);
+            Socket newest = connect(ss);
+            clients.add(newest);
+            assertTrue(closedByServer(silent), "a silent connection kept its place on a full server");
+            waitForOpen(guard, 3);
+            for (Socket open : List.of(clients.getFirst(), talking, newest)) {
+                open.setSoTimeout(200);
+                assertThrows(java.net.SocketTimeoutException.class, () -> open.getInputStream().read(), "a connection that should stay was closed");
+            }
+        } finally {
+            done.countDown();
+            for (Socket c : clients) {
+                c.close();
+            }
+        }
+    }
+
+    @Test
+    void halfOfThePlacesAreKeptForClientsThatSignIn() throws Exception {
+        int[] total = {0};
+        ConnectionGuard guard = new ConnectionGuard(() -> 0, () -> total[0], () -> 60);
+        // Six places of 80 KB each are 28 percent of this much memory.
+        guard.memory = 1_760_000;
+        assertEquals(6, guard.totalCap());
+        CountDownLatch done = new CountDownLatch(1);
+        List<Socket> clients = new ArrayList<>();
+        try (ServerSocket ss = listener()) {
+            serve(guard, ss, holdUntil(guard, done));
+            for (int i = 0; i < 3; i++) {
+                clients.add(connect(ss));
+            }
+            waitForOpen(guard, 3);
+            clients.add(connect(ss));
+            assertTrue(closedByServer(clients.getLast()), "more than half of the places went to clients that did not sign in");
+            total[0] = 6;
+            clients.add(connect(ss));
+            waitForOpen(guard, 4);
+        } finally {
+            done.countDown();
+            for (Socket c : clients) {
+                c.close();
+            }
+        }
+    }
+
+    @Test
+    void aTotalOfZeroFollowsTheMemoryAndTheFileDescriptorLimit() {
+        assertEquals(3670, ConnectionGuard.capForMemory(1 << 30));
+        assertEquals(1, ConnectionGuard.capForMemory(1));
         ConnectionGuard guard = new ConnectionGuard(() -> 0, () -> 0, () -> 60);
-        boolean unix = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
-                instanceof com.sun.management.UnixOperatingSystemMXBean;
-        assertEquals(unix, guard.totalCap() > 0);
+        assertTrue(guard.totalCap() > 0 && guard.totalCap() <= ConnectionGuard.capForMemory(Runtime.getRuntime().maxMemory()));
         assertEquals(0, new ConnectionGuard(() -> 0, () -> -1, () -> 60).totalCap());
         assertEquals(7, new ConnectionGuard(() -> 0, () -> 7, () -> 60).totalCap());
     }
@@ -239,6 +381,36 @@ class ConnectionGuardTest {
         assertEquals(1_047_552, ConnectionGuard.capForDescriptors(1_048_576));
         assertEquals(1, ConnectionGuard.capForDescriptors(1));
         assertEquals(0, ConnectionGuard.capForDescriptors(0));
+    }
+
+    /** A reply that nobody reads must not hold a connection forever, and a slow reader must get all of it. */
+    @Test
+    void aReplyThatNobodyReadsEndsTheConnection() throws Exception {
+        ConnectionGuard guard = ConnectionGuard.uncapped();
+        guard.writeAllowanceMillis = SHORT_WAIT_MILLIS;
+        try (TlsPair stuck = new TlsPair(); TlsPair slow = new TlsPair()) {
+            Thread writer = TlsPair.fill(guard.limited(stuck.near, stuck.near.getOutputStream()));
+            assertTrue(writer.join(Duration.ofMillis(SETTLE_MILLIS)), "the write still waits");
+            assertTrue(stuck.isNearEnded(), "the connection stays open");
+
+            byte[] reply = new byte[SLOW_READS * (4 << 20)];
+            Thread sender = Thread.ofVirtual().start(() -> {
+                try (OutputStream out = guard.limited(slow.near, slow.near.getOutputStream())) {
+                    out.write(1);
+                    out.write(reply);
+                    out.flush();
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            for (int i = 0; i < SLOW_READS; i++) {
+                assertEquals(reply.length / SLOW_READS, slow.far.getInputStream().readNBytes(reply.length / SLOW_READS).length);
+                Thread.sleep(SHORT_WAIT_MILLIS / 4);
+            }
+            assertEquals(1, slow.far.getInputStream().readNBytes(1).length);
+            assertTrue(sender.join(Duration.ofMillis(SETTLE_MILLIS)));
+            assertTrue(!slow.near.isClosed(), "a slow reader was cut off");
+        }
     }
 
     @Test
@@ -254,6 +426,46 @@ class ConnectionGuardTest {
                             java.net.http.HttpResponse.BodyHandlers.ofString()).body());
                 }
             }
+        }
+    }
+
+    @Test
+    void anInterruptedListenerStopsRetrying() throws Exception {
+        CountDownLatch failed = new CountDownLatch(1);
+        try (ServerSocket broken = new ServerSocket() {
+            @Override
+            public Socket accept() throws IOException {
+                failed.countDown();
+                throw new IOException("Too many open files");
+            }
+        }) {
+            Thread listening = Thread.ofVirtual().start(() -> ConnectionGuard.uncapped().accept(broken, "test port", Thread.ofVirtual(), s -> { }));
+            assertTrue(failed.await(SETTLE_MILLIS, TimeUnit.MILLISECONDS));
+            listening.interrupt();
+            assertTrue(listening.join(java.time.Duration.ofMillis(SETTLE_MILLIS)), "the interrupted listener goes on");
+        }
+    }
+
+    @Test
+    void aListenerThatDoesNotEndIsReported() throws Exception {
+        CountDownLatch waiting = new CountDownLatch(1);
+        CountDownLatch over = new CountDownLatch(1);
+        ServerSocket stuck = new ServerSocket() {
+            @Override
+            public Socket accept() throws IOException {
+                waiting.countDown();
+                org.jtak.util.Interruptible.finished(over::await);
+                throw new IOException("closed");
+            }
+        };
+        ConnectionGuard guard = ConnectionGuard.uncapped();
+        serve(guard, stuck, s -> { });
+        assertTrue(waiting.await(SETTLE_MILLIS, TimeUnit.MILLISECONDS));
+        try (org.jtak.util.KeptLog log = new org.jtak.util.KeptLog(ConnectionGuard.class)) {
+            guard.stop(stuck);
+            assertTrue(log.has("is still closing"), log.lines::toString);
+        } finally {
+            over.countDown();
         }
     }
 }

@@ -4,12 +4,18 @@ import org.jtak.Server;
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.cot.StreamReader;
+import org.jtak.net.ConnectionThreads;
 import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.proto.TakProto;
 import org.jtak.store.Collection;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.PrivateFiles;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -39,7 +45,9 @@ import javax.net.ssl.SSLSocket;
 
 /** Two-way links to other TAK servers that connect as a client with a certificate from a link code. */
 public final class Links {
-    private static final int LINK_READ_TIMEOUT_MS = 5 * 60_000;
+    // A link is closed and made again when the other server has sent nothing for this long.
+    private static final Duration LONGEST_SILENCE = Duration.ofMinutes(5);
+    int readTimeoutMs = (int) LONGEST_SILENCE.toMillis();
 
     private static final int MAX_SLUG_CHARS = 40;
     // Reconnects wait from 5 seconds, doubling up to 5 minutes.
@@ -116,7 +124,7 @@ public final class Links {
             throw new IllegalArgumentException("a user named " + user + " already exists and is not a server link; choose another name");
         }
         List<String> g;
-        if (groups != null && !groups.isEmpty()) {
+        if (!groups.isEmpty()) {
             g = groups;
         } else if (existing != null) {
             g = existing.inGroups();
@@ -147,7 +155,7 @@ public final class Links {
     }
 
     /** Adds a link from a code made by this or another compatible server and starts it. */
-    public Map<String, Object> join(String code, String name, List<String> groups) throws IOException {
+    public synchronized Map<String, Object> join(String code, String name, List<String> groups) throws IOException {
         String compact = code == null ? "" : code.replaceAll("\\s+", "");
         String body = null;
         for (String p : ACCEPTED_PREFIXES) {
@@ -182,7 +190,7 @@ public final class Links {
         if (server.directory.issued(cert)) {
             throw new IllegalArgumentException("this link code was made on this server; use it on the other server");
         }
-        String base = slug(name == null || name.isBlank() ? Json.str(lc, "server", "") : name);
+        String base = slug(name.isBlank() ? Json.str(lc, "server", "") : name);
         if (base.isEmpty()) {
             base = "link";
         }
@@ -197,7 +205,7 @@ public final class Links {
         org.jtak.util.PrivateFiles.write(certFile, certPem);
         Files.writeString(caFile, caPem);
         Map<String, Object> cfg = Json.map("name", linkName, "url", url, "enabled", true, "direction", "both",
-                "groups", groups == null ? List.of() : new ArrayList<>(groups), "certFile", certFile.toString(),
+                "groups", new ArrayList<>(groups), "certFile", certFile.toString(),
                 "trustFile", caFile.toString(), "noPresence", false, "created", Instant.now().toString());
         links.put(linkName, cfg);
         launch(cfg);
@@ -214,8 +222,8 @@ public final class Links {
             if (r != null) {
                 stop(r);
             }
-            deleteQuietly(Json.str(cfg, "certFile", ""));
-            deleteQuietly(Json.str(cfg, "trustFile", ""));
+            discard(Json.str(cfg, "certFile", ""));
+            discard(Json.str(cfg, "trustFile", ""));
             return true;
         }
         String user = name.toLowerCase(Locale.ROOT);
@@ -223,27 +231,14 @@ public final class Links {
             return false;
         }
         invites.delete(user);
-        for (Map<String, Object> c : server.directory.certificates()) {
-            if (user.equalsIgnoreCase(Json.str(c, "user", ""))) {
-                server.directory.revoke(Json.str(c, "serial", ""));
-            }
-        }
-        for (Client c : server.broker.clients()) {
-            if (c.identity() != null && user.equalsIgnoreCase(c.identity().name())) {
-                c.close();
-            }
-        }
+        // This also revokes the certificates of the account, which ends its connections.
         server.directory.deleteUser(user);
         return true;
     }
 
-    private static void deleteQuietly(String path) {
-        try {
-            if (!path.isEmpty()) {
-                Files.deleteIfExists(Path.of(path));
-            }
-        } catch (IOException e) {
-            LOG.log(Level.FINE, "could not delete " + path, e);
+    private static void discard(String path) {
+        if (!path.isEmpty()) {
+            PrivateFiles.discard(Path.of(path));
         }
     }
 
@@ -262,12 +257,7 @@ public final class Links {
         }
         for (Map<String, Object> inv : invites.values()) {
             String user = Json.str(inv, "user", "");
-            Client live = null;
-            for (Client c : server.broker.clients()) {
-                if (c.relay && c.identity() != null && user.equalsIgnoreCase(c.identity().name())) {
-                    live = c;
-                }
-            }
+            Client live = server.broker.clients().stream().filter(c -> c.relay).filter(c -> user.equalsIgnoreCase(c.identity().name())).findAny().orElse(null);
             out.add(Json.map("name", user, "url", live == null ? "" : live.remote, "role", "invited",
                     "direction", "both", "enabled", true, "state", live == null ? "waiting" : "connected", "error", "",
                     "since", live == null ? Json.str(inv, "created", "") : live.connected.toString(), "attempts", 0,
@@ -279,11 +269,11 @@ public final class Links {
 
     private void launch(Map<String, Object> cfg) {
         Run r = new Run(cfg);
-        Run old = running.put(Json.str(cfg, "name", ""), r);
-        if (old != null) {
-            stop(old);
+        running.put(Json.str(cfg, "name", ""), r);
+        if (closed.get()) {
+            stop(r);
         }
-        Thread.ofVirtual().name("link-" + Json.str(cfg, "name", "")).start(() -> run(r));
+        ConnectionThreads.named("link-" + Json.str(cfg, "name", "")).start(Interruptible.loop(() -> run(r)));
     }
 
     private static void stop(Run r) {
@@ -328,37 +318,28 @@ public final class Links {
         return new Identity("link:" + Json.str(cfg, "name", ""), false, g, g, "link");
     }
 
-    private void run(Run r) {
+    private void run(Run r) throws InterruptedException {
         long backoff = 0;
         String name = Json.str(r.cfg, "name", "");
-        while (!r.isStopped() && !closed.get()) {
+        while (!r.isStopped()) {
             r.attempts++;
             try {
                 session(r);
-                if (!r.isStopped()) {
-                    r.state = "retrying";
-                    r.error = "the other server closed the connection";
-                }
+                r.state = "retrying";
+                r.error = "the other server closed the connection";
                 backoff = 0;
             } catch (IOException | GeneralSecurityException | RuntimeException e) {
                 if (r.state.equals("connected")) {
                     backoff = 0;
                 }
                 r.state = "retrying";
-                r.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                r.error = Failures.reason(e);
                 r.since = Instant.now();
                 LOG.log(Level.FINE, "server link " + name + " failed", e);
             }
             r.closeSocket();
             backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
-            try {
-                for (long waited = 0; waited < backoff * 10 && !r.isStopped() && !closed.get(); waited++) {
-                    Thread.sleep(100);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+            Interruptible.pauseUntil(Duration.ofSeconds(backoff), r::isStopped);
         }
         r.state = "stopped";
     }
@@ -367,7 +348,7 @@ public final class Links {
         Target t = target(Json.str(r.cfg, "url", ""));
         Socket s = connect(r, t);
         s.setTcpNoDelay(true);
-        s.setSoTimeout(LINK_READ_TIMEOUT_MS);
+        s.setSoTimeout(readTimeoutMs);
         OutputStream out = s.getOutputStream();
         Object writeLock = new Object();
         String direction = Json.str(r.cfg, "direction", "both");
@@ -385,7 +366,7 @@ public final class Links {
         r.since = Instant.now();
         LOG.info("server link " + c.callsign + " connected to " + c.remote);
         boolean presence = !Json.bool(r.cfg, "noPresence", false);
-        Thread keepAlive = Thread.ofVirtual().start(() -> keepAlive(c, out, writeLock, presence));
+        Thread keepAlive = Thread.ofVirtual().start(Interruptible.loop(() -> keepAlive(c, out, writeLock, presence)));
         try {
             readEvents(s, c, direction);
         } finally {
@@ -403,10 +384,11 @@ public final class Links {
             javax.net.ssl.SSLParameters p = ss.getSSLParameters();
             p.setEndpointIdentificationAlgorithm("HTTPS");
             ss.setSSLParameters(p);
-            ss.setSoTimeout(LINK_READ_TIMEOUT_MS);
+            ss.setSoTimeout(readTimeoutMs);
             ss.startHandshake();
             return ss;
         }
+        server.config().checkPlain("the link to tcp://" + t.host() + ":" + t.port());
         Socket s = new Socket();
         r.use(s);
         s.connect(new InetSocketAddress(t.host(), t.port()), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
@@ -434,16 +416,12 @@ public final class Links {
 
             @Override
             public void close() {
-                try {
-                    s.close();
-                } catch (IOException e) {
-                    LOG.log(Level.FINEST, "link socket close failed", e);
-                }
+                Closing.quietly(s);
             }
         };
     }
 
-    private void keepAlive(Client c, OutputStream out, Object writeLock, boolean presence) {
+    void keepAlive(Client c, OutputStream out, Object writeLock, boolean presence) throws InterruptedException {
         try {
             for (long tick = 0; !c.isClosed(); tick++) {
                 if (tick % 60 == 0 && presence) {
@@ -457,14 +435,18 @@ public final class Links {
                 Thread.sleep(1000);
             }
         } catch (IOException e) {
+            LOG.log(Level.FINE, "server link " + c.callsign + " could not be written to", e);
             c.close();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
     }
 
     private void readEvents(Socket s, Client c, String direction) throws IOException {
-        StreamReader reader = new StreamReader(s.getInputStream(), server.config().maxMessageBytes);
+        try (MemoryBudget.Holding memory = MemoryBudget.SERVER.holding(c::close)) {
+            readEvents(new StreamReader(s.getInputStream(), server.config().maxMessageBytes, memory), c, direction);
+        }
+    }
+
+    private void readEvents(StreamReader reader, Client c, String direction) throws IOException {
         while (!c.isClosed()) {
             StreamReader.Frame f = reader.next();
             if (f == null) {
@@ -482,7 +464,7 @@ public final class Links {
                 c.lastSeen = Instant.now();
                 continue;
             }
-            server.broker.receiveFederated(c, e, c.identity().inGroups(), 1, false);
+            server.broker.receiveFederated(c, e, c.identity().inGroups(), 1, List.of(), false);
         }
     }
 

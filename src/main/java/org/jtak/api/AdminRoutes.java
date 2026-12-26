@@ -18,6 +18,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BinaryOperator;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.FULL_SIGN_IN;
@@ -67,12 +68,12 @@ final class AdminRoutes {
         r.add("GET", "/api/ca.pem", SIGNED_IN, q -> Response.bytes(200, "application/x-pem-file",
                 Pem.certificate(api.server.ca.cert()).getBytes(StandardCharsets.US_ASCII)).attachment("ca.pem"));
         r.add("GET", "/api/packages/{kind}", PUBLIC, q -> {
-            boolean repo = !List.of("tcp", "enroll", "cert").contains(q.param("kind"));
-            Response denied = api.guard(q, repo ? USER : FULL_SIGN_IN);
+            Packages.Kind kind = Packages.Kind.of(q.param("kind"));
+            Response denied = api.guard(q, kind == null ? USER : FULL_SIGN_IN);
             if (denied != null) {
                 return denied;
             }
-            return repo ? api.pluginRoutes.repoFile("", q.param("kind")) : connectionPackage(q);
+            return kind == null ? api.pluginRoutes.repoFile("", q.param("kind")) : connectionPackage(q, kind);
         });
         r.add("POST", "/api/package/link", FULL_SIGN_IN, this::packageLink);
         r.add("GET", "/api/package", FULL_SIGN_IN, this::packageDownload);
@@ -82,13 +83,14 @@ final class AdminRoutes {
                 .attachment("jtak-truststore.p12"));
         r.add("GET", "/api/config", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/config", ADMIN, this::putConfig);
+        r.add("PATCH", "/api/config", ADMIN, q -> saveConfig(q, Json::merged));
         r.add("GET", "/api/settings", ADMIN, q -> Response.json(api.config().publicJson()));
         r.add("PUT", "/api/settings", ADMIN, this::putConfig);
         r.add("GET", "/api/logs", ADMIN, q -> Response.json(org.jtak.util.LogBuffer.get().since(
                 MartiRoutes.parseLong(q.query("after"), 0), MAX_LOG_LINES)));
         r.add("GET", "/api/devices", SIGNED_IN, this::devices);
         r.add("GET", "/api/emergencies", SIGNED_IN, this::emergencies);
-        r.add("DELETE", "/api/emergencies/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
+        r.add("DELETE", "/api/emergencies/{uid}", ADMIN, q -> api.endAlert(q)
                 ? Response.empty(204) : Response.text(404, "not active"));
         r.add("GET", "/api/connect", SIGNED_IN, this::connectInfo);
         r.add("POST", "/api/connect/qr", FULL_SIGN_IN, this::connectQr);
@@ -115,15 +117,16 @@ final class AdminRoutes {
             user = f.getOrDefault("username", List.of("")).getFirst();
             pass = f.getOrDefault("password", List.of("")).getFirst();
         }
+        String passwordMark = api.server.directory.passwordMark(user);
         Identity id = api.server.directory.authenticate(user, pass);
-        if (id == null) {
-            return Response.json(401, Json.map("error", "wrong user name or password"));
-        }
-        Response second = api.registration.startSecondStep(id);
+        Response second = id == null ? null : api.registration.startSecondStep(id, passwordMark);
         if (second != null) {
             return second;
         }
-        String sid = api.newSession(id);
+        String sid = id == null ? null : api.newSession(id, passwordMark);
+        if (sid == null) {
+            return Response.json(401, Json.map("error", "wrong user name or password"));
+        }
         return Response.json(Json.map("name", id.name(), "admin", id.admin()))
                 .cookie(api.sessionCookie(q, sid, Api.SESSION_SECONDS));
     }
@@ -181,7 +184,7 @@ final class AdminRoutes {
             online.add(c.uid);
         }
         List<Map<String, Object>> out = new ArrayList<>();
-        for (org.jtak.store.History.Entry e : api.server.history.latestAll()) {
+        for (org.jtak.store.History.Entry e : api.server.history.latestAll(q.memory())) {
             if (!org.jtak.core.Broker.isSa(e.event()) || !Api.mayRead(id, e)) {
                 continue;
             }
@@ -251,7 +254,8 @@ final class AdminRoutes {
                 return Response.text(400, "kind must be atak, itak, itak-tcp or dashboard");
             }
         }
-        return Response.json(Json.map("kind", kind, "text", text, "expires", expires, "svg", org.jtak.util.Qr.encode(text).svg()));
+        return Response.json(Json.map("kind", kind, "text", text, "expires", expires, "trusted", api.server.letsEncrypt.covers(host),
+                "svg", org.jtak.util.Qr.encode(text).svg()));
     }
 
     private Response kick(Request q) {
@@ -286,16 +290,19 @@ final class AdminRoutes {
 
     private Response putUser(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        Directory.User old = api.server.directory.user(Json.str(m, "name", ""));
-        List<String> in = groupsFrom(m, "inGroups", old == null ? List.of() : old.inGroups());
-        List<String> out = groupsFrom(m, "outGroups", old == null ? List.of() : old.outGroups());
-        Directory.User u = api.server.directory.putUser(Json.str(m, "name", ""), Json.str(m, "password", ""),
-                Json.bool(m, "admin", false), in, out);
-        return Response.json(u.toJson(false));
+        Directory directory = api.server.directory;
+        String name = Json.str(m, "name", "");
+        String password = Json.str(m, "password", "");
+        Api.keepsOwnAccess(q, name, Json.bool(m, "admin", true), false);
+        Directory.User changed = directory.change(name, password, old -> old.withAdmin(Json.bool(m, "admin", old.admin()))
+                .withGroups(groupsFrom(m, "inGroups", old.inGroups()), groupsFrom(m, "outGroups", old.outGroups())));
+        Directory.User user = changed != null ? changed
+                : directory.putUser(name, password, Json.bool(m, "admin", false), groupsFrom(m, "inGroups", List.of()), groupsFrom(m, "outGroups", List.of()));
+        return Response.json(user.toJson(false));
     }
 
     private Response deleteUser(Request q) {
-        if (Api.who(q).name().equalsIgnoreCase(q.param("name"))) {
+        if (Api.isOwnAccount(q, q.param("name"))) {
             return Response.text(400, "you cannot delete your own account");
         }
         return api.server.directory.deleteUser(q.param("name")) ? Response.empty(204)
@@ -304,7 +311,9 @@ final class AdminRoutes {
 
     private Response disableUser(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        api.server.directory.setDisabled(q.param("name"), Json.bool(m, "disabled", true));
+        boolean disabled = Json.bool(m, "disabled", true);
+        Api.keepsOwnAccess(q, q.param("name"), true, disabled);
+        api.server.directory.setDisabled(q.param("name"), disabled);
         return Response.empty(204);
     }
 
@@ -314,13 +323,11 @@ final class AdminRoutes {
         if (api.server.directory.authenticate(id.name(), Json.str(m, "current", "")) == null) {
             return Response.text(403, "the current password is wrong");
         }
-        Directory.User u = api.server.directory.user(id.name());
-        if (u == null) {
-            return Response.text(400, "this account is not stored on this server");
-        }
         String password = Json.str(m, "password", "");
         Directory.checkPassword(password);
-        api.server.directory.putUser(u.name(), password, u.admin(), u.inGroups(), u.outGroups());
+        if (!api.server.directory.setPassword(id.name(), password)) {
+            return Response.text(400, "this account is not stored on this server");
+        }
         if (!"session".equals(q.attrs.get("via"))) {
             return Response.empty(204);
         }
@@ -354,17 +361,11 @@ final class AdminRoutes {
         if (!api.server.directory.revoke(q.param("serial"))) {
             return Response.text(404, "no such certificate");
         }
-        for (Client c : api.server.broker.clients()) {
-            if (c.certSerial.equalsIgnoreCase(q.param("serial"))) {
-                c.close();
-            }
-        }
         return Response.empty(204);
     }
 
-    private Response connectionPackage(Request q) throws Exception {
+    private Response connectionPackage(Request q, Packages.Kind kind) throws Exception {
         Identity id = Api.who(q);
-        String kind = q.param("kind");
         String user = q.query("user", id.name());
         if (!user.equalsIgnoreCase(id.name()) && !id.admin()) {
             return Response.text(403, "you may only download your own package");
@@ -377,40 +378,35 @@ final class AdminRoutes {
     }
 
     /** Builds a connection package of a kind for a user, issuing a certificate for the cert kind. */
-    private Response buildPackage(String kind, String user, String host) throws Exception {
+    private Response buildPackage(Packages.Kind kind, String user, String host) throws Exception {
+        if (kind == Packages.Kind.CERT && api.server.directory.user(user) == null) {
+            return Response.text(404, "no such user");
+        }
         Config c = api.config();
         byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), api.server.ca.cert());
-        byte[] zip;
-        String file = c.name.replaceAll("[^A-Za-z0-9._-]", "-");
-        switch (kind) {
-            case "tcp" -> {
-                zip = Packages.connection(c, Packages.Kind.TCP, host, "", trust, null);
-                file += "-tcp";
-            }
-            case "enroll" -> {
-                zip = Packages.connection(c, Packages.Kind.ENROLL, host, user, trust, null);
-                file += "-" + user + "-enroll";
-            }
-            case "cert" -> {
-                if (api.server.directory.user(user) == null) {
-                    return Response.text(404, "no such user");
-                }
-                CertAuthority.Issued is = api.server.ca.issueClient(user, Duration.ofDays(c.clientDays));
-                api.server.directory.recordCert(is.cert(), user, "", "package");
-                byte[] p12 = CertAuthority.keyStore(user, is.key(), c.certPassword.toCharArray(), is.cert(),
-                        api.server.ca.cert());
-                zip = Packages.connection(c, Packages.Kind.CERT, host, user, trust, p12);
-                file += "-" + user;
-            }
-            default -> {
-                return Response.text(404, "package kinds are tcp, enroll and cert");
-            }
-        }
+        byte[] zip = switch (kind) {
+            case TCP -> Packages.connection(c, kind, host, "", trust, null);
+            case ENROLL -> Packages.connection(c, kind, host, user, trust, null);
+            case CERT -> Packages.connection(c, kind, host, user, trust, newKeyStore(user));
+        };
+        String file = c.name.replaceAll("[^A-Za-z0-9._-]", "-") + switch (kind) {
+            case TCP -> "-tcp";
+            case ENROLL -> "-" + user + "-enroll";
+            case CERT -> "-" + user;
+        };
         return Response.bytes(200, "application/zip", zip).attachment(file + ".zip");
     }
 
+    /** A new certificate of a user with its key, in a file that opens with the certificate password. */
+    private byte[] newKeyStore(String user) throws Exception {
+        Config c = api.config();
+        CertAuthority.Issued made = api.server.ca.issueClient(user, Duration.ofDays(c.clientDays));
+        api.server.directory.recordCert(made.cert(), user, "", "package");
+        return CertAuthority.keyStore(user, made.key(), c.certPassword.toCharArray(), made.cert(), api.server.ca.cert());
+    }
+
     /** A single-use download of a connection package that needs no sign-in. */
-    private record Link(String kind, String user, String host, Instant expires) {
+    private record Link(Packages.Kind kind, String user, String host, Instant expires) {
     }
 
     private final Map<String, Link> links = new java.util.concurrent.ConcurrentHashMap<>();
@@ -419,18 +415,18 @@ final class AdminRoutes {
         Identity id = Api.who(q);
         Config c = api.config();
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        String kind = Json.str(m, "type", "cert");
+        Packages.Kind kind = Packages.Kind.of(Json.str(m, "type", "cert"));
         String user = Json.str(m, "user", "").isBlank() ? id.name() : Json.str(m, "user", "").strip();
         String host = Json.str(m, "host", "").isBlank() ? api.hostOf(q) : Json.str(m, "host", "").strip();
         long minutes = Json.num(m, "minutes", DEFAULT_LINK_MINUTES);
         boolean plain = Json.bool(m, "plain", false);
-        if (!List.of("tcp", "enroll", "cert").contains(kind)) {
+        if (kind == null) {
             return Response.json(400, Json.map("error", "type must be tcp, enroll or cert"));
         }
         if (!user.equalsIgnoreCase(id.name()) && !id.admin()) {
             return Response.json(403, Json.map("error", "you can only create links for yourself"));
         }
-        if (kind.equals("cert") && api.server.directory.user(user) == null) {
+        if (kind == Packages.Kind.CERT && api.server.directory.user(user) == null) {
             return Response.json(404, Json.map("error", "no such user"));
         }
         if (!org.jtak.util.Hosts.isDnsName(host)) {
@@ -439,8 +435,9 @@ final class AdminRoutes {
         if (minutes <= 0 || minutes > 7 * 24 * 60) {
             minutes = 30;
         }
-        Instant expires = Instant.now().plus(Duration.ofMinutes(minutes));
-        links.values().removeIf(l -> l.expires.isBefore(Instant.now()));
+        Instant now = api.clock.instant();
+        Instant expires = now.plus(Duration.ofMinutes(minutes));
+        links.values().removeIf(l -> l.expires.isBefore(now));
         String token = org.jtak.auth.Accounts.secret(24);
         links.put(token, new Link(kind, user, host, expires));
         String url = plain || c.enrollPort <= 0 ? "http://" + host + ":" + c.httpPort + "/dl/" + token
@@ -450,22 +447,22 @@ final class AdminRoutes {
 
     private Response packageDownload(Request q) throws Exception {
         Identity id = Api.who(q);
-        String kind = q.query("type", "cert");
+        Packages.Kind kind = Packages.Kind.of(q.query("type", "cert"));
         String user = q.query("user", "").isBlank() ? id.name() : q.query("user").strip();
         String host = q.query("host", "").isBlank() ? api.hostOf(q) : q.query("host").strip();
-        if (!List.of("tcp", "enroll", "cert").contains(kind)) {
+        if (kind == null) {
             return Response.json(400, Json.map("error", "type must be tcp, enroll or cert"));
         }
-        if (!kind.equals("tcp") && !user.equalsIgnoreCase(id.name()) && !id.admin()) {
+        if (kind != Packages.Kind.TCP && !user.equalsIgnoreCase(id.name()) && !id.admin()) {
             return Response.json(403, Json.map("error", "you can only download your own connection package"));
         }
-        if (kind.equals("cert") && api.server.directory.user(user) == null) {
+        if (kind == Packages.Kind.CERT && api.server.directory.user(user) == null) {
             return Response.json(404, Json.map("error", "no such user"));
         }
         if (!org.jtak.util.Hosts.isDnsName(host)) {
             return Response.json(400, Json.map("error", org.jtak.util.Hosts.INVALID_DNS));
         }
-        LOG.info("connection package " + kind + " for " + user + " downloaded by " + id.name() + " from " + q.remote);
+        LOG.info("connection package " + kind.id() + " for " + user + " downloaded by " + id.name() + " from " + q.remote);
         return buildPackage(kind, user, host);
     }
 
@@ -473,7 +470,7 @@ final class AdminRoutes {
         // Link previews and download managers ask with HEAD first, which must not use the link up.
         boolean onlyAsking = q.method.equals("HEAD");
         Link l = onlyAsking ? links.get(q.param("token")) : links.remove(q.param("token"));
-        if (l == null || l.expires.isBefore(Instant.now())) {
+        if (l == null || l.expires.isBefore(api.clock.instant())) {
             return Response.text(404, "this download link has expired or was already used");
         }
         if (onlyAsking) {
@@ -485,14 +482,20 @@ final class AdminRoutes {
 
     // A section is replaced whole, so a secret the page was not shown is put back when the page leaves it out.
     private Response putConfig(Request q) throws Exception {
-        Map<String, Object> m = Json.parseObject(q.bodyText());
+        return saveConfig(q, (saved, sent) -> sent);
+    }
+
+    // Saves what comes out of the saved settings, without their secrets, and those that were sent.
+    private Response saveConfig(Request q, BinaryOperator<Map<String, Object>> combine) throws Exception {
+        Map<String, Object> sent = Json.parseObject(q.bodyText());
         api.server.changeConfig(c -> {
+            Map<String, Object> m = combine.apply(c.publicJson(), sent);
             SettingsSecrets.restore(m, c.toJson());
             List<String> ldapUrls = c.ldapUrls;
             c.apply(m);
             Api.checkLdapAddress(ldapUrls, c, Json.obj(Json.obj(m, "auth"), "ldap").containsKey("bindPassword"));
         });
-        return Response.json(Json.map("saved", true, "restartNeeded", true));
+        return Response.json(Json.map("saved", true, "restartNeeded", true, "config", api.config().publicJson()));
     }
 
     /** The size of each record store and data folder, for the database page. */
@@ -500,33 +503,29 @@ final class AdminRoutes {
         java.nio.file.Path dir = api.server.dataDir;
         java.nio.file.Path db = dir.resolve("db");
         List<Map<String, Object>> stores = new ArrayList<>();
-        if (java.nio.file.Files.isDirectory(db)) {
-            try (var s = java.nio.file.Files.list(db)) {
-                for (java.nio.file.Path f : s.sorted().toList()) {
-                    String n = f.getFileName().toString();
-                    if (!n.endsWith(".jsonl")) {
-                        continue;
-                    }
-                    String name = n.substring(0, n.length() - 6);
-                    org.jtak.store.Collection c = org.jtak.store.Collection.find(db, n);
-                    stores.add(Json.map("name", name, "bytes", java.nio.file.Files.size(f), "records", c == null ? -1 : c.size()));
+        try (var s = java.nio.file.Files.list(db)) {
+            for (java.nio.file.Path f : s.sorted().toList()) {
+                String n = f.getFileName().toString();
+                if (!n.endsWith(".jsonl")) {
+                    continue;
                 }
+                String name = n.substring(0, n.length() - 6);
+                org.jtak.store.Collection c = org.jtak.store.Collection.find(db, n);
+                stores.add(Json.map("name", name, "bytes", java.nio.file.Files.size(f), "records", c == null ? -1 : c.size()));
             }
         }
         List<Map<String, Object>> folders = new ArrayList<>();
-        if (java.nio.file.Files.isDirectory(dir)) {
-            try (var s = java.nio.file.Files.list(dir)) {
-                for (java.nio.file.Path f : s.sorted().toList()) {
-                    if (java.nio.file.Files.isDirectory(f) && !java.nio.file.Files.isSymbolicLink(f)) {
-                        long[] t = folderSize(f);
-                        folders.add(Json.map("name", f.getFileName().toString(), "bytes", t[0], "files", t[1]));
-                    }
+        try (var s = java.nio.file.Files.list(dir)) {
+            for (java.nio.file.Path f : s.sorted().toList()) {
+                if (java.nio.file.Files.isDirectory(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    long[] t = folderSize(f);
+                    folders.add(Json.map("name", f.getFileName().toString(), "bytes", t[0], "files", t[1]));
                 }
             }
         }
         java.nio.file.FileStore fs = java.nio.file.Files.getFileStore(dir);
         return Json.map("dataDir", dir.toAbsolutePath().toString(), "stores", stores, "folders", folders,
-                "cotEvents", api.server.history.latestAll().size(), "diskFree", fs.getUsableSpace(), "diskTotal", fs.getTotalSpace());
+                "cotEvents", api.server.history.latestCount(), "diskFree", fs.getUsableSpace(), "diskTotal", fs.getTotalSpace());
     }
 
     private static long[] folderSize(java.nio.file.Path root) throws java.io.IOException {
@@ -555,15 +554,12 @@ final class AdminRoutes {
     private int compactStores() throws java.io.IOException {
         java.nio.file.Path db = api.server.dataDir.resolve("db");
         int n = 0;
-        if (java.nio.file.Files.isDirectory(db)) {
-            try (var s = java.nio.file.Files.list(db)) {
-                for (java.nio.file.Path f : s.toList()) {
-                    String name = f.getFileName().toString();
-                    org.jtak.store.Collection c = name.endsWith(".jsonl") ? org.jtak.store.Collection.find(db, name) : null;
-                    if (c != null) {
-                        c.compact();
-                        n++;
-                    }
+        try (var s = java.nio.file.Files.list(db)) {
+            for (java.nio.file.Path f : s.toList()) {
+                org.jtak.store.Collection c = org.jtak.store.Collection.find(db, f.getFileName().toString());
+                if (c != null) {
+                    c.compact();
+                    n++;
                 }
             }
         }

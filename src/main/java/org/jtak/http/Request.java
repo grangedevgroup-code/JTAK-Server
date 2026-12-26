@@ -1,10 +1,16 @@
 package org.jtak.http;
 
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.ParsedSize;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -15,6 +21,10 @@ import java.util.Map;
 
 /** One parsed HTTP request. */
 public final class Request {
+    // A body is in memory as received, as handed out and as parsed.
+    private static final int BODY_COPIES = 3;
+    private static final int COPY_BUFFER_BYTES = 16 * 1024;
+
     public final String method;
     public final String target;
     public final String path;
@@ -28,14 +38,17 @@ public final class Request {
     final InputStream body;
     final long contentLength;
     private final long maxBody;
+    private final MemoryBudget.Room room;
     private boolean bodyRead;
     /** Path parameters filled in by the router. */
     public final Map<String, String> params = new HashMap<>();
     /** Values that handlers and filters attach to the request. */
     public final Map<String, Object> attrs = new HashMap<>();
+    Runnable onSignedIn = () -> { };
 
     Request(String method, String target, Map<String, String> headers, String remote, X509Certificate clientCert,
-            int localPort, boolean secure, InputStream body, long contentLength, long maxBody) {
+            int localPort, boolean secure, InputStream body, long contentLength, long maxBody, MemoryBudget.Room room) {
+        this.room = room;
         this.method = method;
         this.target = target;
         int q = target.indexOf('?');
@@ -78,9 +91,6 @@ public final class Request {
 
     public static Map<String, List<String>> parseQuery(String q) {
         Map<String, List<String>> m = new LinkedHashMap<>();
-        if (q == null || q.isEmpty()) {
-            return m;
-        }
         for (String part : q.split("&")) {
             if (part.isEmpty()) {
                 continue;
@@ -108,7 +118,7 @@ public final class Request {
 
     public String query(String name) {
         List<String> v = query.get(name);
-        return v == null || v.isEmpty() ? null : v.getFirst();
+        return v == null ? null : v.getFirst();
     }
 
     public String query(String name, String def) {
@@ -120,7 +130,7 @@ public final class Request {
     public String queryAny(String... names) {
         for (String n : names) {
             for (Map.Entry<String, List<String>> e : query.entrySet()) {
-                if (e.getKey().equalsIgnoreCase(n) && !e.getValue().isEmpty()) {
+                if (e.getKey().equalsIgnoreCase(n)) {
                     return e.getValue().getFirst();
                 }
             }
@@ -155,19 +165,76 @@ public final class Request {
             throw new HttpException(413, "request body too large");
         }
         InputStream in = bodyStream();
-        ByteArrayOutputStream o = new ByteArrayOutputStream(contentLength > 0 ? (int) Math.min(contentLength, 1 << 20)
-                : 1024);
-        byte[] buf = new byte[16 * 1024];
+        MemoryBudget.Room memory = memory();
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[COPY_BUFFER_BYTES];
         long total = 0;
+        long expected = MemoryBudget.SMALL_BYTES;
         int n;
         while ((n = in.read(buf)) > 0) {
             total += n;
             if (total > limit) {
                 throw new HttpException(413, "request body too large");
             }
+            if (total > expected) {
+                expected = Math.min(contentLength > 0 ? contentLength : limit, total * 2);
+                memory.resize(expected * BODY_COPIES);
+            }
             o.write(buf, 0, n);
         }
-        return o.toByteArray();
+        byte[] body = o.toByteArray();
+        long parsed = ParsedSize.of(body);
+        if (parsed > MemoryBudget.SMALL_BYTES) {
+            memory.resize((total > MemoryBudget.SMALL_BYTES ? total * BODY_COPIES : 0) + parsed);
+        }
+        return body;
+    }
+
+    /** Copies the body into a file, so that a slow or large upload holds no memory. */
+    public void saveBody(Path to, long limit) throws IOException {
+        if (contentLength > limit) {
+            throw new HttpException(413, "the upload is larger than the limit");
+        }
+        try (InputStream in = bodyStream(); OutputStream out = Files.newOutputStream(to)) {
+            byte[] buffer = new byte[COPY_BUFFER_BYTES];
+            long total = 0;
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                total += n;
+                if (total > limit) {
+                    throw new HttpException(413, "the upload is larger than the limit");
+                }
+                out.write(buffer, 0, n);
+            }
+        }
+    }
+
+    /** Memory for something large that this request needs, which is given back once it is answered. */
+    public MemoryBudget.Room memory() {
+        return orBusy(room.part());
+    }
+
+    /** Answers that the server is busy when there is no memory left. */
+    public static MemoryBudget.Room orBusy(MemoryBudget.Room room) {
+        return new MemoryBudget.Room() {
+            @Override
+            public void resize(long bytes) throws IOException {
+                try {
+                    room.resize(bytes);
+                } catch (MemoryBudget.ShortException e) {
+                    throw new HttpException(503, e.getMessage());
+                }
+            }
+
+            @Override
+            public MemoryBudget.Room part() {
+                return orBusy(room.part());
+            }
+        };
+    }
+
+    /** Tells the server that this request comes from somebody it knows. */
+    public void signedIn() {
+        onSignedIn.run();
     }
 
     public String bodyText() throws IOException {

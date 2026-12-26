@@ -1,7 +1,7 @@
-import { btn, field, flash, h, kv, message, panel, table } from "../dom.js";
+import { btn, copyButton, field, flash, h, kv, message, panel, table } from "../dom.js";
 import { commaList, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api, requireUploaded } from "../session.js";
+import { api, changesSaver, requireAccepted } from "../session.js";
 import { DEFAULT_PORT, MAX_PORT, MS_PER_DAY } from "../units.js";
 import { clusterPanel } from "./cluster.js";
 import { fedHubPanel } from "./fedhub.js";
@@ -61,6 +61,18 @@ function federationSettingsPanel(cfg, act) {
     tokPort = numberInput(tok.port || DEFAULT_PORT.federationToken),
     hops = numberInput(cfg.maxHops || 4);
   const groups = h("input", { type: "text", value: (cfg.groups || []).join(", ") });
+  // The server takes a port only together with the switch that turns it on.
+  const save = changesSaver(
+    () => [
+      { enabled: on.checked },
+      { serverPortEnabled: v1On.checked, serverPortv1: Number(v1.value) },
+      { serverPortEnabledv2: v2On.checked, serverPortv2: Number(v2.value) },
+      { maxHops: Number(hops.value) },
+      { federationTokenAuthentication: [{ enabled: tokOn.checked, port: Number(tokPort.value) }] },
+      { groups: commaList(groups.value) },
+    ],
+    (changes) => api("PUT", "/Marti/api/federationconfig", changes),
+  );
   return panel(
     "Settings",
     h(
@@ -86,18 +98,7 @@ function federationSettingsPanel(cfg, act) {
           class: "fields",
           onsubmit: (e) => {
             e.preventDefault();
-            act(() =>
-              api("PUT", "/Marti/api/federationconfig", {
-                enabled: on.checked,
-                serverPortEnabled: v1On.checked,
-                serverPortv1: Number(v1.value),
-                serverPortEnabledv2: v2On.checked,
-                serverPortv2: Number(v2.value),
-                maxHops: Number(hops.value),
-                federationTokenAuthentication: [{ enabled: tokOn.checked, port: Number(tokPort.value) }],
-                groups: commaList(groups.value),
-              }),
-            )();
+            act(save)();
           },
         },
         field("Federation", h("label", { class: "check" }, on, " Turned on")),
@@ -247,7 +248,7 @@ function trustedAuthoritiesPanel(cas, act) {
       headers: { "Content-Type": "application/octet-stream" },
       body,
     });
-    await requireUploaded(r);
+    await requireAccepted(r);
   };
   return panel(
     "Trusted certificate authorities",
@@ -435,7 +436,6 @@ function inviteForm(out) {
           });
           const box = h("textarea", { readonly: true, rows: 4, class: "mono link-code" });
           box.value = r.code;
-          const copied = h("span", { class: "hint" });
           const file = URL.createObjectURL(new Blob([r.code + "\n"], { type: "text/plain" }));
           out.replaceChildren(
             message(
@@ -446,20 +446,9 @@ function inviteForm(out) {
             h(
               "div",
               { class: "actions" },
-              btn("Copy code", {
-                onclick: async () => {
-                  try {
-                    await navigator.clipboard.writeText(r.code);
-                    copied.textContent = " Copied.";
-                  } catch (ex) {
-                    box.select();
-                    copied.textContent = " Press Ctrl+C to copy.";
-                  }
-                },
-              }),
+              copyButton("Copy code", box),
               " ",
               h("a", { class: "button", href: file, download: r.user + "-link-code.txt" }, "Download code"),
-              copied,
             ),
           );
         } catch (ex) {

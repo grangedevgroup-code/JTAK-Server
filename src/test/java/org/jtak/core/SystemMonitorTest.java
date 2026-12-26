@@ -1,19 +1,19 @@
 package org.jtak.core;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
-
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-
+import org.jtak.LockedFolder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class SystemMonitorTest {
     private static final String NO_TOOL = "jtak-test-no-such-tool";
@@ -134,5 +134,96 @@ class SystemMonitorTest {
         File file = p.toFile();
         assumeTrue(File.separatorChar == '/' && file.setExecutable(true), "shell scripts cannot run here");
         return p.toString();
+    }
+
+    private LockedFolder closed(String path) throws Exception {
+        return LockedFolder.closed(Files.createDirectories(root.resolve(path)));
+    }
+
+    @Test
+    void foldersThatCannotBeOpenedAreLeftOut() throws Exception {
+        put("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        put("sys/class/hwmon/hwmon0/temp1_input", "50000\n");
+        put("sys/class/hwmon/hwmon1/name", "amdgpu\n");
+        put("sys/class/drm/card0/device/vendor", "0x1002\n");
+        put("sys/class/drm/card0/device/hwmon/hwmon9/temp1_input", "40000\n");
+        try (LockedFolder sensor = closed("sys/class/hwmon/hwmon2"); LockedFolder card = closed("sys/class/drm/card0/device/hwmon"); LockedFolder files = closed("proc/self/fd")) {
+            Map<String, Object> seen = new SystemMonitor(root, root, NO_TOOL).snapshot();
+            assertEquals(-1L, map(seen, "process").get("openFiles"));
+            assertEquals(List.of(), seen.get("gpus"));
+            assertTrue(list(seen, "temperatures").size() <= 1);
+            assertEquals(3, java.util.Set.of(sensor, card, files).size());
+        }
+        Map<String, Object> open = new SystemMonitor(root, root, NO_TOOL).snapshot();
+        assertEquals(1, list(open, "temperatures").size());
+    }
+
+    /** Prints the host name in a child program whose host name leads to no address. */
+    public static final class NameOfHost {
+        private NameOfHost() {
+        }
+
+        public static void main(String[] args) {
+            Path empty = Path.of(args[0]);
+            System.out.println("[" + new SystemMonitor(empty, empty, NO_TOOL).snapshot().get("hostname") + "]");
+        }
+    }
+
+    @Test
+    void aHostWhoseNameLeadsNowhereHasNone() throws Exception {
+        org.jtak.ChildJava child = new org.jtak.ChildJava(root.resolve("tools"));
+        Path empty = Files.createDirectories(root.resolve("empty"));
+        Path noHosts = Files.writeString(root.resolve("hosts"), "");
+        String shown = child.run(NameOfHost.class, Map.of("JAVA_TOOL_OPTIONS", "-Djdk.net.hosts.file=" + noHosts), empty.toString());
+        assertTrue(shown.contains("[]") || shown.contains("[localhost]"), shown);
+    }
+
+    @Test
+    void theGraphicsToolIsLookedForOnce() throws Exception {
+        Path tool = root.resolve("graphics-tool");
+        SystemMonitor monitor = new SystemMonitor(root, root, tool.toString());
+        assertEquals(List.of(), monitor.nvidia());
+        Files.move(Path.of(tool("echo 'GeForce, 12, 100, 2048, 55, 31.5'\n")), tool);
+        assertEquals(List.of(), monitor.nvidia(), "a missing tool was looked for again");
+        assertEquals(1, new SystemMonitor(root, root, tool.toString()).nvidia().size());
+    }
+
+    @Test
+    void theTemperatureOfAGraphicsCardIsShownWithItsCard() throws Exception {
+        for (String chip : List.of("amdgpu", "nouveau", "radeon", "k10temp")) {
+            put("sys/class/hwmon/" + chip + "/name", chip + "\n");
+            put("sys/class/hwmon/" + chip + "/temp1_input", "40000\n");
+        }
+        List<Map<String, Object>> shown = list(new SystemMonitor(root, root, NO_TOOL).snapshot(), "temperatures");
+        assertEquals(1, shown.size(), shown.toString());
+        assertTrue(shown.toString().contains("k10temp"), shown.toString());
+    }
+
+    @Test
+    void valuesTheSystemDoesNotKnowAreMarkedSo() {
+        assertEquals(List.of(-1.0, -1.0, 12.3), List.of(SystemMonitor.percent(-1), SystemMonitor.percent(Double.NaN), SystemMonitor.percent(0.1234)));
+        assertEquals(List.of(1.5), SystemMonitor.load("", 1.5));
+        assertEquals(List.of(), SystemMonitor.load("0.5 0.6", -1));
+        assertEquals(List.of(0.5, 0.6, 0.7), SystemMonitor.load("0.5 0.6 0.7 1/2 3", 9));
+    }
+
+    @Test
+    void sensorsWithoutAReadingAreLeftOutAndTheListIsLimited() throws Exception {
+        int listed = 24;
+        for (int i = 1; i <= listed + 2; i++) {
+            put("sys/class/hwmon/hwmon0/temp" + i + "_input", i == 1 ? "0\n" : "40000\n");
+        }
+        put("sys/class/drm/card0/device/vendor", "0x1002\n");
+        put("sys/class/drm/card0/device/hwmon/hwmon3/temp1_input", "0\n");
+        SystemMonitor monitor = new SystemMonitor(root, root, NO_TOOL);
+        Map<String, Object> seen = monitor.snapshot();
+        assertEquals(listed, list(seen, "temperatures").size());
+        assertEquals(-1.0, list(seen, "gpus").getFirst().get("temperatureC"));
+        for (String io : List.of("read_bytes: 1\nwrite_bytes: 1\n", "read_bytes: 5\n", "write_bytes: 5\n")) {
+            put("proc/self/io", io);
+            assertEquals(-1L, map(monitor.snapshot(), "disk").get("readBytesPerSecond"), io);
+        }
+        put("proc/self/io", "read_bytes: 2\nwrite_bytes: 1\n");
+        assertTrue((long) map(monitor.snapshot(), "disk").get("readBytesPerSecond") >= 0);
     }
 }

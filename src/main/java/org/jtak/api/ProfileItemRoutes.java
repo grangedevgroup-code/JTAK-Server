@@ -28,7 +28,7 @@ final class ProfileItemRoutes {
         this.api = api;
     }
 
-    private synchronized Collection db() throws IOException {
+    private synchronized Collection db() {
         if (db == null) {
             db = api.server.store("profile-items.jsonl");
         }
@@ -106,7 +106,7 @@ final class ProfileItemRoutes {
                 changed |= fresh;
             } else if (fresh && api.server.files.exists(Json.str(it, "hash", ""))) {
                 out.add(new Packages.Entry("files/" + Json.str(it, "name", ""),
-                        java.nio.file.Files.readAllBytes(api.server.files.blob(Json.str(it, "hash", "")))));
+                        api.server.files.blob(Json.str(it, "hash", ""))));
             }
         }
         if (!prefs.isEmpty() && changed) {

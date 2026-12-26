@@ -22,6 +22,7 @@ import java.util.TreeMap;
 
 /** The mission API's keywords, password, expiration, parent, external data, properties and copies. */
 final class MissionSettings {
+    private static final int MAX_LINK_BYTES = 1 << 20;
     private final Api api;
     private final MissionRoutes missions;
 
@@ -77,7 +78,7 @@ final class MissionSettings {
             }
             Missions.addChange(x, Missions.change("CHANGE", creator, null));
         });
-        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c-k", "CHANGE", creator), null);
+        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c-k", "CHANGE", creator));
         return Response.apiResult("Mission", List.of(missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE)));
     }
 
@@ -121,20 +122,13 @@ final class MissionSettings {
             if (MissionRoutes.name(p).equalsIgnoreCase(MissionRoutes.name(m))) {
                 return MissionRoutes.error(400, "a mission cannot be its own parent");
             }
-            for (String cur = MissionRoutes.name(p); !cur.isEmpty(); ) {
-                Map<String, Object> up = missions.ms().get(cur);
-                if (up == null) {
-                    break;
-                }
-                if (MissionRoutes.name(up).equalsIgnoreCase(MissionRoutes.name(m))) {
-                    return MissionRoutes.error(400, "that would make a loop of parent missions");
-                }
-                cur = Json.str(up, "parent", "");
-            }
             parent = MissionRoutes.name(p);
         }
-        String set = parent;
-        missions.fed.parent(missions.ms().update(MissionRoutes.name(m), x -> x.put("parent", set)));
+        try {
+            missions.fed.parent(missions.ms().setParent(MissionRoutes.name(m), parent));
+        } catch (MissionException e) {
+            return MissionRoutes.error(e.status, e.getMessage());
+        }
         return Response.empty(200);
     }
 
@@ -158,56 +152,78 @@ final class MissionSettings {
         return Response.apiResult("Mission", data);
     }
 
-    Response externalData(Request q, MissionRoutes.Target t, String idParam) throws IOException {
+    Response externalData(Request q, MissionRoutes.Target t, String uid) throws IOException {
         Map<String, Object> m = missions.load(q, t);
         missions.require(q, m, "MISSION_WRITE");
-        Map<String, Object> body = null;
-        if (q.method.equals("POST") || q.method.equals("PUT")) {
-            try {
-                body = Json.parseObject(new String(q.body(1 << 20), java.nio.charset.StandardCharsets.UTF_8));
-            } catch (Json.ParseException e) {
-                return MissionRoutes.error(400, "expected JSON");
+        String creator = missions.callerUid(q);
+        if (q.method.equals("DELETE")) {
+            Map<String, Object> link = Missions.link(m, uid);
+            if (link == null) {
+                return MissionRoutes.error(404, "external data not found");
             }
-            body.putIfAbsent("id", CotEvent.newUid());
-        } else if (!q.method.equals("DELETE")) {
+            changeLink(MissionRoutes.name(m), "REMOVE_CONTENT", creator, link);
+            return Response.empty(200);
+        }
+        if (!q.method.equals("POST") && !q.method.equals("PUT")) {
             return MissionRoutes.unknown();
         }
-        Map<String, Object> data = body;
-        String creator = missions.callerUid(q);
-        m = missions.ms().update(MissionRoutes.name(m), x -> {
-            List<Map<String, Object>> ext = Missions.list(x, "externalData");
-            if (data == null) {
-                ext.removeIf(d -> String.valueOf(d.get("id")).equals(idParam));
-            } else {
-                Map<String, Object> old = Missions.find(ext, "id", String.valueOf(data.get("id")));
-                if (old != null) {
-                    ext.set(ext.indexOf(old), data);
-                } else {
-                    ext.add(data);
-                }
-            }
-            Missions.addChange(x, Missions.change("CHANGE", creator, null));
-        });
-        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c-e", "CHANGE", creator), null);
-        return Response.apiResult("Mission", List.of(missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE)));
+        Map<String, Object> body;
+        try {
+            body = Json.parseObject(new String(q.body(MAX_LINK_BYTES), java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Json.ParseException e) {
+            return MissionRoutes.error(400, "expected JSON");
+        }
+        body.put("uid", MissionRoutes.first(Missions.linkUid(body), CotEvent.newUid()));
+        Map<String, Object> link = MissionRoutes.linkJson(body);
+        changeLink(MissionRoutes.name(m), "ADD_CONTENT", creator, link);
+        return MissionRoutes.created(Response.apiResult("com.bbn.marti.sync.model.ExternalMissionData", link));
     }
 
-    Response externalDataChanged(Request q, MissionRoutes.Target t, String extId) throws IOException {
+    Response externalDataChanged(Request q, MissionRoutes.Target t, String uid) throws IOException {
         Map<String, Object> m = missions.load(q, t);
         missions.require(q, m, "MISSION_WRITE");
-        if (Missions.find(Missions.list(m, "externalData"), "id", extId) == null) {
+        Map<String, Object> link = Missions.link(m, uid);
+        if (link == null) {
             return MissionRoutes.error(404, "external data not found");
         }
-        String notes = MissionRoutes.first(q.query("notes"), q.bodyText().strip());
-        String creator = MissionRoutes.first(q.query("creatorUid"), missions.callerUid(q));
-        m = missions.ms().update(MissionRoutes.name(m), x -> Missions.addChange(x, Missions.change("CHANGE", creator, extId)));
-        CotEvent e = missions.notices.missionEvent(m, "t-x-m-c-e", "CHANGE", creator);
-        Xml ext = e.detail.child("mission").add("externalData").attr("uid", extId);
-        if (!notes.isEmpty()) {
-            ext.attr("notes", notes);
-        }
-        missions.notices.sendToSubscribers(m, e, null);
+        String notes = q.query("notes", Json.str(link, "notes", ""));
+        String accessToken = q.bodyText().strip();
+        noteOnLink(MissionRoutes.name(m), uid, missions.callerUid(q), notes, accessToken);
         return Response.empty(200);
+    }
+
+    /** Saves a mission's link to outside data or takes it away, and tells the subscribers. */
+    void changeLink(String mission, String type, String author, Map<String, Object> link) {
+        Map<String, Object> m = missions.ms().update(mission, x -> {
+            List<Map<String, Object>> links = Missions.list(x, "externalData");
+            links.removeIf(old -> Missions.linkUid(old).equals(Missions.linkUid(link)));
+            if (type.equals("ADD_CONTENT")) {
+                links.add(link);
+            }
+            recordLink(x, type, author, link);
+        });
+        missions.notices.notifyLink(m, type, author, link, "");
+    }
+
+    /** Saves new notes on a link and tells the subscribers, with the token that opens the outside data. */
+    void noteOnLink(String mission, String uid, String author, String notes, String accessToken) {
+        Map<String, Object> m = missions.ms().update(mission, x -> {
+            Map<String, Object> link = Missions.link(x, uid);
+            if (link != null) {
+                link.put("notes", notes);
+                recordLink(x, "ADD_CONTENT", author, link);
+            }
+        });
+        Map<String, Object> noted = Missions.link(m, uid);
+        if (noted != null) {
+            missions.notices.notifyLink(m, "ADD_CONTENT", author, noted, accessToken);
+        }
+    }
+
+    private static void recordLink(Map<String, Object> m, String type, String author, Map<String, Object> link) {
+        Map<String, Object> change = Missions.change(type, author, null);
+        change.put("externalData", MissionRoutes.linkJson(link));
+        Missions.addChange(m, change);
     }
 
     Response properties(Request q, MissionRoutes.Target t, String key) throws IOException {
@@ -256,7 +272,7 @@ final class MissionSettings {
                 } catch (MissionException e) {
                     return MissionRoutes.error(e.status, e.getMessage());
                 }
-                missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c", "CHANGE", creator), null);
+                missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c", "CHANGE", creator));
                 return Response.apiResult("MissionProperty", Json.map("key", k, "value", v));
             }
             case "DELETE" -> {
@@ -349,14 +365,15 @@ final class MissionSettings {
             return MissionRoutes.error(400, "empty contacts array");
         }
         Identity id = Api.who(q);
-        byte[] data = missions.contents.archiveBytes(m);
-        Files.Stored st = api.server.files.put(data);
+        // The receivers may see less than the sender, so the package holds only what the mission itself keeps.
+        List<Packages.Entry> archive = missions.contents.archiveOf(m, uid -> missions.ms().cot(MissionRoutes.name(m), uid));
+        Files.Stored st = api.server.files.put(out -> Packages.writeZip(archive, out));
         String fileName = MissionRoutes.first(SyncRoutes.safeName(MissionRoutes.name(m)), "mission") + ".zip";
         api.server.files.record(Json.map("uid", st.hash(), "hash", st.hash(), "name", fileName,
                 "mimeType", "application/zip", "size", st.size(), "keywords", List.of("missionpackage"),
                 "tool", "public", "creatorUid", missions.callerUid(q), "submitter", id.name(),
                 "groups", Json.strings(m, "groups"), "package", true));
-        String url = api.baseUrl(q) + "/Marti/sync/content?hash=" + st.hash();
+        String url = api.offeredFileUrl(q, st.hash());
         CotEvent e = CotEvent.create(st.hash(), "b-f-t-r", CotEvent.FILE_SHARE_STALE_SECONDS);
         e.how = "h-e";
         e.hae = 0;

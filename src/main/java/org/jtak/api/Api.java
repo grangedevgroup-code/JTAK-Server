@@ -2,6 +2,7 @@ package org.jtak.api;
 
 import org.jtak.Config;
 import org.jtak.Server;
+import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
 import org.jtak.core.Readers;
 import org.jtak.http.HttpException;
@@ -10,6 +11,8 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.http.WebSocket;
 import org.jtak.store.History;
+import org.jtak.util.Failures;
+import org.jtak.util.Hosts;
 import org.jtak.util.Json;
 
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,8 +43,9 @@ public final class Api {
     static final long SESSION_SECONDS = Duration.ofHours(12).toSeconds();
 
     final Server server;
+    java.time.InstantSource clock = java.time.InstantSource.system();
     final Router router = new Router();
-    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    final Map<String, Session> sessions = new ConcurrentHashMap<>();
 
     private static final Set<String> BROWSER_SIGN_INS = Set.of("certificate", "basic", "session");
 
@@ -60,6 +65,7 @@ public final class Api {
         new MissionRoutes(this).register(router);
         new InputRoutes(this).register(router);
         new AccountRoutes(this).register(router);
+        new DevicePropertyRoutes(this).register(router);
         new ConfigRoutes(this).register(router);
         new ExtraRoutes(this).register(router);
         new IconRoutes(this).register(router);
@@ -69,7 +75,7 @@ public final class Api {
         new FederationRoutes(this).register(router);
         profiles.register(router);
         new RetentionRoutes(this).register(router);
-        new ControlRoutes(this).register(router);
+        new ControlRoutes(this, org.jtak.agent.ReleaseSignature.releaseKey()).register(router);
         new TlsRoutes(this).register(router);
         new AdminRoutes(this).register(router);
         registration.register(router);
@@ -136,13 +142,17 @@ public final class Api {
             return Response.text(400, e.getMessage());
         } catch (Exception e) {
             LOG.log(Level.WARNING, "request failed: " + r.method + " " + r.path, e);
-            return Response.text(500, "internal server error");
+            return server.isDiskFull()
+                    ? Response.text(507, "the disk of the server is full; free some disk space and try again")
+                    : Response.text(500, "internal server error");
         }
     }
 
     static Response challenge(Request r) {
         Response res = Response.text(401, "sign in required");
-        return r.path.startsWith("/api/") ? res : res.header("WWW-Authenticate", "Basic realm=\"JTAK\"");
+        // The server's own pages say that themselves, and this header would open the browser's password window over them.
+        boolean isFromOwnPage = r.path.startsWith("/api/") || r.path.equals("/locate/api");
+        return isFromOwnPage ? res : res.header("WWW-Authenticate", "Basic realm=\"JTAK\"");
     }
 
     private static boolean sameOrigin(Request r) {
@@ -203,7 +213,7 @@ public final class Api {
                     r.attrs.put("via", "oauth");
                     return id;
                 } catch (java.io.IOException | java.security.GeneralSecurityException | IllegalArgumentException e) {
-                    LOG.fine("outside token refused: " + e.getMessage());
+                    LOG.fine("outside token refused: " + Failures.reason(e));
                     return null;
                 }
             }
@@ -237,7 +247,7 @@ public final class Api {
         String sid = r.cookies().get(SESSION_COOKIE);
         if (sid != null) {
             Session s = sessions.get(sid);
-            Identity id = s != null && s.expires.isAfter(Instant.now()) ? current(s.identity) : null;
+            Identity id = s != null && s.expires.isAfter(clock.instant()) ? current(s.identity) : null;
             if (id != null) {
                 r.attrs.put("via", "session");
                 return id;
@@ -253,7 +263,7 @@ public final class Api {
     }
 
     /** The identity a session stands for now, or null when its account is gone or disabled. */
-    private Identity current(Identity id) {
+    Identity current(Identity id) {
         org.jtak.auth.Directory.User u = server.directory.user(id.name());
         if (u == null) {
             return switch (id.via()) {
@@ -281,10 +291,21 @@ public final class Api {
         byte[] b = new byte[32];
         RNG.nextBytes(b);
         String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(b);
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         sessions.values().removeIf(s -> s.expires.isBefore(now));
         sessions.put(sid, new Session(id, now.plusSeconds(SESSION_SECONDS)));
         return sid;
+    }
+
+    /** Starts a dashboard session, or returns null when the password changed after this mark was read. */
+    String newSession(Identity id, String passwordMark) {
+        String sid = newSession(id);
+        // A password that changes after this check ends the session together with the others.
+        if (passwordMark.equals(server.directory.passwordMark(id.name()))) {
+            return sid;
+        }
+        sessions.remove(sid);
+        return null;
     }
 
     void endSession(Request r) {
@@ -331,6 +352,9 @@ public final class Api {
             return Response.text(403, "cross-site request refused");
         }
         r.attrs.put("identity", id);
+        if (!id.anonymous()) {
+            r.signedIn();
+        }
         return null;
     }
 
@@ -342,6 +366,23 @@ public final class Api {
             return false;
         }
         return r.fromAnotherSite() || changesData && via.equals("session") && !sameOrigin(r);
+    }
+
+    static boolean isOwnAccount(Request q, String name) {
+        return Directory.isSameName(who(q).name(), name);
+    }
+
+    /** Refuses a change with which administrators would lock themselves out, so that one who can sign in always remains. */
+    static void keepsOwnAccess(Request q, String name, boolean isAdmin, boolean isDisabled) {
+        if (!isOwnAccount(q, name)) {
+            return;
+        }
+        if (isDisabled) {
+            throw new IllegalArgumentException("you cannot disable your own account");
+        }
+        if (!isAdmin) {
+            throw new IllegalArgumentException("you cannot remove your own administrator access");
+        }
     }
 
     static Identity who(Request r) {
@@ -372,6 +413,19 @@ public final class Api {
         return (r.secure ? "https://" : "http://") + org.jtak.util.Hosts.forUrl(server.publicHost()) + ":" + r.localPort;
     }
 
+    /** Where a device downloads a file it is offered, on the port where its certificate signs it in. */
+    String offeredFileUrl(Request r, String hash) {
+        String path = "/Marti/sync/content?hash=" + hash;
+        int port = config().httpsPort;
+        if (port == 0) {
+            return trustedBaseUrl(r) + path;
+        }
+        String used = hostOf(r);
+        boolean isKnown = server.hostNames().stream().anyMatch(used::equalsIgnoreCase);
+        String host = isKnown && !Hosts.isLoopback(used) ? used : server.publicHost();
+        return "https://" + Hosts.forUrl(host) + ":" + port + path;
+    }
+
     String baseUrl(Request r) {
         String h = r.header("host");
         if (h == null || !h.matches("[A-Za-z0-9.\\-:\\[\\]]{1,260}")) {
@@ -389,13 +443,12 @@ public final class Api {
 
     /** The groups that can see what this identity stores, which stay the person's own when all of them are turned off. */
     List<String> writeGroups(Identity id) {
-        String anonymous = config().anonymousGroup;
-        return id == null ? List.of(anonymous) : id.storageGroups(anonymous);
+        return id.storageGroups(config().anonymousGroup);
     }
 
     // The groups that receive a live message from this identity, which is nobody when all of them are turned off.
     Set<String> sendGroups(Identity id) {
-        return id == null ? Set.of(config().anonymousGroup) : id.inGroups();
+        return id.inGroups();
     }
 
     /** A time from a request, or the default when it is blank, refusing text that is not a time. */
@@ -420,14 +473,65 @@ public final class Api {
         return last == null ? "" : last.user();
     }
 
+    /** Ends an alert the caller can see and takes it off the map, returning false when none was active. */
+    boolean endAlert(Request q) {
+        String uid = q.param("uid");
+        boolean wasActive = server.broker.cancelRepeat(uid, who(q));
+        if (wasActive) {
+            server.history.forget(uid);
+        }
+        return wasActive;
+    }
+
     /** A message the server sends for a caller, which only the caller's groups can see. */
     org.jtak.core.Message messageFrom(Identity id, org.jtak.cot.CotEvent e) {
-        return new org.jtak.core.Message(e, null, sendGroups(id));
+        org.jtak.core.Message m = new org.jtak.core.Message(e, null, sendGroups(id));
+        m.author = id;
+        return m;
+    }
+
+    /** Sends a message to these devices, on whichever server of a cluster they are connected. */
+    void sendToDevices(Set<String> uids, org.jtak.core.Message m) {
+        Set<String> notHere = new LinkedHashSet<>();
+        for (String uid : uids) {
+            org.jtak.core.Client c = server.broker.byUid(uid);
+            if (c == null) {
+                notHere.add(uid);
+            } else if (c != m.from) {
+                c.send(m);
+            }
+        }
+        server.cluster.sendTo(notHere, m.event);
+    }
+
+    /** True when a device with this uid is connected to this server or to another one of its cluster. */
+    boolean isConnected(String uid) {
+        return server.broker.byUid(uid) != null || server.cluster.callsignElsewhere(uid) != null;
+    }
+
+    /** The callsign of a connected device, or an empty string when it is not connected. */
+    String callsign(String uid) {
+        org.jtak.core.Client c = server.broker.byUid(uid);
+        return c != null ? c.callsign : java.util.Objects.requireNonNullElse(server.cluster.callsignElsewhere(uid), "");
+    }
+
+    /** The uid of a connected device given its uid or callsign, or the text itself when there is no such device. */
+    String deviceUid(String contact) {
+        if (isConnected(contact)) {
+            return contact;
+        }
+        org.jtak.core.Client c = server.broker.byCallsign(contact);
+        return c != null ? c.uid : java.util.Objects.requireNonNullElse(server.cluster.uidElsewhere(contact), contact);
     }
 
     // True when the identity may store something for the members of this group to see.
     boolean mayStoreIn(Identity id, String group) {
-        return id.admin() || id.allGroups().contains(group) || writeGroups(id).contains(group);
+        return id.admin() || isIn(id, group);
+    }
+
+    // True for the groups of this identity, or for the one of people who are not signed in when it has none.
+    boolean isIn(Identity id, String group) {
+        return id.allGroups().contains(group) || writeGroups(id).contains(group);
     }
 
     // The file record with this uid or content hash that the identity may see, or null when there is none.

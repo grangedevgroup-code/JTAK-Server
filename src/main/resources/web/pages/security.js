@@ -37,7 +37,7 @@ export async function pageSecurity() {
             onsubmit: async (e) => {
               e.preventDefault();
               try {
-                await changeConfig((c) => {
+                await changeConfig(cfg, (c) => {
                   Object.assign(c.auth.ldap, {
                     urls: f.urls.value.split(/[\s,]+/).filter(Boolean),
                     bindDn: f.bindDn.value.trim(),
@@ -141,8 +141,8 @@ async function acmePanel(cfg) {
           onsubmit: async (e) => {
             e.preventDefault();
             try {
-              await changeConfig((c) => {
-                c.acme = Object.assign({}, acme, {
+              await changeConfig(cfg, (c) => {
+                c.acme = Object.assign({}, c.acme, {
                   enabled: on.checked,
                   email: email.value.trim(),
                   challengePort: Number(port.value) || DEFAULT_PORT.acmeChallenge,
@@ -226,8 +226,8 @@ function oidcPanel(cfg) {
           onsubmit: async (e) => {
             e.preventDefault();
             try {
-              await changeConfig((c) => {
-                c.oauth = Object.assign({}, oauth, {
+              await changeConfig(cfg, (c) => {
+                c.oauth = Object.assign({}, c.oauth, {
                   enabled: fields.enabled.checked,
                   name: fields.name.value.trim(),
                   issuer: fields.issuer.value.trim(),

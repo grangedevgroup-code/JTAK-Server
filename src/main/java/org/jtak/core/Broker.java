@@ -2,12 +2,17 @@ package org.jtak.core;
 
 import org.jtak.Config;
 import org.jtak.cot.CotEvent;
+import org.jtak.fed.FedProto;
+import org.jtak.util.Closing;
+import org.jtak.util.MemoryShare;
 import org.jtak.util.Xml;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,12 +31,19 @@ public final class Broker {
     private static final Set<String> CONSUMED = Set.of("t-b", "t-b-a", "t-b-c", "t-b-q", "t-x-c-t-r", "t-x-takp-v",
             "t-x-takp-r");
 
+    /** How long an alert nobody cancelled goes on after it expired and its sender left. */
+    static final Duration ALERT_KEPT_AFTER_SENDER_LEFT = Duration.ofDays(1);
+    // A message written this long before a device is heard from has arrived, even over a slow radio link.
+    static final Duration LONGEST_ON_ITS_WAY = Duration.ofSeconds(60);
+    // Operating systems give up a connection whose packets nobody confirms before this time.
+    static final Duration BROKEN_CONNECTION_ENDS_AFTER = Duration.ofMinutes(20);
+
     private final Supplier<Config> config;
     private final Map<String, Client> clients = new ConcurrentHashMap<>();
     private final Map<String, Client> byUid = new ConcurrentHashMap<>();
     private final Map<String, Client> byCallsign = new ConcurrentHashMap<>();
-    private final Map<String, Message> latest = new ConcurrentHashMap<>();
-    private final Map<String, Message> repeating = new ConcurrentHashMap<>();
+    private final NewestMessages latest;
+    private final NewestMessages repeating = new NewestMessages("alerts", MemoryShare.bytes(MemoryShare.ALERTS_PERCENT));
     private final List<Consumer<Message>> listeners = new CopyOnWriteArrayList<>();
     private final List<Consumer<Message>> routeOnly = new CopyOnWriteArrayList<>();
     private final List<Consumer<Client>> leaveListeners = new CopyOnWriteArrayList<>();
@@ -58,18 +70,34 @@ public final class Broker {
     private final java.util.concurrent.atomic.AtomicLong routed = new java.util.concurrent.atomic.AtomicLong();
 
     public Broker(Supplier<Config> config) {
+        this(config, MemoryShare.bytes(MemoryShare.POSITIONS_PERCENT));
+    }
+
+    Broker(Supplier<Config> config, long mostBytesOfPositions) {
         this.config = config;
+        this.latest = new NewestMessages("positions", mostBytesOfPositions);
         timer.scheduleAtFixedRate(Jobs.repeatable("closing idle connections", this::sweep), 5, 5, TimeUnit.SECONDS);
         timer.scheduleWithFixedDelay(Jobs.repeatable("repeating alerts", this::repeat), 1, 1, TimeUnit.SECONDS);
     }
 
-    private final List<java.util.function.BiConsumer<Message, CotEvent.Dest>> undelivered =
-            new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Keeps messages to one person until that person's device has them. */
+    public interface DirectMessages {
+        /** Keeps a message for someone who is not connected. */
+        void recipientIsAway(Message m, CotEvent.Dest to);
+
+        /** Keeps a message that is about to be sent to its recipient's device and returns the id it is kept under, or null when it is not kept. */
+        String sending(Message m, CotEvent.Dest to, Client device);
+
+        /** Forgets messages that their recipients have. */
+        void arrived(List<String> ids);
+    }
+
+    private volatile DirectMessages directMessages;
     private final List<Consumer<Client>> identified = new java.util.concurrent.CopyOnWriteArrayList<>();
 
-    /** Adds a hook for direct messages whose recipient is not connected. */
-    public void onUndelivered(java.util.function.BiConsumer<Message, CotEvent.Dest> l) {
-        undelivered.add(l);
+    /** Sets who keeps direct messages. */
+    public void directMessages(DirectMessages keeper) {
+        directMessages = keeper;
     }
 
     /** Adds a listener for messages delivered with route alone, without going through publish. */
@@ -82,7 +110,7 @@ public final class Broker {
         leaveListeners.add(l);
     }
 
-    /** Adds a hook that runs when a client first reports its uid. */
+    /** Adds a hook that runs when a client first reports its uid and when it changes its callsign. */
     public void onIdentified(Consumer<Client> l) {
         identified.add(l);
     }
@@ -121,7 +149,7 @@ public final class Broker {
     }
 
     public List<Message> latest() {
-        return new ArrayList<>(latest.values());
+        return latest.all();
     }
 
     public Message latest(String uid) {
@@ -129,23 +157,41 @@ public final class Broker {
     }
 
     public Collection<Message> repeating() {
-        return repeating.values();
+        return repeating.all();
     }
 
-    public boolean cancelRepeat(String uid) {
-        return repeating.remove(uid) != null;
+    /** True until an alert is cancelled, even when its message expired or its sender left. */
+    public boolean isActiveAlert(String uid) {
+        return repeating.get(uid) != null;
+    }
+
+    /** Goes on repeating a stored alert that nobody cancelled before the server stopped, where null readers mean that its groups decide who sees it. */
+    public void resumeAlert(CotEvent alert, Set<String> groups, List<String> readers) {
+        Instant abandoned = Instant.now().minus(ALERT_KEPT_AFTER_SENDER_LEFT);
+        if (!isEmergency(alert) || isEmergencyCancel(alert) || alert.isStale(abandoned)) {
+            return;
+        }
+        Message m = new Message(alert, null, groups);
+        m.everyone = groups.isEmpty();
+        m.addressTo(recipients(m));
+        m.addReaders(readers);
+        repeating.put(m, earlier -> false);
     }
 
     /** Stops repeating an alert when the reader is an administrator or can see it. */
     public boolean cancelRepeat(String uid, org.jtak.auth.Identity reader) {
         Message alert = repeating.get(uid);
-        return alert != null && (alert.visibleTo(reader)) && repeating.remove(uid, alert);
+        if (alert == null || !alert.visibleTo(reader)) {
+            return false;
+        }
+        repeating.remove(alert);
+        return true;
     }
 
     private void cancelRepeat(String uid, Message cancel) {
         Message alert = repeating.get(uid);
         if (alert != null && mayCancel(cancel, alert)) {
-            repeating.remove(uid, alert);
+            repeating.remove(alert);
         }
     }
 
@@ -176,7 +222,7 @@ public final class Broker {
 
     /** Registers a connected client, starts its writer and replays the latest positions it may see. */
     public boolean register(Client c) {
-        if (c.identity() != null && !c.relay && relayUsers.test(c.identity().name())) {
+        if (!c.relay && relayUsers.test(c.identity().name())) {
             c.relay = true;
             c.flowKey = flowKey;
         }
@@ -188,10 +234,13 @@ public final class Broker {
         }
         clients.put(c.id, c);
         c.onClose(() -> unregister(c));
+        if (c.isClosed()) {
+            return false;
+        }
         c.start();
         if (config.get().sendLatestSa) {
             Instant now = Instant.now();
-            for (Message m : latest.values()) {
+            for (Message m : latest.all()) {
                 if (!m.event.isStale(now) && m.readableBy(c.identity()) && m.from != c) {
                     c.send(m);
                 }
@@ -209,9 +258,7 @@ public final class Broker {
         if (q0 != null) {
             q0.forget(c);
         }
-        if (clients.remove(c.id) == null) {
-            return;
-        }
+        clients.remove(c.id);
         for (Consumer<Client> l : leaveListeners) {
             try {
                 l.accept(c);
@@ -223,16 +270,17 @@ public final class Broker {
         if (!c.uid.isEmpty()) {
             gone.add(c.uid);
         }
+        List<Message> lastReports = new ArrayList<>();
         for (String uid : gone) {
             byUid.remove(uid, c);
-            Message last = latest.get(uid);
-            if (last != null && last.from == c && latest.remove(uid, last)) {
-                String cs = last.event.callsign();
-                if (!cs.isEmpty()) {
-                    byCallsign.remove(cs, c);
-                }
-                disconnectNotice(last);
+            Message last = latest.takeFrom(c, uid);
+            if (last != null) {
+                lastReports.add(last);
             }
+        }
+        for (Message last : lastReports) {
+            byCallsign.remove(last.event.callsign(), c);
+            disconnectNotice(last);
         }
         if (!c.callsign.isEmpty()) {
             byCallsign.remove(c.callsign, c);
@@ -243,9 +291,7 @@ public final class Broker {
     private void disconnectNotice(Message last) {
         CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         Xml link = e.detail.add("link").attr("uid", last.event.uid).attr("relation", "p-p");
-        if (!last.event.type.isEmpty()) {
-            link.attr("type", last.event.type);
-        }
+        link.attr("type", last.event.type);
         Message m = new Message(e, last.from, last.groups);
         m.noCache = true;
         route(m);
@@ -253,7 +299,8 @@ public final class Broker {
 
     /** Handles one event received from a client. */
     public void receive(Client c, CotEvent e) {
-        c.lastSeen = Instant.now();
+        heardFrom(c);
+        noteReceipt(c, e);
         c.received.incrementAndGet();
         switch (e.type) {
             case "t-x-c-t" -> {
@@ -284,11 +331,11 @@ public final class Broker {
             default -> {
             }
         }
-        if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-takp")) {
+        if (consumed(e.type)) {
             return;
         }
         if (c.relay) {
-            receiveFederated(c, e, c.identity().inGroups(), 1, false);
+            receiveFederated(c, e, c.identity().inGroups(), 1, List.of(), false);
             return;
         }
         if (c.incognito && !e.type.startsWith("t-x-") && e.destinations().isEmpty()) {
@@ -316,11 +363,10 @@ public final class Broker {
     }
 
     /** Routes an event that arrived from a federated server, keeping its uid as a contact of that link. */
-    public void receiveFederated(Client c, CotEvent e, Set<String> groups, long hops, boolean noHistory) {
+    public void receiveFederated(Client c, CotEvent e, Set<String> groups, long hops, List<FedProto.Provenance> passed, boolean noHistory) {
         c.lastSeen = Instant.now();
         c.received.incrementAndGet();
-        if (CONSUMED.contains(e.type) || e.type.startsWith("t-x-c") || e.type.startsWith("t-x-takp")
-                || Message.hasFlowTag(e, flowKey)) {
+        if (consumed(e.type) || e.type.startsWith("t-x-c") || Message.hasFlowTag(e, flowKey)) {
             return;
         }
         for (Consumer<CotEvent> p : preprocessors) {
@@ -328,6 +374,7 @@ public final class Broker {
         }
         Message m = new Message(e, c, groups);
         m.hops = hops;
+        m.passed = passed;
         m.noHistory = noHistory;
         if (isSa(e)) {
             addRemote(c, e.uid, e.callsign());
@@ -344,13 +391,31 @@ public final class Broker {
         if (local != null && local != c && uid.equals(local.uid)) {
             return;
         }
-        c.relayed.put(uid, callsign == null ? "" : callsign);
+        remember(c, uid, callsign);
         byUid.put(uid, c);
-        if (callsign != null && !callsign.isEmpty()) {
+        if (!callsign.isEmpty()) {
             Client named = byCallsign.get(callsign);
             if (named == null || named == c || !callsign.equals(named.callsign) || named.kind.equals("federate")) {
                 byCallsign.put(callsign, c);
             }
+        }
+    }
+
+    // Notes a device behind a connection, which is no longer found by the callsign it had before.
+    private void remember(Client c, String uid, String callsign) {
+        String earlier = c.relayed.put(uid, callsign);
+        if (earlier != null && !earlier.equals(callsign)) {
+            byCallsign.remove(earlier, c);
+        }
+    }
+
+    // Forgets the device of a dropped position, unless it is the connected device itself.
+    private void forgetDevice(Message dropped) {
+        Client c = dropped.from;
+        String callsign = c == null ? null : c.relayed.remove(dropped.event.uid);
+        if (callsign != null) {
+            byUid.remove(dropped.event.uid, c);
+            byCallsign.remove(callsign, c);
         }
     }
 
@@ -367,7 +432,7 @@ public final class Broker {
             byCallsign.remove(cs, c);
         }
         if (fromHere) {
-            latest.remove(uid, last);
+            latest.remove(last);
             disconnectNotice(last);
         } else {
             CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
@@ -403,11 +468,12 @@ public final class Broker {
             return;
         }
         String cs = e.callsign();
-        boolean first = false;
+        boolean isNews = false;
         if (c.uid.isEmpty() || c.uid.equals(e.uid)) {
-            first = c.uid.isEmpty();
+            boolean isRenamed = !cs.isEmpty() && !cs.equals(c.callsign);
+            isNews = c.uid.isEmpty() || isRenamed;
             c.uid = e.uid;
-            if (!cs.isEmpty() && !cs.equals(c.callsign)) {
+            if (isRenamed) {
                 if (!c.callsign.isEmpty()) {
                     byCallsign.remove(c.callsign, c);
                 }
@@ -425,13 +491,13 @@ public final class Broker {
                 c.battery = status.attr("battery");
             }
         } else {
-            c.relayed.put(e.uid, cs);
+            remember(c, e.uid, cs);
         }
         byUid.compute(e.uid, (uid, owner) -> owner == null || mayTakeOver(c, owner, uid.equals(owner.uid)) ? c : owner);
         if (!cs.isEmpty()) {
             byCallsign.compute(cs, (name, owner) -> owner == null || mayTakeOver(c, owner, name.equals(owner.callsign)) ? c : owner);
         }
-        if (first) {
+        if (isNews) {
             for (Consumer<Client> l : identified) {
                 timer.execute(() -> l.accept(c));
             }
@@ -440,6 +506,9 @@ public final class Broker {
 
     /** True when a connection may receive what is addressed to a uid or callsign another live connection reported first. */
     private static boolean mayTakeOver(Client c, Client owner, boolean ownersOwn) {
+        if (owner.canReceive() && !c.canReceive() && !owner.isClosed()) {
+            return false;
+        }
         return owner.isClosed() || !ownersOwn || owner.identity().anonymous()
                 || owner.identity().name().equalsIgnoreCase(c.identity().name());
     }
@@ -458,12 +527,21 @@ public final class Broker {
     }
 
     public static boolean isEmergency(CotEvent e) {
-        return e.type.startsWith("b-a-") && e.detail.child("emergency") != null;
+        return isAlert(e.type) && e.detail.child("emergency") != null;
     }
 
     public static boolean isEmergencyCancel(CotEvent e) {
         Xml em = e.detail.child("emergency");
         return e.type.equals("b-a-o-can") || em != null && em.attr("cancel").equalsIgnoreCase("true");
+    }
+
+    /** True for the message that ends an alert, unlike a position report that only says no alert is on. */
+    public static boolean endsAlert(CotEvent e) {
+        return isAlert(e.type) && isEmergencyCancel(e);
+    }
+
+    public static boolean isAlert(String type) {
+        return type.startsWith("b-a-");
     }
 
     /** Publishes a message to listeners, caches and clients. */
@@ -479,7 +557,7 @@ public final class Broker {
         }
         CotEvent e = m.event;
         if (!m.noCache && m.readers() == null && isSa(e)) {
-            latest.put(e.uid, m);
+            latest.put(m).forEach(this::forgetDevice);
         }
         if (isEmergency(e) || e.type.equals("b-a-o-can")) {
             if (isEmergencyCancel(e)) {
@@ -489,7 +567,7 @@ public final class Broker {
                     cancelRepeat(link.attr("uid"), m);
                 }
             } else {
-                repeating.compute(e.uid, (uid, alert) -> alert == null || mayCancel(m, alert) ? m : alert);
+                repeating.put(m, alert -> mayCancel(m, alert));
             }
         }
         route(m);
@@ -521,7 +599,7 @@ public final class Broker {
         }
         List<CotEvent.Dest> dests = m.event.destinations();
         boolean direct = false;
-        List<Client> targets = new ArrayList<>();
+        Map<Client, CotEvent.Dest> targets = new LinkedHashMap<>();
         for (CotEvent.Dest d : dests) {
             if (d.isMission()) {
                 direct = true;
@@ -535,20 +613,20 @@ public final class Broker {
                 t = byCallsign.get(d.callsign);
                 direct = true;
             }
-            if (t != null && !targets.contains(t)) {
-                targets.add(t);
-            } else if (t == null) {
-                notDelivered(m, d);
+            if (t == null || !t.canReceive()) {
+                keep(keeper -> keeper.recipientIsAway(m, d), m);
+            } else {
+                targets.putIfAbsent(t, d);
             }
         }
         java.util.function.BiPredicate<Message, Client> gate = deliveryFilter;
         Message[] forClients = {m.hasRouting() ? null : m};
         if (direct) {
-            for (Client t : targets) {
+            targets.forEach((t, to) -> {
                 if (t != m.from && m.readableBy(t.identity()) && (gate == null || gate.test(m, t))) {
-                    deliver(t, m, forClients);
+                    deliverDirect(t, to, m, forClients);
                 }
-            }
+            });
             return;
         }
         for (Client t : clients.values()) {
@@ -569,35 +647,75 @@ public final class Broker {
         }
     }
 
-    private void notDelivered(Message m, CotEvent.Dest recipient) {
-        for (java.util.function.BiConsumer<Message, CotEvent.Dest> l : undelivered) {
-            try {
-                l.accept(m, recipient);
-            } catch (RuntimeException e) {
-                LOG.log(java.util.logging.Level.WARNING, "could not keep message " + m.event.uid + " for a recipient who is offline", e);
-            }
+    // Has a message kept, which must not stop its delivery to others when it fails.
+    private void keep(Consumer<DirectMessages> how, Message m) {
+        DirectMessages keeper = directMessages;
+        if (keeper == null) {
+            return;
+        }
+        try {
+            how.accept(keeper);
+        } catch (RuntimeException e) {
+            LOG.log(java.util.logging.Level.WARNING, "could not keep message " + m.event.uid + " until its recipient has it", e);
+        }
+    }
+
+    // Sends a message to the device it names, which is kept until the device has shown that it arrived.
+    private void deliverDirect(Client t, CotEvent.Dest to, Message m, Message[] forClients) {
+        String[] id = new String[1];
+        if (!t.linksServers() && t.isNamedBy(to)) {
+            keep(keeper -> id[0] = keeper.sending(m, to, t), m);
+        }
+        if (id[0] != null) {
+            t.unconfirmed.add(id[0], m.event.uid);
+        }
+        if (!deliver(t, m, forClients) && id[0] != null) {
+            t.unconfirmed.remove(id[0]);
         }
     }
 
     // Gives other servers the message as sent and clients the copy without routing, made once on first use.
-    private void deliver(Client t, Message m, Message[] forClients) {
+    private boolean deliver(Client t, Message m, Message[] forClients) {
         if (t.linksServers()) {
-            deliver(t, m);
-            return;
+            return deliver(t, m);
         }
         if (forClients[0] == null) {
             forClients[0] = m.withoutRouting();
         }
-        deliver(t, forClients[0]);
+        return deliver(t, forClients[0]);
     }
 
-    private void deliver(Client t, Message m) {
+    private boolean deliver(Client t, Message m) {
         Qos q = qos;
         if (q != null && m.from != null && !q.allowDelivery(t, m.event, clients.size())) {
-            return;
+            return false;
         }
-        if (t.send(m)) {
+        boolean isQueued = t.send(m);
+        if (isQueued) {
             routed.incrementAndGet();
+        }
+        return isQueued;
+    }
+
+    /** Notes a sign of life, after which everything sent well before it must have arrived. */
+    public void heardFrom(Client c) {
+        c.lastSeen = Instant.now();
+        arrived(c.unconfirmed.writtenBefore(c.lastSeen.minus(LONGEST_ON_ITS_WAY)));
+    }
+
+    private void arrived(List<String> ids) {
+        DirectMessages keeper = directMessages;
+        if (keeper != null && !ids.isEmpty()) {
+            keeper.arrived(ids);
+        }
+    }
+
+    // Chat receipts name the message that a device has or that its user has read.
+    private void noteReceipt(Client c, CotEvent e) {
+        if (e.type.equals("b-t-f-d") || e.type.equals("b-t-f-r")) {
+            Xml receipt = e.detail.child("__chatreceipt");
+            String named = receipt == null ? "" : receipt.attr("messageId");
+            arrived(c.unconfirmed.named(named.isEmpty() ? e.uid : named));
         }
     }
 
@@ -608,17 +726,17 @@ public final class Broker {
 
     void sweep() {
         Instant now = Instant.now();
-        latest.values().removeIf(m -> m.event.isStale(now) && (m.from == null || m.from.isClosed()));
-        repeating.values().removeIf(m -> m.from != null && m.from.isClosed() && m.event.isStale(now));
+        latest.removeIf(m -> m.event.isStale(now) && (m.from == null || m.from.isClosed()));
+        Instant abandoned = now.minus(ALERT_KEPT_AFTER_SENDER_LEFT);
+        repeating.removeIf(m -> (m.from == null || m.from.isClosed()) && m.event.isStale(abandoned));
+        Instant wouldHaveFailed = now.minus(BROKEN_CONNECTION_ENDS_AFTER);
+        clients.values().forEach(c -> arrived(c.unconfirmed.writtenBefore(wouldHaveFailed)));
         int idle = config.get().idleTimeoutSec;
         if (idle > 0) {
             Instant cut = now.minusSeconds(idle);
-            for (Client c : clients.values()) {
-                if (c.lastSeen.isBefore(cut)) {
-                    LOG.info("closing client idle for over " + idle + " seconds: " + c.describe());
-                    c.close();
-                }
-            }
+            List<Client> silent = clients.values().stream().filter(c -> c.lastSeen.isBefore(cut)).toList();
+            silent.forEach(c -> LOG.info("closing client idle for over " + idle + " seconds: " + c.describe()));
+            Closing.all(silent, Client::close);
         }
     }
 
@@ -628,15 +746,13 @@ public final class Broker {
             return;
         }
         lastRepeat = now;
-        for (Message m : repeating.values()) {
+        for (Message m : repeating.all()) {
             route(m);
         }
     }
 
     public void shutdown() {
         timer.shutdownNow();
-        for (Client c : clients.values()) {
-            c.close();
-        }
+        Closing.all(clients.values(), Client::close);
     }
 }

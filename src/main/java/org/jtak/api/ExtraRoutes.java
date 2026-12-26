@@ -11,12 +11,10 @@ import org.jtak.util.Geo;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -40,7 +38,8 @@ final class ExtraRoutes {
     private static final int MAX_XML_CHARS = 8192;
     private static final int MAX_HISTORY_EVENTS = 10000;
     // Searches over history may cover at most a month.
-    private static final java.time.Duration MAX_HISTORY_RANGE = java.time.Duration.ofDays(31);
+    private static final Duration MAX_HISTORY_RANGE = Duration.ofDays(31);
+    private static final Duration DEFAULT_HISTORY_RANGE = Duration.ofHours(1);
 
     private static final int MAX_COP_PAGE = 1000;
 
@@ -56,19 +55,11 @@ final class ExtraRoutes {
 
     ExtraRoutes(Api api) {
         this.api = api;
-        try {
-            mapLayers = api.server.store("map-layers.jsonl");
-            injectors = api.server.store("injectors.jsonl");
-            vbm = api.server.store("vbm.jsonl");
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        mapLayers = api.server.store("map-layers.jsonl");
+        injectors = api.server.store("injectors.jsonl");
+        vbm = api.server.store("vbm.jsonl");
+        transfers = api.server.store("xmpp-transfers.jsonl");
         xmppDir = api.server.dataDir.resolve("xmpp-transfer");
-        try {
-            transfers = api.server.store("xmpp-transfers.jsonl");
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
-        }
         api.server.broker.addPreprocessor(this::inject);
     }
 
@@ -93,7 +84,6 @@ final class ExtraRoutes {
         r.add("POST", "/Marti/files/api/config", ADMIN, this::setFileConfig);
         r.add("PUT", "/Marti/api/sync/metadata/{hash}/{metadata}", USER, this::setMetadata);
         r.add("GET", "/Marti/api/resources/{hash}", USER, this::resource);
-        r.add("GET", "/Marti/api/missioncount", USER, q -> Response.apiResult("java.lang.Integer", api.server.missions.all().size()));
 
         r.add("GET", "/vbm/api/config", USER, q -> Response.json(vbmConfig()));
         r.add("GET", "/Marti/vbm/api/config", USER, q -> Response.json(vbmConfig()));
@@ -118,7 +108,17 @@ final class ExtraRoutes {
     }
 
     private Response saveMapLayer(Request q, boolean update) throws IOException {
-        Map<String, Object> m = Json.parseObject(q.bodyText());
+        Map<String, Object> sent = Json.parseObject(q.bodyText());
+        synchronized (mapLayers) {
+            return saveMapLayer(q, sent, update);
+        }
+    }
+
+    // Saves a new map layer, or changes what is sent of one that is there already.
+    private Response saveMapLayer(Request q, Map<String, Object> sent, boolean update) {
+        String uid = Json.str(sent, "uid", "");
+        Map<String, Object> old = uid.isEmpty() ? null : mapLayers.get(uid);
+        Map<String, Object> m = update && old != null ? Json.merged(old, sent) : sent;
         String name = Json.str(m, "name", "").strip();
         String url = Json.str(m, "url", "").strip();
         if (name.isEmpty() || name.length() > MAX_NAME_CHARS) {
@@ -127,9 +127,7 @@ final class ExtraRoutes {
         if (!url.isEmpty() && !url.matches("(?i)https?://.{1,2000}")) {
             return Response.text(400, "the url must start with http:// or https://");
         }
-        String uid = Json.str(m, "uid", "");
         String now = org.jtak.core.Missions.iso(Instant.now());
-        Map<String, Object> old = uid.isEmpty() ? null : mapLayers.get(uid);
         if (update) {
             if (old == null) {
                 return Response.text(404, "no map layer with that uid");
@@ -161,9 +159,6 @@ final class ExtraRoutes {
     }
 
     private void inject(CotEvent e) {
-        if (injectors.size() == 0 || e.uid.isEmpty()) {
-            return;
-        }
         for (Map<String, Object> in : injectors.values()) {
             if (!e.uid.equals(Json.str(in, "uid", ""))) {
                 continue;
@@ -363,7 +358,7 @@ final class ExtraRoutes {
     private Path xmppFile(Request q) {
         String uid = q.param("uid");
         String name = q.param("filename");
-        if (!SAFE.matcher(uid).matches() || !SAFE.matcher(name).matches() || name.startsWith(".")) {
+        if (!SAFE.matcher(uid).matches() || !SAFE.matcher(name).matches()) {
             return null;
         }
         return xmppDir.resolve(uid).resolve(name);
@@ -378,7 +373,7 @@ final class ExtraRoutes {
         if (!Files.isRegularFile(f)) {
             return Response.text(404, "no such file");
         }
-        return Response.bytes(200, "application/octet-stream", Files.readAllBytes(f))
+        return Response.file(f, "application/octet-stream")
                 .header("Content-Disposition", "attachment; filename=\"" + f.getFileName() + "\"");
     }
 
@@ -388,7 +383,16 @@ final class ExtraRoutes {
             return Response.text(400, "the uid and file name must be 1 to 128 letters, digits, dots, dashes, underscores"
                     + " or spaces, and the file name cannot start with a dot");
         }
-        byte[] content = q.body((long) api.config().maxUploadMB << 20);
+        Path received = api.server.files.newUpload();
+        try {
+            q.saveBody(received, (long) api.config().maxUploadMB << 20);
+            return keepTransfer(q, f, received);
+        } finally {
+            Files.deleteIfExists(received);
+        }
+    }
+
+    private Response keepTransfer(Request q, Path f, Path received) throws IOException {
         Identity id = Api.who(q);
         String key = xmppDir.relativize(f).toString().replace('\\', '/');
         synchronized (transfers) {
@@ -399,7 +403,7 @@ final class ExtraRoutes {
                 return Response.text(403, "another user sent a file with that name; use a different name");
             }
             Files.createDirectories(f.getParent());
-            Files.write(f, content);
+            Files.move(received, f, StandardCopyOption.REPLACE_EXISTING);
             transfers.put(key, Json.map("user", id.anonymous() ? "" : id.name(), "sent", Instant.now().toString()));
         }
         return Response.empty(200);
@@ -407,11 +411,10 @@ final class ExtraRoutes {
 
     private void deleteOldTransfers() throws IOException {
         Instant oldest = Instant.now().minus(TRANSFER_LIFE);
-        for (String key : transfers.keys()) {
-            Map<String, Object> t = transfers.get(key);
-            if (t != null && CotEvent.time(Json.str(t, "sent", "")).isBefore(oldest)) {
-                Files.deleteIfExists(xmppDir.resolve(key));
-                transfers.delete(key);
+        for (Map.Entry<String, Map<String, Object>> t : transfers.entries().entrySet()) {
+            if (CotEvent.time(Json.str(t.getValue(), "sent", "")).isBefore(oldest)) {
+                Files.deleteIfExists(xmppDir.resolve(t.getKey()));
+                transfers.delete(t.getKey());
             }
         }
     }
@@ -420,34 +423,22 @@ final class ExtraRoutes {
         Identity id = Api.who(q);
         List<History.Entry> list = api.server.history.search(from, to,
                 rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
-                        && Api.mayReadRecord(id, rec), MAX_HISTORY_EVENTS);
-        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
-        for (History.Entry e : list) {
-            b.append(e.event().toXmlString());
-        }
-        return Response.xml(b.append("</events>").toString()).header("Content-Type", "application/xml; charset=utf-8");
+                        && Api.mayReadRecord(id, rec), MAX_HISTORY_EVENTS, q.memory());
+        return Response.xmlItems("events", () -> list.stream().map(e -> e.event().toXml()).iterator()).header("Content-Type", "application/xml; charset=utf-8");
     }
 
     private Response searchUid(Request q) throws IOException {
         Instant now = Instant.now();
-        return events(q, now.minusSeconds(86400L * Math.max(1, api.config().historyDays)), now, q.param("id"));
+        return events(q, api.config().historyStart(now), now, q.param("id"));
     }
 
     private Response searchDate(Request q) throws IOException {
         Instant now = Instant.now();
-        Instant from = parseTime(q.query("start", ""), now.minusSeconds(3600));
-        Instant to = parseTime(q.query("end", ""), now);
+        Instant from = Api.requestTime(q.query("start"), now.minus(DEFAULT_HISTORY_RANGE));
+        Instant to = Api.requestTime(q.query("end"), now);
         if (to.isBefore(from) || Duration.between(from, to).compareTo(MAX_HISTORY_RANGE) > 0) {
             return Response.text(400, "start must come before end, at most 31 days apart");
         }
         return events(q, from, to, "");
-    }
-
-    private static Instant parseTime(String s, Instant def) {
-        try {
-            return s.isEmpty() ? def : Instant.parse(s);
-        } catch (java.time.format.DateTimeParseException e) {
-            return def;
-        }
     }
 }

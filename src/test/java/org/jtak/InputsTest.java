@@ -1,14 +1,23 @@
 package org.jtak;
 
+import java.nio.file.Path;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import javax.net.ssl.SSLSocket;
 import org.jtak.core.Inputs;
+import org.jtak.net.ConnectionGuard;
+import org.jtak.net.Tls;
+import org.jtak.pki.CertAuthority;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -91,5 +100,160 @@ class InputsTest {
         assertNull(in.feedName(null));
         assertNotNull(in.find("weather", true));
         assertNull(in.find("weather", false));
+    }
+
+    private static ServerTest.TakClient sender(int port, String user, CertAuthority.Issued own) throws Exception {
+        live.addUser(user, false, "Blue");
+        live.server.directory.recordCert(own.cert(), user, "", "test");
+        SSLSocket s = (SSLSocket) Tls.context(own.key(), new X509Certificate[] {own.cert()}, List.of(live.server.ca.cert()))
+                .getSocketFactory().createSocket("127.0.0.1", port);
+        s.startHandshake();
+        return new ServerTest.TakClient(s);
+    }
+
+    /** The senders of a feed are not in the list of connected devices, so ending those does not end them. */
+    @Test
+    void aSecureFeedStopsWhenItsSenderIsShutOut() throws Exception {
+        int port = ServerTest.freePort();
+        Map<String, Object> feed = live.server.inputs.save(input("Guarded", "tls", port, "kind", "feed", "uuid", "guarded", "type", "Streaming"), null);
+        assertTrue(live.server.inputs.running(feed));
+        try (ServerTest.TakClient watcher = live.device(LiveServer.BLUE, "FEED-WATCHER", "Watcher")) {
+            for (String how : List.of("revoked", "disabled", "deleted")) {
+                CertAuthority.Issued own = live.server.ca.issueClient(how, Duration.ofDays(1));
+                try (ServerTest.TakClient sender = sender(port, how, own)) {
+                    sender.send(LiveServer.event(how, "a-n-G", 1, 2));
+                    assertEquals(how, watcher.next("a-n-G", 10_000).uid);
+                    switch (how) {
+                        case "revoked" -> assertTrue(live.server.directory.revoke(own.cert().getSerialNumber().toString(16)));
+                        case "disabled" -> live.server.directory.setDisabled(how, true);
+                        default -> assertTrue(live.server.directory.deleteUser(how));
+                    }
+                    sender.send(LiveServer.event(how + "-after", "a-n-G", 1, 2));
+                    assertNull(watcher.next("a-n-G", 700), "a sender that was " + how + " still feeds the server");
+                    assertTrue(sender.reading.join(Duration.ofSeconds(5)), "the connection of a sender that was " + how + " stayed open");
+                }
+            }
+        }
+    }
+
+    @Test
+    void aSecureInputWaitsForTheServerCertificate(@TempDir Path dir) throws Exception {
+        Inputs early = new Inputs(dir, live.server.broker, live.server.directory, live.server::config, () -> null, "test", ConnectionGuard.uncapped());
+        try {
+            early.start();
+            Map<String, Object> saved = early.save(input("Early", "tls", ServerTest.freePort()), null);
+            assertFalse(early.running(saved));
+            assertTrue(early.stats(saved).error().contains("the server certificate is not ready"));
+        } finally {
+            early.close();
+        }
+    }
+
+    @Test
+    void aSenderToAFeedMayUseTheTakProtocol() throws Exception {
+        int port = ServerTest.freePort();
+        live.server.inputs.save(input("Asked", "tcp", port, "kind", "feed", "uuid", "asked", "type", "Streaming", "filterGroups", List.of("Blue")), null);
+        try (ServerTest.TakClient watcher = live.device(LiveServer.BLUE, "ASK-WATCHER", "Watcher"); ServerTest.TakClient sender = new ServerTest.TakClient(new java.net.Socket("127.0.0.1", port))) {
+            org.jtak.cot.CotEvent question = org.jtak.cot.CotEvent.create("ask", "t-x-takp-q", 60);
+            question.detail.add("TakControl").add("TakRequest").attr("version", "1");
+            sender.send(question.toXmlString());
+            org.junit.jupiter.api.Assertions.assertNotNull(sender.next("t-x-takp-r", 10_000), "the question for the TAK protocol was not answered");
+            sender.out.write(org.jtak.proto.TakProto.streamFrame(org.jtak.proto.TakProto.encodeEvent(org.jtak.cot.CotEvent.parse(LiveServer.event("IN-PROTOBUF", "a-n-G", 1, 2)))));
+            sender.out.flush();
+            assertEquals("IN-PROTOBUF", watcher.next("a-n-G", 10_000).uid);
+        }
+    }
+
+    @Test
+    void savingTheMessagingSettingsKeepsHowLongTheHistoryStays() throws Exception {
+        int before = live.server.config().historyDays;
+        live.server.changeConfig(c -> c.historyDays = 3);
+        live.expect(200, LiveServer.ADMIN, "PUT", "/Marti/api/inputs/config", LiveServer.json("latestSA", true, "archive", true), "\"archive\":true");
+        assertEquals("true 3", live.server.config().saveHistory + " " + live.server.config().historyDays);
+        live.server.changeConfig(c -> c.historyDays = before);
+    }
+
+    @Test
+    void aFeedPassesOnNoPings() throws Exception {
+        int port = ServerTest.freePort();
+        live.server.inputs.save(input("Pinging", "tcp", port, "kind", "feed", "uuid", "pinging", "type", "Streaming", "filterGroups", List.of("Blue")), null);
+        try (ServerTest.TakClient watcher = live.device(LiveServer.BLUE, "PING-WATCHER", "Watcher"); ServerTest.TakClient sender = new ServerTest.TakClient(new java.net.Socket("127.0.0.1", port))) {
+            sender.send(LiveServer.event("PING", "t-x-c-t", 0, 0));
+            sender.send(LiveServer.event("VERSION", "t-x-takp-v", 0, 0));
+            sender.send(LiveServer.event("AFTER-PING", "a-n-G", 1, 2));
+            assertEquals("AFTER-PING", watcher.next("a-n-G", 10_000).uid);
+            assertNull(watcher.next("t-x-c-t", 300));
+            assertEquals(List.of("a-n-G"), live.server.inputs.stats(live.server.inputs.find("Pinging", true)).json("pinging").get("dataFeedCotTypes"));
+        }
+    }
+
+    @Test
+    void portsAreSharedOnlyWhereThatWorks() throws Exception {
+        Inputs in = live.server.inputs;
+        int port = ServerTest.freePort();
+        in.save(input("group one", "mcast", port, "group", "239.2.3.97"), null);
+        in.save(input("plain one", "tcp", port), null);
+        assertEquals("null", problem(input("x", "mcast", port, "group", "239.2.3.98")));
+        assertEquals("port " + port + " is already used by group one", problem(input("x", "udp", port)));
+        assertEquals("port " + port + " is already used by plain one", problem(input("x", "tls", port)));
+        assertEquals("null", problem(input("x", "udp", port + 1)));
+        in.delete(in.find("group one", false));
+        in.save(input("radio two", "udp", port), null);
+        assertEquals("port " + port + " is already used by radio two", problem(input("x", "mcast", port, "group", "239.2.3.98")));
+        for (String name : List.of("radio two", "plain one")) {
+            in.delete(in.find(name, false));
+        }
+        assertEquals("port must be between 1 and 65535", problem(input("x", "tcp", 65536)));
+        assertTrue(problem(input("x".repeat(101), "tcp", port)).startsWith("a name of up to 100"));
+        assertEquals("null", problem(input("x".repeat(100), "tcp", port)));
+        boolean before = live.server.config().multicastEnabled;
+        int multicastPort = live.server.config().multicastPort;
+        try {
+            for (boolean enabled : new boolean[] {true, false}) {
+                live.server.config().multicastEnabled = enabled;
+                live.server.config().multicastPort = port;
+                assertEquals(enabled ? "port " + port + " is already used by a built-in listener" : "null", problem(input("x", "udp", port)));
+            }
+        } finally {
+            live.server.config().multicastEnabled = before;
+            live.server.config().multicastPort = multicastPort;
+        }
+    }
+
+    @Test
+    void theHardenedProfileOpensOnlyEncryptedInputs() throws Exception {
+        Inputs in = live.server.inputs;
+        live.server.config().hardened = true;
+        try {
+            for (String protocol : List.of("tcp", "udp", "tls", "ssl")) {
+                Map<String, Object> def = in.save(input("strict " + protocol, protocol, ServerTest.freePort()), null);
+                assertEquals(List.of("tls", "ssl").contains(protocol), in.running(def) && in.stats(def).error().isEmpty(), protocol);
+                in.delete(def);
+            }
+        } finally {
+            live.server.config().hardened = false;
+        }
+    }
+
+    @Test
+    void aFeedThatIsNotArchivedStaysOutOfTheHistory() throws Exception {
+        int port = ServerTest.freePort();
+        live.server.inputs.save(input("Passing", "tcp", port, "kind", "feed", "uuid", "passing", "type", "Streaming", "archive", false, "filterGroups", List.of("Blue")), null);
+        try (ServerTest.TakClient watcher = live.device(LiveServer.BLUE, "PASS-WATCHER", "Watcher"); ServerTest.TakClient sender = new ServerTest.TakClient(new java.net.Socket("127.0.0.1", port))) {
+            sender.send(LiveServer.event("PASSING-1", "a-n-G", 1, 2));
+            assertEquals("PASSING-1", watcher.next("a-n-G", 10_000).uid);
+            live.get(LiveServer.BLUE, "/api/cot/history?uid=PASSING-1", "[]");
+        }
+    }
+
+    @Test
+    void bothNamesForAnEncryptedInputAskForACertificate() throws Exception {
+        for (String protocol : List.of("tls", "ssl", "tcp")) {
+            Map<String, Object> def = live.server.inputs.save(input("shown " + protocol, protocol, ServerTest.freePort()), null);
+            String all = live.get(LiveServer.ADMIN, "/Marti/api/inputs");
+            String mine = all.substring(all.indexOf("\"shown " + protocol + "\""));
+            assertTrue(mine.substring(mine.indexOf("\"auth\"")).startsWith(protocol.equals("tcp") ? "\"auth\":\"ANONYMOUS\"" : "\"auth\":\"X_509\""), mine);
+            live.server.inputs.delete(def);
+        }
     }
 }

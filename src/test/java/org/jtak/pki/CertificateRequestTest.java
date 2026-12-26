@@ -1,10 +1,15 @@
 package org.jtak.pki;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
-import java.security.Signature;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECFieldFp;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
+import java.security.spec.EllipticCurve;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -22,7 +27,6 @@ class CertificateRequestTest {
     private static final String SHA256_WITH_ECDSA = "1.2.840.10045.4.3.2";
     private static final int RSA_BITS = 2048;
     private static final int EC_BITS = 256;
-    private static final int ATTRIBUTES_TAG = 0xA0;
 
     private static KeyPair key(String kind, int bits) throws GeneralSecurityException {
         KeyPairGenerator g = KeyPairGenerator.getInstance(kind);
@@ -31,12 +35,7 @@ class CertificateRequestTest {
     }
 
     private static byte[] request(KeyPair key, String algorithm, String oid) throws GeneralSecurityException {
-        byte[] info = Der.seq(Der.integer(0), new X500Principal("CN=bob,O=Team").getEncoded(), key.getPublic().getEncoded(),
-            Der.tlv(ATTRIBUTES_TAG, new byte[0]));
-        Signature s = Signature.getInstance(algorithm);
-        s.initSign(key.getPrivate());
-        s.update(info);
-        return Der.seq(info, Der.seq(Der.oid(oid)), Der.bits(s.sign()));
+        return CertificateRequests.request("CN=bob,O=Team", key, algorithm, oid);
     }
 
     private static void refused(String why, byte[] request) {
@@ -59,6 +58,47 @@ class CertificateRequestTest {
         refused("does not verify", request(rsa, "SHA512withRSA", SHA256_WITH_RSA));
     }
 
+    // A key on a curve of this many bits, which Java itself no longer reads.
+    private static ECPublicKey curveKey(int bits) {
+        BigInteger prime = BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE);
+        ECPoint point = new ECPoint(BigInteger.ONE, BigInteger.ONE);
+        ECParameterSpec curve = new ECParameterSpec(new EllipticCurve(new ECFieldFp(prime), BigInteger.ONE, BigInteger.ONE), point, BigInteger.TEN, 1);
+        return new ECPublicKey() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public ECPoint getW() {
+                return point;
+            }
+
+            @Override
+            public ECParameterSpec getParams() {
+                return curve;
+            }
+
+            @Override
+            public String getAlgorithm() {
+                return "EC";
+            }
+
+            @Override
+            public String getFormat() {
+                return "X.509";
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                return new byte[0];
+            }
+        };
+    }
+
+    @Test
+    void smallCurvesAreRefused() throws Exception {
+        CertAuthority.checkStrength(curveKey(EC_BITS));
+        assertEquals("EC keys must be at least 256 bits", assertThrows(GeneralSecurityException.class, () -> CertAuthority.checkStrength(curveKey(224))).getMessage());
+    }
+
     @Test
     void weakAndUnknownKeysAreRefused() throws Exception {
         refused("at least 2048 bits", request(key("RSA", RSA_BITS / 2), "SHA256withRSA", SHA256_WITH_RSA));
@@ -72,6 +112,8 @@ class CertificateRequestTest {
         byte[] part = Der.octets(new byte[] {-1});
         refused("not a certificate request", Der.seq(part));
         refused("not a certificate request", Der.set(part, part, part));
+        byte[] withoutKeyType = Der.seq(Der.integer(0), Der.seq(), Der.seq(Der.seq(), Der.bits(new byte[1])));
+        refused("a part is missing", Der.seq(withoutKeyType, Der.seq(Der.oid(SHA256_WITH_RSA)), Der.bits(new byte[1])));
         refused("info is incomplete", Der.seq(Der.seq(Der.integer(0)), Der.seq(Der.oid(SHA256_WITH_RSA)), Der.bits(new byte[1])));
         byte[] whole = request(key("EC", EC_BITS), "SHA256withECDSA", SHA256_WITH_ECDSA);
         for (int length = 0; length < whole.length; length++) {

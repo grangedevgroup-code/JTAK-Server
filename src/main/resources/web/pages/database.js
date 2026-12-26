@@ -1,6 +1,6 @@
 import { btn, flash, h, kv, panel, table } from "../dom.js";
 import { fmtBytes } from "../format.js";
-import { route } from "../router.js";
+import { announce, route } from "../router.js";
 import { api } from "../session.js";
 
 export async function pageDatabase() {
@@ -29,8 +29,8 @@ export async function pageDatabase() {
             onclick: async () => {
               try {
                 const r = await api("POST", "/api/storage/compact");
-                flash(note, "ok", r.compacted + " store(s) compacted.");
-                route();
+                await route();
+                announce("ok", r.compacted + " store(s) compacted.");
               } catch (ex) {
                 flash(note, "error", ex.message);
               }

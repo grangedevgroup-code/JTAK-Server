@@ -1,7 +1,7 @@
 import { btn, field, h, panel, table } from "../dom.js";
 import { fmtSize } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api, requireUploaded } from "../session.js";
+import { api, requireAccepted } from "../session.js";
 
 export async function takPluginsPanel(act) {
   const all = ((await api("GET", "/Marti/api/plugins/info/all").catch(() => ({ data: [] }))).data || []).filter(
@@ -121,7 +121,6 @@ function addAtakPluginPanel(act) {
           onsubmit: (e) => {
             e.preventDefault();
             const f = pick.files[0];
-            if (!f) return;
             const qs = new URLSearchParams({
               file: f.name,
               atakVersion: atak.value.trim(),
@@ -136,7 +135,7 @@ function addAtakPluginPanel(act) {
                 headers: { "Content-Type": "application/vnd.android.package-archive" },
                 body: f,
               });
-              await requireUploaded(r);
+              await requireAccepted(r);
             }, "Plugin added.");
           },
         },

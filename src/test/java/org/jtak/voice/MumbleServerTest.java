@@ -187,6 +187,12 @@ class MumbleServerTest {
             send(MumbleProtocol.USER_STATE, new Pb.Buf().uint(5, channels.get(channel)).toBytes());
         }
 
+        /** Joins a channel and waits until the server says so, because voice does not wait for it. */
+        void enter(String channel) throws Exception {
+            join(channel);
+            stateOf(this, session, MumbleProtocol.UserState.CHANNEL);
+        }
+
         @Override
         public void close() throws IOException {
             sock.close();
@@ -216,9 +222,9 @@ class MumbleServerTest {
             byte[] denied = cat.await(MumbleProtocol.PERMISSION_DENIED, 3000);
             assertNotNull(denied, "a Blue member entered the Red channel");
 
-            ann.join("Red");
-            ben.join("Red");
-            cat.join("Blue");
+            ann.enter("Red");
+            ben.enter("Red");
+            cat.enter("Blue");
             Thread.sleep(300);
             ann.in.clear();
             ben.in.clear();
@@ -253,8 +259,8 @@ class MumbleServerTest {
         try (Client ann = new Client("ann", PASSWORD); Client ben = new Client("ben", PASSWORD);
              DatagramSocket au = new DatagramSocket(0, InetAddress.getLoopbackAddress());
              DatagramSocket bu = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
-            ann.join("Red");
-            ben.join("Red");
+            ann.enter("Red");
+            ben.enter("Red");
             Thread.sleep(300);
             InetSocketAddress srv = new InetSocketAddress("127.0.0.1", voicePort);
             au.setSoTimeout(3000);
@@ -300,6 +306,34 @@ class MumbleServerTest {
         }
     }
 
+    /** A client that sends voice over TCP can no longer be reached over UDP, until it sends a UDP packet again. */
+    @Test
+    void voiceFollowsTheWayAClientLastUsed() throws Exception {
+        try (Client ann = new Client("ann", PASSWORD); Client ben = new Client("ben", PASSWORD); DatagramSocket udp = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            ann.enter("Red");
+            ben.enter("Red");
+            udp.setSoTimeout(3000);
+            OcbCrypt crypt = mirror(ben);
+            for (int round = 0; round < 2; round++) {
+                byte[] ping = crypt.encrypt(new byte[] {0x20, 0, 0});
+                udp.send(new DatagramPacket(ping, ping.length, new InetSocketAddress("127.0.0.1", voicePort)));
+                DatagramPacket echo = new DatagramPacket(new byte[2048], 2048);
+                udp.receive(echo);
+                assertNotNull(crypt.decrypt(Arrays.copyOf(echo.getData(), echo.getLength())));
+                ann.send(MumbleProtocol.UDP_TUNNEL, opus(1, "for udp"));
+                DatagramPacket voice = new DatagramPacket(new byte[2048], 2048);
+                udp.receive(voice);
+                assertTrue(new String(crypt.decrypt(Arrays.copyOf(voice.getData(), voice.getLength())), StandardCharsets.UTF_8).endsWith("for udp"), "round " + round);
+                ben.send(MumbleProtocol.UDP_TUNNEL, opus(1, "over tcp"));
+                assertNotNull(ann.await(MumbleProtocol.UDP_TUNNEL, 3000));
+                ann.send(MumbleProtocol.UDP_TUNNEL, opus(2, "for tcp"));
+                byte[] tunnel = ben.await(MumbleProtocol.UDP_TUNNEL, 3000);
+                assertNotNull(tunnel, "voice still goes to the lost address in round " + round);
+                assertTrue(new String(tunnel, StandardCharsets.UTF_8).endsWith("for tcp"));
+            }
+        }
+    }
+
     /** A client-side crypt state from the keys the server sent. */
     private static OcbCrypt mirror(Client c) {
         OcbCrypt o = new OcbCrypt(c.key);
@@ -315,6 +349,16 @@ class MumbleServerTest {
             assertNull(temp.rejected);
             server.directory.deleteUser("temp");
             assertNotNull(temp.await(-1, 5000), "a deleted account stayed in voice");
+        }
+    }
+
+    @Test
+    void aNewPasswordEndsTheVoiceConnection() throws Exception {
+        server.directory.putUser("newpass", PASSWORD, false, List.of("Blue"), List.of("Blue"));
+        try (Client old = new Client("newpass", PASSWORD)) {
+            assertNull(old.rejected);
+            server.directory.setPassword("newpass", PASSWORD + "2");
+            assertNotNull(old.await(-1, REPLY_MILLIS), "someone who only knows the old password stayed in voice");
         }
     }
 
@@ -348,7 +392,7 @@ class MumbleServerTest {
                     .uint(MumbleProtocol.UserState.LISTEN_ADD, ann.channels.get("Blue")).toBytes());
             assertEquals(List.of((long) ann.channels.get("Red")),
                     stateOf(ben, ann.session, MumbleProtocol.UserState.LISTEN_ADD).uints(MumbleProtocol.UserState.LISTEN_ADD));
-            ben.join("Red");
+            ben.enter("Red");
             stateOf(ann, ben.session, MumbleProtocol.UserState.CHANNEL);
             ben.send(MumbleProtocol.UDP_TUNNEL, opus(1, "listen"));
             assertNotNull(ann.await(MumbleProtocol.UDP_TUNNEL, REPLY_MILLIS), "a listener outside the channel heard nothing");
@@ -449,9 +493,9 @@ class MumbleServerTest {
     @Test
     void textAndWhispersStayInOpenChannels() throws Exception {
         try (Client ann = new Client("ann", PASSWORD); Client ben = new Client("ben", PASSWORD); Client cat = new Client("cat", PASSWORD)) {
-            ann.join("Red");
-            ben.join("Red");
-            cat.join("Blue");
+            ann.enter("Red");
+            ben.enter("Red");
+            cat.enter("Blue");
             awaitThat(ann, MumbleProtocol.USER_STATE, m -> m.uint(MumbleProtocol.UserState.SESSION) == cat.session
                     && m.uint(MumbleProtocol.UserState.CHANNEL) == ann.channels.get("Blue"));
             Pb.Buf everywhere = new Pb.Buf().uint(MumbleProtocol.TextMessage.TREE, 0).str(MumbleProtocol.TextMessage.MESSAGE, "to all");
@@ -528,16 +572,19 @@ class MumbleServerTest {
                     Pb.parse(first.await(MumbleProtocol.USER_REMOVE, REPLY_MILLIS)).str(MumbleProtocol.UserRemove.REASON));
             assertNotNull(first.await(-1, REPLY_MILLIS));
         }
-        Mumble small = new Mumble("small", (user, password, remote) -> new Mumble.Identity(user, java.util.Set.of("A"), false), 1, "");
+        Mumble small = new Mumble("small", (user, password, remote) -> new Mumble.Identity(user, java.util.Set.of("A"), false, () -> !user.equals("late")), 1, "");
+        int port = voicePort;
         try {
             small.setChannels(List.of(new Mumble.Channel("A", "", "A", 0), new Mumble.Channel("B", "", "B", 1)));
-            int port = voicePort;
             javax.net.ssl.SSLServerSocket listener = (javax.net.ssl.SSLServerSocket) org.jtak.net.Tls.context(server.ca.key(),
                     new java.security.cert.X509Certificate[] {server.ca.cert()}, List.of(server.ca.cert()))
                     .getServerSocketFactory().createServerSocket(0, 5, InetAddress.getLoopbackAddress());
             small.serve(listener);
             voicePort = listener.getLocalPort();
             welcome = "Welcome to small voice.";
+            try (Client late = new Client("late", "")) {
+                assertEquals("closed", late.rejected, "someone whose account changed during the sign-in was let in");
+            }
             try (Client one = new Client("one", ""); Client two = new Client("two", "")) {
                 assertNull(one.rejected);
                 assertEquals("the voice server is full", two.rejected);
@@ -550,15 +597,42 @@ class MumbleServerTest {
                 assertNotNull(one.await(MumbleProtocol.CHANNEL_REMOVE, REPLY_MILLIS));
                 small.close();
                 assertNotNull(one.await(-1, REPLY_MILLIS));
-            } finally {
-                voicePort = port;
-                welcome = "Test voice";
             }
             java.net.ServerSocket late = new java.net.ServerSocket(0);
             small.serve(late);
             assertTrue(late.isClosed(), "a closed voice server still listens");
         } finally {
+            voicePort = port;
+            welcome = "Test voice";
             small.close();
+        }
+    }
+
+    /** A client that signs in and then reads nothing must still lose its place when its account does. */
+    @Test
+    void aClientThatStoppedReadingIsStillDisconnected() throws Exception {
+        try (Mumble small = new Mumble("small", (user, password, remote) -> new Mumble.Identity(user, java.util.Set.of(), false), 5, "")) {
+            javax.net.ssl.SSLServerSocket listener = (javax.net.ssl.SSLServerSocket) org.jtak.net.Tls.context(server.ca.key(),
+                    new java.security.cert.X509Certificate[] {server.ca.cert()}, List.of(server.ca.cert()))
+                    .getServerSocketFactory().createServerSocket(0, 5, InetAddress.getLoopbackAddress());
+            small.serve(listener);
+            try (SSLSocket stuck = (SSLSocket) trust.getSocketFactory().createSocket(listener.getInetAddress(), listener.getLocalPort())) {
+                stuck.getOutputStream().write(Mumble.frame(MumbleProtocol.AUTHENTICATE, new Pb.Buf().str(1, "mallory").toBytes()));
+                org.jtak.util.Interruptible.pauseUntil(java.time.Duration.ofMillis(REPLY_MILLIS), () -> !small.users().isEmpty());
+                Mumble.User user = small.users.values().iterator().next();
+                int waiting = -1;
+                while (waiting != user.out.size() || waiting == 0) {
+                    waiting = user.out.size();
+                    for (int i = 0; i < 20; i++) {
+                        user.send(MumbleProtocol.TEXT_MESSAGE, new byte[64 << 10]);
+                    }
+                    Thread.sleep(200);
+                    waiting += 20;
+                }
+                org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(3), () -> small.recheck("mallory", null));
+                org.jtak.util.Interruptible.pauseUntil(java.time.Duration.ofMillis(REPLY_MILLIS), () -> small.users().isEmpty());
+                assertEquals(List.of(), small.users(), "a client that reads nothing kept its place");
+            }
         }
     }
 
@@ -590,6 +664,35 @@ class MumbleServerTest {
             assertNotNull(cat.await(MumbleProtocol.USER_REMOVE, 3000), "the kicked user was not told");
             assertEquals(404, h.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + "/api/voice/users/9999")).DELETE()
                     .header("Authorization", admin).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+        }
+    }
+
+    @Test
+    void whoeverDoesNotSpeakTlsIsLetGo() throws Exception {
+        try (java.net.Socket plain = new java.net.Socket("127.0.0.1", voicePort)) {
+            plain.setSoTimeout(10_000);
+            plain.getOutputStream().write("GET / HTTP/1.1\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            try {
+                plain.getInputStream().readAllBytes();
+            } catch (java.net.SocketException e) {
+                assertTrue(e.getMessage().contains("reset"), e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void aBusyUdpPortLeavesVoiceOverTcp() throws Exception {
+        int port = TestPorts.free();
+        try (java.net.DatagramSocket taken = new java.net.DatagramSocket(new java.net.InetSocketAddress("127.0.0.1", port));
+             org.jtak.util.KeptLog log = new org.jtak.util.KeptLog(Mumble.class)) {
+            javax.net.ssl.SSLServerSocket tcp = (javax.net.ssl.SSLServerSocket) trust.getServerSocketFactory().createServerSocket(port, 5, java.net.InetAddress.getByName("127.0.0.1"));
+            Mumble small = Mumble.start("Small", (user, pass, remote) -> null, 5, "", tcp, "127.0.0.1", port, org.jtak.net.ConnectionGuard.uncapped());
+            try (java.net.Socket client = new java.net.Socket("127.0.0.1", port)) {
+                assertTrue(client.isConnected() && taken.isBound());
+                assertTrue(log.has("voice UDP unavailable on " + port + ", clients use TCP"), log.lines.toString());
+            } finally {
+                small.close();
+            }
         }
     }
 }

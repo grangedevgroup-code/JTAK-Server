@@ -1,6 +1,6 @@
 import { stopCalls } from "./calls.js";
 import { h } from "./dom.js";
-import { visiblePages } from "./router.js";
+import { announce, visiblePages } from "./router.js";
 import { api, session } from "./session.js";
 import { renderLogin } from "./signin.js";
 import { store, stored } from "./storage.js";
@@ -153,7 +153,9 @@ async function logout(e) {
   try {
     await api("POST", "/logout");
   } catch (ex) {
-    // Signing out still clears this page when the server cannot be reached.
+    // The session is still open, so this page must not look signed out to whoever uses the computer next.
+    announce("error", "You are still signed in, because signing out failed. " + ex.message);
+    return;
   }
   stopCalls();
   session.me = null;

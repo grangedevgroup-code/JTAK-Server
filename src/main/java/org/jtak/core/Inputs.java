@@ -7,6 +7,8 @@ import org.jtak.cot.CotEvent;
 import org.jtak.net.StreamServer;
 import org.jtak.net.UdpServer;
 import org.jtak.store.Collection;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 
 import javax.net.ssl.SSLContext;
@@ -16,6 +18,7 @@ import java.net.UnknownHostException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -37,6 +40,8 @@ public final class Inputs {
     public static final List<String> PROTOCOLS = List.of("tcp", "stcp", "tls", "ssl", "udp", "mcast");
     static final int SYNC_LIMIT = 20000;
     private static final Duration SYNC_RETENTION = Duration.ofHours(1);
+    // As many different event types as one feed lists.
+    static final int MAX_TYPES = 1000;
 
     private final Collection store;
     private final Broker broker;
@@ -80,10 +85,11 @@ public final class Inputs {
         private final LinkedHashMap<String, Message> latest = new LinkedHashMap<>();
         private final Map<String, Instant> seen = new HashMap<>();
         private volatile String error = "";
+        InstantSource clock = InstantSource.system();
 
         synchronized void record(Message m, int size, boolean sync) {
             CotEvent e = m.event;
-            Instant now = Instant.now();
+            Instant now = clock.instant();
             if (first == null) {
                 first = now;
             }
@@ -97,7 +103,7 @@ public final class Inputs {
                 maxLon = hasArea ? Math.max(maxLon, e.lon) : e.lon;
                 hasArea = true;
             }
-            if (types.size() < 1000) {
+            if (types.size() < MAX_TYPES) {
                 types.add(e.type);
             }
             if (!sync) {
@@ -124,7 +130,7 @@ public final class Inputs {
 
         /** The cached latest message per uid, newer than the sync retention. */
         public synchronized List<Message> cached() {
-            prune(Instant.now());
+            prune(clock.instant());
             List<Message> out = new ArrayList<>(latest.values());
             out.sort((a, b) -> a.event.uid.compareTo(b.event.uid));
             return out;
@@ -191,6 +197,7 @@ public final class Inputs {
             List<String> groups = Json.strings(def, "filterGroups");
             Message m = new Message(e, null, new LinkedHashSet<>(groups.isEmpty()
                     ? List.of(config.get().anonymousGroup) : groups));
+            m.author = anonymousIdentity();
             m.everyone = groups.isEmpty();
             m.feed = Json.str(def, "uuid", "");
             m.noHistory = !Json.bool(def, "archive", true);
@@ -270,9 +277,22 @@ public final class Inputs {
         if (name.isEmpty() || name.length() > 100 || !name.matches("[A-Za-z0-9 ._()-]+")) {
             return "a name of up to 100 letters, digits, spaces, dots, dashes or brackets is required";
         }
-        if (!listens(def)) {
-            return null;
+        List<Map<String, Object>> others = store.values().stream().filter(other -> !key(other).equals(replacingKey)).toList();
+        for (Map<String, Object> other : others) {
+            boolean sameKind = isFeed(other) == isFeed(def);
+            if (key(other).equals(key(def)) || sameKind && Json.str(other, "name", "").equalsIgnoreCase(name)) {
+                return "another input or data feed already uses that name or id";
+            }
         }
+        for (String g : Json.strings(def, "filterGroups")) {
+            if (!Directory.validGroup(g)) {
+                return "invalid group name " + g;
+            }
+        }
+        return listens(def) ? listenerProblem(def, others) : null;
+    }
+
+    private String listenerProblem(Map<String, Object> def, List<Map<String, Object>> others) {
         String proto = Json.str(def, "protocol", "");
         if (!PROTOCOLS.contains(proto)) {
             return "protocol must be one of " + String.join(", ", PROTOCOLS);
@@ -289,17 +309,11 @@ public final class Inputs {
         if (core.contains((int) port)) {
             return "port " + port + " is already used by a built-in listener";
         }
-        for (Map<String, Object> other : store.values()) {
-            if (key(other).equals(replacingKey)) {
-                continue;
-            }
-            boolean sameKind = Json.str(other, "kind", "").equals(Json.str(def, "kind", ""));
-            if (key(other).equals(key(def)) || sameKind && Json.str(other, "name", "").equalsIgnoreCase(Json.str(def, "name", ""))) {
-                return "another input or data feed already uses that name or id";
-            }
+        for (Map<String, Object> other : others) {
             String op = Json.str(other, "protocol", "");
             boolean otherUdp = op.equals("udp") || op.equals("mcast");
-            if (Json.num(other, "port", 0) == port && otherUdp == udp && !(udp && proto.equals("mcast") && op.equals("mcast"))) {
+            boolean bothMulticast = proto.equals("mcast") && op.equals("mcast");
+            if (Json.num(other, "port", 0) == port && otherUdp == udp && !bothMulticast) {
                 return "port " + port + " is already used by " + Json.str(other, "name", "another input");
             }
         }
@@ -310,11 +324,6 @@ public final class Inputs {
                 }
             } catch (UnknownHostException e) {
                 return "a multicast input needs a multicast group address";
-            }
-        }
-        for (String g : Json.strings(def, "filterGroups")) {
-            if (!Directory.validGroup(g)) {
-                return "invalid group name " + g;
             }
         }
         return null;
@@ -364,7 +373,7 @@ public final class Inputs {
             var en = it.next();
             Map<String, Object> d = want.get(en.getKey());
             if (d == null || !Json.write(d).equals(en.getValue().signature())) {
-                closeQuietly(en.getValue().listener());
+                Closing.quietly(en.getValue().listener());
                 it.remove();
             }
         }
@@ -380,7 +389,7 @@ public final class Inputs {
                 LOG.info("input " + Json.str(d, "name", "") + " listening on " + Json.str(d, "protocol", "") + " port "
                         + Json.num(d, "port", 0));
             } catch (IOException | RuntimeException e) {
-                st.error = e.getMessage() == null ? e.toString() : e.getMessage();
+                st.error = Failures.reason(e);
                 LOG.log(Level.WARNING, "input " + Json.str(d, "name", "") + " could not start", e);
             }
         }
@@ -421,14 +430,6 @@ public final class Inputs {
         return s;
     }
 
-    private static void closeQuietly(AutoCloseable c) {
-        try {
-            c.close();
-        } catch (Exception e) {
-            LOG.log(Level.FINE, "input close failed", e);
-        }
-    }
-
     /** The name of a feed with this uuid, or null. */
     public String feedName(String uuid) {
         if (uuid == null) {
@@ -441,7 +442,7 @@ public final class Inputs {
     public synchronized void close() throws IOException {
         started = false;
         for (Running r : running.values()) {
-            closeQuietly(r.listener());
+            Closing.quietly(r.listener());
         }
         running.clear();
         store.close();

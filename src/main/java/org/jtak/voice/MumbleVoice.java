@@ -13,16 +13,17 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jtak.util.Failures;
 
 import static org.jtak.voice.MumbleProtocol.*;
 
 /** Passes voice between users, over UDP where it works and the TCP tunnel otherwise. */
 final class MumbleVoice {
-    private static final long UDP_CLEAN_INTERVAL_MS = 60_000;
-    private static final int SERVER_LOOPBACK_TARGET = 31;
+    static final int SERVER_LOOPBACK_TARGET = 31;
     private static final int UDP_PACKET_BYTES = 2048;
     // A server list ping is four zero bytes followed by an 8-byte value to echo back.
     private static final int UDP_PING_BYTES = 12;
+    private static final int PING_ANSWER_BYTES = 24;
     private final Mumble server;
 
     MumbleVoice(Mumble server) {
@@ -58,7 +59,7 @@ final class MumbleVoice {
     }
 
     void voice(Mumble.User u, byte[] data) {
-        if (data.length < 2) {
+        if (data.length < 2 || data.length > MAX_VOICE_BYTES) {
             return;
         }
         int kind = (data[0] & 0xff) >>> 5;
@@ -135,81 +136,55 @@ final class MumbleVoice {
     /** Receives encrypted voice and pings over UDP, matching each sender to a signed-in user by address and key. */
     public void listenUdp(DatagramSocket socket) {
         server.udp = socket;
-        Thread.ofVirtual().name("voice-udp").start(() -> {
-            byte[] buf = new byte[UDP_PACKET_BYTES];
-            Map<SocketAddress, Mumble.User> byAddr = new HashMap<>();
-            long lastClean = System.currentTimeMillis();
-            while (!socket.isClosed()) {
-                DatagramPacket p = new DatagramPacket(buf, buf.length);
-                try {
-                    socket.receive(p);
-                } catch (IOException e) {
-                    if (socket.isClosed()) {
-                        return;
-                    }
-                    continue;
-                }
-                byte[] pkt = Arrays.copyOf(p.getData(), p.getLength());
-                SocketAddress from = p.getSocketAddress();
-                if (pkt.length == UDP_PING_BYTES && pkt[0] == 0 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0) {
-                    int count;
-                    synchronized (server) {
-                        count = server.users.size();
-                    }
-                    java.nio.ByteBuffer r = java.nio.ByteBuffer.allocate(24);
-                    r.putInt(SERVER_VERSION).put(pkt, 4, 8).putInt(count).putInt(server.maxUsers).putInt(MAX_BANDWIDTH_BPS);
-                    try {
-                        socket.send(new DatagramPacket(r.array(), 24, from));
-                    } catch (IOException e) {
-                        Mumble.LOG.finest("voice ping reply failed: " + e.getMessage());
-                    }
-                    continue;
-                }
-                if (System.currentTimeMillis() - lastClean > UDP_CLEAN_INTERVAL_MS) {
-                    byAddr.values().removeIf(x -> x.closed.get());
-                    lastClean = System.currentTimeMillis();
-                }
-                Mumble.User u = byAddr.get(from);
-                byte[] plain = null;
-                if (u != null) {
-                    if (u.closed.get()) {
-                        byAddr.remove(from);
-                        u = null;
-                    } else {
-                        plain = u.crypt.decrypt(pkt);
-                        if (plain == null) {
-                            continue;
-                        }
-                    }
-                }
-                if (u == null) {
-                    List<Mumble.User> cands = new ArrayList<>();
-                    InetAddress ip = ((InetSocketAddress) from).getAddress();
-                    synchronized (server) {
-                        for (Mumble.User o : server.users.values()) {
-                            if (o.remoteIp.equals(ip) && o.crypt != null) {
-                                cands.add(o);
-                            }
-                        }
-                    }
-                    for (Mumble.User o : cands) {
-                        byte[] d = o.crypt.decrypt(pkt);
-                        if (d != null) {
-                            u = o;
-                            plain = d;
-                            break;
-                        }
-                    }
-                    if (u == null) {
-                        continue;
-                    }
-                    byAddr.put(from, u);
-                }
-                u.udpAddr = from;
-                if (plain.length > 0) {
-                    voice(u, plain);
-                }
+        Map<SocketAddress, Mumble.User> byAddress = new HashMap<>();
+        server.udpReader = Thread.ofVirtual().name("voice-udp").start(() -> org.jtak.net.Datagrams.serve(socket, UDP_PACKET_BYTES, "the voice port",
+                p -> receive(socket, byAddress, p.getSocketAddress(), Arrays.copyOf(p.getData(), p.getLength()))));
+    }
+
+    private void receive(DatagramSocket socket, Map<SocketAddress, Mumble.User> byAddress, SocketAddress from, byte[] packet) {
+        if (packet.length == UDP_PING_BYTES && packet[0] == 0 && packet[1] == 0 && packet[2] == 0 && packet[3] == 0) {
+            answerPing(socket, from, packet);
+            return;
+        }
+        Mumble.User known = byAddress.get(from);
+        if (known != null && known.closed.get()) {
+            byAddress.remove(from);
+            known = null;
+        }
+        for (Mumble.User u : known == null ? usersAt(((InetSocketAddress) from).getAddress()) : List.of(known)) {
+            byte[] plain = u.crypt.decrypt(packet);
+            if (plain == null) {
+                continue;
             }
-        });
+            if (known == null) {
+                byAddress.values().removeIf(other -> other.closed.get());
+                byAddress.put(from, u);
+            }
+            u.udpAddr = from;
+            if (plain.length > 0) {
+                voice(u, plain);
+            }
+            return;
+        }
+    }
+
+    private void answerPing(DatagramSocket socket, SocketAddress from, byte[] ping) {
+        int count;
+        synchronized (server) {
+            count = server.users.size();
+        }
+        java.nio.ByteBuffer answer = java.nio.ByteBuffer.allocate(PING_ANSWER_BYTES);
+        answer.putInt(SERVER_VERSION).put(ping, 4, 8).putInt(count).putInt(server.maxUsers).putInt(MAX_BANDWIDTH_BPS);
+        try {
+            socket.send(new DatagramPacket(answer.array(), PING_ANSWER_BYTES, from));
+        } catch (IOException e) {
+            Mumble.LOG.finest("voice ping reply failed: " + Failures.reason(e));
+        }
+    }
+
+    private List<Mumble.User> usersAt(InetAddress address) {
+        synchronized (server) {
+            return server.users.values().stream().filter(u -> u.remoteIp.equals(address)).toList();
+        }
     }
 }

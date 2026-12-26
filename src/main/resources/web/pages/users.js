@@ -1,7 +1,7 @@
 import { field, flash, h, panel, table } from "../dom.js";
 import { commaList, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api, session } from "../session.js";
+import { api, changesSaver, session } from "../session.js";
 
 export async function pageUsers() {
   const [list, groups] = await Promise.all([api("GET", "/api/users"), api("GET", "/api/groups")]);
@@ -19,23 +19,32 @@ export async function pageUsers() {
     });
   const groupsIn = groupsInput();
   const groupsOut = groupsInput();
+  const form = { name, passwordInput, admin, groupsIn, groupsOut, edited: "", saveChanges: null };
 
-  return h(
-    "div",
-    null,
-    accountsPanel({ list, note, name, passwordInput, admin, groupsIn, groupsOut }),
-    editAccountPanel({ note, name, passwordInput, admin, groupsIn, groupsOut }),
-    invitePanel(),
-  );
+  return h("div", null, accountsPanel(list, note, form), editAccountPanel(note, form), invitePanel());
 }
 
-function accountsPanel({ list, note, name, passwordInput, admin, groupsIn, groupsOut }) {
+function rightsIn({ admin, groupsIn, groupsOut }) {
+  return [{ admin: admin.checked }, { inGroups: commaList(groupsIn.value) }, { outGroups: commaList(groupsOut.value) }];
+}
+
+function sendAccount({ name, passwordInput }, rights) {
+  return api("POST", "/api/users", Object.assign({ name: name.value.trim(), password: passwordInput.value }, rights));
+}
+
+function accountsPanel(list, note, form) {
+  const { name, passwordInput, admin, groupsIn, groupsOut } = form;
   const edit = (u) => {
     name.value = u.name;
     passwordInput.value = "";
     admin.checked = u.admin;
     groupsIn.value = u.inGroups.join(", ");
     groupsOut.value = u.outGroups.join(", ");
+    form.edited = u.name;
+    form.saveChanges = changesSaver(
+      () => rightsIn(form),
+      (changes) => sendAccount(form, changes),
+    );
     flash(note, "notice", "Editing " + u.name + ". Leave the password empty to keep it.");
     name.focus();
   };
@@ -123,17 +132,13 @@ function accountsPanel({ list, note, name, passwordInput, admin, groupsIn, group
   );
 }
 
-function editAccountPanel({ note, name, passwordInput, admin, groupsIn, groupsOut }) {
+function editAccountPanel(note, form) {
+  const { name, passwordInput, admin, groupsIn, groupsOut } = form;
   const save = async (e) => {
     e.preventDefault();
     try {
-      await api("POST", "/api/users", {
-        name: name.value.trim(),
-        password: passwordInput.value,
-        admin: admin.checked,
-        inGroups: commaList(groupsIn.value),
-        outGroups: commaList(groupsOut.value),
-      });
+      if (form.edited === name.value.trim()) await form.saveChanges();
+      else await sendAccount(form, Object.assign({}, ...rightsIn(form)));
       route();
     } catch (ex) {
       flash(note, "error", ex.message);

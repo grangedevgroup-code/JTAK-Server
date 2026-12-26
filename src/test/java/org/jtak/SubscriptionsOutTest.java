@@ -134,4 +134,77 @@ class SubscriptionsOutTest {
         stubborn.stop();
         assertTrue(stubborn.isStopped());
     }
+
+    @Test
+    void subscriptionsStartedAgainReplaceTheOldConnection() throws Exception {
+        try (ServerSocket far = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            assertNull(add("AGAIN", "tcp", far.getLocalPort()));
+            try (Socket first = far.accept()) {
+                live.server.subscriptions.start();
+                try (Socket second = far.accept()) {
+                    first.setSoTimeout(WAIT_MS);
+                    while (first.getInputStream().read() >= 0) {
+                        continue;
+                    }
+                    live.addUser("dee", false, live.server.config().defaultGroups.toArray(String[]::new));
+                    live.expect(200, "dee", "POST", "/Marti/api/cot", LiveServer.event("TWICE", "a-f-G", 1, 2));
+                    expect(second, "TWICE");
+                }
+            }
+        }
+    }
+
+    @Test
+    void aFullServerTellsWhyASubscriptionWaits() throws Exception {
+        try (ServerSocket far = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            live.server.config().maxClients = 0;
+            assertNull(add("FULL", "tcp", far.getLocalPort()));
+            live.until(ADMIN, LIST, "the server is at its client limit");
+        }
+    }
+
+    @Test
+    void everyLimitOfASubscriptionIsChecked() throws Exception {
+        int unused = ServerTest.freePort();
+        assertTrue(add("u".repeat(201), "tcp", unused).contains("needs a uid"));
+        assertTrue(add("OUT-1", "tcp", 0).contains("a port from 1 to 65535"));
+        for (String host : List.of(" ", "h".repeat(254))) {
+            assertTrue(live.server.subscriptions.add("OUT-1", "tcp", host, unused, List.of()).contains("needs a host"));
+        }
+        try (ServerTest.TakClient bea = live.device(BLUE, "TAKEN-1", "BEA")) {
+            assertTrue(add("TAKEN-1", "tcp", unused).contains("client with that uid already exists"));
+            bea.send(ServerTest.sa("TAKEN-1", "BEA"));
+        }
+        assertNull(add("OUT-SSL", "ssl", unused));
+        live.until(ADMIN, LIST, "RETRY_SCHEDULED");
+    }
+
+    @Test
+    void anEventTooLargeForUdpIsReported() throws Exception {
+        try (DatagramSocket udp = new DatagramSocket(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))) {
+            udp.setSoTimeout(WAIT_MS);
+            assertNull(add("OUT-UDP", "udp", udp.getLocalPort(), "Blue"));
+            assertEquals("1", ServerTest.waitFor(this::connected, "1", WAIT_MS));
+            live.expect(200, BLUE, "POST", "/Marti/api/cot", LiveServer.event("HUGE", "a-f-G", 1, 2).replace("</detail>", "<remarks>" + "r".repeat(65_000) + "</remarks></detail>"));
+            live.until(ADMIN, LIST, "too large to send over UDP");
+            post("SMALL");
+            DatagramPacket packet = new DatagramPacket(new byte[65_535], 65_535);
+            udp.receive(packet);
+            assertTrue(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8).contains("SMALL"));
+        }
+    }
+
+    @Test
+    void aStoppedSubscriptionLetsGoOfItsConnection() throws Exception {
+        try (ServerSocket far = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            assertNull(add("LEAVING", "tcp", far.getLocalPort(), "Blue"));
+            try (Socket end = far.accept()) {
+                assertEquals("1", ServerTest.waitFor(this::connected, "1", WAIT_MS));
+                assertTrue(live.server.subscriptions.remove("LEAVING"));
+                end.setSoTimeout(WAIT_MS);
+                assertEquals(-1, end.getInputStream().read(), "the connection stayed open");
+            }
+            assertEquals("null", ServerTest.waitFor(() -> String.valueOf(live.server.broker.byUid("LEAVING")), "null", WAIT_MS));
+        }
+    }
 }

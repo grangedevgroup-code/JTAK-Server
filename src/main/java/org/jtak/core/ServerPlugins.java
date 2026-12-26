@@ -4,6 +4,8 @@ import org.jtak.Config;
 import org.jtak.Server;
 import org.jtak.auth.Directory;
 import org.jtak.store.Collection;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
 
 import java.io.BufferedReader;
@@ -11,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.ServerSocket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,6 +24,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +51,12 @@ public final class ServerPlugins implements AutoCloseable {
     private static final int MAX_SETTING_CHARS = 8192;
     // After a plugin exits, its output reader gets this long to pass on the last lines.
     private static final int READER_STOP_WAIT_MS = 2000;
+    // This file in a plugin's folder says which process the plugin runs as.
+    private static final String RUN_FILE = ".running";
+    private static final byte[] NO_PLUGINS = "[]".getBytes(StandardCharsets.UTF_8);
+    private static final long FIRST_RESTART_DELAY_MS = 1000;
+    // A start time is worked out from the system clock, which may have been set in the meantime.
+    private static final long START_TIME_SLACK_MS = 5000;
     private static final Logger LOG = Logger.getLogger(ServerPlugins.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
     public static final Pattern NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,47}");
@@ -59,7 +69,8 @@ public final class ServerPlugins implements AutoCloseable {
     private final Collection state;
     private final Map<String, Proc> procs = new TreeMap<>();
     private volatile boolean closed;
-    private long loadedStamp = -1;
+    private byte[] loaded;
+    private boolean isUnreadable;
     private Thread watcher;
 
     /** One plugin as plugins.json describes it. */
@@ -112,28 +123,79 @@ public final class ServerPlugins implements AutoCloseable {
 
     /** Starts the plugins and watches plugins.json for changes. */
     public void start() {
+        endLeftovers();
         reload();
         watcher = Thread.ofVirtual().name("plugins-watch").start(() -> {
-            while (!closed) {
-                try {
-                    Thread.sleep(RELOAD_CHECK_MS);
-                    reload();
-                } catch (InterruptedException e) {
-                    return;
-                } catch (RuntimeException e) {
-                    LOG.log(Level.WARNING, "could not reload plugins.json", e);
-                }
+            Runnable check = Jobs.repeatable("look for changes in plugins.json", this::reload);
+            while (!closed && Interruptible.pause(RELOAD_CHECK_MS)) {
+                check.run();
             }
         });
     }
 
+    /** Ends plugins that kept running because the server was killed before it could stop them, or each would soon run twice. */
+    private void endLeftovers() {
+        Path folders = server.dataDir.resolve("plugins");
+        if (!Files.isDirectory(folders)) {
+            return;
+        }
+        try (java.nio.file.DirectoryStream<Path> all = Files.newDirectoryStream(folders)) {
+            for (Path folder : all) {
+                Path record = folder.resolve(RUN_FILE);
+                if (!Files.isRegularFile(record)) {
+                    continue;
+                }
+                ProcessHandle left = recorded(Files.readString(record));
+                if (left != null) {
+                    LOG.warning("ending plugin " + folder.getFileName() + ", which was still running after the server stopped unexpectedly");
+                    terminate(left);
+                }
+                Files.deleteIfExists(record);
+            }
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "could not look for plugins left running", e);
+        }
+    }
+
+    /** The running process a record names, or null when it ended, even if another program has its number now. */
+    private static ProcessHandle recorded(String record) {
+        String[] parts = record.strip().split(" ");
+        try {
+            long started = Long.parseLong(parts[parts.length - 1]);
+            return ProcessHandle.of(Long.parseLong(parts[0])).filter(p -> p.info().startInstant()
+                    .filter(at -> Math.abs(at.toEpochMilli() - started) < START_TIME_SLACK_MS).isPresent()).orElse(null);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static void record(Path file, Process proc) {
+        proc.info().startInstant().ifPresent(at -> {
+            try {
+                Files.writeString(file, proc.pid() + " " + at.toEpochMilli() + "\n");
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "could not record which process a plugin runs as", e);
+            }
+        });
+    }
+
+    // A missing file lists no plugins, and one that cannot be read is an error.
+    private static byte[] contentOf(Path file) throws IOException {
+        try {
+            return Files.readAllBytes(file);
+        } catch (java.nio.file.NoSuchFileException e) {
+            return NO_PLUGINS;
+        }
+    }
+
     /** Reads and validates plugins.json. */
     public static List<Def> readDefs(Path file) throws IOException {
+        return defsIn(contentOf(file));
+    }
+
+    private static List<Def> defsIn(byte[] content) throws IOException {
         List<Def> out = new ArrayList<>();
-        if (!Files.exists(file)) {
-            return out;
-        }
-        Object parsed = Json.parse(Files.readString(file));
+        Object parsed = Json.parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString());
         if (!(parsed instanceof List<?> list)) {
             throw new IOException("plugins.json must hold a list of plugins");
         }
@@ -193,11 +255,7 @@ public final class ServerPlugins implements AutoCloseable {
         Files.createDirectories(file.getParent());
         Path tmp = file.resolveSibling("plugins.json.tmp");
         org.jtak.util.PrivateFiles.write(tmp, Json.pretty(out));
-        try {
-            Files.setOwner(tmp, Files.getOwner(file.getParent()));
-        } catch (IOException | UnsupportedOperationException | SecurityException e) {
-            LOG.finest("plugins.json keeps its owner");
-        }
+        org.jtak.util.PrivateFiles.shareWithOwner(file.getParent(), tmp, "rw-------");
         Files.move(
                 tmp,
                 file,
@@ -207,22 +265,26 @@ public final class ServerPlugins implements AutoCloseable {
 
     /** Applies plugins.json by stopping removed or changed plugins and starting new ones. */
     public synchronized void reload() {
-        long stamp;
+        byte[] content;
         try {
-            stamp = Files.exists(file) ? Files.getLastModifiedTime(file).toMillis() ^ Files.size(file) : 0;
+            content = contentOf(file);
+            isUnreadable = false;
         } catch (IOException e) {
-            // The next check tries again when the file cannot be read.
+            if (!isUnreadable) {
+                LOG.log(Level.WARNING, "plugins.json cannot be read, so the plugins stay as they are until it can", e);
+            }
+            isUnreadable = true;
             return;
         }
-        if (stamp == loadedStamp || closed) {
+        if (Arrays.equals(content, loaded) || closed) {
             return;
         }
-        loadedStamp = stamp;
+        loaded = content;
         List<Def> defs;
         try {
-            defs = readDefs(file);
+            defs = defsIn(content);
         } catch (IOException | RuntimeException e) {
-            LOG.warning("plugins.json was not applied: " + e.getMessage());
+            LOG.warning("plugins.json was not applied: " + Failures.reason(e));
             return;
         }
         Map<String, Def> want = new LinkedHashMap<>();
@@ -242,7 +304,7 @@ public final class ServerPlugins implements AutoCloseable {
                 try {
                     forget(e.getValue().def.name());
                 } catch (IOException | RuntimeException ex) {
-                    LOG.warning("could not remove the account of plugin " + e.getValue().def.name() + ": " + ex.getMessage());
+                    LOG.warning("could not remove the account of plugin " + e.getValue().def.name() + ": " + Failures.reason(ex));
                 }
             }
         }
@@ -272,12 +334,12 @@ public final class ServerPlugins implements AutoCloseable {
         return procs.containsKey(name.toLowerCase(Locale.ROOT));
     }
 
-    public synchronized List<String> names() {
-        List<String> out = new ArrayList<>();
-        for (Proc p : procs.values()) {
-            out.add(p.def.name());
-        }
-        return out;
+    public synchronized List<Def> defs() {
+        return procs.values().stream().map(p -> p.def).toList();
+    }
+
+    public List<String> names() {
+        return defs().stream().map(Def::name).toList();
     }
 
     /** Switches a plugin on or off and remembers the choice. */
@@ -520,85 +582,74 @@ public final class ServerPlugins implements AutoCloseable {
         return out;
     }
 
+    // A plugin that is switched on while the server closes is not started.
     private void launch(Proc p) {
-        p.stop = false;
-        p.thread = Thread.ofVirtual().name("plugin-" + p.def.name()).start(() -> supervise(p));
+        p.stop = closed;
+        p.thread = Thread.ofVirtual().name("plugin-" + p.def.name()).start(Interruptible.loop(() -> supervise(p)));
     }
 
     private void stop(Proc p) {
         p.stop = true;
         Process proc = p.process;
         if (proc != null) {
-            terminate(proc);
+            terminate(proc.toHandle());
         }
         Thread t = p.thread;
         if (t != null) {
             t.interrupt();
-            try {
-                t.join(STOP_WAIT_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            Interruptible.finished(() -> t.join(STOP_WAIT_MS));
         }
         p.state = "stopped";
         p.pid = 0;
         p.nextStart = null;
     }
 
-    private static void terminate(Process proc) {
+    private static void terminate(ProcessHandle proc) {
         List<ProcessHandle> kids = proc.descendants().toList();
         proc.destroy();
         kids.forEach(ProcessHandle::destroy);
-        try {
-            if (!proc.waitFor(5, TimeUnit.SECONDS)) {
-                proc.destroyForcibly();
-                kids.forEach(ProcessHandle::destroyForcibly);
-            }
-        } catch (InterruptedException e) {
+        boolean ended = proc.onExit().thenApply(p -> true).completeOnTimeout(false, 5, TimeUnit.SECONDS).join();
+        if (!ended) {
             proc.destroyForcibly();
-            Thread.currentThread().interrupt();
+            kids.forEach(ProcessHandle::destroyForcibly);
         }
     }
 
-    private void supervise(Proc p) {
-        long backoff = 1000;
-        while (!p.stop && !closed) {
+    private void supervise(Proc p) throws InterruptedException {
+        long delay = 0;
+        while (!p.stop) {
             long began = System.currentTimeMillis();
             String why;
             try {
                 why = runOnce(p);
             } catch (IOException | RuntimeException e) {
-                why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                why = Failures.reason(e);
                 p.log("JTAK: " + why);
-            } catch (InterruptedException e) {
+            }
+            if (p.stop) {
                 return;
             }
-            if (p.stop || closed) {
-                return;
-            }
-            if (System.currentTimeMillis() - began >= HEALTHY_RUN_MS) {
-                backoff = 1000;
-            }
+            delay = restartDelay(delay, System.currentTimeMillis() - began);
             p.state = "restarting";
             p.pid = 0;
             p.lastExit = why;
             p.restarts++;
-            p.nextStart = Instant.now().plusMillis(backoff);
-            p.log("JTAK: plugin " + why + "; starting again in " + backoff / 1000 + "s");
+            p.nextStart = Instant.now().plusMillis(delay);
+            p.log("JTAK: plugin " + why + "; starting again in " + delay / 1000 + "s");
             LOG.warning("server plugin " + p.def.name() + " stopped: " + why);
-            try {
-                Thread.sleep(backoff);
-            } catch (InterruptedException e) {
-                return;
-            }
-            backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
+            Thread.sleep(delay);
         }
     }
 
+    // Waits twice as long after each short run, and starts over after a run that lasted.
+    static long restartDelay(long last, long ranMs) {
+        return last == 0 || ranMs >= HEALTHY_RUN_MS ? FIRST_RESTART_DELAY_MS : Math.min(last * 2, MAX_BACKOFF_MS);
+    }
+
     /** The java launcher of the runtime JTAK itself runs on, so Java plugins need no other install. */
-    static String javaCommand() {
-        Path bin = Path.of(System.getProperty("java.home"), "bin");
-        Path exe = bin.resolve(System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win") ? "java.exe" : "java");
+    static String javaCommand(Path runtime, String os) {
+        Path bin = runtime.resolve("bin");
+        Path exe = bin.resolve(os.startsWith("Windows") ? "java.exe" : "java");
         return Files.isExecutable(exe) ? exe.toString() : "java";
     }
 
@@ -609,7 +660,7 @@ public final class ServerPlugins implements AutoCloseable {
         Path work = workDir(d);
         String command = d.command();
         if (command.equals("java") || command.equalsIgnoreCase("java.exe")) {
-            command = javaCommand();
+            command = javaCommand(Path.of(System.getProperty("java.home")), System.getProperty("os.name", ""));
         }
         if ((command.contains("/") || command.contains("\\")) && !Path.of(command).isAbsolute()) {
             command = work.resolve(command).toString();
@@ -628,6 +679,8 @@ public final class ServerPlugins implements AutoCloseable {
         pb.redirectErrorStream(true);
         p.state = "starting";
         Process proc = pb.start();
+        Path record = dir.resolve(RUN_FILE);
+        record(record, proc);
         p.process = proc;
         p.pid = proc.pid();
         p.started = Instant.now();
@@ -640,12 +693,14 @@ public final class ServerPlugins implements AutoCloseable {
         try {
             code = proc.waitFor();
         } catch (InterruptedException e) {
-            terminate(proc);
+            terminate(proc.toHandle());
             throw e;
+        } finally {
+            Files.deleteIfExists(record);
         }
         reader.join(READER_STOP_WAIT_MS);
         p.process = null;
-        if (p.stop || closed) {
+        if (p.stop) {
             p.log("JTAK: plugin stopped");
             return "stopped";
         }
@@ -685,11 +740,23 @@ public final class ServerPlugins implements AutoCloseable {
         return vars;
     }
 
-    private static void pipe(Proc p, InputStream in) {
+    static void pipe(Proc p, InputStream in) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                p.log(line.stripTrailing());
+            StringBuilder line = new StringBuilder();
+            int before = '\n';
+            for (int c; (c = r.read()) >= 0; before = c) {
+                if (c == '\n' && before == '\r') {
+                    continue;
+                }
+                if (c == '\n' || c == '\r') {
+                    p.log(line.toString().stripTrailing());
+                    line.setLength(0);
+                } else if (line.length() < MAX_LOG_LINE_CHARS) {
+                    line.append((char) c);
+                }
+            }
+            if (!line.isEmpty()) {
+                p.log(line.toString().stripTrailing());
             }
         } catch (IOException e) {
             LOG.finest("plugin output ended");
@@ -752,11 +819,7 @@ public final class ServerPlugins implements AutoCloseable {
             waits.add(Thread.ofVirtual().start(() -> stop(p)));
         }
         for (Thread t : waits) {
-            try {
-                t.join(STOP_GRACE_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            Interruptible.finished(() -> t.join(STOP_GRACE_MS));
         }
     }
 }

@@ -14,6 +14,6 @@ COPY --from=build /src/build/libs/jtak-server.jar /opt/jtak/jtak-server.jar
 ENV JTAK_DATA=/var/lib/jtak
 USER jtak
 VOLUME /var/lib/jtak
-EXPOSE 8089 8087/tcp 8087/udp 8443 8446 8080 9000 9001 9002 8554 1935 64738/tcp 64738/udp 3478/udp
+EXPOSE 8089 8087/tcp 8087/udp 8443 8446 8080 9000 9001 9002 8554 1935 8000-8001/udp 64738/tcp 64738/udp 3478/udp 49160-49200/udp
 ENTRYPOINT ["jtak"]
 CMD ["run"]

@@ -7,6 +7,7 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
+import org.jtak.util.Failures;
 
 /** Checks that a release program was signed with the JTAK release key. */
 public final class ReleaseSignature {
@@ -23,11 +24,7 @@ public final class ReleaseSignature {
 
     /** The key that signs published releases. */
     public static PublicKey releaseKey() {
-        try {
-            return KeyFactory.getInstance(ALGORITHM).generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(RELEASE_KEY)));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("the built-in release key cannot be read", e);
-        }
+        return Failures.builtIn(() -> KeyFactory.getInstance(ALGORITHM).generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(RELEASE_KEY))));
     }
 
     /** The file name of a release program. */

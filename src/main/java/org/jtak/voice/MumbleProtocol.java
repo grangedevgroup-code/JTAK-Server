@@ -44,6 +44,10 @@ final class MumbleProtocol {
     static final long ADMIN_PERMS = USER_PERMS | P_WRITE | P_MUTE_DEAFEN | P_MOVE | P_KICK;
 
     static final int MAX_MESSAGE_BYTES = 8 << 20;
+    // Whoever has not signed in yet has nothing long to say.
+    static final int MAX_SIGN_IN_MESSAGE_BYTES = 64 << 10;
+    // A Mumble client keeps its voice packets below 1024 bytes.
+    static final int MAX_VOICE_BYTES = 2048;
     static final int MAX_TEXT_CHARS = 5000;
     static final int MAX_IMAGE_TEXT_CHARS = 131072;
     static final int MAX_COMMENT_CHARS = 5000;
@@ -52,6 +56,9 @@ final class MumbleProtocol {
 
     // Field numbers of the Mumble protocol messages, one class per message.
     static final class UserState {
+        private UserState() {
+        }
+
         static final int SESSION = 1;
         static final int ACTOR = 2;
         static final int NAME = 3;
@@ -66,16 +73,25 @@ final class MumbleProtocol {
     }
 
     static final class UserRemove {
+        private UserRemove() {
+        }
+
         static final int SESSION = 1;
         static final int ACTOR = 2;
         static final int REASON = 3;
     }
 
     static final class ChannelRemove {
+        private ChannelRemove() {
+        }
+
         static final int CHANNEL = 1;
     }
 
     static final class ChannelState {
+        private ChannelState() {
+        }
+
         static final int CHANNEL = 1;
         static final int PARENT = 2;
         static final int NAME = 3;
@@ -86,6 +102,9 @@ final class MumbleProtocol {
     }
 
     static final class Version {
+        private Version() {
+        }
+
         static final int V1 = 1;
         static final int RELEASE = 2;
         static final int OS = 3;
@@ -94,6 +113,9 @@ final class MumbleProtocol {
     }
 
     static final class Ping {
+        private Ping() {
+        }
+
         static final int TIMESTAMP = 1;
         static final int GOOD = 2;
         static final int LATE = 3;
@@ -102,23 +124,35 @@ final class MumbleProtocol {
     }
 
     static final class Authenticate {
+        private Authenticate() {
+        }
+
         static final int USERNAME = 1;
         static final int PASSWORD = 2;
         static final int OPUS = 5;
     }
 
     static final class Reject {
+        private Reject() {
+        }
+
         static final int TYPE = 1;
         static final int REASON = 2;
     }
 
     static final class CryptSetup {
+        private CryptSetup() {
+        }
+
         static final int KEY = 1;
         static final int CLIENT_NONCE = 2;
         static final int SERVER_NONCE = 3;
     }
 
     static final class CodecVersion {
+        private CodecVersion() {
+        }
+
         static final int ALPHA = 1;
         static final int BETA = 2;
         static final int PREFER_ALPHA = 3;
@@ -126,6 +160,9 @@ final class MumbleProtocol {
     }
 
     static final class ServerSync {
+        private ServerSync() {
+        }
+
         static final int SESSION = 1;
         static final int MAX_BANDWIDTH = 2;
         static final int WELCOME = 3;
@@ -133,6 +170,9 @@ final class MumbleProtocol {
     }
 
     static final class ServerConfig {
+        private ServerConfig() {
+        }
+
         static final int MAX_BANDWIDTH = 1;
         static final int WELCOME = 2;
         static final int ALLOW_HTML = 3;
@@ -143,11 +183,17 @@ final class MumbleProtocol {
     }
 
     static final class PermissionQuery {
+        private PermissionQuery() {
+        }
+
         static final int CHANNEL = 1;
         static final int PERMISSIONS = 2;
     }
 
     static final class UserStats {
+        private UserStats() {
+        }
+
         static final int SESSION = 1;
         static final int ONLINE_SECONDS = 16;
         static final int IDLE_SECONDS = 17;
@@ -155,11 +201,17 @@ final class MumbleProtocol {
     }
 
     static final class RequestBlob {
+        private RequestBlob() {
+        }
+
         static final int USER_COMMENT = 2;
         static final int CHANNEL_DESCRIPTION = 3;
     }
 
     static final class PermissionDenied {
+        private PermissionDenied() {
+        }
+
         static final int PERMISSION = 1;
         static final int CHANNEL = 2;
         static final int SESSION = 3;
@@ -168,17 +220,26 @@ final class MumbleProtocol {
     }
 
     static final class VoiceTarget {
+        private VoiceTarget() {
+        }
+
         static final int ID = 1;
         static final int TARGETS = 2;
     }
 
     static final class TargetField {
+        private TargetField() {
+        }
+
         static final int SESSION = 1;
         static final int CHANNEL = 2;
         static final int CHILDREN = 5;
     }
 
     static final class TextMessage {
+        private TextMessage() {
+        }
+
         static final int ACTOR = 1;
         static final int SESSION = 2;
         static final int CHANNEL = 3;
@@ -188,6 +249,9 @@ final class MumbleProtocol {
 
     // Why a client was refused at sign-in.
     static final class RejectType {
+        private RejectType() {
+        }
+
         static final int INVALID_USERNAME = 2;
         static final int WRONG_PASSWORD = 3;
         static final int SERVER_FULL = 6;
@@ -195,6 +259,9 @@ final class MumbleProtocol {
 
     // Why a request was denied.
     static final class DenyType {
+        private DenyType() {
+        }
+
         static final int PERMISSION = 1;
         static final int TEXT_TOO_LONG = 4;
     }

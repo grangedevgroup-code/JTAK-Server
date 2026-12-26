@@ -4,6 +4,7 @@ import org.jtak.Config;
 import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
 import org.jtak.net.Tls;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 import org.jtak.voice.Mumble;
 
@@ -16,6 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
@@ -105,7 +107,7 @@ public final class Voice implements AutoCloseable {
             refreshChannels();
             LOG.info("voice server listening on " + port);
         } catch (IOException e) {
-            LOG.warning("voice server not started: " + e.getMessage());
+            LOG.warning("voice server not started: " + Failures.reason(e));
             key = "";
         }
     }
@@ -141,22 +143,16 @@ public final class Voice implements AutoCloseable {
         server.setChannels(list);
     }
 
-    private Mumble.Identity check(String user, String password, String remote) {
+    Mumble.Identity check(String user, String password, String remote) {
         if (password == null || password.isEmpty()) {
             if (!Json.bool(cfg(), "anonymous", false) || directory.isTaken(user)) {
                 return null;
             }
             return new Mumble.Identity(user, Set.of(config.get().anonymousGroup), false);
         }
+        BooleanSupplier unchanged = directory.unchanged(user);
         Identity id = directory.authenticate(user, password);
-        if (id == null) {
-            return null;
-        }
-        return voiceIdentity(id);
-    }
-
-    private static Mumble.Identity voiceIdentity(Identity id) {
-        return new Mumble.Identity(id.name(), new LinkedHashSet<>(id.allGroups()), id.admin());
+        return id == null ? null : new Mumble.Identity(id.name(), new LinkedHashSet<>(id.allGroups()), id.admin(), unchanged);
     }
 
     /** Disconnects a voice user whose account was removed or changed. */
@@ -165,14 +161,22 @@ public final class Voice implements AutoCloseable {
         if (id != null && directory.usesSecondStep.test(name)) {
             id = id.withoutAdmin();
         }
-        Mumble current;
-        synchronized (this) {
-            current = server;
-        }
+        Mumble current = current();
         if (current != null) {
-            Mumble.Identity rights = id == null ? null : voiceIdentity(id);
-            current.recheck(name, rights);
+            current.recheck(name, id == null ? null : new Mumble.Identity(id.name(), new LinkedHashSet<>(id.allGroups()), id.admin()));
         }
+    }
+
+    /** Disconnects a voice user who signed in with an earlier password. */
+    public void dropOutdated(String name) {
+        Mumble current = current();
+        if (current != null) {
+            current.dropOutdated(name);
+        }
+    }
+
+    private synchronized Mumble current() {
+        return server;
     }
 
     /** What the dashboard shows about voice, using the host the browser reached. */
@@ -187,7 +191,7 @@ public final class Voice implements AutoCloseable {
             packets = server.voicePackets.get();
         }
         int p = port > 0 ? port : configuredPort();
-        String h = host == null || host.isBlank() ? "localhost" : host;
+        String h = host.isBlank() ? "localhost" : host;
         String hh = org.jtak.util.Hosts.forUrl(h);
         return Json.map("enabled", server != null, "port", p, "address", h, "url", "mumble://" + hh + ":" + p + "/",
                 "anonymous", Json.bool(cfg(), "anonymous", false), "users", users, "packets", packets);

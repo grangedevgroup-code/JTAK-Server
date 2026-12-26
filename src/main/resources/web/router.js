@@ -42,6 +42,9 @@ export async function route() {
   const title = () => h("h1", null, page.title);
   document.body.classList.toggle("page-full", page.id === "map");
   main.replaceChildren(title(), h("div", { class: "empty" }, "Loading..."));
+  // A page that reloads itself keeps its place, while another page starts at its top.
+  if (main.dataset.address !== location.hash) scrollTo(0, 0);
+  main.dataset.address = location.hash;
   document.title = page.title + " - JTAK Server";
   try {
     const body = await page.render();
@@ -51,13 +54,30 @@ export async function route() {
   }
 }
 
+/** Shows a message at the top of the page in place of the one before it, where it stays until another page opens. */
+export function announce(kind, text) {
+  const main = document.getElementById("main");
+  if (!main) return;
+  document.getElementById("announcement")?.remove();
+  const shown = h("div", { class: kind, id: "announcement", role: "alert" }, text);
+  main.prepend(shown);
+  shown.scrollIntoView({ block: "nearest" });
+}
+
+/** Shows why a request failed when the button that made it has no place for a message, for use as an unhandledrejection listener. */
+export function showFailure(event) {
+  const reason = event.reason?.message || String(event.reason);
+  if (reason === "signed out") event.preventDefault();
+  else announce("error", reason);
+}
+
 // Runs one change to the server, then reloads the page or shows what went wrong in the note.
 export function actionRunner(note) {
   return async (change, doneText) => {
     try {
       await change();
-      if (doneText) flash(note, "ok", doneText);
-      route();
+      await route();
+      if (doneText) announce("ok", doneText);
     } catch (ex) {
       flash(note, "error", ex.message);
     }

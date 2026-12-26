@@ -13,7 +13,6 @@ import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
-import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
@@ -26,15 +25,22 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import javax.security.auth.x500.X500Principal;
+import org.jtak.util.Digests;
 import org.jtak.util.PrivateFiles;
 
 /** The server's own certificate authority, stored as PEM files in the data folder. */
 public final class CertAuthority {
+    // The kinds of names a certificate lists, as RFC 5280 numbers them.
+    private static final int DNS_NAME = 2;
+    private static final int IP_ADDRESS = 7;
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(CertAuthority.class.getName());
     private static final int CA_VALIDITY_DAYS = 3650;
     // Serial numbers are random, positive and under 20 bytes.
     private static final int SERIAL_BITS = 127;
@@ -161,17 +167,18 @@ public final class CertAuthority {
         return attribute(cert.getSubjectX500Principal(), "OU");
     }
 
-    /** Reads one attribute value from a distinguished name. */
+    /** Reads one attribute value from a distinguished name, or an empty text when it has none that is a text. */
     public static String attribute(X500Principal p, String type) {
         try {
             javax.naming.ldap.LdapName ln = new javax.naming.ldap.LdapName(p.getName(X500Principal.RFC2253));
             for (javax.naming.ldap.Rdn r : ln.getRdns()) {
-                if (r.getType().equalsIgnoreCase(type)) {
-                    return String.valueOf(r.getValue());
+                javax.naming.directory.Attribute found = r.toAttributes().get(type);
+                if (found != null && found.get() instanceof String text) {
+                    return text;
                 }
             }
-        } catch (javax.naming.InvalidNameException e) {
-            return "";
+        } catch (javax.naming.NamingException e) {
+            LOG.log(java.util.logging.Level.WARNING, "a certificate name could not be read", e);
         }
         return "";
     }
@@ -251,9 +258,9 @@ public final class CertAuthority {
 
     static byte[] keyId(PublicKey pub) throws GeneralSecurityException {
         Der.Node spki = Der.read(pub.getEncoded());
-        byte[] bits = spki.children().get(1).value();
+        byte[] bits = spki.child(1).value();
         byte[] raw = java.util.Arrays.copyOfRange(bits, 1, bits.length);
-        return MessageDigest.getInstance("SHA-1").digest(raw);
+        return Digests.digest("SHA-1").digest(raw);
     }
 
     private static X509Certificate sign(X500Principal subject, X500Principal issuer, PublicKey pub,
@@ -290,6 +297,15 @@ public final class CertAuthority {
         }
     }
 
+    static void checkStrength(PublicKey key) throws GeneralSecurityException {
+        if (key instanceof RSAPublicKey rsa && rsa.getModulus().bitLength() < MIN_RSA_BITS) {
+            throw new GeneralSecurityException("RSA keys must be at least 2048 bits");
+        }
+        if (key instanceof ECPublicKey ec && ec.getParams().getCurve().getField().getFieldSize() < MIN_EC_BITS) {
+            throw new GeneralSecurityException("EC keys must be at least 256 bits");
+        }
+    }
+
     /** Parses a PEM or bare base64 or DER certificate request and checks its signature. */
     public static Csr parseCsr(byte[] body) throws GeneralSecurityException {
         byte[] der = body;
@@ -315,20 +331,15 @@ public final class CertAuthority {
             }
             X500Principal subject = new X500Principal(parts.get(1).encoded());
             byte[] spki = parts.get(2).encoded();
-            String algOid = parts.get(2).children().getFirst().children().getFirst().oidString();
+            String algOid = parts.get(2).child(0).child(0).oidString();
             String kalg = switch (algOid) {
                 case "1.2.840.113549.1.1.1" -> "RSA";
                 case "1.2.840.10045.2.1" -> "EC";
                 default -> throw new GeneralSecurityException("unsupported key type " + algOid);
             };
             PublicKey pub = KeyFactory.getInstance(kalg).generatePublic(new X509EncodedKeySpec(spki));
-            if (pub instanceof RSAPublicKey rk && rk.getModulus().bitLength() < MIN_RSA_BITS) {
-                throw new GeneralSecurityException("RSA keys must be at least 2048 bits");
-            }
-            if (pub instanceof ECPublicKey ek && ek.getParams().getCurve().getField().getFieldSize() < MIN_EC_BITS) {
-                throw new GeneralSecurityException("EC keys must be at least 256 bits");
-            }
-            String sigOid = top.get(1).children().getFirst().oidString();
+            checkStrength(pub);
+            String sigOid = top.get(1).child(0).oidString();
             String salg = switch (sigOid) {
                 case "1.2.840.113549.1.1.11" -> "SHA256withRSA";
                 case "1.2.840.113549.1.1.12" -> "SHA384withRSA";
@@ -347,7 +358,7 @@ public final class CertAuthority {
                 throw new GeneralSecurityException("certificate request signature does not verify");
             }
             return new Csr(subject, pub);
-        } catch (Der.DerException | IllegalArgumentException | IndexOutOfBoundsException e) {
+        } catch (Der.DerException | IllegalArgumentException e) {
             throw new GeneralSecurityException("malformed certificate request: " + e.getMessage());
         }
     }
@@ -392,27 +403,56 @@ public final class CertAuthority {
         }
     }
 
-    public static String fingerprint(X509Certificate c) {
-        try {
-            byte[] d = MessageDigest.getInstance("SHA-256").digest(c.getEncoded());
-            StringBuilder b = new StringBuilder();
-            for (int k = 0; k < d.length; k++) {
-                if (k > 0) {
-                    b.append(':');
-                }
-                b.append(String.format("%02X", d[k]));
-            }
-            return b.toString();
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+    /** The names and addresses a certificate is made for. */
+    public static List<String> hostsOf(X509Certificate cert) {
+        return alternativeNames(cert, Set.of(DNS_NAME, IP_ADDRESS));
     }
 
-    /** Encodes a certificate as PEM text. */
-    public static String pem(java.security.cert.X509Certificate cert)
-            throws java.security.cert.CertificateEncodingException {
-        return "-----BEGIN CERTIFICATE-----\n" + java.util.Base64.getMimeEncoder(64, new byte[] {'\n'})
-                .encodeToString(cert.getEncoded()) + "\n-----END CERTIFICATE-----\n";
+    /** The names a certificate is made for, without addresses. */
+    public static List<String> dnsNamesOf(X509Certificate cert) {
+        return alternativeNames(cert, Set.of(DNS_NAME));
+    }
+
+    private static List<String> alternativeNames(X509Certificate cert, Set<Integer> kinds) {
+        List<String> found = new ArrayList<>();
+        try {
+            java.util.Collection<List<?>> all = cert.getSubjectAlternativeNames();
+            for (List<?> name : all == null ? List.<List<?>>of() : all) {
+                if (kinds.contains(name.getFirst())) {
+                    found.add(name.get(1).toString());
+                }
+            }
+        } catch (java.security.cert.CertificateParsingException e) {
+            LOG.log(java.util.logging.Level.WARNING, "the names in a certificate could not be read", e);
+        }
+        return found;
+    }
+
+    public static String fingerprint(X509Certificate c) {
+        return HexFormat.ofDelimiter(":").withUpperCase().formatHex(Digests.sha256().digest(Pem.der(c)));
+    }
+
+    /** The nearest of these authorities whose signatures lead to a verified certificate, or null when none do. */
+    public static X509Certificate authorityOf(java.security.cert.Certificate[] chain, List<X509Certificate> authorities) {
+        X509Certificate current = (X509Certificate) chain[0];
+        for (int step = 0; step < chain.length && current != null; step++) {
+            X509Certificate below = current;
+            if (authorities.contains(below)) {
+                return below;
+            }
+            for (X509Certificate authority : authorities) {
+                if (signed(below, authority)) {
+                    return authority;
+                }
+            }
+            current = null;
+            for (java.security.cert.Certificate sent : chain) {
+                if (!sent.equals(below) && signed(below, (X509Certificate) sent)) {
+                    current = (X509Certificate) sent;
+                }
+            }
+        }
+        return null;
     }
 
     /** True when the authority's key signed this certificate, not only an authority of the same name. */

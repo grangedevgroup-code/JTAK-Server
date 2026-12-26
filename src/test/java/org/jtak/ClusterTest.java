@@ -114,4 +114,37 @@ class ClusterTest {
             }
         }
     }
+
+    @Test
+    void missionContentReachesSubscribersOnEveryNode() throws Exception {
+        System.setProperty("jtak.localAgent", "false");
+        Path bDir = node("Bravo");
+        try (Server a = new Server(node("Alpha"), "test")) {
+            a.start();
+            try (Server joining = new Server(bDir, "test")) {
+                joining.start();
+                joining.cluster.join(a.cluster.invite());
+            }
+            try (Server b = new Server(bDir, "test")) {
+                b.start();
+                FederationTest.await(() -> synced(a) && synced(b), 30_000);
+                String group = a.config().anonymousGroup;
+                a.missions.put(Json.map("name", "Op Shared", "guid", "g-shared", "groups", List.of(group), "defaultRole", "MISSION_SUBSCRIBER",
+                        "created", "2026-12-09T00:00:00Z", "subs", List.of(Json.map("clientUid", "CLUSTER-B-1", "username", "anonymous",
+                                "role", "MISSION_SUBSCRIBER", "created", "2026-12-09T00:00:00Z"))));
+                FederationTest.await(() -> b.missions.get("Op Shared") != null, 10_000);
+                try (FederationTest.Tak ta = new FederationTest.Tak(a.config().tcpPort); FederationTest.Tak tb = new FederationTest.Tak(b.config().tcpPort)) {
+                    tb.sa("CLUSTER-B-1", "BravoUser");
+                    ta.sa("CLUSTER-A-1", "AlphaUser");
+                    assertNotNull(tb.next("a-f-G-U-C", "CLUSTER-A-1", 8000));
+                    CotEvent point = CotEvent.create("SHARED-POINT", "a-h-G", 300);
+                    point.detail.add("contact").attr("callsign", "Hostile");
+                    point.detail.add("marti").add("dest").attr("mission", "Op Shared");
+                    ta.out.write(point.toXmlString().getBytes(StandardCharsets.UTF_8));
+                    ta.out.flush();
+                    assertNotNull(tb.next("a-h-G", "SHARED-POINT", 8000), "a subscriber on another node never got the mission's new point");
+                }
+            }
+        }
+    }
 }

@@ -2,7 +2,9 @@ package org.jtak.core;
 
 import org.jtak.Config;
 import org.jtak.util.Aws;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
+import org.jtak.util.WebCalls;
 
 import java.io.IOException;
 import java.net.URI;
@@ -48,6 +50,8 @@ public final class CloudWatch {
     private Aws.Provider provider;
     private Aws.Credentials providerFor;
     private String region = "";
+    // The region this computer says it is in, used while the settings name none.
+    private String foundRegion = "";
     private volatile String lastError = "";
     private volatile Instant lastPush;
     private volatile long sent;
@@ -116,7 +120,7 @@ public final class CloudWatch {
                 LOG.info("CloudWatch metrics are being sent again");
             }
         } catch (IOException e) {
-            lastError = e.getMessage();
+            lastError = Failures.reason(e);
             if (!lastError.equals(prev)) {
                 LOG.warning("CloudWatch metrics could not be sent: " + lastError);
             }
@@ -126,15 +130,15 @@ public final class CloudWatch {
 
     private synchronized Aws.Credentials credentials() throws IOException {
         Aws.Credentials fixed = new Aws.Credentials(Json.str(cfg(), "accessKeyId", ""), Json.str(cfg(), "secretAccessKey", ""), "", null);
-        if (provider == null || !fixed.equals(providerFor)) {
+        if (!fixed.equals(providerFor)) {
             provider = new Aws.Provider(fixed);
             providerFor = fixed;
-            region = "";
+            foundRegion = "";
         }
-        if (!Json.str(cfg(), "region", "").isEmpty()) {
-            region = Json.str(cfg(), "region", "");
-        } else if (region.isEmpty()) {
-            region = provider.region();
+        region = Json.str(cfg(), "region", "");
+        if (region.isEmpty()) {
+            foundRegion = foundRegion.isEmpty() ? provider.region() : foundRegion;
+            region = foundRegion;
         }
         if (region.isEmpty()) {
             throw new IOException("set the AWS region");
@@ -170,7 +174,7 @@ public final class CloudWatch {
             endpoint = "https://monitoring." + region + ".amazonaws.com/";
         }
         int batch = (int) Math.min(MAX_BATCH, Math.max(1, Json.num(cfg(), "batchSize", DEFAULT_BATCH)));
-        String namespace = Json.str(cfg(), "namespace", "").isEmpty() ? "takserver" : Json.str(cfg(), "namespace", "");
+        String namespace = namespace();
         String name = Json.str(cfg(), "name", "");
         Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
         for (int i = 0; i < data.size(); i += batch) {
@@ -183,11 +187,7 @@ public final class CloudWatch {
                 Datum d = part.get(j);
                 String pre = "MetricData.member." + (j + 1) + ".";
                 form.put(pre + "MetricName", d.name());
-                form.put(
-                        pre + "Value",
-                        d.value() == Math.rint(d.value()) && Math.abs(d.value()) < 1e15
-                                ? Long.toString((long) d.value())
-                                : Double.toString(d.value()));
+                form.put(pre + "Value", org.jtak.util.Numbers.text(d.value()));
                 form.put(pre + "Unit", d.unit());
                 form.put(pre + "Timestamp", now.toString());
                 int n = 0;
@@ -219,13 +219,7 @@ public final class CloudWatch {
                             .header("Content-Type", ct)
                             .POST(HttpRequest.BodyPublishers.ofByteArray(body));
             Aws.sign("POST", uri, Map.of("content-type", ct), body, creds, region, "monitoring", now).forEach(rb::header);
-            HttpResponse<String> r;
-            try {
-                r = http.send(rb.build(), HttpResponse.BodyHandlers.ofString());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("interrupted");
-            }
+            HttpResponse<String> r = WebCalls.text(http, rb.build());
             if (r.statusCode() != 200) {
                 String msg = r.body().strip();
                 throw new IOException("CloudWatch answered " + r.statusCode() + ": " + msg.substring(0, Math.min(300, msg.length())));
@@ -234,10 +228,15 @@ public final class CloudWatch {
         sent += data.size();
     }
 
+    private String namespace() {
+        String named = Json.str(cfg(), "namespace", "");
+        return named.isEmpty() ? "takserver" : named;
+    }
+
     public Map<String, Object> status() {
         Instant lp = lastPush;
         return Json.map("enabled", Json.bool(cfg(), "enabled", false),
-                "namespace", Json.str(cfg(), "namespace", "").isEmpty() ? "takserver" : Json.str(cfg(), "namespace", ""),
+                "namespace", namespace(),
                 "region", Json.str(cfg(), "region", "").isEmpty() ? region : Json.str(cfg(), "region", ""), "lastError", lastError,
                 "metricsSent", sent, "lastPush", lp == null ? "" : lp.toString());
     }

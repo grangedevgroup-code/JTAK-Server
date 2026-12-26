@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.zip.ZipInputStream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -109,12 +110,14 @@ class ServerTest {
         final OutputStream out;
         final StreamReader reader;
         final BlockingQueue<CotEvent> events = new ArrayBlockingQueue<>(1000);
+        /** Runs until the connection ends. */
+        final Thread reading;
 
         TakClient(Socket s) throws IOException {
             socket = s;
             out = s.getOutputStream();
             reader = new StreamReader(s.getInputStream(), 1 << 20);
-            Thread.ofVirtual().start(() -> {
+            reading = Thread.ofVirtual().start(() -> {
                 try {
                     StreamReader.Frame f;
                     while ((f = reader.next()) != null) {
@@ -145,6 +148,15 @@ class ServerTest {
         }
 
         CotEvent next(String type, long ms) throws InterruptedException {
+            return next(e -> e.type.equals(type), ms);
+        }
+
+        /** Skips events from other senders, such as the positions the server replays to a new client. */
+        CotEvent next(String type, String uid, long ms) throws InterruptedException {
+            return next(e -> e.type.equals(type) && e.uid.equals(uid), ms);
+        }
+
+        CotEvent next(Predicate<CotEvent> wanted, long ms) throws InterruptedException {
             long end = System.currentTimeMillis() + ms;
             while (true) {
                 long left = end - System.currentTimeMillis();
@@ -155,7 +167,7 @@ class ServerTest {
                 if (e == null) {
                     return null;
                 }
-                if (e.type.equals(type)) {
+                if (wanted.test(e)) {
                     return e;
                 }
             }
@@ -184,15 +196,15 @@ class ServerTest {
             assertNotNull(a.next("t-x-takp-v", 5000));
             assertNotNull(b.next("t-x-takp-v", 5000));
             a.send(sa("ALICE-UID", "ALICE"));
-            CotEvent got = b.next("a-f-G-U-C", 5000);
+            CotEvent got = b.next("a-f-G-U-C", "ALICE-UID", 5000);
             assertNotNull(got);
             assertEquals("ALICE", got.callsign());
-            assertNull(c.next("a-f-G-U-C", 1000));
+            assertNull(c.next("a-f-G-U-C", "ALICE-UID", 1000));
 
             CotEvent direct = CotEvent.create("chat-1", "b-t-f", 60);
             direct.detail.add("marti").add("dest").attr("callsign", "ALICE");
             b.send(sa("BOB-UID", "BOB"));
-            assertNotNull(a.next("a-f-G-U-C", 5000));
+            assertNotNull(a.next("a-f-G-U-C", "BOB-UID", 5000));
             b.send(direct.toXmlString());
             CotEvent chat = a.next("b-t-f", 5000);
             assertNotNull(chat);
@@ -262,7 +274,7 @@ class ServerTest {
             a.send(sa("REPLAY-UID", "REPLAY"));
             Thread.sleep(300);
             try (TakClient b = TakClient.tls("bob")) {
-                CotEvent e = b.next("a-f-G-U-C", 5000);
+                CotEvent e = b.next("a-f-G-U-C", "REPLAY-UID", 5000);
                 assertNotNull(e);
             }
         }
@@ -281,11 +293,11 @@ class ServerTest {
             a.reader.useProtobuf();
             a.out.write(TakProto.streamFrame(TakProto.encodeEvent(CotEvent.parse(sa("PB-UID", "PROTO")))));
             a.out.flush();
-            CotEvent got = b.next("a-f-G-U-C", 5000);
+            CotEvent got = b.next("a-f-G-U-C", "PB-UID", 5000);
             assertNotNull(got);
             assertEquals("PROTO", got.callsign());
             b.send(sa("XML-UID", "XMLER"));
-            CotEvent back = a.next("a-f-G-U-C", 5000);
+            CotEvent back = a.next("a-f-G-U-C", "XML-UID", 5000);
             assertNotNull(back);
             assertEquals("XMLER", back.callsign());
         }
@@ -295,12 +307,12 @@ class ServerTest {
     void anonymousTcpAndUdp() throws Exception {
         try (TakClient a = TakClient.tcp(); TakClient b = TakClient.tcp()) {
             a.send(sa("TCP-UID", "TCPA"));
-            assertNotNull(b.next("a-f-G-U-C", 5000));
+            assertNotNull(b.next("a-f-G-U-C", "TCP-UID", 5000));
             byte[] dg = sa("UDP-UID", "UDPA").getBytes(StandardCharsets.UTF_8);
             try (DatagramSocket ds = new DatagramSocket()) {
                 ds.send(new DatagramPacket(dg, dg.length, InetAddress.getLoopbackAddress(), udp));
             }
-            CotEvent e = a.next("a-f-G-U-C", 5000);
+            CotEvent e = a.next("a-f-G-U-C", "UDP-UID", 5000);
             assertNotNull(e);
             assertEquals("UDPA", e.callsign());
         }
@@ -476,7 +488,7 @@ class ServerTest {
         List<String> names = zipNames(pkg.body());
         assertTrue(names.contains("MANIFEST/manifest.xml"));
         assertTrue(names.stream().anyMatch(n -> n.endsWith(".pref")));
-        assertEquals(2, names.stream().filter(n -> n.endsWith(".p12")).count());
+        assertEquals(4, names.stream().filter(n -> n.endsWith(".p12")).count(), "each of two certificates, for the connection and for the whole app");
     }
 
     @Test
@@ -630,6 +642,10 @@ class ServerTest {
         String groups = call("GET", "/user-management/api/get-groups-for-user/umtest", root, null).body();
         assertTrue(groups.contains("\"groupList\":[\"blue\"]") && groups.contains("\"groupListIN\":[\"intel\"]"), groups);
         assertTrue(call("GET", "/user-management/api/users-in-group/intel", root, null).body().contains("umtest"));
+        assertEquals(200, call("POST", "/user-management/api/new-user", root,
+                "{\"username\":\"umtest\",\"password\":\"\",\"groupList\":[\"moved\"]}").statusCode());
+        groups = call("GET", "/user-management/api/get-groups-for-user/umtest", root, null).body();
+        assertTrue(groups.contains("\"groupList\":[\"moved\"]") && groups.contains("\"groupListIN\":[]"), groups);
         assertEquals(200, call("PUT", "/user-management/api/change-user-password", root,
                 "{\"username\":\"umtest\",\"password\":\"Umtest-pass-456\"}").statusCode());
         assertEquals(200, call("GET", "/api/status", basic("umtest", "Umtest-pass-456"), null).statusCode());
@@ -704,9 +720,9 @@ class ServerTest {
             try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
                 Thread.sleep(300);
                 a.send(sa("QOS-UID", "QOS"));
-                assertNotNull(b.next("a-f-G-U-C", 5000));
+                assertNotNull(b.next("a-f-G-U-C", "QOS-UID", 5000));
                 a.send(sa("QOS-UID", "QOS"));
-                assertNull(b.next("a-f-G-U-C", 1500), "a second report within the limit got through");
+                assertNull(b.next("a-f-G-U-C", "QOS-UID", 1500), "a second report within the limit got through");
             }
         } finally {
             call("PUT", "/Marti/api/qos/read/enable", root, "false");
@@ -736,7 +752,7 @@ class ServerTest {
         try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
             Thread.sleep(300);
             a.send(sa("INJ-UID", "INJ"));
-            CotEvent got = b.next("a-f-G-U-C", 5000);
+            CotEvent got = b.next("a-f-G-U-C", "INJ-UID", 5000);
             assertNotNull(got);
             assertNotNull(got.detail.child("color"), "the injected element is missing");
         } finally {
@@ -859,13 +875,13 @@ class ServerTest {
             assertEquals(200, call("PUT", "/Marti/api/groups/active", bobAuth,
                     "[{\"name\":\"Blue\",\"direction\":\"OUT\",\"active\":false}]").statusCode());
             a.send(sa("ACTIVE-A", "ACTIVEA"));
-            assertNull(b.next("a-f-G-U-C", 1500), "bob still received Blue after switching it off");
+            assertNull(b.next("a-f-G-U-C", "ACTIVE-A", 1500), "bob still received Blue after switching it off");
             assertEquals(403, call("PUT", "/Marti/api/groups/active", bobAuth,
                     "[{\"name\":\"Red\",\"direction\":\"OUT\",\"active\":false}]").statusCode());
             assertEquals(200, call("PUT", "/Marti/api/groups/active", bobAuth,
                     "[{\"name\":\"Blue\",\"direction\":\"OUT\",\"active\":true}]").statusCode());
             a.send(sa("ACTIVE-A", "ACTIVEA"));
-            assertNotNull(b.next("a-f-G-U-C", 5000));
+            assertNotNull(b.next("a-f-G-U-C", "ACTIVE-A", 5000));
         } finally {
             server.directory.setActive("bob", Map.of("Blue|OUT", true));
         }
@@ -1107,7 +1123,7 @@ class ServerTest {
             }
             CotEvent e = CotEvent.parse(sa("WS-ALICE", "WSALICE"));
             ws.sendBinary(java.nio.ByteBuffer.wrap(TakProto.encodeEvent(e)), true).get(5, TimeUnit.SECONDS);
-            CotEvent got = b.next("a-f-G-U-C", 5000);
+            CotEvent got = b.next("a-f-G-U-C", "WS-ALICE", 5000);
             assertNotNull(got, "a TLS client did not get the WebSocket client's event");
             assertEquals("WSALICE", got.callsign());
 
@@ -1161,7 +1177,7 @@ class ServerTest {
         try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
             a.send(sa("mis-a", "MIS-A"));
             b.send(sa("mis-b", "MIS-B"));
-            assertNotNull(b.next("a-f-G-U-C", 3000));
+            assertNotNull(b.next("a-f-G-U-C", "mis-a", 3000));
 
             HttpResponse<String> made = call("PUT", base + "?creatorUid=mis-a&description=north", alice, null);
             assertEquals(201, made.statusCode(), made.body());
@@ -1487,7 +1503,7 @@ class ServerTest {
         try (TakClient a = TakClient.tls("alice"); TakClient b = TakClient.tls("bob")) {
             a.send(sa("feed-a", "FEED-A"));
             b.send(sa("feed-b", "FEED-B"));
-            assertNotNull(a.next("a-f-G-U-C", 3000));
+            assertNotNull(a.next("a-f-G-U-C", "feed-b", 3000));
             assertEquals(201, call("PUT", "/Marti/api/missions/Sea?creatorUid=feed-b", root, null).statusCode());
             assertEquals(201, call("PUT", "/Marti/api/missions/Sea/subscription?uid=feed-b", basic("bob", "bobpass12"), null)
                     .statusCode());
@@ -1517,7 +1533,7 @@ class ServerTest {
             try (java.net.Socket s = new java.net.Socket("127.0.0.1", inPort)) {
                 s.getOutputStream().write(sa("extra-1", "EXTRA").getBytes(StandardCharsets.UTF_8));
                 s.getOutputStream().flush();
-                assertNotNull(a.next("a-f-G-U-C", 3000), "Blue reader sees what the Blue input sent");
+                assertNotNull(a.next("a-f-G-U-C", "extra-1", 3000), "Blue reader sees what the Blue input sent");
             }
             assertTrue(call("GET", "/Marti/api/inputs", root, null).body().contains("extra tcp"));
             assertEquals(200, call("DELETE", "/Marti/api/inputs/extra%20tcp", root, null).statusCode());

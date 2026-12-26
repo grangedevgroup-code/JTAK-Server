@@ -12,7 +12,11 @@ import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.store.Files;
 import org.jtak.store.History;
+import org.jtak.util.Closing;
+import org.jtak.util.Hosts;
+import org.jtak.util.Interruptible;
 import org.jtak.util.PrivateFiles;
+import org.jtak.util.Proc;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -38,6 +42,7 @@ import javax.net.ssl.SSLContext;
 /** Wires storage, certificates, the broker and every listener together. */
 public final class Server implements AutoCloseable {
     private static final Duration CERTIFICATE_CHECK_EVERY = Duration.ofHours(12);
+    private static final long FULL_DISK_BYTES = 1 << 20;
     // Updates are checked once an hour at an odd minute, so servers do not all ask at once.
     private static final int UPDATE_CHECK_MINUTE = 17;
     private static final int CERT_RENEW_BEFORE_DAYS = 30;
@@ -74,6 +79,7 @@ public final class Server implements AutoCloseable {
     private org.jtak.agent.Agent localAgent;
     public final org.jtak.core.Missions missions;
     public final org.jtak.core.Inputs inputs;
+    private final org.jtak.core.WebContacts webContacts;
     public final org.jtak.core.ChatStore chatStore;
     public final org.jtak.core.Repeated repeated;
     public final org.jtak.core.Links links;
@@ -86,6 +92,7 @@ public final class Server implements AutoCloseable {
     public final org.jtak.core.MeshBridge mesh;
     public final org.jtak.core.Calls calls;
     public final org.jtak.core.Voice voice;
+    private static final int PARTNER_CHECK_SECONDS = 5;
     private final java.util.concurrent.ScheduledExecutorService jobs =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     Thread.ofPlatform().name("server-jobs").daemon().factory());
@@ -99,7 +106,7 @@ public final class Server implements AutoCloseable {
     private final List<AutoCloseable> listeners = new ArrayList<>();
     private final List<org.jtak.store.Collection> stores = new ArrayList<>();
     private final Instant started = Instant.now();
-    private Api api;
+    private volatile Api api;
 
     public Server(Path dataDir, String version) throws IOException, GeneralSecurityException {
         this(dataDir, version, java.time.Duration.ZERO);
@@ -108,19 +115,16 @@ public final class Server implements AutoCloseable {
     // Opens the data folder, waiting up to lockWait for another process to let go of it.
     public Server(Path dataDir, String version, java.time.Duration lockWait)
             throws IOException, GeneralSecurityException {
+        this.folderLock = Interruptible.call(() -> org.jtak.store.DataFolderLock.acquire(dataDir, lockWait));
         try {
-            this.folderLock = org.jtak.store.DataFolderLock.acquire(dataDir, lockWait);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new java.io.InterruptedIOException("stopped waiting for the data folder " + dataDir);
-        }
-        try {
+            org.jtak.store.Restore.refuseUnfinished(dataDir);
             this.dataDir = dataDir;
             this.version = version;
             java.nio.file.Files.createDirectories(dataDir);
             Path cfgFile = dataDir.resolve("config.json");
             this.config = Config.load(cfgFile);
-            if (!java.nio.file.Files.exists(cfgFile)) {
+            // A settings file written by hand may lack the server's id, which has to stay the same from one start to the next.
+            if (!java.nio.file.Files.exists(cfgFile) || !java.nio.file.Files.readString(cfgFile).contains(config.nodeId)) {
                 config.save(cfgFile);
             }
             CertAuthority.useCompatiblePkcs12(config.legacyPkcs12);
@@ -134,6 +138,8 @@ public final class Server implements AutoCloseable {
             this.oidc = new org.jtak.auth.Oidc(this::config, directory);
             this.broker = new Broker(this::config);
             directory.onUserChanged(this::refreshUser);
+            directory.onCertificateRevoked(serial -> broker.clients().stream().filter(c -> c.certSerial.equalsIgnoreCase(serial))
+                    .forEach(org.jtak.core.Client::close));
             directory.onOutsideUserSwitched(name -> clientsOf(name).forEach(c -> c.identity(directory.switched(c.identity()))));
             this.accounts = new org.jtak.auth.Accounts(store("accounts.jsonl"), store("auth-links.jsonl"));
             this.qos = new org.jtak.core.Qos(dataDir.resolve("qos.json"));
@@ -143,14 +149,15 @@ public final class Server implements AutoCloseable {
             this.history = new History(dataDir.resolve("db"), this::config);
             this.tokens = new org.jtak.auth.Tokens(dataDir.resolve("db"));
             this.oauth = new org.jtak.auth.OAuth(dataDir.resolve("certs"), dataDir.resolve("db"));
-            directory.onUserChanged(name -> {
+            directory.onUserChangedHere(name -> {
                 if (directory.user(name) == null) {
                     accounts.delete(name);
                     tokens.deleteAll(name);
                     oauth.revokeUser(name);
                 }
             });
-            directory.onPasswordChanged(oauth::revokeUser);
+            directory.onPasswordChangedHere(oauth::revokeUser);
+            directory.onPasswordChanged(accounts::endResets);
             directory.usesSecondStep = accounts::usesSecondStep;
             this.federation = new org.jtak.fed.Federation(this);
             broker.setDeliveryFilter(federation.hub()::allows);
@@ -164,7 +171,8 @@ public final class Server implements AutoCloseable {
             files.stillListed = missions::listsContent;
             this.inputs = new org.jtak.core.Inputs(dataDir.resolve("db"), broker, directory, this::config,
                     this::sslContext, version, guard);
-            this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config);
+            this.webContacts = new org.jtak.core.WebContacts(dataDir.resolve("db"), broker);
+            this.chatStore = new org.jtak.core.ChatStore(dataDir.resolve("db"), broker, this::config, (m, to) -> cluster.takesCareOf(m, to));
             this.repeated = new org.jtak.core.Repeated(dataDir.resolve("db"), broker);
             this.links = new org.jtak.core.Links(this);
             this.updates = new org.jtak.core.Updates(this::config, agentFiles, version);
@@ -178,8 +186,18 @@ public final class Server implements AutoCloseable {
             }));
             this.telegram = new org.jtak.core.Telegram(broker, directory, this::config);
             this.videoConnections = store("video-connections.jsonl");
-            this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory, videoConnections, this::publicHost,
-                    dataDir.resolve("recordings"), guard);
+            this.liveVideo = new org.jtak.core.LiveVideo(this::config, directory,
+                    new org.jtak.auth.VideoPass(dataDir.resolve("certs").resolve("oauth-token.key"), directory::passwordMark), videoConnections,
+                    this::publicHost, dataDir.resolve("recordings"), guard);
+            directory.onUserChanged(name -> Thread.ofVirtual().name("video-" + name).start(() -> liveVideo.refreshUser(name)));
+            directory.onPasswordChanged(name -> Thread.ofVirtual().name("signout-" + name).start(() -> {
+                voice.dropOutdated(name);
+                mesh.dropOutdated(name);
+                liveVideo.dropOutdated(name);
+            }));
+            directory.onPasswordChanged(calls::signOut);
+            directory.onCertificateRevoked(liveVideo::certificateRevoked);
+            directory.onCertificateRevoked(serial -> federation.recheck());
             broker.setRelays(links::isLinkUser, "JTAK-Server-" + config.nodeId);
             backgroundJobs.register("metrics", "Sample performance", "every 10 seconds", metrics::sample);
             backgroundJobs.register("vpnnames", "Sync remote access device names", "every minute", this::syncVpnNames);
@@ -192,7 +210,7 @@ public final class Server implements AutoCloseable {
             backgroundJobs.register("cloudwatch", "Send metrics to CloudWatch", "on the CloudWatch step",
                     cloudWatch::job);
             backgroundJobs.register("letsencrypt", "Renew the Let's Encrypt certificate", "every 12 hours", () -> {
-                if (letsEncrypt != null && letsEncrypt.enabled()) {
+                if (letsEncrypt.enabled()) {
                     String err = letsEncrypt.renew(false);
                     if (!err.isEmpty()) {
                         throw new java.io.IOException(err);
@@ -208,7 +226,10 @@ public final class Server implements AutoCloseable {
                     java.util.concurrent.TimeUnit.MINUTES);
             jobs.scheduleAtFixedRate(org.jtak.core.Jobs.repeatable("scheduled jobs", () -> scheduledJobs(java.time.ZonedDateTime.now())), 60 - java.time.LocalTime.now().getSecond(), 60,
                     java.util.concurrent.TimeUnit.SECONDS);
+            jobs.scheduleWithFixedDelay(org.jtak.core.Jobs.repeatable("ending lost partner access", federation::recheck), PARTNER_CHECK_SECONDS,
+                    PARTNER_CHECK_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
             broker.addListener(history::record);
+            history.latestAll(org.jtak.util.MemoryBudget.UNLIMITED).forEach(stored -> broker.resumeAlert(stored.event(), stored.groups(), stored.readers()));
             loadServerCert();
             this.cluster = new org.jtak.core.Cluster(this);
         } catch (IOException | GeneralSecurityException | RuntimeException | Error e) {
@@ -245,6 +266,9 @@ public final class Server implements AutoCloseable {
 
     private void useConfig(Config c) throws IOException {
         c.checkHardening();
+        if (!c.address.isBlank() && !c.address.equals(config.address) && !org.jtak.util.Hosts.isNameOrAddress(c.address.strip())) {
+            throw new IllegalArgumentException("the server address \"" + c.address + "\" cannot be used; " + org.jtak.util.Hosts.INVALID);
+        }
         Map<String, Object> before = config.toJson();
         Map<String, Object> after = c.toJson();
         List<String> changed = new ArrayList<>();
@@ -258,6 +282,14 @@ public final class Server implements AutoCloseable {
         config = c;
         directory.ldap().forget();
         broker.setRepeaterSeconds(c.repeaterSeconds);
+        // A command that only changes the data folder never starts the server, so it opens no ports either.
+        if (api != null) {
+            applyConnections();
+        }
+    }
+
+    // Starts, changes or stops the connections that the settings describe.
+    private void applyConnections() {
         telegram.apply();
         mesh.apply();
         calls.apply();
@@ -274,21 +306,13 @@ public final class Server implements AutoCloseable {
         if (recordings > 0) {
             LOG.info("retention removed " + recordings + " old video recordings");
         }
-        java.util.Set<String> missionHashes = new java.util.HashSet<>();
-        java.util.List<java.util.Map<String, Object>> kept = new java.util.ArrayList<>(missions.all());
-        missions.archived().forEach(a -> kept.add(org.jtak.util.Json.obj(a, "mission")));
-        for (java.util.Map<String, Object> m : kept) {
-            for (java.util.Map<String, Object> ct : org.jtak.core.Missions.list(m, "contents")) {
-                missionHashes.add(org.jtak.util.Json.str(ct, "hash", ""));
-            }
-        }
         Instant now = Instant.now();
         Instant fileCutoff = c.fileDays > 0 ? now.minus(java.time.Duration.ofDays(c.fileDays)) : null;
         Instant packageCutoff = fileCutoff;
         if (c.packageDays > 0) {
             packageCutoff = now.minus(java.time.Duration.ofDays(c.packageDays));
         }
-        int old = files.expireOlderThan(fileCutoff, packageCutoff, c.exemptKeywords, missionHashes::contains);
+        int old = files.expireOlderThan(fileCutoff, packageCutoff, c.exemptKeywords, missions.listedContent()::contains);
         if (expired + old > 0) {
             LOG.info("retention removed " + (expired + old) + " file(s)");
         }
@@ -334,16 +358,28 @@ public final class Server implements AutoCloseable {
     }
 
     /** Runs server control inside this process when it already has root or administrator rights. */
-    public void startLocalAgentIfPrivileged() {
-        if (localAgent != null || !Main.isAdmin() || "false".equals(System.getenv("JTAK_LOCAL_AGENT"))
-                || "false".equals(System.getProperty("jtak.localAgent"))) {
+    private void startLocalAgentIfPrivileged() {
+        if (!controlsComputer(Proc.isAdministrator(), System.getenv("JTAK_LOCAL_AGENT"), System.getProperty("jtak.localAgent"))) {
             return;
+        }
+        try {
+            if (Interruptible.call(org.jtak.install.Installer::hasWindowsControl)) {
+                LOG.info("server control runs as a task of its own");
+                return;
+            }
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "could not look for the task of server control", e);
         }
         localAgent = new org.jtak.agent.Agent(dataDir, Main.home());
         Thread t = new Thread(localAgent, "jtak-agent");
         t.setDaemon(true);
         t.start();
         LOG.info("server control runs inside the server because it has administrator rights");
+    }
+
+    /** True when this process may control the computer and neither its environment nor a property turns that off. */
+    static boolean controlsComputer(boolean isAdministrator, String environment, String property) {
+        return isAdministrator && !"false".equals(environment) && !"false".equals(property);
     }
 
     /** Adds Tailscale and ZeroTier names the agent reports to the extra certificate names. */
@@ -416,10 +452,9 @@ public final class Server implements AutoCloseable {
                 hosts.add(n.trim());
             }
         }
-        try {
-            hosts.add(InetAddress.getLocalHost().getHostName());
-        } catch (IOException e) {
-            LOG.log(Level.FINE, "no local host name", e);
+        String own = Hosts.ownName();
+        if (!own.isEmpty()) {
+            hosts.add(own);
         }
         hosts.add("localhost");
         try {
@@ -446,25 +481,19 @@ public final class Server implements AutoCloseable {
         if (!config.address.isBlank()) {
             return config.address.trim();
         }
-        for (String h : hostNames()) {
-            if (h.matches("[0-9.]+") && !h.startsWith("127.")) {
-                return h;
-            }
-        }
-        return "localhost";
+        return reachable(hostNames());
+    }
+
+    /** The first of these addresses that other computers can use. */
+    static String reachable(java.util.Collection<String> hosts) {
+        return hosts.stream().filter(h -> h.matches("[0-9.]+") && !h.startsWith("127.")).findFirst().orElse("localhost");
     }
 
     /** True when a certificate names the configured address and every extra host name. */
     private boolean certCovers(X509Certificate c) {
-        if (!config.address.isBlank() && !sanContains(c, config.address.trim())) {
-            return false;
-        }
-        for (String n : config.extraHostNames) {
-            if (!n.isBlank() && !sanContains(c, n.trim())) {
-                return false;
-            }
-        }
-        return true;
+        List<String> covered = CertAuthority.hostsOf(c).stream().map(Hosts::comparable).toList();
+        return java.util.stream.Stream.concat(java.util.stream.Stream.of(config.address), config.extraHostNames.stream())
+                .filter(host -> !host.isBlank()).map(Hosts::comparable).allMatch(covered::contains);
     }
 
     /** True when the server certificate in use is missing a configured name, so a restart is needed. */
@@ -529,26 +558,13 @@ public final class Server implements AutoCloseable {
         }
     }
 
-    private static boolean sanContains(X509Certificate c, String host) {
-        try {
-            var sans = c.getSubjectAlternativeNames();
-            if (sans == null) {
-                return false;
-            }
-            for (List<?> san : sans) {
-                if (san.size() > 1 && host.equalsIgnoreCase(String.valueOf(san.get(1)))) {
-                    return true;
-                }
-            }
-        } catch (java.security.cert.CertificateParsingException e) {
-            return false;
-        }
-        return false;
-    }
-
     // The HTTP API, which exists once the server has started.
     org.jtak.api.Api api() {
         return api;
+    }
+
+    private long maxUploadBytes() {
+        return (long) config.maxUploadMB << 20;
     }
 
     /** Opens every configured listener. */
@@ -556,7 +572,6 @@ public final class Server implements AutoCloseable {
         Config c = config;
         c.checkHardening();
         api = new Api(this);
-        long maxBody = (long) c.maxUploadMB << 20;
         if (c.tcpPort > 0) {
             start(StreamServer.tcp(c.bind, c.tcpPort, broker, directory, this::config, version, guard));
         }
@@ -578,20 +593,20 @@ public final class Server implements AutoCloseable {
             }
         }
         if (c.httpPort > 0) {
-            HttpServer h = HttpServer.plain(c.bind, c.httpPort, api::handle, () -> maxBody, guard);
+            HttpServer h = HttpServer.plain(c.bind, c.httpPort, api::handle, this::maxUploadBytes, guard);
             h.start();
             listeners.add(h);
         }
         if (c.httpsPort > 0) {
             HttpServer.ClientAuth https = c.requireClientCert ? HttpServer.ClientAuth.NEED : HttpServer.ClientAuth.WANT;
             HttpServer h = HttpServer.tls(c.bind, c.httpsPort, sslContext, https, api::handle,
-                    () -> maxBody, guard);
+                    this::maxUploadBytes, guard);
             h.start();
             listeners.add(h);
         }
         if (c.enrollPort > 0) {
             HttpServer h = HttpServer.tls(c.bind, c.enrollPort, enrollContext, HttpServer.ClientAuth.NONE, api::handle,
-                    () -> maxBody, guard);
+                    this::maxUploadBytes, guard);
             h.start();
             listeners.add(h);
         }
@@ -599,10 +614,7 @@ public final class Server implements AutoCloseable {
         federation.apply();
         subscriptions.start();
         links.start();
-        telegram.apply();
-        mesh.apply();
-        calls.apply();
-        voice.apply();
+        applyConnections();
         liveVideo.start();
         plugins.start();
         cluster.start();
@@ -619,10 +631,6 @@ public final class Server implements AutoCloseable {
         listeners.add(s);
     }
 
-    public List<AutoCloseable> listeners() {
-        return listeners;
-    }
-
     private List<org.jtak.core.Client> clientsOf(String user) {
         return broker.clients().stream().filter(c -> c.identity().name().equalsIgnoreCase(user) && !c.identity().anonymous()
                 && !c.kind.equals("federate") && !c.kind.equals("subscription")).toList();
@@ -631,49 +639,56 @@ public final class Server implements AutoCloseable {
     /** Gives a user's live connections their current groups, or closes them when the user is gone or disabled. */
     public void refreshUser(String name) {
         Directory.User u = directory.user(name);
-        for (org.jtak.core.Client c : clientsOf(name)) {
+        if (u != null ? u.disabled() : !directory.ldap().enabled()) {
+            calls.signOut(name);
+        }
+        Closing.all(clientsOf(name), c -> {
             Identity id = c.identity();
             if (u != null && !u.disabled()) {
-                c.identity(c.certSerial.isEmpty() ? directory.refreshed(id)
-                        : directory.certificateIdentity(u, c.certSerial));
+                useOrClose(c, directory.refreshed(id, c.certSerial));
             } else if (u != null || !directory.ldap().enabled()) {
                 LOG.info("closing connections of " + name + " because the account was removed or disabled");
                 c.close();
             } else {
-                Thread.ofVirtual()
-                        .start(() -> {
-                            Identity fresh = directory.refreshed(id);
-                            if (fresh == null) {
-                                c.close();
-                            } else {
-                                c.identity(fresh);
-                            }
-                        });
+                Thread.ofVirtual().start(() -> useOrClose(c, directory.refreshed(id)));
             }
+        });
+    }
+
+    private static void useOrClose(org.jtak.core.Client c, Identity fresh) {
+        if (fresh == null) {
+            c.close();
+        } else {
+            c.identity(fresh);
         }
     }
 
+    /** Whether the disk with the data folder has too little room left to save changes. */
+    public boolean isDiskFull() {
+        return dataDir.toFile().getUsableSpace() < FULL_DISK_BYTES;
+    }
+
     /** Opens a store in the database folder that closes with the server, or returns it when it is already open. */
-    public synchronized org.jtak.store.Collection store(String name) throws IOException {
+    public synchronized org.jtak.store.Collection store(String name) {
         for (org.jtak.store.Collection open : stores) {
             if (open.name().equals(name)) {
                 return open;
             }
         }
-        org.jtak.store.Collection c = new org.jtak.store.Collection(dataDir.resolve("db").resolve(name));
-        stores.add(c);
-        return c;
+        try {
+            org.jtak.store.Collection c = new org.jtak.store.Collection(dataDir.resolve("db").resolve(name));
+            stores.add(c);
+            return c;
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("could not open " + name, e);
+        }
     }
 
     @Override
     public void close() {
-        try {
-            inputs.close();
-            if (localAgent != null) {
-                localAgent.stop();
-            }
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, "inputs close failed", e);
+        Closing.orWarn(inputs::close, "could not save the data inputs while shutting down");
+        if (localAgent != null) {
+            localAgent.stop();
         }
         federation.close();
         plugins.close();
@@ -686,11 +701,7 @@ public final class Server implements AutoCloseable {
         liveVideo.close();
         cluster.close();
         for (AutoCloseable l : listeners) {
-            try {
-                l.close();
-            } catch (Exception e) {
-                LOG.log(Level.FINE, "listener close failed", e);
-            }
+            Closing.quietly(l);
         }
         broker.shutdown();
         closeStoresAndLock();
@@ -700,30 +711,16 @@ public final class Server implements AutoCloseable {
     // Saves and closes every store this server opened, then lets other processes use the data folder.
     private void closeStoresAndLock() {
         jobs.shutdownNow();
-        for (java.io.Closeable c : java.util.Arrays.asList(files, history, tokens, oauth, missions, chatStore, repeated,
+        for (java.io.Closeable c : java.util.Arrays.asList(files, history, tokens, oauth, missions, webContacts, chatStore, repeated,
                 directory)) {
-            try {
-                if (c != null) {
-                    c.close();
-                }
-            } catch (IOException e) {
-                LOG.log(Level.WARNING, "could not save a data store while shutting down", e);
-            }
+            Closing.orWarn(c, "could not save a data store while shutting down");
         }
         synchronized (this) {
             for (org.jtak.store.Collection c : stores) {
-                try {
-                    c.close();
-                } catch (IOException e) {
-                    LOG.log(Level.WARNING, "could not save the " + c.name() + " store while shutting down", e);
-                }
+                Closing.orWarn(c::close, "could not save the " + c.name() + " store while shutting down");
             }
             stores.clear();
         }
-        try {
-            folderLock.close();
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, "could not release the lock on " + dataDir, e);
-        }
+        Closing.orWarn(folderLock, "could not release the lock on " + dataDir);
     }
 }

@@ -1,6 +1,7 @@
 package org.jtak.core;
 
 import org.jtak.cot.CotEvent;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 
 import java.io.IOException;
@@ -36,6 +37,7 @@ public final class Qos {
 
     private final Path file;
     private volatile Settings settings;
+    java.time.InstantSource clock = java.time.InstantSource.system();
     private final Map<Client, State> state = new ConcurrentHashMap<>();
 
     private static final class State {
@@ -53,7 +55,7 @@ public final class Qos {
                 s = fromJson(Json.parseObject(Files.readString(file)));
             }
         } catch (IOException | RuntimeException e) {
-            java.util.logging.Logger.getLogger(Qos.class.getName()).warning("could not read " + file + ": " + e.getMessage());
+            java.util.logging.Logger.getLogger(Qos.class.getName()).warning("could not read " + file + ": " + Failures.reason(e));
         }
         this.settings = s;
     }
@@ -142,6 +144,12 @@ public final class Qos {
         return best;
     }
 
+    // The limit in force for this many clients, or 0 when there is none.
+    private static int limit(List<Rule> rules, int clients) {
+        Rule r = active(rules, clients);
+        return r == null ? 0 : r.limit;
+    }
+
     private static boolean exempt(CotEvent e) {
         return e.type.startsWith("t-x-") || e.type.startsWith("b-a-") || e.type.equals("b-t-f");
     }
@@ -152,25 +160,25 @@ public final class Qos {
         if ((!s.dosEnabled && !s.readEnabled) || exempt(e)) {
             return true;
         }
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         State st = state.computeIfAbsent(c, k -> new State());
         synchronized (st) {
             if (s.dosEnabled) {
-                Rule r = active(s.dosRules, clients);
-                if (r != null && r.limit > 0) {
+                int limit = limit(s.dosRules, clients);
+                if (limit > 0) {
                     if (now - st.dosStart > s.dosIntervalSeconds * 1000L) {
                         st.dosStart = now;
                         st.dosCount = 0;
                     }
-                    if (++st.dosCount > r.limit) {
+                    if (++st.dosCount > limit) {
                         return false;
                     }
                 }
             }
             if (s.readEnabled && Broker.isSa(e)) {
-                Rule r = active(s.readRules, clients);
-                if (r != null && r.limit > 0) {
-                    if (now - st.lastRead < r.limit * 1000L) {
+                int limit = limit(s.readRules, clients);
+                if (limit > 0) {
+                    if (now - st.lastRead < limit * 1000L) {
                         return false;
                     }
                     st.lastRead = now;
@@ -186,12 +194,12 @@ public final class Qos {
         if (!s.deliveryEnabled || exempt(e) || !Broker.isSa(e)) {
             return true;
         }
-        Rule r = active(s.deliveryRules, clients);
-        if (r == null || r.limit <= 0) {
+        int limit = limit(s.deliveryRules, clients);
+        if (limit <= 0) {
             return true;
         }
-        long now = System.currentTimeMillis();
-        long window = r.limit * 1000L;
+        long now = clock.millis();
+        long window = limit * 1000L;
         State st = state.computeIfAbsent(c, k -> new State());
         synchronized (st) {
             Long last = st.delivered.get(e.uid);
@@ -201,6 +209,9 @@ public final class Qos {
             st.delivered.put(e.uid, now);
             if (st.delivered.size() > MAX_TRACKED_UIDS) {
                 st.delivered.values().removeIf(t -> now - t > window);
+            }
+            if (st.delivered.size() > MAX_TRACKED_UIDS) {
+                st.delivered.clear();
             }
         }
         return true;

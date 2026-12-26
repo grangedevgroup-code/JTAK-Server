@@ -1,5 +1,6 @@
 import { flash, h, panel } from "../dom.js";
 import { fmtTime } from "../format.js";
+import { keepFresh } from "../refresh.js";
 import { api, session } from "../session.js";
 import { telegramPanel } from "./telegram.js";
 
@@ -41,20 +42,14 @@ export async function pageChat() {
   const wanted = decodeURIComponent(location.hash.split("/")[2] || "");
   if (contacts.some((c) => c.uid === wanted)) to.value = wanted;
   else if (wanted) flash(note, "notice", "That device is not connected, so this message would go to all chat rooms.");
-  const poll = setInterval(() => {
-    if (!document.body.contains(log)) {
-      clearInterval(poll);
-      return;
-    }
-    load().catch(() => clearInterval(poll));
-  }, LOG_REFRESH_MS);
+  const notice = keepFresh(log, LOG_REFRESH_MS, load);
   setTimeout(() => {
     log.scrollTop = log.scrollHeight;
   }, 0);
   return h(
     "div",
     null,
-    panel("Messages", h("div", { class: "body flush" }, log)),
+    panel("Messages", h("div", { class: "body flush" }, notice, log)),
     panel(
       "Send a message",
       h(

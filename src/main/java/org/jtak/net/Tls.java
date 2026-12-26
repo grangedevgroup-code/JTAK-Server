@@ -1,5 +1,7 @@
 package org.jtak.net;
 
+import org.jtak.pki.CertAuthority;
+
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -23,6 +25,11 @@ import javax.net.ssl.X509ExtendedKeyManager;
 public final class Tls {
     public static final String[] PROTOCOLS = {"TLSv1.3", "TLSv1.2"};
 
+    static {
+        // Without this a client can keep the server busy with one handshake after the other on a single connection.
+        System.setProperty("jdk.tls.rejectClientInitiatedRenegotiation", "true");
+    }
+
     private Tls() {
     }
 
@@ -32,8 +39,11 @@ public final class Tls {
         private static final String PUBLIC = "public";
         private volatile PrivateKey key;
         private volatile X509Certificate[] chain;
-        private volatile PrivateKey publicKey;
-        private volatile X509Certificate[] publicChain;
+        private volatile Shown open;
+
+        /** A key and its chain, which are always replaced together. */
+        private record Shown(PrivateKey key, X509Certificate[] chain) {
+        }
 
         public Keys(PrivateKey key, X509Certificate[] chain) {
             set(key, chain);
@@ -47,8 +57,7 @@ public final class Tls {
 
         /** Sets the publicly trusted certificate shown to clients that ask for its names, or clears it with nulls. */
         public void setPublic(PrivateKey newKey, X509Certificate[] newChain) {
-            this.publicChain = newChain == null ? null : newChain.clone();
-            this.publicKey = newKey;
+            this.open = newChain == null ? null : new Shown(newKey, newChain.clone());
         }
 
         @Override
@@ -79,17 +88,16 @@ public final class Tls {
 
         @Override
         public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
-            return choose(keyType, engine == null ? null : engine.getHandshakeSession());
+            return choose(keyType, engine.getHandshakeSession());
         }
 
         private String choose(String keyType, SSLSession hs) {
-            PrivateKey pk = publicKey;
-            X509Certificate[] pc = publicChain;
-            if (pk != null && pc != null && (keyType == null || keyType.equalsIgnoreCase(pk.getAlgorithm()))
-                    && hs instanceof ExtendedSSLSession es && covers(pc[0], es.getRequestedServerNames())) {
+            Shown shown = open;
+            if (shown != null && keyType.equalsIgnoreCase(shown.key.getAlgorithm())
+                    && hs instanceof ExtendedSSLSession es && covers(shown.chain[0], es.getRequestedServerNames())) {
                 return PUBLIC;
             }
-            return keyType == null || keyType.equalsIgnoreCase(key.getAlgorithm()) ? ALIAS : null;
+            return keyType.equalsIgnoreCase(key.getAlgorithm()) ? ALIAS : null;
         }
 
         public static boolean covers(X509Certificate c, List<SNIServerName> names) {
@@ -119,33 +127,18 @@ public final class Tls {
             return !label.isEmpty() && label.indexOf('.') < 0;
         }
 
-        static boolean matches(X509Certificate c, String host) throws java.security.cert.CertificateParsingException {
-            var sans = c.getSubjectAlternativeNames();
-            if (sans == null) {
-                return false;
-            }
+        static boolean matches(X509Certificate c, String host) {
             String h = host.toLowerCase(java.util.Locale.ROOT);
-            for (List<?> san : sans) {
-                if (san.size() > 1 && Integer.valueOf(2).equals(san.get(0)) && san.get(1) instanceof String dns) {
-                    String d = dns.toLowerCase(java.util.Locale.ROOT);
-                    if (d.equals(h) || wildcardCovers(d, h)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
+            return CertAuthority.dnsNamesOf(c).stream().map(d -> d.toLowerCase(java.util.Locale.ROOT)).anyMatch(d -> d.equals(h) || wildcardCovers(d, h));
         }
 
         @Override
         public X509Certificate[] getCertificateChain(String alias) {
-            X509Certificate[] pc = publicChain;
+            Shown shown = open;
             if (ALIAS.equals(alias)) {
                 return chain.clone();
             }
-            if (PUBLIC.equals(alias) && pc != null) {
-                return pc.clone();
-            }
-            return null;
+            return PUBLIC.equals(alias) && shown != null ? shown.chain.clone() : null;
         }
 
         @Override
@@ -153,10 +146,8 @@ public final class Tls {
             if (ALIAS.equals(alias)) {
                 return key;
             }
-            if (PUBLIC.equals(alias)) {
-                return publicKey;
-            }
-            return null;
+            Shown shown = open;
+            return PUBLIC.equals(alias) && shown != null ? shown.key : null;
         }
     }
 
@@ -167,6 +158,15 @@ public final class Tls {
 
     public static SSLContext context(Keys keys, List<X509Certificate> trusted)
             throws GeneralSecurityException, IOException {
+        return context(new KeyManager[] {keys}, trusted);
+    }
+
+    /** The context of a client that shows no certificate and trusts these authorities. */
+    public static SSLContext withoutCertificate(List<X509Certificate> trusted) throws GeneralSecurityException, IOException {
+        return context(new KeyManager[0], trusted);
+    }
+
+    private static SSLContext context(KeyManager[] own, List<X509Certificate> trusted) throws GeneralSecurityException, IOException {
         KeyStore ts = KeyStore.getInstance("PKCS12");
         ts.load(null, null);
         int n = 0;
@@ -176,7 +176,7 @@ public final class Tls {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         tmf.init(ts);
         SSLContext ctx = SSLContext.getInstance("TLS");
-        ctx.init(new KeyManager[] {keys}, tmf.getTrustManagers(), null);
+        ctx.init(own, tmf.getTrustManagers(), null);
         return ctx;
     }
 }

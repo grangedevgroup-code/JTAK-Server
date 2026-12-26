@@ -56,8 +56,18 @@ class ServerCertificateTest {
         Files.writeString(certs.resolve("server.pem"), "");
         X509Certificate third = open();
         assertNotEquals(second, third);
-        Files.writeString(certs.resolve("server.pem"), Pem.certificate(other.issueServer("takserver", List.of("127.0.0.1"), ONE_DAY).cert()));
+        Files.writeString(certs.resolve("server.pem"), Pem.certificate(other.issueServer("takserver", List.of("127.0.0.1"), Duration.ofDays(200)).cert()));
         assertNotEquals(third, open(), "another authority's certificate was used");
+    }
+
+    @Test
+    void aCertificateOfAnEarlierAuthorityWithTheSameNameIsReplaced() throws Exception {
+        X509Certificate first = open();
+        String name = CertAuthority.attribute(first.getIssuerX500Principal(), "CN");
+        CertAuthority.Issued authority = CertAuthority.loadOrCreate(dir.resolve("other"), "JTAK", "JTAK", 2048).issueClient(name, ONE_DAY);
+        assertEquals(first.getIssuerX500Principal(), authority.cert().getSubjectX500Principal());
+        CertAuthority.replaceFiles(certs, Pem.certificate(authority.cert()), Pem.privateKey(authority.key()));
+        assertTrue(CertAuthority.signed(open(), authority.cert()), "the server kept a certificate that its authority did not sign");
     }
 
     @Test
@@ -79,5 +89,43 @@ class ServerCertificateTest {
         CertAuthority ca = CertAuthority.loadOrCreate(certs, "O", "OU", 2048);
         java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("EC");
         assertEquals(false, CertAuthority.belongTogether(ca.cert(), g.generateKeyPair().getPrivate()));
+    }
+
+    /** An IPv6 address has several spellings, and the certificate holds the longest one. */
+    @Test
+    void aCertificateForAnIpv6AddressIsKept() throws Exception {
+        Config c = Config.load(dir.resolve("config.json"));
+        c.address = "2001:DB8::5";
+        c.extraHostNames.addAll(List.of("::1", " TAK.example.org ", " "));
+        c.save(dir.resolve("config.json"));
+        X509Certificate first = open();
+        assertEquals(first, open(), "a new certificate was made although the address did not change");
+        try (Server s = new Server(dir, "test")) {
+            assertTrue(!s.certNeedsRestart());
+            s.changeConfig(changed -> changed.extraHostNames.add("2001:db8::6"));
+            assertTrue(s.certNeedsRestart());
+        }
+    }
+
+    @Test
+    void aCertificateWithoutNamesIsReplaced() throws Exception {
+        CertAuthority own = CertAuthority.loadOrCreate(certs, "O", "OU", 2048);
+        CertAuthority.Issued nameless = own.issueServer("takserver", List.of(), ONE_DAY);
+        Files.writeString(certs.resolve("server.pem"), Pem.certificate(nameless.cert()));
+        Files.writeString(certs.resolve("server-key.pem"), Pem.privateKey(nameless.key()));
+        assertNotEquals(nameless.cert(), open());
+    }
+
+    @Test
+    void aCertificateThatEndsSoonOrLostItsKeyIsReplaced() throws Exception {
+        X509Certificate first = open();
+        CertAuthority own = CertAuthority.loadOrCreate(certs, "JTAK", "JTAK", 2048);
+        CertAuthority.Issued soon = own.issueServer("takserver", CertAuthority.hostsOf(first), ONE_DAY);
+        Files.writeString(certs.resolve("server.pem"), Pem.certificate(soon.cert()));
+        Files.writeString(certs.resolve("server-key.pem"), Pem.privateKey(soon.key()));
+        X509Certificate second = open();
+        assertNotEquals(soon.cert(), second, "a certificate that ends tomorrow was kept");
+        Files.delete(certs.resolve("server-key.pem"));
+        assertNotEquals(second, open(), "a certificate without its key was kept");
     }
 }

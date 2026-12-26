@@ -56,12 +56,11 @@ final class MissionLogs {
         String bodyId = Json.str(body, "id", "");
         String creator = Json.str(body, "creatorUid", "");
         Instant now = Instant.now();
-        Instant dtg = Json.str(body, "dtg", "").isEmpty() ? now : CotEvent.time(Json.str(body, "dtg", ""));
+        Instant dtg = CotEvent.timeOrNull(Json.str(body, "dtg", ""));
         Map<String, Object> entry = Json.map("id", MissionRoutes.first(bodyId, CotEvent.newUid()), "content", Json.str(body, "content", ""),
                 "creatorUid", creator, "servertime", now.toString(), "dtg", (dtg == null ? now : dtg).toString(),
                 "created", now.toString(), "contentHashes", Json.strings(body, "contentHashes"),
                 "keywords", Json.strings(body, "keywords"));
-        boolean timed = !Json.str(body, "dtg", "").isEmpty();
         boolean update = q.method.equals("PUT") && !bodyId.isEmpty();
         Map<String, Object> out = null;
         for (String n : names) {
@@ -79,27 +78,25 @@ final class MissionLogs {
         for (String n : names) {
             Map<String, Object> saved = new LinkedHashMap<>(entry);
             Map<String, Object> mm = missions.ms().update(n, x -> {
-                if (update) {
-                    Map<String, Object> l = Missions.find(Missions.list(x, "logs"), "id", bodyId);
-                    if (l != null) {
-                        l.put("content", entry.get("content"));
-                        l.put("keywords", entry.get("keywords"));
-                        l.put("contentHashes", entry.get("contentHashes"));
-                        if (timed) {
-                            l.put("dtg", entry.get("dtg"));
-                        }
-                        saved.clear();
-                        saved.putAll(l);
-                    }
-                } else {
+                Map<String, Object> stored = update ? Missions.find(Missions.list(x, "logs"), "id", bodyId) : null;
+                if (stored == null) {
                     Missions.list(x, "logs").add(entry);
                     Missions.addChange(x, Missions.change("CHANGE", creator, null));
+                    return;
                 }
+                stored.put("content", entry.get("content"));
+                stored.put("keywords", entry.get("keywords"));
+                stored.put("contentHashes", entry.get("contentHashes"));
+                if (dtg != null) {
+                    stored.put("dtg", entry.get("dtg"));
+                }
+                saved.clear();
+                saved.putAll(stored);
             });
             if (out == null) {
                 out = logJson(mm, saved);
             }
-            missions.notices.sendToSubscribers(mm, missions.notices.missionEvent(mm, "t-x-m-c-l", "CHANGE", creator), null);
+            missions.notices.sendToSubscribers(mm, missions.notices.missionEvent(mm, "t-x-m-c-l", "CHANGE", creator));
             missions.fed.log(mm, saved, false);
         }
         out.put("missionNames", names);

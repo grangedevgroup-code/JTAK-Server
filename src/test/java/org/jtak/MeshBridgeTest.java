@@ -1,5 +1,6 @@
 package org.jtak;
 
+import org.jtak.auth.SignIn;
 import org.jtak.cot.CotEvent;
 import org.jtak.cot.GeoChat;
 import org.jtak.mesh.Meshtastic;
@@ -43,7 +44,7 @@ class MeshBridgeTest {
 
     private Broker upstream(int port) throws Exception {
         Broker b = new Broker();
-        b.auth = (id, user, pass, remote) -> user.equals("gate") && pass.equals("open-sesame");
+        b.auth = (id, user, pass, remote) -> user.equals("gate") && pass.equals("open-sesame") ? SignIn.NOBODY : null;
         b.onPublish = published::add;
         b.listen("127.0.0.1", port);
         return b;
@@ -54,6 +55,41 @@ class MeshBridgeTest {
                 "nodeNum", GATEWAY, "downlink", true, "intervalSec", 5, "channels", List.of(Json.map("name", "LongFast", "key", "AQ=="))));
         all.putAll(Json.map(more));
         return all;
+    }
+
+    /** Settings that change while the bridge still waits for its broker must not leave the old connection open. */
+    @Test
+    void aConnectionThatIsStillBeingMadeEndsWithItsSettings() throws Exception {
+        try (java.net.ServerSocket broker = new java.net.ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress());
+                LiveServer live = new LiveServer(c -> c.meshtastic = settings("upstream", "mqtt://127.0.0.1:" + broker.getLocalPort()))) {
+            broker.setSoTimeout((int) WAIT_MILLIS);
+            try (java.net.Socket bridge = broker.accept()) {
+                bridge.setSoTimeout((int) WAIT_MILLIS);
+                java.io.DataInputStream in = new java.io.DataInputStream(bridge.getInputStream());
+                readPacket(in);
+                bridge.getOutputStream().write(new byte[] {0x20, 2, 0, 0});
+                byte[] subscription = readPacket(in);
+                live.server.changeConfig(c -> c.meshtastic = settings("enabled", false));
+                bridge.getOutputStream().write(new byte[] {(byte) 0x90, 3, subscription[0], subscription[1], 0});
+                int next = in.read();
+                assertTrue(next == -1 || next == 0xe0, "the bridge went on with packet " + next);
+                if (next != -1) {
+                    readRest(in);
+                    assertEquals(-1, in.read());
+                }
+            }
+        }
+    }
+
+    private static byte[] readPacket(java.io.DataInputStream in) throws java.io.IOException {
+        in.readUnsignedByte();
+        return readRest(in);
+    }
+
+    private static byte[] readRest(java.io.DataInputStream in) throws java.io.IOException {
+        byte[] rest = new byte[in.readUnsignedByte()];
+        in.readFully(rest);
+        return rest;
     }
 
     private static int degrees(double value) {
@@ -124,6 +160,7 @@ class MeshBridgeTest {
         int port = ServerTest.freePort();
         try (LiveServer live = new LiveServer(c -> c.meshtastic = settings("upstream", "mqtt://gate:open-sesame@127.0.0.1:" + port))) {
             live.until(ADMIN, STATUS, "\"upstreamState\":\"waiting\"");
+            live.get(ADMIN, STATUS, "\"upstream\":\"mqtt://127.0.0.1:" + port + "\"");
             try (Broker up = upstream(port);
                  ServerTest.TakClient blair = live.device(LiveServer.BLUE, "M-BLAIR", "BLAIR");
                  ServerTest.TakClient casey = live.device(ADMIN, "M-CASEY", "CASEY");
@@ -213,7 +250,7 @@ class MeshBridgeTest {
                 CotEvent quiet = GeoChat.message("BLAIR", "M-BLAIR", GeoChat.ALL, GeoChat.ALL, " ");
                 CotEvent loud = GeoChat.message("", "M-BLAIR", GeoChat.ALL, GeoChat.ALL, "moving north");
                 remy.send(position("M-RED", 3, 3).toXmlString());
-                blair.send(secret.toXmlString() + position("M-NOWHERE", 0, 0).toXmlString() + patrol.toXmlString() + patrol.toXmlString()
+                blair.send(secret.toXmlString() + position("M-NOWHERE", 0, 0).toXmlString() + position("M-OFF", 95, 10).toXmlString() + patrol.toXmlString() + patrol.toXmlString()
                         + worn.toXmlString() + quiet.toXmlString() + loud.toXmlString());
                 List<String> onAir = new ArrayList<>();
                 while (!onAir.contains("moving north")) {
@@ -271,6 +308,12 @@ class MeshBridgeTest {
         int port = ServerTest.freePort();
         try (LiveServer live = new LiveServer(c -> c.meshtastic = settings("brokerPort", port, "group", "", "nodeNum", 0, "channels", List.of()));
              ServerSocket busy = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            live.addUser("sam", false, "Blue");
+            try (MqttClient radio = MqttClient.connect("mqtt://127.0.0.1:" + port, "radio-2", "sam", LiveServer.PASSWORD)) {
+                live.server.directory.setPassword("sam", "Another-2026");
+                assertEquals("closed", ServerTest.waitFor(() -> radio.isClosed() ? "closed" : "open", "closed", WAIT_MILLIS), "a radio with the old password stayed connected");
+            }
+            assertEquals("0", ServerTest.waitFor(() -> live.get(ADMIN, STATUS).contains("\"brokerClients\":0") ? "0" : "more", "0", WAIT_MILLIS));
             try (MqttClient radio = MqttClient.connect("mqtt://127.0.0.1:" + port, "radio", LiveServer.BLUE, LiveServer.PASSWORD)) {
                 live.get(ADMIN, STATUS, "\"brokerClients\":1", "\"nodes\":[]");
                 live.server.directory.deleteUser(LiveServer.BLUE);
@@ -288,6 +331,42 @@ class MeshBridgeTest {
             next.meshtastic = settings("enabled", false);
             live.server.updateConfig(next);
             live.get(ADMIN, STATUS, "\"enabled\":false");
+        }
+    }
+
+    @Test
+    void anOpenBrokerSurvivesWhateverRadiosSend() throws Exception {
+        int port = ServerTest.freePort();
+        Map<String, Object> open = settings("brokerPort", port, "brokerAnonymous", true);
+        try (LiveServer live = new LiveServer(c -> c.meshtastic = open);
+             MqttClient radio = MqttClient.connect("mqtt://127.0.0.1:" + port, "radio", "", "");
+             ServerTest.TakClient blair = live.device(LiveServer.BLUE, "M-BLAIR", "BLAIR")) {
+            Config same = Config.load(live.dir.resolve("config.json"));
+            live.server.updateConfig(same);
+            assertFalse(radio.isClosed(), "saving the same settings ended the connection of a radio");
+            java.util.Random random = new java.util.Random(7);
+            String topic = "msh/US/2/e/LongFast/!1";
+            for (int i = 0; i < 2000; i++) {
+                byte[] noise = new byte[1 + random.nextInt(60)];
+                random.nextBytes(noise);
+                radio.publish(topic, noise);
+                Meshtastic.Packet p = new Meshtastic.Packet();
+                p.from = 77;
+                p.to = Meshtastic.BROADCAST;
+                p.id = nextId++;
+                p.channel = CHANNEL;
+                p.encrypted = i % 100 == 0 ? new byte[0] : noise;
+                Meshtastic.Envelope e = new Meshtastic.Envelope();
+                e.packet = p;
+                e.channelId = "LongFast";
+                e.gatewayId = "!1";
+                radio.publish(topic, e.marshal());
+            }
+            radio.publish(topic, envelope(78, Meshtastic.BROADCAST, data(Meshtastic.PORT_ROUTING, new byte[] {1})));
+            radio.publish(topic, envelope(78, Meshtastic.BROADCAST, data(Meshtastic.PORT_TEXT, "still here".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+            for (String text = nextChat(blair); !text.equals("still here"); text = nextChat(blair)) {
+                assertFalse(text.equals("nothing"), "the bridge stopped after unreadable messages");
+            }
         }
     }
 }

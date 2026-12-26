@@ -311,4 +311,91 @@ class BrokerTest {
             // Test sink has nothing to close.
         }
     };
+
+    private static CotEvent report(String uid, String callsign) {
+        CotEvent e = CotEvent.create(uid, "a-f-G-U-C", 60);
+        e.detail.add("contact").attr("callsign", callsign).attr("endpoint", "*:-1:stcp");
+        return e;
+    }
+
+    private static Client signedIn(String user) {
+        return new Client("tls", "test", new Identity(user, false, Set.of("Blue"), Set.of("Blue"), "certificate"), Client.NOWHERE, 100);
+    }
+
+    @Test
+    void aDeviceNameBelongsToItsUserWhileTheDeviceIsConnected() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client first = signedIn("ann");
+            Client stranger = signedIn("bo");
+            Client secondDevice = signedIn("ANN");
+            Client anonymous = new Client("tcp", "test", Identity.anonymous("Blue"), Client.NOWHERE, 100);
+            for (Client c : List.of(first, stranger, secondDevice, anonymous)) {
+                b.register(c);
+            }
+            b.receive(first, report("TABLET", "Ann"));
+            b.receive(stranger, report("TABLET", "Ann"));
+            assertSame(first, b.byUid("TABLET"), "another user took over a connected device");
+            b.receive(secondDevice, report("TABLET", "Ann"));
+            assertSame(secondDevice, b.byUid("TABLET"), "the user's new connection did not take over");
+            b.receive(anonymous, report("OPEN", "Open"));
+            b.receive(stranger, report("OPEN", "Open"));
+            assertSame(stranger, b.byUid("OPEN"));
+        } finally {
+            b.shutdown();
+        }
+    }
+
+    /** A connection that is closing keeps its device name for a moment, which must not keep the next one from it. */
+    @Test
+    void aDeviceNameIsFreeOnceItsConnectionCloses() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client stranger = signedIn("bo");
+            Client closing = new Client("tls", "test", signedIn("ann").identity(), new Client.Sink() {
+                @Override
+                public void write(byte[] data, boolean protobuf) {
+                    // This device takes no messages.
+                }
+
+                @Override
+                public void flush() {
+                    // Nothing is held back.
+                }
+
+                @Override
+                public void close() {
+                    b.receive(stranger, report("TABLET", "Bo"));
+                }
+            }, 100);
+            b.register(closing);
+            b.register(stranger);
+            b.receive(closing, report("TABLET", "Ann"));
+            closing.close();
+            assertSame(stranger, b.byUid("TABLET"));
+            assertSame(stranger, b.byCallsign("Bo"));
+        } finally {
+            b.shutdown();
+        }
+    }
+
+    @Test
+    void whatAnotherConnectionReportedStaysWhenOneLeaves() {
+        Broker b = new Broker(Config::new);
+        try {
+            Client old = signedIn("ann");
+            Client now = signedIn("ann");
+            b.register(old);
+            b.register(now);
+            b.receive(old, report("TABLET", "Ann"));
+            b.receive(now, report("TABLET", "Ann"));
+            old.close();
+            assertSame(now, b.byUid("TABLET"));
+            assertEquals(1, b.latest().stream().filter(m -> m.event.uid.equals("TABLET")).count(), "the last position of a connected device was dropped");
+            now.close();
+            assertNull(b.byUid("TABLET"));
+        } finally {
+            b.shutdown();
+        }
+    }
 }

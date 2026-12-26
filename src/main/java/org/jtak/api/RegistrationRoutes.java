@@ -12,6 +12,7 @@ import org.jtak.auth.Identity;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 import org.jtak.util.Mail;
 import org.jtak.util.Qr;
@@ -30,6 +31,8 @@ import java.util.logging.Logger;
 /** Self sign-up, invitations, password reset by email and two-step sign-in. */
 final class RegistrationRoutes {
     private static final int MAX_FORM_BYTES = 65536;
+    private static final String SIGN_IN_EXPIRED = "the sign-in expired; start again";
+    private static final String EMAIL_IN_USE = "an account already uses that email address";
     private static final Logger LOG = Logger.getLogger(RegistrationRoutes.class.getName());
     private static final String USER_TYPE = "com.bbn.user.registration.model.User";
 
@@ -84,7 +87,7 @@ final class RegistrationRoutes {
     }
 
     /** Starts the second sign-in step for an account that has one, or returns null. */
-    Response startSecondStep(Identity id) throws IOException {
+    Response startSecondStep(Identity id, String passwordMark) throws IOException {
         Accounts.Account a = acct().get(id.name());
         if (a.twoFactor().isEmpty() || api.server.directory.user(id.name()) == null) {
             return null;
@@ -96,11 +99,11 @@ final class RegistrationRoutes {
                 Mail.send(cfg(), a.email(), "Your " + cfg().name + " sign-in code", "Your sign-in code is " + code
                         + ".\n\nIt expires in 5 minutes. If you did not try to sign in, change your password.");
             } catch (IOException e) {
-                LOG.warning("sign-in code for " + id.name() + " could not be emailed: " + e.getMessage());
+                LOG.warning("sign-in code for " + id.name() + " could not be emailed: " + Failures.reason(e));
                 return error(503, "the sign-in code could not be emailed; ask an administrator");
             }
         }
-        String challenge = acct().startChallenge(id.name(), a.twoFactor(), code);
+        String challenge = acct().startChallenge(id.name(), a.twoFactor(), code, passwordMark);
         return Response.json(Json.map("twoFactor", a.twoFactor(), "challenge", challenge));
     }
 
@@ -112,19 +115,18 @@ final class RegistrationRoutes {
         String cid = Json.str(m, "challenge", "");
         Accounts.Challenge ch = acct().tryChallenge(cid);
         if (ch == null) {
-            return error(401, "the sign-in expired; start again");
+            return error(401, SIGN_IN_EXPIRED);
         }
         Directory.User u = api.server.directory.user(ch.user);
         if (u == null || u.disabled()) {
             return error(401, "the account is not available");
         }
+        if (acct().codesBlocked(u.name())) {
+            return error(429, "too many wrong codes for this account; wait a few minutes");
+        }
         String code = Json.str(m, "code", "").replace(" ", "").strip();
-        boolean good = switch (ch.method) {
-            case "totp" -> acct().checkTotp(u.name(), acct().get(u.name()).totp(), code);
-            case "email" -> code.length() == 6 && MessageDigest.isEqual(code.getBytes(StandardCharsets.US_ASCII),
-                    ch.code.getBytes(StandardCharsets.US_ASCII));
-            default -> false;
-        };
+        boolean good = ch.method.equals("totp") ? acct().checkTotp(u.name(), acct().get(u.name()).totp(), code)
+                : !ch.code.isEmpty() && MessageDigest.isEqual(code.getBytes(StandardCharsets.UTF_8), ch.code.getBytes(StandardCharsets.UTF_8));
         if (!good && code.length() > 6) {
             good = acct().useRecoveryCode(u.name(), code);
             if (good) {
@@ -133,12 +135,16 @@ final class RegistrationRoutes {
         }
         if (!good) {
             acct().fail(q.remote);
+            acct().wrongCode(u.name());
             LOG.warning("two-step code rejected for " + u.name() + " from " + q.remote);
             return error(401, "that code is not correct");
         }
         acct().endChallenge(cid);
         Identity id = api.server.directory.identity(u, "password");
-        String sid = api.newSession(id);
+        String sid = api.newSession(id, ch.passwordMark);
+        if (sid == null) {
+            return error(401, SIGN_IN_EXPIRED);
+        }
         return Response.json(Json.map("name", id.name(), "admin", id.admin()))
                 .cookie(api.sessionCookie(q, sid, Api.SESSION_SECONDS));
     }
@@ -172,13 +178,12 @@ final class RegistrationRoutes {
         if (!addr.isEmpty() && !Mail.validAddress(addr)) {
             return error(400, "that is not a valid email address");
         }
-        String owner = addr.isEmpty() ? null : acct().userByEmail(addr);
-        if (owner != null && !owner.equalsIgnoreCase(id.name())) {
-            return error(409, "another account already uses that email address");
+        if (!addr.isEmpty()) {
+            return acct().claimEmail(id.name(), addr) ? Response.json(Json.map("ok", true)) : error(409, "another account already uses that email address");
         }
         acct().update(id.name(), a -> {
-            a.put("email", addr);
-            if (addr.isEmpty() && "email".equals(a.get("twoFactor"))) {
+            a.remove("email");
+            if ("email".equals(a.get("twoFactor"))) {
                 a.remove("twoFactor");
                 a.remove("recovery");
             }
@@ -226,7 +231,7 @@ final class RegistrationRoutes {
                     try {
                         Mail.send(cfg(), email, "Confirm two-step sign-in", "Your confirmation code is " + sent + ".");
                     } catch (IOException e) {
-                        return error(503, e.getMessage());
+                        return error(503, Failures.reason(e));
                     }
                     acct().setPending("email:" + id.name(), sent);
                     return Response.json(Json.map("codeSent", true));
@@ -327,12 +332,10 @@ final class RegistrationRoutes {
             return error(400, e.getMessage());
         }
         String user = acct().redeem("reset", Json.str(m, "token", ""));
-        Directory.User u = user == null ? null : api.server.directory.user(user);
-        if (u == null) {
+        if (user == null || !api.server.directory.setPassword(user, password)) {
             return error(400, "this link has expired or was already used");
         }
-        api.server.directory.putUser(u.name(), password, u.admin(), u.inGroups(), u.outGroups());
-        LOG.info("password of " + u.name() + " reset by email link from " + q.remote);
+        LOG.info("password of " + user + " reset by email link from " + q.remote);
         return Response.json(Json.map("ok", true));
     }
 
@@ -419,20 +422,21 @@ final class RegistrationRoutes {
             return error(400, "passwords cannot contain @ or : because they break video and server links");
         }
         if (acct().userByEmail(addr) != null) {
-            return error(409, "an account already uses that email address");
-        }
-        if (api.server.directory.user(name) != null) {
-            return error(409, "that user name is taken");
+            return error(409, EMAIL_IN_USE);
         }
         try {
             Directory.checkPassword(password);
-            api.server.directory.putUser(name, password, false, groups, groups);
+            if (api.server.directory.createUser(name, password, groups, true) == null) {
+                return error(409, "that user name is taken");
+            }
         } catch (IllegalArgumentException e) {
             return error(400, e.getMessage());
         }
-        api.server.directory.setDisabled(name, true);
+        if (!acct().claimEmail(name, addr)) {
+            api.server.directory.deleteUser(name);
+            return error(409, EMAIL_IN_USE);
+        }
         acct().update(name, a -> {
-            a.put("email", addr);
             a.put("pending", "verify");
             return a;
         });
@@ -442,7 +446,7 @@ final class RegistrationRoutes {
                     "Open this link within a day to confirm your email address:\n" + publicBase(q) + "/#/verify/" + token);
         } catch (IOException e) {
             api.server.directory.deleteUser(name);
-            LOG.warning("registration email failed: " + e.getMessage());
+            LOG.warning("registration email failed: " + Failures.reason(e));
             return error(503, "the confirmation email could not be sent; try again later");
         }
         LOG.info("account " + name + " registered, waiting for email confirmation");
@@ -452,7 +456,8 @@ final class RegistrationRoutes {
     private Response verify(Request q) throws Exception {
         Map<String, Object> m = Json.parseObject(q.bodyText());
         String user = acct().redeem("verify", Json.str(m, "token", ""));
-        if (user == null || api.server.directory.user(user) == null) {
+        boolean isWaiting = user != null && api.server.directory.user(user) != null && acct().get(user).pending().equals("verify");
+        if (!isWaiting) {
             return error(400, "this link has expired or was already used");
         }
         return finishConfirmation(user);
@@ -510,7 +515,7 @@ final class RegistrationRoutes {
         try {
             Mail.send(cfg(), to, "JTAK Server test message", "Email from " + cfg().name + " works.");
         } catch (IOException e) {
-            return error(502, e.getMessage());
+            return error(502, Failures.reason(e));
         }
         return Response.json(Json.map("ok", true));
     }
@@ -557,7 +562,7 @@ final class RegistrationRoutes {
             Mail.send(cfg(), addr, "Your " + cfg().name + " account", "You are invited to " + cfg().name
                     + ".\n\nOpen this link within 7 days to create your account:\n" + publicBase(q) + "/register/token/" + token);
         } catch (IOException e) {
-            return Response.apiResult("error", "the invitation email could not be sent: " + e.getMessage()).status(503);
+            return Response.apiResult("error", "the invitation email could not be sent: " + Failures.reason(e)).status(503);
         }
         LOG.info("registration invitation sent to " + addr + " by " + Api.who(q).name());
         return Response.apiResult("java.lang.String", "invitation sent");
@@ -575,23 +580,20 @@ final class RegistrationRoutes {
             return page(400, "Invalid link", "This invitation could not be read.", "", "");
         }
         String email = Json.str(inv, "email", "");
-        if (acct().userByEmail(email) != null) {
-            return page(409, "Account exists", "An account already uses this email address. Sign in or reset your password.", "", "");
-        }
-        String name = nameFromEmail(email);
         String password = org.jtak.Main.randomPassword();
-        List<String> groups = Json.strings(inv, "groups");
+        String name;
         try {
-            api.server.directory.putUser(name, password, false, groups, groups);
+            name = acct().userByEmail(email) == null ? accountFor(email, password, Json.strings(inv, "groups")) : null;
         } catch (IllegalArgumentException e) {
             return page(400, "Account not created", e.getMessage(), "", "");
         }
-        acct().update(name, a -> {
-            a.put("email", email);
-            return a;
-        });
+        if (name == null || !acct().claimEmail(name, email)) {
+            if (name != null) {
+                api.server.directory.deleteUser(name);
+            }
+            return page(409, "Account exists", "An account already uses this email address. Sign in or reset your password.", "", "");
+        }
         if (cfg().approveRegistrations) {
-            api.server.directory.setDisabled(name, true);
             finishConfirmation(name);
         }
         Mail.sendLater(cfg(), email, "Your " + cfg().name + " account",
@@ -603,14 +605,14 @@ final class RegistrationRoutes {
                 name, password);
     }
 
-    /** A user name made from an email address that no other user has. */
-    private String nameFromEmail(String email) {
+    /** Creates an account named after an email address, with a number behind it when that name is taken. */
+    private String accountFor(String email, String password, List<String> groups) {
         String base = email.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._@\\-]", "");
         if (base.length() > 60) {
             base = base.substring(0, 60);
         }
         String name = base;
-        for (int i = 2; api.server.directory.user(name) != null; i++) {
+        for (int i = 2; api.server.directory.user(name) != null || api.server.directory.createUser(name, password, groups, cfg().approveRegistrations) == null; i++) {
             name = base + "-" + i;
         }
         return name;

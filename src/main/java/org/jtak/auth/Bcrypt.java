@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import org.jtak.util.Turns;
 
 /** The bcrypt password hash, compatible with the $2a$, $2b$ and $2y$ formats. */
 public final class Bcrypt {
@@ -17,6 +18,7 @@ public final class Bcrypt {
     private static final int[] PI_WORDS = piWords(P_WORDS + S_WORDS);
     // Bcrypt reads at most 72 password bytes and stores a 16-byte salt and a 23-byte hash.
     public static final int MAX_PASSWORD_BYTES = 72;
+    private static final int BITS_PER_CHARACTER = 6;
     private static final int SALT_BYTES = 16;
     private static final int HASH_BYTES = 23;
     private static final int MIN_COST = 4;
@@ -145,7 +147,9 @@ public final class Bcrypt {
         Bcrypt b = new Bcrypt();
         b.expand(salt, password);
         long rounds = 1L << cost;
+        Turns turns = new Turns();
         for (long k = 0; k < rounds; k++) {
+            turns.next();
             b.expand(null, password);
             b.expand(null, salt);
         }
@@ -168,50 +172,42 @@ public final class Bcrypt {
     private static String encode(byte[] d, int len) {
         StringBuilder b = new StringBuilder();
         int k = 0;
-        while (k < len) {
+        while (true) {
             int c1 = d[k++] & 0xff;
             b.append(ALPHABET.charAt(c1 >> 2));
             c1 = (c1 & 0x03) << 4;
             if (k >= len) {
-                b.append(ALPHABET.charAt(c1));
-                break;
+                return b.append(ALPHABET.charAt(c1)).toString();
             }
             int c2 = d[k++] & 0xff;
             c1 |= c2 >> 4;
             b.append(ALPHABET.charAt(c1));
             c1 = (c2 & 0x0f) << 2;
             if (k >= len) {
-                b.append(ALPHABET.charAt(c1));
-                break;
+                return b.append(ALPHABET.charAt(c1)).toString();
             }
             c2 = d[k++] & 0xff;
             c1 |= c2 >> 6;
             b.append(ALPHABET.charAt(c1));
             b.append(ALPHABET.charAt(c2 & 0x3f));
         }
-        return b.toString();
     }
 
-    private static byte[] decode(String s, int max) {
-        byte[] out = new byte[max];
-        int n = 0;
-        int k = 0;
-        while (k < s.length() - 1 && n < max) {
-            int c1 = val(s.charAt(k++));
-            int c2 = val(s.charAt(k++));
-            out[n++] = (byte) ((c1 << 2) | ((c2 & 0x30) >> 4));
-            if (n >= max || k >= s.length()) {
-                break;
+    // Reads this many bytes from text in bcrypt's own base64, which holds six bits in each character.
+    private static byte[] decode(String s, int count) {
+        byte[] out = new byte[count];
+        int held = 0;
+        int heldBits = 0;
+        int next = 0;
+        for (int filled = 0; filled < count; next++) {
+            held = held << BITS_PER_CHARACTER | val(s.charAt(next));
+            heldBits += BITS_PER_CHARACTER;
+            if (heldBits >= Byte.SIZE) {
+                heldBits -= Byte.SIZE;
+                out[filled++] = (byte) (held >> heldBits);
             }
-            int c3 = val(s.charAt(k++));
-            out[n++] = (byte) (((c2 & 0x0f) << 4) | ((c3 & 0x3c) >> 2));
-            if (n >= max || k >= s.length()) {
-                break;
-            }
-            int c4 = val(s.charAt(k++));
-            out[n++] = (byte) (((c3 & 0x03) << 6) | c4);
         }
-        return Arrays.copyOf(out, n);
+        return out;
     }
 
     private static int val(char c) {

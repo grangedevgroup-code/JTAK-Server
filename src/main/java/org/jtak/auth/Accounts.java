@@ -1,25 +1,24 @@
 package org.jtak.auth;
 
 import org.jtak.store.Collection;
+import org.jtak.util.Digests;
+import org.jtak.util.Hosts;
 import org.jtak.util.Json;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.InstantSource;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /** Email addresses, two-factor settings, one-time links and sign-in challenges for local users. */
 public final class Accounts {
@@ -60,18 +59,24 @@ public final class Accounts {
         public final String user;
         public final String method;
         public final String code;
+        public final String passwordMark;
         final long expires;
-        private int tries;
+        int tries;
 
-        Challenge(String user, String method, String code) {
+        Challenge(String user, String method, String code, String passwordMark, long expires) {
+            this.passwordMark = passwordMark;
             this.user = user;
             this.method = method;
             this.code = code;
-            this.expires = System.currentTimeMillis() + 5 * 60_000L;
+            this.expires = expires;
         }
     }
 
-    private static final int MAX_CODE_TRIES = 5;
+    static final int MAX_CODE_TRIES = 5;
+    private static final Duration CHALLENGE_LIFE = Duration.ofMinutes(5);
+
+    // Tests set this ahead to see what happens when time has passed.
+    InstantSource clock = InstantSource.system();
 
     public Accounts(Collection extras, Collection links) {
         this.extras = extras;
@@ -101,31 +106,51 @@ public final class Accounts {
 
     public void delete(String user) {
         extras.delete(Directory.key(user));
-        pending.remove(user);
-        pending.remove("email:" + user);
+        clearPending(user);
+        endLinks(user, List.of("reset", "verify"));
+    }
+
+    /** Ends the password resets that were asked for before an account got another password. */
+    public void endResets(String user) {
+        endLinks(user, List.of("reset"));
+    }
+
+    private void endLinks(String user, List<String> kinds) {
+        links.entries().forEach((k, l) -> {
+            if (kinds.contains(Json.str(l, "kind", "")) && user.equalsIgnoreCase(Json.str(l, "data", ""))) {
+                links.delete(k);
+            }
+        });
     }
 
     /** The user that owns an email address, or null. */
     public String userByEmail(String email) {
-        for (String k : extras.keys()) {
-            Map<String, Object> m = extras.get(k);
-            if (m != null && Json.str(m, "email", "").equalsIgnoreCase(email.strip())) {
-                return k;
-            }
+        return extras.entries().entrySet().stream().filter(e -> Json.str(e.getValue(), "email", "").equalsIgnoreCase(email.strip()))
+                .map(Map.Entry::getKey).findFirst().orElse(null);
+    }
+
+    /** Gives a user an email address, or returns false when it belongs to someone else. */
+    public synchronized boolean claimEmail(String user, String email) {
+        String owner = userByEmail(email);
+        if (owner != null && !owner.equals(Directory.key(user))) {
+            return false;
         }
-        return null;
+        update(user, a -> {
+            a.put("email", email.strip());
+            return a;
+        });
+        return true;
     }
 
     /** Creates a single-use link token of a kind, replacing older ones with the same data. */
     public String issue(String kind, String data, Duration life) {
-        long now = System.currentTimeMillis();
-        for (String k : links.keys()) {
-            Map<String, Object> l = links.get(k);
-            if (l == null || Json.num(l, "expires", 0) < now
-                    || (kind.equals(Json.str(l, "kind", "")) && data.equals(Json.str(l, "data", "")))) {
+        long now = clock.millis();
+        links.entries().forEach((k, l) -> {
+            boolean isReplaced = kind.equals(Json.str(l, "kind", "")) && data.equals(Json.str(l, "data", ""));
+            if (Json.num(l, "expires", 0) < now || isReplaced) {
                 links.delete(k);
             }
-        }
+        });
         String token = secret(32);
         links.put(hash(token), Json.map("kind", kind, "data", data, "expires", now + life.toMillis()));
         return token;
@@ -138,24 +163,29 @@ public final class Accounts {
         }
         String id = hash(token.strip());
         Map<String, Object> l = links.get(id);
-        if (l == null || !kind.equals(Json.str(l, "kind", "")) || Json.num(l, "expires", 0) < System.currentTimeMillis()) {
+        if (l == null || !kind.equals(Json.str(l, "kind", "")) || Json.num(l, "expires", 0) < clock.millis()) {
             return null;
         }
         return links.delete(id) ? Json.str(l, "data", "") : null;
     }
 
-    public String startChallenge(String user, String method, String code) {
-        long now = System.currentTimeMillis();
+    /** Remembers a sign-in with a correct password until its second step, with the mark of that password. */
+    public String startChallenge(String user, String method, String code, String passwordMark) {
+        return startChallenge(user, method, code, passwordMark, CHALLENGE_LIFE);
+    }
+
+    String startChallenge(String user, String method, String code, String passwordMark, Duration life) {
+        long now = clock.millis();
         challenges.values().removeIf(c -> c.expires < now);
         String id = secret(24);
-        challenges.put(id, new Challenge(user, method, code));
+        challenges.put(id, new Challenge(user, method, code, passwordMark, now + life.toMillis()));
         return id;
     }
 
     /** The live challenge with this id, or null. */
     public Challenge challenge(String id) {
         Challenge c = id == null ? null : challenges.get(id);
-        if (c != null && c.expires < System.currentTimeMillis()) {
+        if (c != null && c.expires < clock.millis()) {
             challenges.remove(id);
             return null;
         }
@@ -196,16 +226,40 @@ public final class Accounts {
 
     /** True when an address made too many failed or unauthenticated attempts lately. */
     public boolean blocked(String ip) {
-        long[] f = failures.get(ip);
-        return f != null && f[1] > System.currentTimeMillis() && f[0] >= LIMIT;
+        return isOverLimit(Hosts.networkOf(ip));
     }
 
     public void fail(String ip) {
-        long now = System.currentTimeMillis();
-        failures.compute(ip, (k, f) -> f == null || f[1] < now ? new long[] {1, now + LIMIT_WINDOW_MS}
+        countFailure(Hosts.networkOf(ip));
+    }
+
+    /** True when too many wrong sign-in codes were tried for an account lately, no matter from where. */
+    public boolean codesBlocked(String user) {
+        return isOverLimit(codesOf(user));
+    }
+
+    public void wrongCode(String user) {
+        countFailure(codesOf(user));
+    }
+
+    private static String codesOf(String user) {
+        return "codes of " + Directory.key(user);
+    }
+
+    private boolean isOverLimit(String source) {
+        long[] f = failures.get(source);
+        return f != null && f[1] > clock.millis() && f[0] >= LIMIT;
+    }
+
+    private void countFailure(String source) {
+        long now = clock.millis();
+        failures.compute(source, (k, f) -> f == null || f[1] < now ? new long[] {1, now + LIMIT_WINDOW_MS}
                 : new long[] {f[0] + 1, f[1]});
         if (failures.size() > MAX_TRACKED_FAILURES) {
             failures.values().removeIf(f -> f[1] < now);
+        }
+        if (failures.size() > MAX_TRACKED_FAILURES) {
+            failures.entrySet().removeIf(e -> e.getValue()[0] < LIMIT && !e.getKey().equals(source));
         }
     }
 
@@ -237,13 +291,11 @@ public final class Accounts {
     /** The RFC 6238 code for a base32 secret at a 30-second step. */
     public static String totp(String secret, long step) {
         try {
-            Mac mac = Mac.getInstance("HmacSHA1");
-            mac.init(new SecretKeySpec(base32Decode(secret), "HmacSHA1"));
-            byte[] sum = mac.doFinal(ByteBuffer.allocate(8).putLong(step).array());
+            byte[] sum = Digests.hmac("HmacSHA1", base32Decode(secret), ByteBuffer.allocate(Long.BYTES).putLong(step).array());
             int off = sum[sum.length - 1] & 0x0f;
             int v = ByteBuffer.wrap(sum, off, 4).getInt() & 0x7fffffff;
             return String.format(Locale.ROOT, "%06d", v % SIX_DIGIT_RANGE);
-        } catch (GeneralSecurityException | IllegalArgumentException e) {
+        } catch (IllegalArgumentException e) {
             return "invalid";
         }
     }
@@ -296,11 +348,7 @@ public final class Accounts {
     }
 
     public static String hash(String s) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.sha256Hex(s);
     }
 
     /** A random URL-safe string of the given number of bytes. */

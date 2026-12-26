@@ -9,6 +9,9 @@ import java.util.Map;
 public final class Xml {
     private static final int MAX_ENTITY_CHARS = 12;
     private static final int MAX_DEPTH = 64;
+    static final int ELEMENT_BYTES = 256;
+    static final int ATTRIBUTE_BYTES = 144;
+    private static final int TEXT_COPIES = 2;
 
     public final String name;
     public final Map<String, String> attrs = new LinkedHashMap<>();
@@ -31,6 +34,18 @@ public final class Xml {
 
     public String attr(String k) {
         return attrs.getOrDefault(k, "");
+    }
+
+    /** About how many bytes this element and all inside it take in memory, together with the text it is sent as. */
+    public long memory() {
+        long bytes = ELEMENT_BYTES + (long) TEXT_COPIES * text.length();
+        for (Map.Entry<String, String> attribute : attrs.entrySet()) {
+            bytes += ATTRIBUTE_BYTES + (long) TEXT_COPIES * attribute.getValue().length();
+        }
+        for (Xml child : children) {
+            bytes += child.memory();
+        }
+        return bytes;
     }
 
     public Xml attr(String k, Object v) {
@@ -88,8 +103,12 @@ public final class Xml {
     }
 
     public static Xml parse(String doc) {
-        Parser p = new Parser(doc);
-        return p.document();
+        return parse(doc, MemoryShare.bytes(MemoryShare.ONE_DOCUMENT_PERCENT));
+    }
+
+    /** Refuses a document whose elements and attributes take more memory than this. */
+    static Xml parse(String doc, long mostBytes) {
+        return new Parser(doc, mostBytes).document();
     }
 
     public static Xml parse(byte[] doc) {
@@ -151,21 +170,27 @@ public final class Xml {
                 case '\r' -> b.append(attr ? "&#13;" : "\r");
                 case '\t' -> b.append(attr ? "&#9;" : "\t");
                 default -> {
-                    if (c < 0x20) {
-                        continue;
+                    if (isAllowed(c)) {
+                        b.append(c);
                     }
-                    b.append(c);
                 }
             }
         }
     }
 
+    /** False for characters that no XML document may hold, which would make another program refuse all of it. */
+    private static boolean isAllowed(char c) {
+        return c >= ' ' && c < '\uFFFE';
+    }
+
     private static final class Parser {
         private final String s;
         private int i;
+        private long free;
 
-        Parser(String s) {
+        Parser(String s, long mostBytes) {
             this.s = s;
+            this.free = mostBytes;
         }
 
         Xml document() {
@@ -179,6 +204,13 @@ public final class Xml {
                 throw new XmlException("content after the root element");
             }
             return root;
+        }
+
+        private void take(int bytes) {
+            free -= bytes;
+            if (free < 0) {
+                throw new XmlException("it has more elements and attributes than fit into the memory of this server");
+            }
         }
 
         private void skipWs() {
@@ -238,6 +270,7 @@ public final class Xml {
                 throw new XmlException("elements nested too deep");
             }
             i++;
+            take(ELEMENT_BYTES);
             Xml el = new Xml(nameToken());
             while (true) {
                 skipWs();
@@ -256,6 +289,7 @@ public final class Xml {
                     i++;
                     break;
                 }
+                take(ATTRIBUTE_BYTES);
                 String an = nameToken();
                 skipWs();
                 if (i >= s.length() || s.charAt(i) != '=') {

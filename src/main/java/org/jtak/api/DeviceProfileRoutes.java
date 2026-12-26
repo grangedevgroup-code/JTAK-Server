@@ -11,6 +11,7 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Collection;
 import org.jtak.store.Files;
+import org.jtak.util.Folders;
 import org.jtak.util.Json;
 
 import java.io.IOException;
@@ -23,7 +24,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
+import java.util.stream.Collectors;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.SIGNED_IN;
@@ -67,7 +68,7 @@ final class DeviceProfileRoutes {
         r.add("GET", b + "/{name}/missionpackage", ADMIN, this::missionPackage);
     }
 
-    private synchronized Collection profiles() throws IOException {
+    private synchronized Collection profiles() {
         if (profiles == null) {
             profiles = api.server.store("device-profiles.jsonl");
         }
@@ -153,7 +154,7 @@ final class DeviceProfileRoutes {
     }
 
     private static String normalType(String t) {
-        String u = t == null ? "" : t.strip().toUpperCase(java.util.Locale.ROOT);
+        String u = t.strip().toUpperCase(java.util.Locale.ROOT);
         return switch (u) {
             case ENROLLMENT, CONNECTION, TOOL -> u;
             case "" -> CONNECTION;
@@ -268,13 +269,11 @@ final class DeviceProfileRoutes {
         Map<String, Object> rec;
         synchronized (this) {
             long fileId = 0;
-            String oldHash = null;
             long max = 0;
             for (Map<String, Object> f : files().all()) {
                 max = Math.max(max, Json.num(f, "fileId", 0));
                 if (Json.num(f, "profileId", -1) == Json.num(p, "id", 0) && name.equals(Json.str(f, "name", ""))) {
                     fileId = Json.num(f, "fileId", 0);
-                    oldHash = Json.str(f, "hash", "");
                 }
             }
             if (fileId == 0) {
@@ -282,9 +281,6 @@ final class DeviceProfileRoutes {
             }
             rec = files().record(Json.map("uid", "f" + fileId, "fileId", fileId, "profileId", Json.num(p, "id", 0),
                     "name", name, "hash", st.hash(), "size", st.size(), "updated", Instant.now().toString()));
-            if (oldHash != null && !oldHash.equals(st.hash())) {
-                files().dropIfUnused(oldHash);
-            }
             save(p);
         }
         return Response.apiResult(FILE_TYPE, fileJson(rec));
@@ -324,17 +320,15 @@ final class DeviceProfileRoutes {
     }
 
     private List<String> validDirectories() throws IOException {
-        Path root = dirRoot();
-        List<String> out = new ArrayList<>();
-        try (Stream<Path> s = java.nio.file.Files.walk(root)) {
-            s.filter(p ->
-                            !p.equals(root)
-                                    && java.nio.file.Files.isDirectory(p)
-                                    && !java.nio.file.Files.isSymbolicLink(p))
-                    .forEach(p -> out.add(root.relativize(p).toString().replace('\\', '/')));
+        Path root = dirRoot().toRealPath();
+        List<String> valid = new ArrayList<>();
+        for (Path folder : Folders.below(root).folders()) {
+            if (folder.toRealPath().startsWith(root)) {
+                valid.add(root.relativize(folder).toString().replace('\\', '/'));
+            }
         }
-        out.sort(null);
-        return out;
+        java.util.Collections.sort(valid);
+        return valid;
     }
 
     private Response clearDirectories(Request q) throws IOException {
@@ -361,7 +355,7 @@ final class DeviceProfileRoutes {
     }
 
     /** One file to put in a profile package, with when it last changed. */
-    record Part(String name, byte[] data, Instant updated) {
+    record Part(String name, Path file, Instant updated) {
     }
 
     private List<Part> parts(Map<String, Object> p) throws IOException {
@@ -369,7 +363,7 @@ final class DeviceProfileRoutes {
         for (Map<String, Object> f : filesOf(p)) {
             String hash = Json.str(f, "hash", "");
             if (files().exists(hash)) {
-                out.add(new Part(Json.str(f, "name", "file"), java.nio.file.Files.readAllBytes(files().blob(hash)),
+                out.add(new Part(Json.str(f, "name", "file"), files().blob(hash),
                         CotEvent.time(Json.str(f, "updated", ""))));
             }
         }
@@ -383,12 +377,9 @@ final class DeviceProfileRoutes {
             if (!java.nio.file.Files.isDirectory(base)) {
                 continue;
             }
-            try (Stream<Path> s = java.nio.file.Files.walk(base)) {
-                for (Path f : s.filter(java.nio.file.Files::isRegularFile).toList()) {
-                    if (!f.toRealPath().startsWith(root)) {
-                        continue;
-                    }
-                    out.add(new Part(root.relativize(f).toString().replace('\\', '/'), java.nio.file.Files.readAllBytes(f),
+            for (Path f : Folders.below(base).files()) {
+                if (java.nio.file.Files.isRegularFile(f) && f.toRealPath().startsWith(root)) {
+                    out.add(new Part(root.relativize(f).toString().replace('\\', '/'), f,
                             java.nio.file.Files.getLastModifiedTime(f).toInstant()));
                 }
             }
@@ -436,7 +427,7 @@ final class DeviceProfileRoutes {
                 if (cut != null && part.updated().isBefore(cut) && changed.isBefore(cut)) {
                     continue;
                 }
-                out.add(new Packages.Entry(part.name(), part.data()));
+                out.add(new Packages.Entry(part.name(), part.file()));
             }
         }
         return out;
@@ -447,35 +438,33 @@ final class DeviceProfileRoutes {
         String uid = q.query("clientUid", "");
         String owner = api.deviceUser(uid);
         Identity caller = Api.who(q);
-        boolean mayAsk = owner.isEmpty() || caller != null && (caller.admin() || caller.name().equalsIgnoreCase(owner));
+        boolean mayAsk = owner.isEmpty() || caller.admin() || caller.name().equalsIgnoreCase(owner);
         return mayAsk ? uid : "";
     }
 
     /** The groups a device sees, from its live connection or else from the signed-in account. */
     Set<String> clientGroups(Request q, String clientUid) {
-        Client c = clientUid == null || clientUid.isEmpty() ? null : api.server.broker.byUid(clientUid);
+        Client c = api.server.broker.byUid(clientUid);
         Identity caller = Api.who(q);
-        boolean ownDevice = c != null && c.identity() != null && caller != null
-                && (caller.admin() || c.identity().name().equalsIgnoreCase(caller.name()));
-        Identity id = ownDevice ? c.identity() : caller;
-        return id == null ? Set.of() : new LinkedHashSet<>(id.outGroups());
+        boolean ownDevice = c != null && (caller.admin() || c.identity().name().equalsIgnoreCase(caller.name()));
+        return new LinkedHashSet<>((ownDevice ? c.identity() : caller).outGroups());
     }
 
     static Instant cutoff(Request q) {
         try {
             long n = Long.parseLong(q.query("syncSecago", "0").strip());
-            return n > 0 ? Instant.now().minusSeconds(n) : null;
+            return n > 0 ? org.jtak.util.Times.secondsBefore(Instant.now(), n) : null;
         } catch (NumberFormatException e) {
             return null;
         }
     }
 
-    static byte[] packageOf(String label, List<Packages.Entry> entries) throws IOException {
+    static List<Packages.Entry> packageOf(String label, List<Packages.Entry> entries) {
         List<Packages.Entry> all = new ArrayList<>();
         all.add(new Packages.Entry("MANIFEST/manifest.xml", Packages.manifest(CotEvent.newUid(), label, true,
                 entries.stream().map(Packages.Entry::name).toList()).getBytes(StandardCharsets.UTF_8)));
         all.addAll(entries);
-        return Packages.zip(all);
+        return all;
     }
 
     private Response toolPackage(Request q, boolean fileOnly) throws IOException {
@@ -507,13 +496,13 @@ final class DeviceProfileRoutes {
             return Response.empty(204);
         }
         String label = api.config().name + " " + tool + (fileOnly ? " files" : " profile");
-        return Response.bytes(200, "application/zip", packageOf(label, entries)).attachment("profile.zip");
+        return Packages.download(packageOf(label, entries)).attachment("profile.zip");
     }
 
-    private byte[] profilePackage(Map<String, Object> p) throws IOException {
+    private List<Packages.Entry> profilePackage(Map<String, Object> p) throws IOException {
         List<Packages.Entry> entries = new ArrayList<>();
         for (Part part : parts(p)) {
-            entries.add(new Packages.Entry(part.name(), part.data()));
+            entries.add(new Packages.Entry(part.name(), part.file()));
         }
         if (entries.isEmpty()) {
             throw new HttpException(404, "the profile has no files");
@@ -524,7 +513,7 @@ final class DeviceProfileRoutes {
     private Response missionPackage(Request q) throws IOException {
         Map<String, Object> p = load(q);
         String name = SyncRoutes.safeName(Json.str(p, "name", ""));
-        return Response.bytes(200, "application/zip", profilePackage(p)).attachment((name.isEmpty() ? "profile" : name) + ".zip");
+        return Packages.download(profilePackage(p)).attachment((name.isEmpty() ? "profile" : name) + ".zip");
     }
 
     private Response send(Request q) throws IOException {
@@ -551,11 +540,10 @@ final class DeviceProfileRoutes {
     }
 
     /** Stores a package as a data package and sends a file share offer to each device by uid or callsign. */
-    static void pushPackage(Api api, Request q, String fileName, String label, byte[] data, List<String> groups,
+    static void pushPackage(Api api, Request q, String fileName, String label, List<Packages.Entry> entries, List<String> groups,
             List<String> to) throws IOException {
-        Files.Stored st = api.server.files.put(data);
-        Identity id = Api.who(q);
-        String submitter = id == null || id.anonymous() ? api.config().name : id.name();
+        Files.Stored st = api.server.files.put(out -> Packages.writeZip(entries, out));
+        String submitter = Api.who(q).name();
         api.server.files.record(Json.map("uid", st.hash(), "hash", st.hash(), "name", fileName,
                 "mimeType", "application/zip", "size", st.size(), "keywords", List.of("missionpackage"),
                 "tool", "public", "creatorUid", "JTAK-Server", "submitter", submitter,
@@ -564,18 +552,10 @@ final class DeviceProfileRoutes {
         e.how = "h-e";
         e.hae = 0;
         e.detail.add("fileshare").attr("filename", fileName)
-                .attr("senderUrl", api.baseUrl(q) + "/Marti/sync/content?hash=" + st.hash())
+                .attr("senderUrl", api.offeredFileUrl(q, st.hash()))
                 .attr("sizeInBytes", Long.toString(st.size())).attr("sha256", st.hash())
                 .attr("senderUid", "JTAK-Server").attr("senderCallsign", api.config().name).attr("name", label);
         e.detail.add("ackrequest").attr("uid", CotEvent.newUid()).attr("ackrequested", "true").attr("tag", fileName);
-        for (String t : to) {
-            Client c = api.server.broker.byUid(t);
-            if (c == null) {
-                c = api.server.broker.byCallsign(t);
-            }
-            if (c != null) {
-                c.send(Message.server(e));
-            }
-        }
+        api.sendToDevices(to.stream().map(api::deviceUid).collect(Collectors.toSet()), Message.server(e));
     }
 }

@@ -5,6 +5,8 @@ import org.jtak.util.Json;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +52,7 @@ public final class Config {
     public int keyBits = 2048;
     /** A hundred years, the longest time any setting in days may ask for. */
     public static final int MAX_SETTING_DAYS = 36_500;
+    private static final int DEFAULT_HISTORY_DAYS = 7;
 
     public int clientDays = 365;
     public int serverDays = 825;
@@ -74,7 +77,8 @@ public final class Config {
 
     public boolean protobuf = true;
     public boolean sendLatestSa = true;
-    public int historyDays = 7;
+    public boolean saveHistory = true;
+    public int historyDays = DEFAULT_HISTORY_DAYS;
     public int fileDays = 0;
     public int missionDays = 0;
     public List<String> extraHostNames = new ArrayList<>();
@@ -89,6 +93,7 @@ public final class Config {
     public boolean archiveBySubscription = false;
     public boolean storeForwardChat = false;
     public String missionCreateGroupsRegex = "";
+    // Kept for settings that come from another TAK server, because only owners can delete a mission here.
     public boolean missionDeleteRequiresOwner = false;
     public boolean missionAllowGroupChange = false;
     public boolean missionStrictUidMembership = false;
@@ -268,8 +273,17 @@ public final class Config {
         return Math.clamp(days, 0, MAX_SETTING_DAYS);
     }
 
+    /** The time of the oldest events the history may hold. */
+    public Instant historyStart(Instant now) {
+        return historyDays > 0 ? now.minus(Duration.ofDays(historyDays)) : Instant.EPOCH;
+    }
+
+    // Files from before the switch existed turned the history off with 0 days.
     private void applyRetention(Map<String, Object> ret) {
         historyDays = (int) keepDays(Json.num(ret, "historyDays", historyDays));
+        boolean isOldSwitch = !ret.containsKey("saveHistory") && ret.containsKey("historyDays") && historyDays == 0;
+        saveHistory = !isOldSwitch && Json.bool(ret, "saveHistory", saveHistory);
+        historyDays = isOldSwitch ? DEFAULT_HISTORY_DAYS : historyDays;
         fileDays = (int) keepDays(Json.num(ret, "fileDays", fileDays));
         missionDays = (int) keepDays(Json.num(ret, "missionDays", missionDays));
         packageDays = (int) keepDays(Json.num(ret, "packageDays", packageDays));
@@ -358,7 +372,47 @@ public final class Config {
         if (Json.bool(meshtastic, "enabled", false) && Json.num(meshtastic, "brokerPort", DEFAULT_MQTT_PORT) > 0) {
             out.add("meshtastic.brokerPort must be 0, since its MQTT broker takes passwords unencrypted");
         }
+        out.addAll(plainConnections());
         return out;
+    }
+
+    // The settings that make the server send passwords or data to another computer unencrypted.
+    private List<String> plainConnections() {
+        List<String> out = new ArrayList<>();
+        if (ldapUrls.stream().anyMatch(Config::isPlain)) {
+            out.add("auth.ldap.urls must start with ldaps://, since ldap:// sends passwords unencrypted");
+        }
+        if (emailEnabled && emailSecurity.equals("none")) {
+            out.add("email.security must be starttls or tls, since mail and its password are sent unencrypted without them");
+        }
+        Map<String, Map<String, Object>> sections = Map.of("oauth", oauth, "telegram", telegram, "cloudwatch", cloudwatch, "meshtastic", meshtastic);
+        for (Address a : ADDRESSES) {
+            Map<String, Object> settings = sections.get(a.section);
+            if (Json.bool(settings, "enabled", false) && isPlain(Json.str(settings, a.key, ""))) {
+                out.add(a.section + "." + a.key + " must start with " + a.secure + ", since the connection is not encrypted otherwise");
+            }
+        }
+        return out;
+    }
+
+    // A setting that holds the address of another service, and how an encrypted address starts.
+    private record Address(String section, String key, String secure) {
+    }
+
+    private static final List<Address> ADDRESSES = List.of(
+            new Address("oauth", "issuer", "https://"), new Address("oauth", "discoveryUrl", "https://"), new Address("oauth", "jwksUrl", "https://"),
+            new Address("oauth", "authEndpoint", "https://"), new Address("oauth", "tokenEndpoint", "https://"),
+            new Address("telegram", "apiUrl", "https://"), new Address("cloudwatch", "endpoint", "https://"), new Address("meshtastic", "upstream", "mqtts://"));
+
+    private static boolean isPlain(String url) {
+        return url.strip().toLowerCase(java.util.Locale.ROOT).matches("(ldap|http|mqtt|tcp)://.*");
+    }
+
+    /** Refuses to open an unencrypted connection to another computer while the hardened profile is on. */
+    public void checkPlain(String connection) throws IOException {
+        if (hardened) {
+            throw new IOException("the hardened profile allows only TLS connections, so " + connection + " stays closed");
+        }
     }
 
     // Throws when the hardened profile is on and these settings contradict it.
@@ -396,7 +450,7 @@ public final class Config {
                         "maxConnectionsPerAddress", maxConnectionsPerAddress, "maxConnections", maxConnections,
                         "handshakeTimeoutSec", handshakeTimeoutSec),
                 "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "storeForwardChat", storeForwardChat, "repeaterSeconds", repeaterSeconds,
-                "retention", Json.map("historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays,
+                "retention", Json.map("saveHistory", saveHistory, "historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays,
                         "packageDays", packageDays, "geochatDays", geochatDays, "exemptKeywords", exemptKeywords,
                         "schedule", retentionSchedule, "missionArchive", Json.map("schedule", archiveSchedule,
                                 "afterNoActivityDays", archiveAfterDays, "removeAfterDays", archiveRemoveDays,

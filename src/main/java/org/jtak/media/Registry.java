@@ -1,5 +1,6 @@
 package org.jtak.media;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -7,18 +8,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import org.jtak.util.Outbox;
 
 /** The live video streams being published on this server, by path. */
 public final class Registry {
     private static final int MAX_PATH_CHARS = 200;
+    // What a waiting packet takes besides its data.
+    private static final int PACKET_OVERHEAD_BYTES = 100;
     public static final String NO_STREAM = "no stream is being published at that path";
 
     public volatile int maxStreams;
@@ -29,17 +31,28 @@ public final class Registry {
 
     /** A reader's queue of packets, which drops packets instead of slowing the publisher. */
     public static final class Subscriber {
-        public final BlockingQueue<Packet> queue;
+        private final Outbox<Outbox.Sized<Packet>> queue;
         public final AtomicLong dropped = new AtomicLong();
         public final CountDownLatch done = new CountDownLatch(1);
 
         Subscriber(int buffer) {
-            queue = new ArrayBlockingQueue<>(buffer);
+            queue = new Outbox<>(buffer);
         }
 
         void close() {
             done.countDown();
-            queue.offer(new Packet(-1, false, new byte[0]));
+            queue.close();
+        }
+
+        /** The next packet, or null when none came in this time or the stream has ended. */
+        public Packet next(Duration limit) throws InterruptedException {
+            Outbox.Sized<Packet> next = queue.poll(limit);
+            return next == null ? null : next.value;
+        }
+
+        /** How many packets wait to be asked for. */
+        public int waiting() {
+            return queue.size();
         }
 
         public boolean isDone() {
@@ -70,16 +83,8 @@ public final class Registry {
             this.desc = desc;
             this.publisher = publisher;
             this.source = source;
-            int k = -1;
-            if (klvSink != null && desc != null) {
-                for (int i = 0; i < desc.tracks.size(); i++) {
-                    if (desc.tracks.get(i).codec.equalsIgnoreCase("SMPTE336M")) {
-                        k = i;
-                        break;
-                    }
-                }
-            }
-            this.klvTrack = k;
+            this.klvTrack = klvSink == null ? -1 : java.util.stream.IntStream.range(0, desc.tracks.size())
+                    .filter(i -> desc.tracks.get(i).codec.equalsIgnoreCase("SMPTE336M")).findFirst().orElse(-1);
             this.klvSink = klvSink;
         }
 
@@ -91,8 +96,9 @@ public final class Registry {
             if (p.track() == klvTrack && !p.rtcp()) {
                 klv(p.data());
             }
+            Outbox.Sized<Packet> packet = new Outbox.Sized<>(p, PACKET_OVERHEAD_BYTES + p.data().length);
             for (Subscriber s : subs) {
-                if (!s.queue.offer(p)) {
+                if (!s.queue.offer(packet)) {
                     s.dropped.incrementAndGet();
                 }
             }

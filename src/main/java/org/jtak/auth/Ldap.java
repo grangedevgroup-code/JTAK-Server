@@ -1,6 +1,7 @@
 package org.jtak.auth;
 
 import org.jtak.Config;
+import org.jtak.util.Failures;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -31,6 +32,8 @@ public final class Ldap {
     private static final Duration LOOKUP_LIFE = Duration.ofMinutes(1);
     private static final int MAX_REMEMBERED = 10_000;
     private final Supplier<Config> config;
+    private final Duration lookupLife;
+    private final int maxRemembered;
     private final Map<String, Remembered> remembered = new ConcurrentHashMap<>();
 
     /** The last answer the directory gave for a user, where identity is null when it knows no such user. */
@@ -47,7 +50,14 @@ public final class Ldap {
     }
 
     public Ldap(Supplier<Config> config) {
+        this(config, LOOKUP_LIFE, MAX_REMEMBERED);
+    }
+
+    /** Remembers up to this many answers for this long. */
+    Ldap(Supplier<Config> config, Duration lookupLife, int maxRemembered) {
         this.config = config;
+        this.lookupLife = lookupLife;
+        this.maxRemembered = maxRemembered;
     }
 
     public boolean enabled() {
@@ -185,13 +195,13 @@ public final class Ldap {
         }
         String key = username.toLowerCase(Locale.ROOT);
         Remembered last = remembered.get(key);
-        if (last != null && last.at.plus(LOOKUP_LIFE).isAfter(Instant.now())) {
+        if (last != null && last.at.plus(lookupLife).isAfter(Instant.now())) {
             return last.identity;
         }
         try {
             Found f = find(username);
             Identity id = f == null ? null : toIdentity(username, f, "certificate");
-            if (remembered.size() >= MAX_REMEMBERED) {
+            if (remembered.size() >= maxRemembered) {
                 remembered.clear();
             }
             remembered.put(key, new Remembered(id, Instant.now()));
@@ -212,7 +222,7 @@ public final class Ldap {
             return "";
         } catch (NamingException e) {
             LOG.log(Level.FINE, "LDAP connection test failed", e);
-            return e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            return Failures.reason(e);
         }
     }
 

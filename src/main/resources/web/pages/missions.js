@@ -1,6 +1,6 @@
 import { field, flash, h, panel, table } from "../dom.js";
 import { fmtTime } from "../format.js";
-import { api } from "../session.js";
+import { api, sharingGroups } from "../session.js";
 import { pageMission } from "./mission.js";
 import { MISSION_ROLES, missionPath, roleName } from "./missionroles.js";
 
@@ -9,14 +9,14 @@ export async function pageMissions() {
   if (parts[1]) return pageMission(decodeURIComponent(parts.slice(1).join("/")));
   const res = await api("GET", "/Marti/api/missions?passwordProtected=true");
   const list = res.data || [];
-  const groups = await api("GET", "/api/groups").catch(() => []);
+  const groups = await sharingGroups();
   const note = h("div");
   const name = h("input", { type: "text", maxlength: 255, required: true });
   const desc = h("input", { type: "text", maxlength: 500 });
   const groupSel = h(
     "select",
     { multiple: true, size: Math.min(5, Math.max(2, groups.length)) },
-    groups.map((g) => h("option", { value: g.name }, g.name)),
+    groups.map((name) => h("option", { value: name }, name)),
   );
   const role = h(
     "select",

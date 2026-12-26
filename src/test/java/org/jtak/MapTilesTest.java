@@ -5,11 +5,13 @@ import static org.jtak.LiveServer.BLUE;
 import static org.jtak.LiveServer.json;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -84,7 +86,7 @@ class MapTilesTest {
         Files.setLastModifiedTime(kept, FileTime.from(Instant.now().minus(Duration.ofDays(31))));
         PICTURES.remove("/a/3/4/5/10/5");
         assertArrayEquals(first, tile("custom", "4/5/10").body(), "an old picture was not used while the map server failed");
-        PICTURES.put("/a/3/4/5/10/5", new byte[] {'R', 'I', 'F', 'F', 0});
+        PICTURES.put("/a/3/4/5/10/5", "RIFF\0\0\0\0WEBPVP8 ".getBytes(StandardCharsets.US_ASCII));
         assertEquals("image/webp", tile("custom", "4/5/10").headers().firstValue("content-type").orElse(""));
         PICTURES.put("/a/0/1/0/0/1", new byte[] {(byte) 0xff, (byte) 0xd8, 0, 0});
         assertEquals("image/jpeg", tile("custom", "1/0/0.jpg").headers().firstValue("content-type").orElse(""));
@@ -122,5 +124,36 @@ class MapTilesTest {
             assertTrue(tiles.anyMatch(p -> p.getFileName().toString().startsWith("layer-.._.._.._escaped-")), "the tile was not kept in a folder of its own");
         }
         live.get(BLUE, "/api/basemaps", "Saved ..", "\"custom\"");
+    }
+
+    @Test
+    void aMapThatIsNotSetUpIsNotOffered() throws Exception {
+        String own = live.server.config().tileUrl;
+        try {
+            for (String none : new String[] {null, " "}) {
+                live.server.config().tileUrl = none;
+                live.get(BLUE, "/api/basemaps", "!\"custom\"");
+                live.expect(404, BLUE, "GET", "/api/tiles/custom/1/0/0", null, "no such base map");
+            }
+            live.server.config().basemap = "never made";
+            String first = live.get(BLUE, "/api/basemaps");
+            assertFalse(first.contains("never made"), first);
+            live.server.config().tileUrl = own;
+            live.server.config().basemap = "custom";
+            live.get(BLUE, "/api/basemaps", "\"default\":\"custom\"");
+        } finally {
+            live.server.config().tileUrl = own;
+            live.server.config().basemap = new org.jtak.Config().basemap;
+        }
+        source.createContext("/untyped", x -> {
+            x.sendResponseHeaders(200, 1);
+            x.getResponseBody().write(1);
+            x.close();
+        });
+        save("untyped", address + "/untyped/{z}/{x}/{y}");
+        assertEquals(502, tile("layer-untyped", "1/1/1").statusCode());
+        PICTURES.put("/plain/1/1/1", new byte[] {1, 2});
+        save("shouted", address.replace("http:", "HTTP:") + "/plain/{z}/{x}/{y}");
+        assertEquals(200, tile("layer-shouted", "1/1/1").statusCode());
     }
 }

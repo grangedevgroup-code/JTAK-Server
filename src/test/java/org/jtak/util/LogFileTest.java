@@ -1,5 +1,7 @@
 package org.jtak.util;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 /** The log file, its older copies and what happens when a copy cannot be made. */
 class LogFileTest {
     private static final int LIMIT_BYTES = 10;
+    private static final String UNREADABLE = "unreadable";
     @TempDir
     Path dir;
     private final List<String> problems = new ArrayList<>();
@@ -26,6 +29,9 @@ class LogFileTest {
         log.setFormatter(new Formatter() {
             @Override
             public String format(LogRecord r) {
+                if (r.getMessage().equals(UNREADABLE)) {
+                    throw new UncheckedIOException(new IOException(UNREADABLE));
+                }
                 return r.getMessage() + "\n";
             }
         });
@@ -72,9 +78,23 @@ class LogFileTest {
         write(second, "two");
         assertEquals("one\ntwo\n", read("app.log"));
         write(second, "three");
+        second.setLevel(Level.WARNING);
+        write(second, "a detail nobody asked for");
         second.close();
         assertEquals("three\n", read("app.log"), "with no copies kept a full log starts over");
         assertEquals(List.of(), problems);
+    }
+
+    @Test
+    void aLineThatCannotBeWrittenIsReportedAndTheNextOneIsKept() throws Exception {
+        LogFile log = open(1);
+        write(log, "a", UNREADABLE, "b");
+        log.flush();
+        log.close();
+        write(log, "after the end");
+        log.close();
+        assertEquals(List.of("could not write the log file"), problems);
+        assertEquals("a\nb\n", read("app.log"));
     }
 
     @Test

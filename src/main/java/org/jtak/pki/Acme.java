@@ -1,6 +1,9 @@
 package org.jtak.pki;
 
+import org.jtak.util.Digests;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.WebCalls;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -11,7 +14,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
-import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.time.Duration;
@@ -30,12 +32,15 @@ public final class Acme {
 
     private static final int CONNECT_TIMEOUT_SECONDS = 15;
     private static final int REQUEST_TIMEOUT_SECONDS = 30;
+    private static final int FIRST_POLL_DELAY_MS = 1000;
+    private static final Duration PATIENCE = Duration.ofMinutes(3);
     public static final String LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory";
 
     private final String directoryUrl;
     private final KeyPair account;
     private final String email;
     private final HttpClient http;
+    private final Duration patience;
     private Map<String, Object> directory;
     private String kid = "";
     private String nonce = "";
@@ -53,6 +58,12 @@ public final class Acme {
     }
 
     public Acme(String directoryUrl, KeyPair account, String email, SSLContext tls) {
+        this(directoryUrl, account, email, tls, PATIENCE);
+    }
+
+    /** Waits this long for the authority to finish checking a name or issuing a certificate. */
+    Acme(String directoryUrl, KeyPair account, String email, SSLContext tls, Duration patience) {
+        this.patience = patience;
         this.directoryUrl = directoryUrl;
         this.account = account;
         this.email = email == null ? "" : email.strip();
@@ -84,20 +95,11 @@ public final class Acme {
     public String thumbprint() {
         Map<String, Object> k = jwk();
         String canon = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + k.get("x") + "\",\"y\":\"" + k.get("y") + "\"}";
-        try {
-            return b64(MessageDigest.getInstance("SHA-256").digest(canon.getBytes(StandardCharsets.UTF_8)));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return b64(Digests.sha256().digest(canon.getBytes(StandardCharsets.UTF_8)));
     }
 
     private HttpResponse<String> send(HttpRequest r) throws IOException {
-        try {
-            return http.send(r, HttpResponse.BodyHandlers.ofString());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted");
-        }
+        return WebCalls.text(http, r);
     }
 
     private void init() throws IOException {
@@ -201,13 +203,13 @@ public final class Acme {
         }
     }
 
-    private interface Done {
+    interface Done {
         boolean test(Map<String, Object> doc) throws IOException;
     }
 
-    private Map<String, Object> poll(String url, Done done) throws IOException {
-        long delay = 1000;
-        Instant deadline = Instant.now().plus(Duration.ofMinutes(3));
+    Map<String, Object> poll(String url, Done done) throws IOException {
+        long delay = FIRST_POLL_DELAY_MS;
+        Instant deadline = Instant.now().plus(patience);
         while (true) {
             Map<String, Object> doc = postJson(url, null);
             if (done.test(doc)) {
@@ -216,12 +218,11 @@ public final class Acme {
             if (Instant.now().isAfter(deadline)) {
                 throw new IOException("acme: timed out waiting for the certificate authority");
             }
-            try {
-                Thread.sleep(delay);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("interrupted");
-            }
+            Duration wait = Duration.ofMillis(delay);
+            Interruptible.call(() -> {
+                Thread.sleep(wait);
+                return null;
+            });
             delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
         }
     }
@@ -289,9 +290,7 @@ public final class Acme {
                     default -> false;
                 });
             } finally {
-                if (cleanup != null) {
-                    cleanup.run();
-                }
+                cleanup.run();
             }
         }
         postJson(Json.str(order, "finalize", ""), Json.map("csr", b64(csr(domains, certKey))));

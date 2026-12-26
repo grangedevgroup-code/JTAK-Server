@@ -1,5 +1,6 @@
 package org.jtak.agent;
 
+import org.jtak.MapPointsTest;
 import org.jtak.UpdatesTest;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.Test;
@@ -9,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPair;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -52,6 +54,10 @@ class AgentUpdateTest {
         assertFalse(Files.exists(next));
         assertFalse(Files.exists(home.resolve("VERSION.new")));
         assertEquals("0.9.1", Agent.jarVersion(jar));
+        for (Map<String, String> other : List.of(Map.of("org/jtak/Main.class", "x"), Map.of("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nImplementation-Version: 9.9\n"))) {
+            Files.write(dir.resolve("other.jar"), MapPointsTest.zip(other));
+            assertEquals("", Agent.jarVersion(dir.resolve("other.jar")), other.toString());
+        }
         if (posix) {
             assertEquals("rw-r--r--", PosixFilePermissions.toString(Files.getPosixFilePermissions(jar)),
                     "the service user could not read the new program");
@@ -125,5 +131,53 @@ class AgentUpdateTest {
         assertFalse(Files.exists(crashed), "a download a crash left behind was kept");
         assertEquals(true, Files.exists(inProgress), "a download still in progress was removed");
         assertEquals(true, Files.exists(ready), "a finished staged program was removed");
+    }
+
+    @Test
+    void aProgramWithoutPosixPermissionsIsLeftAsItIs(@TempDir Path folder) throws Exception {
+        try (java.nio.file.FileSystem zip = java.nio.file.FileSystems.newFileSystem(folder.resolve("plain.zip"), Map.of("create", "true"))) {
+            Path plain = Files.writeString(zip.getPath("/file"), "text");
+            Path file = Files.writeString(folder.resolve("file"), "text");
+            Agent.matchAccess(plain, file);
+            Agent.matchAccess(file, plain);
+            assertEquals("text", Files.readString(plain));
+        }
+    }
+
+    @Test
+    void onlyOldFilesNobodyWritesCountAsAbandoned(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve(".req.tmp");
+        assertFalse(Agent.isAbandoned(file), "a file that is gone has no age");
+        Files.writeString(file, "half");
+        assertFalse(Agent.isAbandoned(file));
+        Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(java.time.Duration.ofDays(2))));
+        assertEquals(true, Agent.isAbandoned(file));
+        AgentFiles files = new AgentFiles(Files.createDirectories(dir.resolve("asked")));
+        Path folder = Files.createDirectories(files.requests().resolve(".req-folder.tmp"));
+        Files.setLastModifiedTime(folder, java.nio.file.attribute.FileTime.from(java.time.Instant.EPOCH));
+        assertEquals(java.util.List.of(), new Agent(dir.resolve("asked"), dir).pending());
+        assertEquals(true, Files.exists(folder), "a folder somebody made was deleted");
+    }
+
+    /** The control service runs as administrator, so it must never start a program from the folder it happens to be in. */
+    @Test
+    void theCurrentFolderIsNeverSearchedForPrograms() {
+        String divider = java.io.File.pathSeparator;
+        java.util.List<String> usual = Agent.searched(null);
+        assertEquals(true, usual.contains("/usr/bin"));
+        assertFalse(usual.stream().anyMatch(String::isBlank));
+        java.util.List<String> own = Agent.searched("/opt/a" + divider + divider + " " + divider + "/opt/b");
+        assertEquals(java.util.List.of("/opt/a", "/opt/b"), own.subList(0, own.size() - usual.size()));
+    }
+
+    @Test
+    void aProgramWithoutAVersionReportsNone(@TempDir Path dir) throws Exception {
+        java.util.jar.Manifest manifest = new java.util.jar.Manifest();
+        manifest.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+        Path jar = dir.resolve("unnamed.jar");
+        try (java.util.jar.JarOutputStream out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar), manifest)) {
+            out.putNextEntry(new java.util.jar.JarEntry("org/jtak/Main.class"));
+        }
+        assertEquals("", Agent.jarVersion(jar));
     }
 }

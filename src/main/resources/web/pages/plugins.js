@@ -131,7 +131,11 @@ function settingsForm(p, act) {
       onsubmit: (e) => {
         e.preventDefault();
         const body = {};
-        for (const [k, el] of Object.entries(inputs)) body[k] = el.type === "checkbox" ? String(el.checked) : el.value;
+        for (const [k, el] of Object.entries(inputs)) {
+          const value = el.type === "checkbox" ? String(el.checked) : el.value;
+          // A value that is saved already may have been changed by someone else meanwhile, so it is not sent again.
+          if (value !== (p.settings || {})[k]) body[k] = value;
+        }
         act(
           () => api("PUT", "/api/server-plugins/" + encodeURIComponent(p.name) + "/settings", body),
           "Settings saved. The plugin restarts with them.",

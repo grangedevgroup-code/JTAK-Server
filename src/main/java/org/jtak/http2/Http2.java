@@ -18,9 +18,14 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.jtak.net.ConnectionGuard;
+import org.jtak.util.Closing;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
 
 /** One HTTP/2 connection from RFC 9113, as the server or the client, over an already secured socket. */
 public final class Http2 implements AutoCloseable {
@@ -65,6 +70,15 @@ public final class Http2 implements AutoCloseable {
     private static final int RECV_WINDOW_BYTES = 16 << 20;
     private static final int MAX_HEADER_LIST_BYTES = 1 << 20;
     private static final int MAX_STREAMS = 256;
+    private static final int CONTINUATION_READ_BYTES = 16 << 10;
+    // Headers are in memory as received and as put together.
+    private static final int COPIES_OF_A_BLOCK = 3;
+    private static final int FIELD_BYTES = 128;
+    // The calls of an ordinary partner stay open for days, so their headers must not count as something it holds for too long.
+    private static final long ORDINARY_HEADER_BYTES = 64 << 10;
+    // A header of four bytes becomes a field with two texts.
+    private static final int MOST_BYTES_FOR_ONE = 40;
+    private static final long MOST_BYTES_FOR_HEADERS = 6L * MAX_HEADER_LIST_BYTES;
 
     /** Runs each request stream a client opens on a server connection. */
     public interface Handler {
@@ -84,8 +98,12 @@ public final class Http2 implements AutoCloseable {
     private int peerMaxFrame = 16384;
     private long peerInitialWindow = 65535;
     private long connSendWindow = 65535;
-    private final java.util.concurrent.atomic.AtomicLong connRecvUnacked = new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.atomic.AtomicLong connConsumed = new java.util.concurrent.atomic.AtomicLong();
+    private final AtomicLong connRecvUnacked = new AtomicLong();
+    private final AtomicLong connConsumed = new AtomicLong();
+    private final MemoryBudget.Holding memory;
+    private final MemoryBudget.Room frameMemory;
+    private final MemoryBudget.Room openMemory;
+    private final AtomicLong openHeaderBytes = new AtomicLong();
     private int nextStreamId = 1;
     private int lastPeerStream;
     private volatile boolean closed;
@@ -98,9 +116,13 @@ public final class Http2 implements AutoCloseable {
         this.socket = socket;
         this.server = server;
         this.handler = handler;
+        Runnable cutOff = () -> Closing.quietly(socket);
+        this.memory = server ? MemoryBudget.SERVER.holdingOfStranger(cutOff) : MemoryBudget.SERVER.holding(cutOff);
+        this.frameMemory = memory.part();
+        this.openMemory = memory.part();
         socket.setTcpNoDelay(true);
-        this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 << 10));
-        this.out = new BufferedOutputStream(socket.getOutputStream(), 64 << 10);
+        this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), ConnectionGuard.BUFFER_BYTES));
+        this.out = new BufferedOutputStream(socket.getOutputStream(), ConnectionGuard.BUFFER_BYTES);
     }
 
     /** Serves a client on this socket until the connection ends, running the handler for each stream. */
@@ -108,7 +130,7 @@ public final class Http2 implements AutoCloseable {
         Http2 c = new Http2(socket, true, handler);
         byte[] pre = c.in.readNBytes(PREFACE.length);
         if (!Arrays.equals(pre, PREFACE)) {
-            socket.close();
+            Closing.quietly(socket);
             throw new IOException("the client did not start HTTP/2");
         }
         c.sendSettings();
@@ -120,11 +142,8 @@ public final class Http2 implements AutoCloseable {
                 failed[0] = e;
             }
         });
-        try {
-            reader.join();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            socket.close();
+        if (!Interruptible.finished(reader::join)) {
+            Closing.quietly(socket);
             throw new IOException("interrupted");
         }
         if (failed[0] != null) {
@@ -177,7 +196,7 @@ public final class Http2 implements AutoCloseable {
             int id = nextStreamId;
             nextStreamId += 2;
             s = new Stream(id);
-            streams.put(id, s);
+            add(s);
             writeHeaders(id, headers, endStream);
             if (endStream) {
                 s.localEnded = true;
@@ -186,6 +205,21 @@ public final class Http2 implements AutoCloseable {
             writeLock.unlock();
         }
         return s;
+    }
+
+    // Keeps the first reason, because closing this side makes the reader fail too.
+    private void endedBecause(String reason) {
+        if (!closed) {
+            closeReason = reason;
+        }
+    }
+
+    /** Lists a stream, and ends it at once when the connection closed in the meantime, so that nobody waits for it. */
+    void add(Stream s) {
+        streams.put(s.id, s);
+        if (closed) {
+            s.fail(new IOException(closeReason));
+        }
     }
 
     private void sendSettings() throws IOException {
@@ -248,7 +282,7 @@ public final class Http2 implements AutoCloseable {
         out.flush();
     }
 
-    private void readLoop() throws IOException {
+    void readLoop() throws IOException {
         byte[] head = new byte[9];
         try {
             while (!closed) {
@@ -265,18 +299,19 @@ public final class Http2 implements AutoCloseable {
                     goAway(FRAME_SIZE_ERROR, "frame too large");
                     return;
                 }
-                byte[] p = in.readNBytes(len);
+                byte[] p = frameMemory.read(in, len);
                 if (p.length < len) {
                     throw new EOFException();
                 }
                 handleFrame(type, flags, sid, p);
+                frameMemory.holdOne(0);
             }
         } catch (EOFException e) {
-            closeReason = "the peer closed the connection";
+            endedBecause("the peer closed the connection");
         } catch (ProtocolError e) {
             goAway(e.code, e.getMessage());
         } catch (IOException e) {
-            closeReason = e.getMessage() == null ? "connection failed" : e.getMessage();
+            endedBecause(org.jtak.util.Failures.reason(e));
             if (!closed) {
                 throw e;
             }
@@ -302,9 +337,13 @@ public final class Http2 implements AutoCloseable {
             case PRIORITY -> {
             }
             case RST_STREAM -> {
+                if (p.length != 4) {
+                    throw new ProtocolError(FRAME_SIZE_ERROR, "bad RST_STREAM");
+                }
                 Stream s = streams.remove(sid);
-                if (s != null && p.length == 4) {
+                if (s != null) {
                     s.fail(new IOException("the peer reset the stream (code " + readInt(p, 0) + ")"));
+                    s.discardUnread();
                 }
             }
             case SETTINGS -> onSettings(flags, sid, p);
@@ -343,7 +382,8 @@ public final class Http2 implements AutoCloseable {
             return;
         }
         for (Stream s : streams.values()) {
-            if (s.id > lastAnswered && streams.remove(s.id, s)) {
+            if (s.id > lastAnswered) {
+                streams.remove(s.id);
                 s.fail(new IOException(closeReason));
             }
         }
@@ -438,6 +478,7 @@ public final class Http2 implements AutoCloseable {
             throw new ProtocolError(PROTOCOL_ERROR, "bad HEADERS padding");
         }
         ByteArrayOutputStream block = new ByteArrayOutputStream();
+        MemoryBudget.Room headerMemory = memory.part();
         block.write(p, off, len);
         int f = flags;
         while ((f & END_HEADERS) == 0) {
@@ -449,12 +490,21 @@ public final class Http2 implements AutoCloseable {
             if (ctype != CONTINUATION || cid != sid || clen > OUR_MAX_FRAME_BYTES) {
                 throw new ProtocolError(PROTOCOL_ERROR, "expected CONTINUATION");
             }
-            block.writeBytes(in.readNBytes(clen));
+            for (int left = clen; left > 0; ) {
+                headerMemory.resize((long) COPIES_OF_A_BLOCK * (block.size() + CONTINUATION_READ_BYTES));
+                byte[] part = in.readNBytes(Math.min(left, CONTINUATION_READ_BYTES));
+                if (part.length == 0) {
+                    throw new EOFException();
+                }
+                block.writeBytes(part);
+                left -= part.length;
+            }
             if (block.size() > MAX_HEADER_LIST_BYTES * 2) {
                 throw new ProtocolError(PROTOCOL_ERROR, "header block too large");
             }
             f = head[4] & 0xff;
         }
+        headerMemory.resize(Math.min((long) block.size() * MOST_BYTES_FOR_ONE, MOST_BYTES_FOR_HEADERS));
         List<Hpack.Field> fields;
         try {
             fields = decoder.decode(block.toByteArray());
@@ -462,6 +512,7 @@ public final class Http2 implements AutoCloseable {
             throw new ProtocolError(COMPRESSION_ERROR, e.getMessage());
         }
         boolean end = (flags & END_STREAM) != 0;
+        headerMemory.resize(0);
         Stream s = receiving(sid);
         if (s == null) {
             if (!server || sid % 2 == 0 || sid <= lastPeerStream) {
@@ -471,7 +522,7 @@ public final class Http2 implements AutoCloseable {
                 throw new ProtocolError(PROTOCOL_ERROR, "bad stream id " + sid);
             }
             lastPeerStream = sid;
-            if (Math.max(streams.size(), runningHandlers.get()) >= MAX_STREAMS || closed) {
+            if (Math.max(streams.size(), runningHandlers.get()) >= MAX_STREAMS) {
                 writeLock.lock();
                 try {
                     frame(RST_STREAM, 0, sid, int31(REFUSED_STREAM));
@@ -483,7 +534,9 @@ public final class Http2 implements AutoCloseable {
             }
             Stream ns = new Stream(sid);
             ns.requestHeaders = fields;
-            streams.put(sid, ns);
+            openHeaderBytes.addAndGet(ns.headerBytes());
+            holdOpen();
+            add(ns);
             if (end) {
                 ns.endRemote();
             }
@@ -522,6 +575,8 @@ public final class Http2 implements AutoCloseable {
             runningHandlers.decrementAndGet();
             s.ended.complete(null);
             s.discardUnread();
+            openHeaderBytes.addAndGet(-s.headerBytes());
+            holdLess();
             closeWhenDrained();
         }
     }
@@ -542,6 +597,7 @@ public final class Http2 implements AutoCloseable {
         if (connRecvUnacked.addAndGet(p.length) > RECV_WINDOW_BYTES) {
             throw new ProtocolError(FLOW_CONTROL_ERROR, "the peer sent past the connection window");
         }
+        holdOpen();
         Stream s = receiving(sid);
         if (s == null) {
             connectionConsumed(p.length);
@@ -561,11 +617,14 @@ public final class Http2 implements AutoCloseable {
         if (closed) {
             return;
         }
-        long total = connConsumed.addAndGet(n);
-        if (total < RECV_WINDOW_BYTES / 4 || !connConsumed.compareAndSet(total, 0)) {
+        int enough = RECV_WINDOW_BYTES / 4;
+        long total = n + connConsumed.getAndUpdate(before -> before + n < enough ? before + n : 0);
+        if (total < enough) {
+            holdOpen();
             return;
         }
         connRecvUnacked.addAndGet(-total);
+        holdOpen();
         writeLock.lock();
         try {
             frame(WINDOW_UPDATE, 0, 0, int31(total));
@@ -575,7 +634,40 @@ public final class Http2 implements AutoCloseable {
         }
     }
 
+    // Several threads may change what is open at the same time.
+    private void holdOpen() throws IOException {
+        long held;
+        do {
+            held = openBytes();
+            openMemory.resize(held);
+        } while (held != openBytes());
+    }
+
+    private void holdLess() {
+        try {
+            holdOpen();
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "the connection ended before its last request", e);
+        }
+    }
+
+    // What has not been read yet and the headers of open requests, of which small amounts do not count.
+    private long openBytes() {
+        long unread = Math.max(0, connRecvUnacked.get() - connConsumed.get()) / MemoryBudget.SMALL_BYTES * MemoryBudget.SMALL_BYTES;
+        long headers = openHeaderBytes.get();
+        return unread + (headers > ORDINARY_HEADER_BYTES ? headers : 0);
+    }
+
     private void goAway(int code, String msg) {
+        // A write that the other side never reads holds the lock until the connection is cut.
+        if (!Interruptible.inTime(Closing.GOODBYE_LIMIT, () -> sendGoAway(code))) {
+            LOG.fine("the peer stopped reading, so its HTTP/2 connection is cut");
+        }
+        closeReason = msg;
+        shutdown();
+    }
+
+    private void sendGoAway(int code) {
         writeLock.lock();
         try {
             byte[] p = new byte[8];
@@ -588,8 +680,6 @@ public final class Http2 implements AutoCloseable {
         } finally {
             writeLock.unlock();
         }
-        closeReason = msg;
-        shutdown();
     }
 
     private void shutdown() {
@@ -602,11 +692,8 @@ public final class Http2 implements AutoCloseable {
         synchronized (windowLock) {
             windowLock.notifyAll();
         }
-        try {
-            socket.close();
-        } catch (IOException ex) {
-            LOG.log(Level.FINEST, "close failed", ex);
-        }
+        Closing.quietly(socket);
+        memory.close();
         closedFuture.complete(null);
     }
 
@@ -634,6 +721,8 @@ public final class Http2 implements AutoCloseable {
         private final ArrayDeque<byte[]> chunks = new ArrayDeque<>();
         private boolean remoteEnded;
         private IOException failure;
+        // Set once unread body bytes were thrown away, so a cut body never looks complete.
+        private boolean hasDiscarded;
         private int unacked;
         private int unread;
         private final InputStream input = new StreamInput();
@@ -652,19 +741,17 @@ public final class Http2 implements AutoCloseable {
 
         /** Waits for the response headers, on the client side. */
         public List<Hpack.Field> responseHeaders() throws IOException {
-            try {
-                return responseHeaders.get();
-            } catch (java.util.concurrent.ExecutionException e) {
-                throw e.getCause() instanceof IOException io ? io : new IOException(e.getCause());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("interrupted");
-            }
+            return Interruptible.answer(responseHeaders);
         }
 
         /** The trailers that ended the stream, or an empty list when there were none. */
         public List<Hpack.Field> trailers() {
             return trailers.getNow(List.of());
+        }
+
+        /** Lets the connection of this stream use all of the memory for requests, because its client has signed in. */
+        public void signedIn() {
+            memory.signedIn();
         }
 
         public InputStream input() {
@@ -721,12 +808,10 @@ public final class Http2 implements AutoCloseable {
                             sendWindow -= n;
                             break;
                         }
-                        try {
+                        Interruptible.call(() -> {
                             windowLock.wait(1000);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException("interrupted");
-                        }
+                            return null;
+                        });
                     }
                 }
                 boolean last = end && n == len;
@@ -811,11 +896,16 @@ public final class Http2 implements AutoCloseable {
             }
         }
 
+        private long headerBytes() {
+            return requestHeaders.stream().mapToLong(field -> FIELD_BYTES + field.name().length() + field.value().length()).sum();
+        }
+
         // Returns the connection's flow control credit for body bytes nobody will read.
         private void discardUnread() {
             int left;
             synchronized (this) {
                 left = unread;
+                hasDiscarded |= left > 0;
                 unread = 0;
                 chunks.clear();
                 if (failure == null) {
@@ -890,18 +980,16 @@ public final class Http2 implements AutoCloseable {
                         if (cur != null) {
                             continue;
                         }
-                        if (remoteEnded) {
+                        if (remoteEnded && !hasDiscarded) {
                             return -1;
                         }
                         if (failure != null) {
                             throw failure;
                         }
-                        try {
+                        Interruptible.call(() -> {
                             Stream.this.wait();
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException("interrupted");
-                        }
+                            return null;
+                        });
                     }
                 }
                 int n = Math.min(len, cur.length - pos);

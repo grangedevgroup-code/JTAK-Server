@@ -1,6 +1,10 @@
 import { field, h, kv, message, panel } from "../dom.js";
+import { saveFile } from "../download.js";
 import { fmtTime } from "../format.js";
 import { api, session } from "../session.js";
+
+const UNTRUSTED =
+  "ATAK enrolls by code only with a server that a public certificate authority vouches for, so with this address the code ends with \"The TAK Server's identity could not be verified\". Use a connection package instead, which brings this server's own certificate, or turn on Let's Encrypt on the Security and LDAP page and connect by that name.";
 
 export async function pageConnect() {
   const c = await api("GET", "/api/connect");
@@ -23,9 +27,7 @@ export async function pageConnect() {
       "button",
       {
         type: "button",
-        onclick: () => {
-          location.href = link(kind);
-        },
+        onclick: () => saveFile(link(kind)),
       },
       label,
     );
@@ -168,6 +170,7 @@ function qrPanel(pick, host) {
           "div",
           null,
           h("p", null, notes[kind]),
+          kind === "atak" && !r.trusted ? message("notice", UNTRUSTED) : null,
           h("p", { class: "mono" }, kind === "atak" ? r.text.replace(/token=[^&]+/, "token=(hidden)") : r.text),
         ),
       );

@@ -1,22 +1,24 @@
 package org.jtak.agent;
 
 import org.jtak.util.Json;
+import org.jtak.util.LimitedStream;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.GroupPrincipal;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipalLookupService;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -86,7 +88,7 @@ public final class AgentFiles {
         }
     }
 
-    private static void perms(Path p, String mode, GroupPrincipal group) throws IOException {
+    static void perms(Path p, String mode, GroupPrincipal group) throws IOException {
         PosixFileAttributeView v =
                 Files.getFileAttributeView(
                         p, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
@@ -147,25 +149,12 @@ public final class AgentFiles {
     public String stage(InputStream in, long limit) throws IOException {
         Path tmp = Files.createTempFile(staged(), ".up-", ".tmp");
         try {
-            long n = 0;
             try (var out = Files.newOutputStream(tmp)) {
-                byte[] buf = new byte[64 * 1024];
-                int r;
-                while ((r = in.read(buf)) > 0) {
-                    n += r;
-                    if (n > limit) {
-                        throw new IOException("the upload is larger than the limit");
-                    }
-                    out.write(buf, 0, r);
-                }
+                new LimitedStream(in, limit).transferTo(out);
             }
             String name = Agent.sha256(tmp) + ".jar";
             Path dest = staged().resolve(name);
-            try {
-                Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
-            } catch (FileAlreadyExistsException e) {
-                Files.deleteIfExists(tmp);
-            }
+            Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             return name;
         } finally {
             Files.deleteIfExists(tmp);
@@ -202,29 +191,22 @@ public final class AgentFiles {
         }
     }
 
+    /** The file of one answer and when it was written. */
+    private record Answer(Path file, FileTime written) {
+    }
+
     void trimResults(int keep) throws IOException {
-        List<Path> all = new ArrayList<>();
-        try (DirectoryStream<Path> ds = Files.newDirectoryStream(results(), "*.json")) {
-            for (Path p : ds) {
-                if (!p.getFileName().toString().equals("agent.json")) {
-                    all.add(p);
+        List<Answer> answers = new ArrayList<>();
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(results(), "*.json")) {
+            for (Path file : files) {
+                if (!file.getFileName().toString().equals("agent.json")) {
+                    answers.add(new Answer(file, Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS)));
                 }
             }
         }
-        if (all.size() <= keep) {
-            return;
-        }
-        all.sort((a, b) -> {
-            try {
-                return Files.getLastModifiedTime(a, LinkOption.NOFOLLOW_LINKS)
-                        .compareTo(Files.getLastModifiedTime(b, LinkOption.NOFOLLOW_LINKS));
-            } catch (IOException e) {
-                // Files whose times cannot be read keep their current order.
-                return 0;
-            }
-        });
-        for (Path p : all.subList(0, all.size() - keep)) {
-            Files.deleteIfExists(p);
+        answers.sort(Comparator.comparing(Answer::written));
+        for (Answer old : answers.subList(0, Math.max(0, answers.size() - keep))) {
+            Files.deleteIfExists(old.file());
         }
     }
 }

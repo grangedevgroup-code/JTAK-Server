@@ -40,7 +40,7 @@ public final class Repeated implements java.io.Closeable {
         }
         Map<String, Object> rec = Json.map("uid", e.uid, "type", e.type, "callsign", e.callsign(), "xml", e.toXmlString(),
                 "groups", new ArrayList<>(m.groups), "everyone", m.everyone, "lifetimeSec", life,
-                "creator", creator == null ? "" : creator, "created", Instant.now().toString());
+                "creator", creator, "created", Instant.now().toString());
         db.put(e.uid, rec);
         LOG.info("message will be repeated uid=" + e.uid + " by " + creator);
         return rec;

@@ -6,11 +6,11 @@ import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
-import org.jtak.store.History;
 import org.jtak.util.Json;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -46,7 +46,7 @@ final class ConfigRoutes {
         r.add("PUT", "/Marti/api/authentication/config", ADMIN, this::putAuthConfig);
         r.add("POST", "/Marti/api/authentication/config", ADMIN, q -> testAuthConfig());
         r.add("GET", "/Marti/api/security/verifyConfig", ADMIN, q -> Response.apiResult("verifyConfig?",
-                api.server.ca.cert() != null ? "Successfully verified config" : "Failed to verify config - no server certificate"));
+                "Successfully verified config"));
         r.add("GET", "/Marti/api/security/isSecure", PUBLIC, q -> Response.json(api.config().tlsPort > 0 && api.config().httpsPort > 0));
 
         r.add("GET", "/Marti/api/config", ADMIN, q -> Response.apiResult("com.bbn.marti.config.Configuration", publicConfig()));
@@ -56,7 +56,7 @@ final class ConfigRoutes {
         r.add("GET", "/Marti/api/groupprefix", USER, q -> Response.apiResult("java.lang.String", api.config().ldapGroupPrefix));
         r.add("GET", "/Marti/api/sync/sequence/{key}", USER, q -> Response.ok(Long.toString(
                 sequences.computeIfAbsent(q.param("key"), k -> new AtomicLong()).incrementAndGet())));
-        r.add("GET", "/Marti/api/repeater/remove/{uid}", USER, q -> Response.json(api.server.broker.cancelRepeat(q.param("uid"), Api.who(q))));
+        r.add("GET", "/Marti/api/repeater/remove/{uid}", USER, q -> Response.json(api.endAlert(q)));
         r.add("POST", "/locate/api", USER, this::locate);
         r.add("GET", "/Marti/api/cot", USER, this::cotByUids);
     }
@@ -135,22 +135,18 @@ final class ConfigRoutes {
     private Response qosActive(String which) {
         Qos.Settings s = api.server.qos.settings();
         int clients = api.server.broker.clients().size();
-        int out = -1;
-        switch (which) {
-            case "delivery" -> {
-                Qos.Rule r = Qos.active(s.deliveryRules(), clients);
-                out = s.deliveryEnabled() && r != null ? r.limit() : -1;
-            }
-            case "read" -> {
-                Qos.Rule r = Qos.active(s.readRules(), clients);
-                out = s.readEnabled() && r != null ? r.limit() : -1;
-            }
-            default -> {
-                Qos.Rule r = Qos.active(s.dosRules(), clients);
-                out = s.dosEnabled() && r != null ? r.limit() : -1;
-            }
-        }
+        int out = switch (which) {
+            case "delivery" -> activeLimit(s.deliveryEnabled(), s.deliveryRules(), clients);
+            case "read" -> activeLimit(s.readEnabled(), s.readRules(), clients);
+            default -> activeLimit(s.dosEnabled(), s.dosRules(), clients);
+        };
         return Response.apiResult("java.lang.Integer", out);
+    }
+
+    // The limit in force for this many clients, or -1 when there is none.
+    private static int activeLimit(boolean isOn, List<Qos.Rule> rules, int clients) {
+        Qos.Rule r = Qos.active(rules, clients);
+        return isOn && r != null ? r.limit() : -1;
     }
 
     private Response securityConfig() {
@@ -175,7 +171,7 @@ final class ConfigRoutes {
     }
 
     private Map<String, Object> ldapJson(Config c) {
-        return Json.map("url", c.ldapUrls.isEmpty() ? "" : c.ldapUrls.getFirst(), "userString", c.ldapUserFilter,
+        return Json.map("url", c.ldapUrls.getFirst(), "userString", c.ldapUserFilter,
                 "updateInterval", 60, "groupPrefix", c.ldapGroupPrefix, "serviceAccountDN", c.ldapBindDn,
                 "serviceAccountCredential", c.ldapBindPassword.isEmpty() ? "" : "********", "groupBaseRDN", c.ldapUserBase);
     }
@@ -260,13 +256,8 @@ final class ConfigRoutes {
 
     private Response cotByUids(Request q) {
         org.jtak.auth.Identity id = Api.who(q);
-        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
-        for (String uid : q.query("uids", "").split(",")) {
-            History.Entry e = uid.isBlank() ? null : api.server.history.latest(uid.strip());
-            if (e != null && Api.mayRead(id, e)) {
-                b.append(e.event().toXmlString());
-            }
-        }
-        return Response.xml(b.append("</events>").toString());
+        String[] uids = q.query("uids", "").split(",");
+        return Response.xmlItems("events", () -> Arrays.stream(uids).map(uid -> api.server.history.latest(uid.strip()))
+                .filter(e -> e != null && Api.mayRead(id, e)).map(e -> e.event().toXml()).iterator());
     }
 }

@@ -1,15 +1,13 @@
 package org.jtak.core;
 
 import org.jtak.store.Collection;
+import org.jtak.util.Digests;
 import org.jtak.util.Json;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -18,10 +16,14 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** Data sync missions, their stored CoT and signed mission tokens. */
 public final class Missions implements java.io.Closeable {
@@ -177,12 +179,37 @@ public final class Missions implements java.io.Closeable {
         return db.get(k);
     }
 
+    /** Puts a mission below another one, or below none when the parent name is empty, and refuses a circle of missions. */
+    public synchronized Map<String, Object> setParent(String name, String parentName) {
+        Set<String> passed = new HashSet<>(Set.of(key(name)));
+        for (String above = parentName; !above.isEmpty(); above = parentOf(above)) {
+            if (!passed.add(key(above))) {
+                throw new MissionException(400, "that would make a loop of parent missions");
+            }
+        }
+        return update(name, m -> m.put("parent", parentName));
+    }
+
+    private String parentOf(String name) {
+        Map<String, Object> m = get(name);
+        return m == null ? "" : Json.str(m, "parent", "");
+    }
+
     /** Saves a mission map under its own name, replacing any mission with the same key. */
     public synchronized Map<String, Object> put(Map<String, Object> m) {
         String k = key(Json.str(m, "name", ""));
         db.put(k, m);
         version.incrementAndGet();
         return db.get(k);
+    }
+
+    /** Saves a new mission, or returns false and changes nothing when the name is taken. */
+    public synchronized boolean putIfNew(Map<String, Object> m) {
+        if (exists(Json.str(m, "name", ""))) {
+            return false;
+        }
+        put(m);
+        return true;
     }
 
     /** A counter that changes whenever any mission is saved or deleted. */
@@ -363,6 +390,21 @@ public final class Missions implements java.io.Closeable {
         return find(list(m, "items"), "uid", uid);
     }
 
+    /** The mission's link to outside data with this uid. */
+    public static Map<String, Object> link(Map<String, Object> m, String uid) {
+        for (Map<String, Object> link : list(m, "externalData")) {
+            if (linkUid(link).equals(uid)) {
+                return link;
+            }
+        }
+        return null;
+    }
+
+    /** The uid of a link to outside data, which older versions saved as its id. */
+    public static String linkUid(Map<String, Object> link) {
+        return Json.str(link, "uid", Json.str(link, "id", ""));
+    }
+
     /** Records a change with the next sequence number, keeping the newest changes only. */
     public static void addChange(Map<String, Object> m, Map<String, Object> change) {
         long seq = Json.num(m, "nextSeq", 0) + 1;
@@ -429,13 +471,7 @@ public final class Missions implements java.io.Closeable {
     }
 
     private byte[] hmac(String body) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(tokenKey, "HmacSHA256"));
-            return mac.doFinal(body.getBytes(StandardCharsets.UTF_8));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.hmacSha256(tokenKey, body.getBytes(StandardCharsets.UTF_8));
     }
 
     /** True for reports and for the checklist template container, which stay however long nobody edits them. */
@@ -446,7 +482,13 @@ public final class Missions implements java.io.Closeable {
 
     /** True when a mission lists content with this hash. */
     public boolean listsContent(String hash) {
-        return db.values().stream().anyMatch(m -> find(list(m, "contents"), "hash", hash) != null);
+        return listedContent().contains(hash);
+    }
+
+    /** The hashes of all files that missions list, with those of archived missions that can still be restored. */
+    public synchronized Set<String> listedContent() {
+        Stream<Map<String, Object>> all = Stream.concat(db.values().stream(), archive.values().stream().map(a -> Json.obj(a, "mission")));
+        return all.flatMap(m -> list(m, "contents").stream()).map(c -> Json.str(c, "hash", "")).collect(Collectors.toSet());
     }
 
     /** Deletes missions past their expiration time or idle longer than the given days, keeping those without a readable date. */

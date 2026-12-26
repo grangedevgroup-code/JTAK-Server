@@ -5,6 +5,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import org.jtak.util.MemoryBudget;
 
 /** MQTT 3.1 and 3.1.1 packet framing, fields and topic matching. */
 public final class Packets {
@@ -37,7 +38,8 @@ public final class Packets {
     public record Message(String topic, byte[] payload, String client) {
     }
 
-    static Packet read(InputStream in, int limit) throws IOException {
+    static Packet read(InputStream in, int limit, MemoryBudget.Room memory) throws IOException {
+        memory.holdOne(0);
         int h = in.read();
         if (h < 0) {
             throw new EOFException();
@@ -61,7 +63,7 @@ public final class Packets {
         if (n > limit) {
             throw new IOException("mqtt: packet too large");
         }
-        byte[] body = in.readNBytes(n);
+        byte[] body = memory.read(in, n);
         if (body.length != n) {
             throw new EOFException();
         }

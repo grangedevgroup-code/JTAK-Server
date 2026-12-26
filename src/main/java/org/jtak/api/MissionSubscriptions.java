@@ -188,9 +188,7 @@ final class MissionSubscriptions {
     Response setSubscriptionRoles(Request q, MissionRoutes.Target t, String body) {
         Map<String, Object> m = missions.load(q, t);
         missions.require(q, m, "MISSION_SET_ROLE");
-        if (!(Json.parse(body) instanceof List<?> raw)) {
-            return MissionRoutes.error(400, "expected a JSON list of mission subscriptions");
-        }
+        List<?> raw = (List<?>) Json.parse(body);
         List<String[]> changes = new ArrayList<>();
         for (Object o : raw) {
             if (!(o instanceof Map<?, ?> e)) {
@@ -307,7 +305,7 @@ final class MissionSubscriptions {
         if (hidden) {
             return "";
         }
-        return api.server.broker.byUid(uid) != null ? "Connected" : "Disconnected";
+        return api.isConnected(uid) ? "Connected" : "Disconnected";
     }
 
     Response token(Request q, MissionRoutes.Target t) {

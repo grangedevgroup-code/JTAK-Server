@@ -24,9 +24,7 @@ public final class LogFile extends Handler {
         this.file = file.toAbsolutePath();
         this.limit = limit;
         this.keep = Math.max(0, keep);
-        if (this.file.getParent() != null) {
-            Files.createDirectories(this.file.getParent());
-        }
+        Files.createDirectories(this.file.getParent());
         open();
     }
 
@@ -37,10 +35,18 @@ public final class LogFile extends Handler {
 
     // A log that cannot be rotated keeps growing, so no message is lost.
     private void tryToRotate() {
+        attempt(this::rotate, "could not start a new log file", ErrorManager.GENERIC_FAILURE);
+    }
+
+    private interface FileAction {
+        void run() throws IOException;
+    }
+
+    private void attempt(FileAction action, String problem, int kind) {
         try {
-            rotate();
-        } catch (IOException e) {
-            reportError("could not start a new log file", e, ErrorManager.GENERIC_FAILURE);
+            action.run();
+        } catch (IOException | UncheckedIOException e) {
+            reportError(problem, e, kind);
         }
     }
 
@@ -71,39 +77,28 @@ public final class LogFile extends Handler {
         if (!isLoggable(r) || out == null) {
             return;
         }
-        try {
-            byte[] b = getFormatter().format(r).getBytes(StandardCharsets.UTF_8);
-            if (size > 0 && size + b.length > limit) {
-                tryToRotate();
-            }
-            out.write(b);
-            out.flush();
-            size += b.length;
-        } catch (IOException | UncheckedIOException e) {
-            reportError("could not write the log file", e, ErrorManager.WRITE_FAILURE);
-        }
+        attempt(() -> write(getFormatter().format(r)), "could not write the log file", ErrorManager.WRITE_FAILURE);
     }
 
-    @Override
-    public synchronized void flush() {
-        try {
-            if (out != null) {
-                out.flush();
-            }
-        } catch (IOException e) {
-            reportError("could not flush the log file", e, ErrorManager.FLUSH_FAILURE);
+    private void write(String line) throws IOException {
+        byte[] b = line.getBytes(StandardCharsets.UTF_8);
+        if (size > 0 && size + b.length > limit) {
+            tryToRotate();
         }
+        out.write(b);
+        size += b.length;
+    }
+
+    /** Does nothing, because every line goes straight to the file. */
+    @Override
+    public void flush() {
     }
 
     @Override
     public synchronized void close() {
-        try {
-            if (out != null) {
-                out.close();
-                out = null;
-            }
-        } catch (IOException e) {
-            reportError("could not close the log file", e, ErrorManager.CLOSE_FAILURE);
+        if (out != null) {
+            attempt(out::close, "could not close the log file", ErrorManager.CLOSE_FAILURE);
+            out = null;
         }
     }
 }

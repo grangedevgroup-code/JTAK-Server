@@ -81,4 +81,26 @@ class UploadParsingTest {
             files.close();
         }
     }
+
+    @Test
+    void aFormWithoutPartsIsEmpty() throws IOException {
+        Multipart m = form("--line--\r\n");
+        assertNull(m.next());
+        assertNull(m.next(), "the end was not remembered");
+    }
+
+    @Test
+    void boundaryLinesAreReadStrictly() throws IOException {
+        assertEquals("f", form("--line \t\r\nContent-Disposition: form-data; name=f\r\n\r\n\r\n--line--").next().name);
+        for (String end : List.of("-x\r\n", "\rx", "x\n", "")) {
+            assertThrows(Multipart.FormatException.class, () -> form("--line" + end).next(), end);
+        }
+    }
+
+    @Test
+    void quotedValuesAreReadAsBrowsersWriteThem() throws IOException {
+        assertEquals("a\"b;c.txt", form("--line\r\nContent-Disposition: \"form; data\"; name=f; filename=\"a\\\"b;c.txt\"\r\n\r\n\r\n--line--").next().filename);
+        java.util.Map<String, String> boundaries = java.util.Map.of("a", "a", "\"a;b\"", "a;b", "\"", "\"", "\"a", "\"a", "a\"", "a\"");
+        boundaries.forEach((written, meant) -> assertEquals(meant, Multipart.boundary("multipart/form-data; boundary=" + written), written));
+    }
 }

@@ -1,6 +1,7 @@
 import { field, flash, h, kv } from "../dom.js";
 import { fmtAgo, fmtPos, fmtTime } from "../format.js";
-import { api, session } from "../session.js";
+import { keepFresh } from "../refresh.js";
+import { api, requireAccepted, session } from "../session.js";
 import { store, stored } from "../storage.js";
 
 export function pageMap() {
@@ -15,6 +16,8 @@ export function pageMap() {
     fmtTime: fmtTime,
     fmtAgo: fmtAgo,
     fmtPos: fmtPos,
+    keepFresh: keepFresh,
+    requireAccepted: requireAccepted,
     userName: session.me.name,
     isAdmin: session.me.admin,
   });

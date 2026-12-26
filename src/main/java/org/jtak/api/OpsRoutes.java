@@ -1,18 +1,19 @@
 package org.jtak.api;
 
-import org.jtak.AdminRequests;
 import org.jtak.Config;
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
-import org.jtak.store.DataFolderLock;
 import org.jtak.store.History;
+import org.jtak.store.Restore;
+import org.jtak.util.Folders;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -26,7 +27,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -37,6 +39,7 @@ import static org.jtak.api.Api.USER;
 
 /** CoT search and export, retention, LDAP testing, backups, API tokens and metrics. */
 final class OpsRoutes {
+    private static final Logger LOG = Logger.getLogger(OpsRoutes.class.getName());
     // Event searches cover at most a month and return 1000 rows unless asked for more, up to 20000.
     private static final java.time.Duration MAX_SEARCH_RANGE = java.time.Duration.ofDays(31);
     private static final int DEFAULT_SEARCH_ROWS = 1000;
@@ -125,8 +128,7 @@ final class OpsRoutes {
                 }
                 b.append('}');
             }
-            b.append(' ').append(value == Math.rint(value) && Math.abs(value) < 1e15 ? Long.toString((long) value)
-                    : Double.toString(value)).append('\n');
+            b.append(' ').append(org.jtak.util.Numbers.text(value)).append('\n');
         }
     }
 
@@ -178,14 +180,12 @@ final class OpsRoutes {
         }
         p.metric("jvm_gc_collections_total", "counter", "Completed garbage collections.", gcCount);
         p.metric("jvm_gc_seconds_total", "counter", "Time spent in garbage collection.", gcMillis / 1000.0);
-        if (java.lang.management.ManagementFactory.getOperatingSystemMXBean()
-                instanceof com.sun.management.OperatingSystemMXBean os) {
-            p.metric("process_cpu_seconds_total", "counter", "Total user and system CPU time spent in seconds.",
-                    os.getProcessCpuTime() / 1e9);
-            p.metric(pre + "system_memory_total_bytes", "gauge", "Total system memory.", os.getTotalMemorySize());
-            p.metric(pre + "system_memory_free_bytes", "gauge", "Free system memory.", os.getFreeMemorySize());
-        }
-        double load = java.lang.management.ManagementFactory.getOperatingSystemMXBean().getSystemLoadAverage();
+        var os = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.OperatingSystemMXBean.class);
+        p.metric("process_cpu_seconds_total", "counter", "Total user and system CPU time spent in seconds.",
+                os.getProcessCpuTime() / 1e9);
+        p.metric(pre + "system_memory_total_bytes", "gauge", "Total system memory.", os.getTotalMemorySize());
+        p.metric(pre + "system_memory_free_bytes", "gauge", "Free system memory.", os.getFreeMemorySize());
+        double load = os.getSystemLoadAverage();
         if (load >= 0) {
             p.metric(pre + "system_load1", "gauge", "One minute load average.", load);
         }
@@ -199,8 +199,8 @@ final class OpsRoutes {
     }
 
     private static Query query(Request q) {
-        Instant to = MartiRoutes.parseTime(q.query("to"), Instant.now());
-        Instant from = MartiRoutes.parseTime(q.query("from"), to.minus(Duration.ofHours(24)));
+        Instant to = Api.requestTime(q.query("to"), Instant.now());
+        Instant from = Api.requestTime(q.query("from"), to.minus(Duration.ofHours(24)));
         if (from.isBefore(to.minus(MAX_SEARCH_RANGE))) {
             from = to.minus(MAX_SEARCH_RANGE);
         }
@@ -222,7 +222,7 @@ final class OpsRoutes {
                 && (s.uid.isEmpty() || Json.str(rec, "uid", "").equals(s.uid))
                 && Api.mayReadRecord(id, rec)
                 && (s.callsign.isEmpty() || hasCallsign(rec, s.callsign));
-        return api.server.history.search(s.from, s.to, f, s.limit);
+        return api.server.history.search(s.from, s.to, f, s.limit, q.memory());
     }
 
     private static boolean hasCallsign(Map<String, Object> rec, String wanted) {
@@ -245,15 +245,7 @@ final class OpsRoutes {
         List<History.Entry> hits = find(q, query(q));
         String stamp = LocalDate.now(ZoneOffset.UTC).toString();
         return switch (format) {
-            case "xml" -> {
-                StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<events>\n");
-                for (History.Entry e : hits) {
-                    b.append(e.event().toXmlString()).append('\n');
-                }
-                b.append("</events>\n");
-                yield Response.bytes(200, "application/xml", b.toString().getBytes(StandardCharsets.UTF_8))
-                        .attachment("cot-" + stamp + ".xml");
-            }
+            case "xml" -> Response.xmlItems("events", () -> hits.stream().map(e -> e.event().toXml() + "\n").iterator()).attachment("cot-" + stamp + ".xml");
             case "csv" -> {
                 StringBuilder b = new StringBuilder("time,uid,callsign,type,lat,lon,hae\n");
                 for (History.Entry e : hits) {
@@ -271,38 +263,39 @@ final class OpsRoutes {
         };
     }
 
-    private static String csv(String s) {
-        if (s == null) {
-            return "";
-        }
+    static String csv(String s) {
         String v = s.replace("\"", "\"\"");
         if (!v.isEmpty() && "=+-@\t\r".indexOf(v.charAt(0)) >= 0) {
             v = "'" + v;
         }
-        return v.contains(",") || v.contains("\"") || v.contains("\n") ? "\"" + v + "\"" : v;
+        boolean needsQuotes = v.chars().anyMatch(c -> ",\"\n\r".indexOf(c) >= 0);
+        return needsQuotes ? "\"" + v + "\"" : v;
+    }
+
+    private record TrackPoint(Instant time, double lat, double lon, double hae) {
     }
 
     static String tracksKml(List<History.Entry> hits) {
-        Map<String, List<CotEvent>> byUid = new java.util.LinkedHashMap<>();
+        Map<String, List<TrackPoint>> byUid = new java.util.LinkedHashMap<>();
+        Map<String, String> names = new java.util.HashMap<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
-            if (org.jtak.util.Geo.isLatitude(ev.lat) && !(ev.lat == 0 && ev.lon == 0)) {
-                byUid.computeIfAbsent(ev.uid, k -> new ArrayList<>()).add(ev);
+            if (org.jtak.util.Geo.isOnGlobe(ev.lat, ev.lon) && !(ev.lat == 0 && ev.lon == 0)) {
+                byUid.computeIfAbsent(ev.uid, k -> new ArrayList<>()).add(new TrackPoint(ev.time, ev.lat, ev.lon, ev.hae));
+                names.put(ev.uid, ev.callsign().isEmpty() ? ev.uid : ev.callsign());
             }
         }
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<kml xmlns=\"http://www.opengis.net/kml/2.2\" xmlns:gx=\"http://www.google.com/kml/ext/2.2\">\n"
                 + "<Document><name>JTAK tracks</name>\n");
-        for (List<CotEvent> list : byUid.values()) {
-            CotEvent last = list.getLast();
-            b.append("<Placemark><name>").append(Xml.escape(last.callsign().isEmpty() ? last.uid : last.callsign()))
-                    .append("</name><gx:Track>");
-            for (CotEvent ev : list) {
-                b.append("<when>").append(ev.time).append("</when>");
+        for (Map.Entry<String, List<TrackPoint>> track : byUid.entrySet()) {
+            b.append("<Placemark><name>").append(Xml.escape(names.get(track.getKey()))).append("</name><gx:Track>");
+            for (TrackPoint point : track.getValue()) {
+                b.append("<when>").append(point.time).append("</when>");
             }
-            for (CotEvent ev : list) {
-                b.append("<gx:coord>").append(ev.lon).append(' ').append(ev.lat).append(' ')
-                        .append(ev.hae == CotEvent.UNKNOWN ? 0 : ev.hae).append("</gx:coord>");
+            for (TrackPoint point : track.getValue()) {
+                b.append("<gx:coord>").append(point.lon).append(' ').append(point.lat).append(' ')
+                        .append(point.hae == CotEvent.UNKNOWN ? 0 : point.hae).append("</gx:coord>");
             }
             b.append("</gx:Track></Placemark>\n");
         }
@@ -312,13 +305,13 @@ final class OpsRoutes {
     private Response kmlMasterSa(Request q) {
         Identity id = Api.who(q);
         long secago = Math.max(1, MartiRoutes.parseLong(q.query("secago"), 60));
-        Instant since = Instant.now().minusSeconds(secago);
+        Instant since = org.jtak.util.Times.secondsBefore(Instant.now(), secago);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document><name>JTAK positions</name>\n");
-        for (History.Entry e : api.server.history.latestAll()) {
+        for (History.Entry e : api.server.history.latestAll(q.memory())) {
             CotEvent ev = e.event();
             if (ev.time.isBefore(since) || !Api.mayRead(id, e)
-                    || !org.jtak.util.Geo.isLatitude(ev.lat) || !org.jtak.core.Broker.isSa(ev)) {
+                    || !org.jtak.util.Geo.isOnGlobe(ev.lat, ev.lon) || !org.jtak.core.Broker.isSa(ev)) {
                 continue;
             }
             b.append("<Placemark><name>").append(Xml.escape(ev.callsign().isEmpty() ? ev.uid : ev.callsign()))
@@ -363,30 +356,27 @@ final class OpsRoutes {
 
     // True for cached tiles, unfinished writes, the running server's own state and, when asked, file contents.
     private static boolean leftOutOfBackup(String rel, boolean withFiles) {
-        boolean runtimeState = rel.equals(DataFolderLock.FILE_NAME) || rel.startsWith(AdminRequests.FOLDER + "/");
         boolean blob = !withFiles && rel.startsWith("files/blobs/");
-        return runtimeState || blob || rel.startsWith("tiles/") || rel.endsWith(".tmp");
+        return blob || Restore.isLeftOut(rel) || rel.startsWith("tiles/") || rel.endsWith(".tmp");
     }
 
-    private static void writeBackup(Path data, boolean withFiles, OutputStream raw) throws IOException {
+    static void writeBackup(Path data, boolean withFiles, OutputStream raw) throws IOException {
         ZipOutputStream zip = new ZipOutputStream(raw);
-        List<Path> paths;
-        try (Stream<Path> s = Files.walk(data)) {
-            paths = s.filter(Files::isRegularFile).toList();
+        Folders.Found all = Folders.below(data);
+        if (!all.closed().isEmpty()) {
+            LOG.warning("the backup leaves out " + all.closed() + ", which JTAK Server may not open; if they hold its data, give them to its account");
         }
-        for (Path p : paths) {
+        for (Path p : all.files().stream().filter(Files::isRegularFile).toList()) {
             String rel = data.relativize(p).toString().replace('\\', '/');
             if (leftOutOfBackup(rel, withFiles)) {
                 continue;
             }
-            zip.putNextEntry(new ZipEntry(rel));
-            try {
-                Files.copy(p, zip);
-            } catch (java.nio.file.NoSuchFileException e) {
-                // A file deleted while the backup runs is left out of it.
-                continue;
-            } finally {
+            try (InputStream in = Files.newInputStream(p)) {
+                zip.putNextEntry(Restore.entry(p, rel));
+                in.transferTo(zip);
                 zip.closeEntry();
+            } catch (java.nio.file.NoSuchFileException e) {
+                LOG.log(Level.FINE, "the backup leaves out a file that was deleted meanwhile", e);
             }
         }
         zip.finish();

@@ -1,5 +1,11 @@
 package org.jtak.media;
 
+import org.jtak.auth.SignIn;
+import org.jtak.net.ConnectionGuard;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
+import org.jtak.util.MemoryBudget;
+
 import java.io.BufferedInputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -22,7 +28,6 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -37,6 +42,9 @@ public final class RtmpServer implements AutoCloseable {
     private static final int WINDOW_BYTES = 2_500_000;
     private static final int MAX_MESSAGE_BYTES = 16 << 20;
     private static final int MAX_SIGN_IN_BYTES = 64 << 10;
+    private static final int READ_AT_ONCE_BYTES = 64 << 10;
+    // The buffer of a message is copied while it grows and once more when the message is complete.
+    private static final int MESSAGE_COPIES = 3;
     private static final int MAX_PENDING_BYTES = 32 << 20;
     private static final int[] AAC_RATES = {
         96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
@@ -97,9 +105,9 @@ public final class RtmpServer implements AutoCloseable {
     public final Registry registry;
     public volatile RtspServer.Auth auth;
     // Caps connections and closes those that stall before they are ready.
-    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
+    public volatile ConnectionGuard guard = ConnectionGuard.uncapped();
     private final List<ServerSocket> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
-    private final Set<Socket> conns = ConcurrentHashMap.newKeySet();
+    private final Map<Socket, Conn> conns = new ConcurrentHashMap<>();
 
     public RtmpServer(Registry registry) {
         this.registry = registry;
@@ -112,15 +120,16 @@ public final class RtmpServer implements AutoCloseable {
         listeners.add(ss);
         Thread.ofPlatform().daemon().name("rtmp-accept-" + ss.getLocalPort()).start(() -> guard.accept(ss,
                 "RTMP port " + ss.getLocalPort(), Thread.ofPlatform().daemon().name("rtmp-conn"), s -> {
-                    conns.add(s);
                     try {
-                        new Conn(s).run();
+                        Conn c = new Conn(s);
+                        conns.put(s, c);
+                        c.run();
                     } catch (EOFException | java.net.SocketException e) {
                         LOG.finest("rtmp connection ended");
                     } catch (IOException | RuntimeException e) {
-                        LOG.log(Level.INFO, "rtmp connection from " + org.jtak.util.Hosts.remoteOf(s) + " ended: " + e.getMessage());
+                        LOG.log(Level.INFO, "rtmp connection from " + org.jtak.util.Hosts.remoteOf(s) + " ended: " + Failures.reason(e));
                     } finally {
-                        RtspServer.closeQuietly(s);
+                        Closing.quietly(s);
                         conns.remove(s);
                     }
                 }));
@@ -130,11 +139,14 @@ public final class RtmpServer implements AutoCloseable {
     @Override
     public void close() {
         for (ServerSocket l : listeners) {
-            RtspServer.closeQuietly(() -> guard.stop(l));
+            Closing.quietly(() -> guard.stop(l));
         }
-        for (Socket s : conns) {
-            RtspServer.closeQuietly(s);
-        }
+        conns.keySet().forEach(Closing::quietly);
+    }
+
+    /** Ends the connections of a user who signed in before the last change to the account. */
+    public void dropOutdated(String user) {
+        conns.values().stream().filter(c -> c.signIn.isOutdated(user)).forEach(c -> Closing.quietly(c.socket));
     }
 
     static int be24(byte[] b, int o) {
@@ -199,7 +211,7 @@ public final class RtmpServer implements AutoCloseable {
         long acked;
         String app = "";
         Map<String, String> query = Map.of();
-        String user = "";
+        volatile SignIn signIn = SignIn.NOBODY;
         Registry.Stream stream;
         String path = "";
         Avc video;
@@ -213,12 +225,18 @@ public final class RtmpServer implements AutoCloseable {
         boolean hasAudio;
         final List<Message> pending = new ArrayList<>();
         int pendingBytes;
+        final MemoryBudget.Holding memory;
+        // The bytes of messages that are not complete or not handled yet.
+        private long unfinishedBytes;
+        private long heldSteps;
+        private int lastMessageBytes;
         Instant started;
 
         Conn(Socket socket) throws IOException {
             this.socket = socket;
-            this.in = new BufferedInputStream(socket.getInputStream(), 64 << 10);
+            this.in = new BufferedInputStream(socket.getInputStream(), ConnectionGuard.BUFFER_BYTES);
             this.out = socket.getOutputStream();
+            this.memory = MemoryBudget.SERVER.holdingOfStranger(() -> Closing.quietly(socket));
         }
 
         void run() throws IOException {
@@ -229,11 +247,13 @@ public final class RtmpServer implements AutoCloseable {
                 socket.setSoTimeout(READ_TIMEOUT_MS);
                 while (true) {
                     Message m = readMessage();
+                    guard.heardFrom(socket);
                     if (!handle(m)) {
                         return;
                     }
                 }
             } finally {
+                memory.close();
                 if (stream != null) {
                     LOG.info("video stream stopped path=" + stream.name);
                     registry.unpublish(stream);
@@ -268,6 +288,8 @@ public final class RtmpServer implements AutoCloseable {
         }
 
         Message readMessage() throws IOException {
+            changeUnfinished(-lastMessageBytes);
+            lastMessageBytes = 0;
             while (true) {
                 int h = read(1)[0] & 0xff;
                 int format = h >> 6;
@@ -329,8 +351,13 @@ public final class RtmpServer implements AutoCloseable {
                 if (st.buf == null) {
                     st.buf = new java.io.ByteArrayOutputStream();
                 }
-                int n = Math.min(st.length - st.buf.size(), inChunk);
-                st.buf.writeBytes(read(n));
+                int left = Math.min(st.length - st.buf.size(), inChunk);
+                while (left > 0) {
+                    int n = Math.min(left, READ_AT_ONCE_BYTES);
+                    changeUnfinished(n);
+                    st.buf.writeBytes(read(n));
+                    left -= n;
+                }
                 if (received - acked >= WINDOW_BYTES) {
                     acked = received;
                     send(
@@ -342,9 +369,20 @@ public final class RtmpServer implements AutoCloseable {
                 }
                 if (st.buf.size() >= st.length) {
                     byte[] msg = st.buf.toByteArray();
-                    st.buf.reset();
+                    lastMessageBytes = msg.length;
+                    st.buf = null;
                     return new Message(st.type, st.ts & 0xffffffffL, st.streamId, msg);
                 }
+            }
+        }
+
+        // Asks for memory in steps, because a message arrives in many small pieces.
+        private void changeUnfinished(int bytes) throws IOException {
+            unfinishedBytes += bytes;
+            long steps = unfinishedBytes / MemoryBudget.SMALL_BYTES;
+            if (steps != heldSteps) {
+                memory.resize(steps * MemoryBudget.SMALL_BYTES * MESSAGE_COPIES);
+                heldSteps = steps;
             }
         }
 
@@ -484,14 +522,10 @@ public final class RtmpServer implements AutoCloseable {
                     RtspServer.Auth a = auth;
                     if (a != null) {
                         try {
-                            String name2 =
-                                    a.check(
-                                            q.getOrDefault("user", ""),
-                                            q.getOrDefault("pass", q.getOrDefault("password", "")),
-                                            true,
-                                            p,
-                                            org.jtak.util.Hosts.remoteOf(socket));
-                            user = name2 == null ? "" : name2;
+                            signIn = a.check(q.getOrDefault("user", ""), q.getOrDefault("pass", q.getOrDefault("password", "")), true, p,
+                                    org.jtak.util.Hosts.remoteOf(socket));
+                            guard.signedIn(socket);
+                            memory.signedIn();
                         } catch (RtspServer.Unauthorized | RtspServer.Forbidden e) {
                             status(sid, "error", "NetStream.Publish.Unauthorized", "sign in with ?user=NAME&pass=PASSWORD on the stream URL");
                             return false;
@@ -576,6 +610,8 @@ public final class RtmpServer implements AutoCloseable {
                     forward(p);
                 }
                 pending.clear();
+                changeUnfinished(-pendingBytes);
+                pendingBytes = 0;
             }
             forward(m);
         }
@@ -587,6 +623,7 @@ public final class RtmpServer implements AutoCloseable {
                 throw new IOException("the RTMP stream sent too much before its H.264 configuration");
             }
             pending.add(m);
+            changeUnfinished(m.data().length);
         }
 
         void startStream() {
@@ -601,14 +638,18 @@ public final class RtmpServer implements AutoCloseable {
                         .append(HexFormat.of().formatHex(aacConfig)).append("\r\na=control:trackID=1\r\n");
             }
             Sdp.Description desc = Sdp.parse(sdp.toString().getBytes(StandardCharsets.UTF_8));
-            stream = registry.publish(path, desc, user.isEmpty() ? "anonymous" : user, "rtmp " + org.jtak.util.Hosts.remoteOf(socket));
-            stream.setMeta("kick", (Runnable) () -> RtspServer.closeQuietly(socket));
+            stream = registry.publish(path, desc, signIn.user().isEmpty() ? "anonymous" : signIn.user(), "rtmp " + org.jtak.util.Hosts.remoteOf(socket));
+            stream.setMeta("kick", (Runnable) () -> Closing.quietly(socket));
+            // The account may have been shut out while the camera waited to start.
+            if (!signIn.isCurrent()) {
+                Closing.quietly(socket);
+            }
             LOG.info("video stream started path=" + stream.name + " user=" + stream.publisher + " protocol=rtmp");
         }
 
         void forward(Message m) {
             byte[] msg = m.data();
-            if (m.type() == MessageType.VIDEO && video != null && msg.length >= 5 && msg[1] == MEDIA_DATA) {
+            if (m.type() == MessageType.VIDEO && msg.length >= 5 && msg[1] == MEDIA_DATA) {
                 int cts = be24(msg, 2) << 8 >> 8;
                 boolean key = (msg[0] & 0xff) >> 4 == AVC_KEY_FRAME;
                 List<byte[]> nalus = new ArrayList<>();

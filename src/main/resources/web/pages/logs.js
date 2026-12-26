@@ -1,5 +1,7 @@
 import { btn, flash, h, panel, table } from "../dom.js";
+import { saveLargeFile } from "../download.js";
 import { fmtSize, fmtTime } from "../format.js";
+import { keepFresh } from "../refresh.js";
 import { route } from "../router.js";
 import { LIVE_REFRESH_MS, api } from "../session.js";
 
@@ -32,14 +34,13 @@ export async function pageLogs() {
     if (atEnd) pre.scrollTop = pre.scrollHeight;
   };
   await load();
-  const poll = setInterval(() => {
-    if (!document.body.contains(pre)) {
-      clearInterval(poll);
-      return;
-    }
-    load().catch(() => clearInterval(poll));
-  }, LIVE_REFRESH_MS);
-  return h("div", null, panel("Recent server events", h("div", { class: "body flush" }, pre)), await clientLogsPanel());
+  const notice = keepFresh(pre, LIVE_REFRESH_MS, load);
+  return h(
+    "div",
+    null,
+    panel("Recent server events", h("div", { class: "body flush" }, notice, pre)),
+    await clientLogsPanel(),
+  );
 }
 
 async function clientLogsPanel() {
@@ -85,9 +86,7 @@ async function clientLogsPanel() {
           "p",
           { class: "actions" },
           btn("Download all", {
-            onclick: () => {
-              location.href = "/Marti/ErrorLog?id=ALL";
-            },
+            onclick: () => saveLargeFile("/Marti/ErrorLog?id=ALL"),
           }),
         )
       : null,

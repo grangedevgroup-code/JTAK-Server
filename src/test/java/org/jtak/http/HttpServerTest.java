@@ -1,5 +1,6 @@
 package org.jtak.http;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -8,13 +9,21 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import javax.net.ssl.SSLSocket;
 
 import org.jtak.net.ConnectionGuard;
+import org.jtak.util.HeldMemory;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.TlsPair;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -24,6 +33,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HttpServerTest {
     private static final int MAX_BODY_BYTES = 1000;
+    private static final int LARGE_BYTES = 512 << 10;
+    private static final int REFUSED_BYTES = 32 << 20;
     private static final int MAX_MESSAGE_BYTES = 70_000;
     private static final int TIMEOUT_MS = 10_000;
     private static final String CLOSE = "Host: a\r\nConnection: close\r\n\r\n";
@@ -45,11 +56,22 @@ class HttpServerTest {
             case "/echo" -> echo(q);
             case "/ignored" -> Response.ok("ignored");
             case "/nothing" -> null;
+            case "/empty" -> Response.empty(204);
+            case "/unchanged" -> Response.empty(304);
             case "/broken" -> throw new IllegalStateException("broken on purpose");
             case "/refused" -> throw new HttpException(409, "refused on purpose");
             case "/file" -> file(false);
             case "/file-part" -> file(true);
+            case "/file-shrunk" -> shrunk();
             case "/stream" -> streamed();
+            case "/list" -> written(true);
+            case "/short", "/half" -> Response.written("text/plain", out -> {
+                if (q.path.equals("/half")) {
+                    out.write(1);
+                }
+                throw new HttpException(503, "no memory");
+            });
+            case "/changing" -> written(false);
             case "/socket" -> WebSocket.accept(q, new String[] {"tak", "cot"}, MAX_MESSAGE_BYTES, HttpServerTest::echoMessages);
             default -> Response.text(404, "no page");
         };
@@ -78,9 +100,31 @@ class HttpServerTest {
         }
     }
 
+    // A list, or a text whose writer writes less each time.
+    private static Response written(boolean isList) {
+        java.util.concurrent.atomic.AtomicInteger length = new java.util.concurrent.atomic.AtomicInteger(9);
+        try {
+            return isList ? Response.jsonItems(List.of(1, "two")) : Response.measured("text/plain", out -> out.write("measured!".getBytes(StandardCharsets.UTF_8), 0, length.getAndDecrement()));
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    // A part that ends after the end of the file, as when the file was cut in the meantime.
+    private static Response shrunk() {
+        Response r = file(true);
+        r.fileLength = 50;
+        return r;
+    }
+
     private static Response streamed() {
         Response r = new Response(200);
-        r.writer = out -> out.write("streamed".getBytes(StandardCharsets.UTF_8));
+        r.writer = out -> {
+            try (out) {
+                out.write(new byte[0]);
+                out.write("streamed".getBytes(StandardCharsets.UTF_8));
+            }
+        };
         return r;
     }
 
@@ -92,6 +136,31 @@ class HttpServerTest {
             } else {
                 socket.sendBinary(m.data());
             }
+        }
+    }
+
+    @Test
+    void anUnfinishedUploadCountsForTheClientThatSignedIn() throws Exception {
+        try (HttpServer large = HttpServer.plain("127.0.0.1", 0, q -> {
+            if (q.path.equals("/known")) {
+                q.signedIn();
+            }
+            return echo(q);
+        }, () -> 2L * LARGE_BYTES, ConnectionGuard.uncapped())) {
+            large.start();
+            unfinishedUpload(large, "/stranger", HeldMemory::assertHeldByStrangers);
+            unfinishedUpload(large, "/known", HeldMemory::assertHeldBySignedIn);
+        }
+    }
+
+    private interface HeldCheck {
+        void accept(long bytes) throws InterruptedException;
+    }
+
+    private static void unfinishedUpload(HttpServer to, String path, HeldCheck check) throws Exception {
+        try (Socket s = new Socket("127.0.0.1", to.port())) {
+            s.getOutputStream().write(ascii("POST " + path + " HTTP/1.1\r\nHost: x\r\nContent-Length: " + (LARGE_BYTES + 1) + "\r\n\r\n" + "x".repeat(LARGE_BYTES)));
+            check.accept(LARGE_BYTES);
         }
     }
 
@@ -124,6 +193,73 @@ class HttpServerTest {
         assertTrue(got.contains("ignored") && got.contains("404"), got);
         expect("GET /echo HTTP/1.0\r\n\r\n", "200 OK", "Connection: close");
         expect("GET /echo HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /missing HTTP/1.0\r\n\r\n", "200 OK", "no page");
+    }
+
+    /** A client of the first HTTP version does not know the lengths in front of the pieces. */
+    @Test
+    void bodiesWrittenWhileTheyAreSentReachEveryClient() throws Exception {
+        expect("GET /list HTTP/1.1\r\n" + CLOSE, "Transfer-Encoding: chunked", "[1,\"two\"]", "\r\n0\r\n\r\n");
+        String old = raw("GET /list HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+        assertTrue(old.contains("Connection: close") && old.endsWith("\r\n\r\n[1,\"two\"]") && !old.contains("chunked"), old);
+        assertEquals("", raw("GET /changing HTTP/1.1\r\nHost: a\r\n\r\nGET /echo HTTP/1.1\r\n" + CLOSE), "something was sent although the body became too short");
+    }
+
+    @Test
+    void aRefusalBeforeTheFirstByteOfTheBodyIsAnswered() throws Exception {
+        String got = raw("GET /short HTTP/1.1\r\nHost: a\r\n\r\nGET /echo HTTP/1.1\r\n" + CLOSE);
+        assertTrue(got.startsWith("HTTP/1.1 503") && got.contains("no memory") && !got.contains("chunked") && got.contains("GET {"), got);
+        assertFalse(raw("GET /half HTTP/1.1\r\nHost: a\r\n\r\nGET /echo HTTP/1.1\r\n" + CLOSE).contains("GET {"), "the next answer followed half a body");
+    }
+
+    /** Most clients read the answer once they have sent everything, and a closed connection would take it from them. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "TLSv1.2", "TLSv1.3"})
+    void aRefusedUploadIsAnsweredAfterItWasSent(String tls) throws Exception {
+        try (HttpServer secure = HttpServer.tls("127.0.0.1", 0, TlsPair.CONTEXT, HttpServer.ClientAuth.NONE, HttpServerTest::answer, () -> MAX_BODY_BYTES, ConnectionGuard.uncapped())) {
+            secure.start();
+            try (Socket s = client(tls, secure.port())) {
+                s.getOutputStream().write(ascii("POST /refused HTTP/1.1\r\nHost: x\r\nContent-Length: " + REFUSED_BYTES + "\r\n\r\n"));
+                s.getOutputStream().write(new byte[REFUSED_BYTES]);
+                String got = new String(s.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(got.startsWith("HTTP/1.1 409") && got.contains("refused on purpose"), got);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "TLSv1.2", "TLSv1.3"})
+    void aRefusedSocketMessageIsAnsweredAfterItWasSent(String tls) throws Exception {
+        try (HttpServer secure = HttpServer.tls("127.0.0.1", 0, TlsPair.CONTEXT, HttpServer.ClientAuth.NONE, HttpServerTest::answer, () -> MAX_BODY_BYTES, ConnectionGuard.uncapped())) {
+            secure.start();
+            try (Socket s = client(tls, secure.port())) {
+                DataInputStream in = frames(s, frame(0x82, new byte[REFUSED_BYTES]));
+                assertEquals(0x88, in.readUnsignedByte());
+                assertEquals(2, in.readUnsignedByte());
+                assertEquals(WebSocket.CLOSE_TOO_BIG, in.readUnsignedShort());
+            }
+        }
+    }
+
+    // A connection to the plain server, or with this version of TLS to the other one.
+    private static Socket client(String tls, int securePort) throws IOException {
+        if (tls.isEmpty()) {
+            return connect();
+        }
+        SSLSocket s = (SSLSocket) TlsPair.CONTEXT.getSocketFactory().createSocket("127.0.0.1", securePort);
+        s.setEnabledProtocols(new String[] {tls});
+        s.setSoTimeout(TIMEOUT_MS);
+        return s;
+    }
+
+    @Test
+    void anUploadIsSavedUpToTheLimit(@TempDir Path folder) throws Exception {
+        Path to = folder.resolve("upload");
+        byte[] content = "ten bytes!".getBytes(StandardCharsets.UTF_8);
+        TestRequests.of("PUT", "/", Map.of(), content).saveBody(to, content.length);
+        assertEquals("ten bytes!", Files.readString(to));
+        assertEquals(413, assertThrows(HttpException.class, () -> TestRequests.of("PUT", "/", Map.of(), content).saveBody(to, content.length - 1)).status);
+        Request unannounced = new Request("PUT", "/", Map.of(), "127.0.0.1", null, 0, true, new ByteArrayInputStream(content), -1, content.length, MemoryBudget.UNLIMITED);
+        assertEquals(413, assertThrows(HttpException.class, () -> unannounced.saveBody(to, content.length - 1)).status);
     }
 
     @Test
@@ -170,10 +306,16 @@ class HttpServerTest {
         expect("GET /file-part HTTP/1.1\r\n" + CLOSE, "\r\n\r\n234");
         expect("GET /stream HTTP/1.1\r\n" + CLOSE, "streamed");
         assertFalse(raw("HEAD /file HTTP/1.1\r\n" + CLOSE).contains("0123"));
-        for (Map.Entry<Integer, String> e : Map.of(301, "Moved Permanently", 304, "Not Modified", 405, "Method Not Allowed", 410, "Gone",
+        for (Map.Entry<Integer, String> e : Map.of(100, "Continue", 301, "Moved Permanently", 304, "Not Modified", 405, "Method Not Allowed", 410, "Gone",
                 415, "Unsupported Media Type", 429, "Too Many Requests", 501, "Not Implemented", 777, "Status").entrySet()) {
             assertEquals(e.getValue(), HttpServer.reason(e.getKey()));
         }
+    }
+
+    @Test
+    void anAnswerCutShortEndsTheConnection() throws Exception {
+        String got = raw("GET /file-shrunk HTTP/1.1\r\nHost: a\r\n\r\nGET /ignored HTTP/1.1\r\n" + CLOSE);
+        assertFalse(got.contains("ignored"), "the next answer was sent as the rest of the file: " + got);
     }
 
     private static final String HANDSHAKE = "GET /socket HTTP/1.1\r\nHost: tak.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
@@ -314,5 +456,92 @@ class HttpServerTest {
             assertEquals(null, Multipart.boundary(none));
         }
         assertEquals(null, Multipart.boundary(null));
+    }
+
+    @Test
+    void aBodyOfKnownLengthEndsThereAndACutOneIsReported() throws Exception {
+        try (java.io.InputStream body = new HttpServer.FixedInputStream(new java.io.ByteArrayInputStream(new byte[] {(byte) 0xff, 2, 3}), 2)) {
+            org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(0xff, 2, -1), java.util.List.of(body.read(), body.read(), body.read()));
+        }
+        try (java.io.InputStream cut = new HttpServer.FixedInputStream(new java.io.ByteArrayInputStream(new byte[1]), 2)) {
+            org.junit.jupiter.api.Assertions.assertEquals(0, cut.read());
+            org.junit.jupiter.api.Assertions.assertThrows(java.io.EOFException.class, cut::read);
+        }
+        byte[] chunks = "1;name=value\r\nA\r\n0\r\nTrailer: x\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        try (java.io.InputStream body = new HttpServer.ChunkedInputStream(new java.io.ByteArrayInputStream(chunks))) {
+            org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of((int) 'A', -1, -1), java.util.List.of(body.read(), body.read(), body.read()));
+        }
+    }
+
+    @Test
+    void aRequestCutOffInItsHeadersEndsTheConnection() throws Exception {
+        try (Socket s = new Socket("127.0.0.1", server.port())) {
+            s.setSoTimeout(TIMEOUT_MS);
+            s.getOutputStream().write("GET /echo HTTP/1.1\r\nHost: a\r\n".getBytes(StandardCharsets.US_ASCII));
+            s.shutdownOutput();
+            assertEquals(-1, s.getInputStream().read());
+        }
+    }
+
+    @Test
+    void anOpenConnectionEndsAfterItsAnswerOnceTheServerCloses() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<HttpServer> closing = new java.util.concurrent.atomic.AtomicReference<>();
+        closing.set(HttpServer.plain("127.0.0.1", 0, q -> {
+            org.jtak.util.Closing.quietly(closing.get()::close);
+            return Response.ok("last words");
+        }, () -> MAX_BODY_BYTES, ConnectionGuard.uncapped()));
+        closing.get().start();
+        try (Socket s = new Socket("127.0.0.1", closing.get().port())) {
+            s.setSoTimeout(TIMEOUT_MS);
+            s.getOutputStream().write("GET / HTTP/1.1\r\nHost: a\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+            String got = new String(s.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(got.startsWith("HTTP/1.1 200") && got.endsWith("last words"), got);
+        }
+    }
+
+    @Test
+    void aBodyIsStreamedOnce() {
+        Request q = TestRequests.of("POST", "/", Map.of(), new byte[] {1});
+        q.bodyStream();
+        assertThrows(IllegalStateException.class, q::bodyStream);
+        assertEquals("", q.contentType());
+    }
+
+    @Test
+    void answersWithoutContentSaySo() throws Exception {
+        for (String page : java.util.List.of("GET /empty", "GET /unchanged", "HEAD /empty", "HEAD /stream")) {
+            String got = raw(page + " HTTP/1.1\r\n" + CLOSE);
+            assertTrue(got.endsWith("\r\n\r\n") && !got.contains("Content-Length") && !got.contains("Transfer-Encoding"), page + " gave " + got);
+        }
+        String head = raw("HEAD /ignored HTTP/1.1\r\n" + CLOSE);
+        assertTrue(head.endsWith("\r\n\r\n") && head.contains("Content-Length: 7\r\n"), head);
+    }
+
+    /** A client that keeps sending after the last answer is listened to for a limited time and amount. */
+    @Test
+    void aClientThatNeverStopsSendingIsCutOff() throws Exception {
+        long[] taken = {0};
+        java.io.InputStream endless = new java.io.InputStream() {
+            @Override
+            public int read() {
+                return 'x';
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                taken[0] += len;
+                return len;
+            }
+        };
+        for (java.time.Duration limit : java.util.List.of(java.time.Duration.ofMinutes(1), java.time.Duration.ZERO)) {
+            taken[0] = 0;
+            try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+                    Socket near = new Socket(listener.getInetAddress(), listener.getLocalPort()); Socket far = listener.accept()) {
+                HttpServer.lingerClose(near, endless, near.getOutputStream(), limit);
+                assertEquals(-1, far.getInputStream().read());
+            }
+            boolean isCut = limit.isZero() ? taken[0] == 0 : taken[0] >= 1 << 20 && taken[0] < 2 << 20;
+            assertTrue(isCut, limit + " took " + taken[0]);
+        }
     }
 }

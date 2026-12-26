@@ -1,5 +1,8 @@
 package org.jtak.cot;
 
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.ParsedSize;
+
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -8,15 +11,21 @@ import java.util.Arrays;
 
 /** Splits a TAK client stream into XML CoT events or TAK protocol stream frames. */
 public final class StreamReader {
-    // A 32-bit length takes at most five 7-bit groups, so a longer prefix is malformed.
+    // The shift of the sixth 7-bit group, so a length of seven bytes or more is malformed.
     private static final int MAX_VARINT_SHIFT = 35;
     private static final byte[] START = "<event".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] END = "</event>".getBytes(StandardCharsets.US_ASCII);
     public static final int MAGIC = 0xbf;
+    private static final int BUFFER_BYTES = 16 * 1024;
+    // The magic byte and the length in front of a message.
+    private static final int LONGEST_HEADER = 16;
+    // A message is in memory as received, as handed out and as parsed.
+    private static final int COPIES = 3;
 
     private final InputStream in;
     private final int maxMessage;
-    private byte[] buf = new byte[16 * 1024];
+    private final MemoryBudget.Room room;
+    private byte[] buf = new byte[BUFFER_BYTES];
     private int pos;
     private int len;
     // How far past pos the unfinished event was already searched, and what was found there.
@@ -24,6 +33,8 @@ public final class StreamReader {
     private int endScanned;
     private char openQuote;
     private boolean protobuf;
+    private long heldForBuffer;
+    private boolean isParsedHeld;
 
     /** One framed message. */
     public record Frame(byte[] data, boolean protobuf) {
@@ -38,9 +49,16 @@ public final class StreamReader {
         }
     }
 
+    /** Reads data that is in memory already. */
     public StreamReader(InputStream in, int maxMessage) {
+        this(in, maxMessage, bytes -> { });
+    }
+
+    /** Reads from a connection, whose larger messages need memory of their own. */
+    public StreamReader(InputStream in, int maxMessage, MemoryBudget.Room room) {
         this.in = in;
         this.maxMessage = maxMessage;
+        this.room = room;
     }
 
     /** Switches the stream to TAK protocol framing after a successful negotiation. */
@@ -54,6 +72,10 @@ public final class StreamReader {
 
     /** Returns the next message, or null at end of stream. */
     public Frame next() throws IOException {
+        if (isParsedHeld) {
+            room.resize(heldForBuffer);
+            isParsedHeld = false;
+        }
         while (true) {
             if (protobuf || (len > pos && (buf[pos] & 0xff) == MAGIC)) {
                 Frame f = nextProto();
@@ -81,6 +103,7 @@ public final class StreamReader {
             pos = len;
             return null;
         }
+        pos = p;
         int q = p + 1;
         long size = 0;
         int shift = 0;
@@ -102,12 +125,11 @@ public final class StreamReader {
             throw new TooLargeException(maxMessage);
         }
         if (len - q < size) {
-            ensure((int) (q - p + size));
             return null;
         }
         byte[] out = Arrays.copyOfRange(buf, q, q + (int) size);
         pos = q + (int) size;
-        return new Frame(out, true);
+        return handOut(out, true);
     }
 
     private Frame nextXml() throws IOException {
@@ -145,7 +167,7 @@ public final class StreamReader {
             startOver();
             byte[] out = Arrays.copyOfRange(buf, s, tagEnd + 1);
             pos = tagEnd + 1;
-            return new Frame(out, false);
+            return handOut(out, false);
         }
         int e = indexOf(END, Math.max(tagEnd, s + endScanned));
         if (e < 0) {
@@ -158,7 +180,17 @@ public final class StreamReader {
         checkSize(end - s);
         byte[] out = Arrays.copyOfRange(buf, s, end);
         pos = end;
-        return new Frame(out, false);
+        return handOut(out, false);
+    }
+
+    // The parts of a message take memory until the next one is read.
+    private Frame handOut(byte[] message, boolean isProtobuf) throws IOException {
+        long parsed = ParsedSize.of(message);
+        if (parsed > MemoryBudget.SMALL_BYTES) {
+            isParsedHeld = true;
+            room.resize(heldForBuffer + parsed);
+        }
+        return new Frame(message, isProtobuf);
     }
 
     private void startOver() {
@@ -186,12 +218,6 @@ public final class StreamReader {
         return -1;
     }
 
-    private void ensure(int need) {
-        if (need > buf.length) {
-            buf = Arrays.copyOf(buf, Math.max(need, buf.length * 2));
-        }
-    }
-
     private boolean fill() throws IOException {
         if (pos > 0) {
             System.arraycopy(buf, pos, buf, 0, len - pos);
@@ -199,10 +225,14 @@ public final class StreamReader {
             pos = 0;
         }
         if (len == buf.length) {
-            if (buf.length >= maxMessage + 16) {
-                throw new TooLargeException(maxMessage);
-            }
-            buf = Arrays.copyOf(buf, Math.min(buf.length * 2, maxMessage + 16));
+            int larger = Math.min(buf.length * 2, Math.max(maxMessage, BUFFER_BYTES) + LONGEST_HEADER);
+            heldForBuffer = (long) larger * COPIES;
+            room.resize(heldForBuffer);
+            buf = Arrays.copyOf(buf, larger);
+        } else if (buf.length > BUFFER_BYTES && len <= BUFFER_BYTES / 2) {
+            buf = Arrays.copyOf(buf, BUFFER_BYTES);
+            heldForBuffer = 0;
+            room.resize(0);
         }
         int n = in.read(buf, len, buf.length - len);
         if (n < 0) {

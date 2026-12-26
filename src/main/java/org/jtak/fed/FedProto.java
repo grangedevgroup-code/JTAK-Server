@@ -2,6 +2,7 @@ package org.jtak.fed;
 
 import org.jtak.cot.CotEvent;
 import org.jtak.proto.Wire;
+import org.jtak.util.Numbers;
 import org.jtak.util.Xml;
 
 import java.time.Instant;
@@ -96,9 +97,8 @@ public final class FedProto {
         return w.toByteArray();
     }
 
-    private static long millis(Instant t) {
-        return t == null ? 0 : t.toEpochMilli();
-    }
+    // The battery field cannot carry this level, because a field of zero looks like one that was not sent.
+    private static final String EMPTY_BATTERY = "0";
 
     private static double num(String s) {
         try {
@@ -140,9 +140,9 @@ public final class FedProto {
 
     private static Wire.Writer geo(CotEvent e, String feedUid, List<String> missionGuids) {
         Wire.Writer w = new Wire.Writer();
-        w.uint(GeoField.TIME, millis(e.time));
-        w.uint(GeoField.START, millis(e.start));
-        w.uint(GeoField.STALE, millis(e.stale));
+        w.uint(GeoField.TIME, e.time.toEpochMilli());
+        w.uint(GeoField.START, e.start.toEpochMilli());
+        w.uint(GeoField.STALE, e.stale.toEpochMilli());
         w.dbl(GeoField.LAT, e.lat);
         w.dbl(GeoField.LON, e.lon);
         w.dbl(GeoField.HAE, e.hae);
@@ -162,7 +162,7 @@ public final class FedProto {
             d.remove("track");
         }
         Xml status = d.child("status");
-        if (status != null && !status.attr("battery").isEmpty() && status.attr("readiness").isEmpty()) {
+        if (status != null && !status.attr("battery").isEmpty() && !status.attr("battery").equals(EMPTY_BATTERY) && status.attr("readiness").isEmpty()) {
             battery = (long) num(status.attr("battery"));
             d.remove("status");
         }
@@ -189,14 +189,12 @@ public final class FedProto {
                 w.str(GeoField.DEST_MISSION, dest.mission);
             }
         }
-        w.str(GeoField.FEED_UID, feedUid == null ? "" : feedUid);
+        w.str(GeoField.FEED_UID, feedUid);
         w.str(GeoField.ACCESS, e.access);
         w.str(GeoField.CAVEAT, e.caveat);
         w.str(GeoField.RELEASABLE_TO, e.releasableTo);
-        if (missionGuids != null) {
-            for (String g : missionGuids) {
-                w.str(GeoField.MISSION_GUID, g);
-            }
+        for (String g : missionGuids) {
+            w.str(GeoField.MISSION_GUID, g);
         }
         return w;
     }
@@ -344,7 +342,7 @@ public final class FedProto {
                 }
             }
             if (d.child("track") == null) {
-                d.add("track").attr("speed", fmt(speed)).attr("course", fmt(course));
+                d.add("track").attr("speed", Numbers.text(speed)).attr("course", Numbers.text(course));
             }
             if (d.child("status") == null && battery > 0) {
                 d.add("status").attr("battery", Long.toString(battery));
@@ -372,9 +370,5 @@ public final class FedProto {
             }
             return d;
         }
-    }
-
-    private static String fmt(double v) {
-        return v == Math.rint(v) && Math.abs(v) < 1e15 ? Long.toString((long) v) : Double.toString(v);
     }
 }

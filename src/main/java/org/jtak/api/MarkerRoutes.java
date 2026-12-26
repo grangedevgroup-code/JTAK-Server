@@ -70,7 +70,7 @@ final class MarkerRoutes {
         } catch (BadMarker ex) {
             return Response.json(400, Json.map("error", ex.getMessage()));
         }
-        Message m = new Message(e, null, api.sendGroups(id));
+        Message m = api.messageFrom(id, e);
         m.everyone = id.admin();
         api.server.broker.publish(m);
         return Response.json(Json.map("ok", true, "uid", e.uid));

@@ -1,7 +1,9 @@
 package org.jtak.auth;
 
 import org.jtak.Config;
+import org.jtak.pki.Pem;
 import org.jtak.store.Collection;
+import org.jtak.util.Digests;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
@@ -14,23 +16,23 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /** Users, groups and issued certificates. */
 public final class Directory implements java.io.Closeable {
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Directory.class.getName());
-    private static final int MAX_TRACKED_LOCKOUTS = 100_000;
 
+    private static final int MAX_USER_NAME_CHARS = 64;
     private static final int MAX_NAME_CHARS = 128;
     private static final int MAX_DIRECTORY_NAME_CHARS = 256;
-    // Each failed sign-in past the free ones locks the account a minute longer, up to 15 minutes.
-    private static final long LOCKOUT_STEP_MS = 60_000L;
-    private static final int MAX_LOCKOUT_STEPS = 15;
+    // Checked when there is no such account, so that the answer takes as long as for a wrong password.
     private static final String DUMMY_HASH = Bcrypt.hash("not a real password", 10);
-    private static final int FREE_ATTEMPTS = 5;
 
     private final Collection users;
     private final Collection groups;
@@ -43,15 +45,19 @@ public final class Directory implements java.io.Closeable {
             new java.util.concurrent.CopyOnWriteArrayList<>();
     private final List<java.util.function.Consumer<String>> outsideSwitchListeners =
             new java.util.concurrent.CopyOnWriteArrayList<>();
+    // How often each user was changed since the server started.
+    private final Map<String, Long> changes = new ConcurrentHashMap<>();
+    private final List<java.util.function.Consumer<String>> ownUserListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final List<java.util.function.Consumer<String>> ownPasswordListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final List<java.util.function.Consumer<String>> revocationListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     // Tells whether an account uses two-step sign-in, so its password alone gives no administrator rights.
     public volatile java.util.function.Predicate<String> usesSecondStep = name -> false;
     // The security event log, or null when this directory keeps none.
     public volatile org.jtak.core.Audit audit;
     private final Ldap ldap;
-    private final Map<String, Lockout> lockouts = new ConcurrentHashMap<>();
-
-    private record Lockout(int failures, long until) {
-    }
+    /** Marks a record made from a certificate in use, which the real record of any other node replaces. */
+    public static final String RECORD_WAS_LOST = "recordWasLost";
+    private final Lockouts lockouts = new Lockouts();
 
     public Directory(Path dir, Supplier<Config> config) throws IOException {
         this.users = new Collection(dir.resolve("users.jsonl"));
@@ -88,14 +94,35 @@ public final class Directory implements java.io.Closeable {
                     Json.strings(m, "inGroups"), Json.strings(m, "outGroups"), Json.bool(m, "disabled", false),
                     Json.str(m, "created", ""));
         }
+
+        public User withAdmin(boolean isAdmin) {
+            return new User(name, hash, isAdmin, inGroups, outGroups, disabled, created);
+        }
+
+        public User withGroups(List<String> in, List<String> out) {
+            return new User(name, hash, admin, clean(in), clean(out), disabled, created);
+        }
+
+        private User withHash(String newHash) {
+            return new User(name, newHash, admin, inGroups, outGroups, disabled, created);
+        }
+
+        private User withDisabled(boolean isDisabled) {
+            return new User(name, hash, admin, inGroups, outGroups, isDisabled, created);
+        }
     }
 
     static String key(String name) {
         return name.trim().toLowerCase(Locale.ROOT);
     }
 
+    /** Whether two spellings name the same account. */
+    public static boolean isSameName(String one, String other) {
+        return key(one).equals(key(other));
+    }
+
     public static boolean validName(String name) {
-        return name != null && name.matches("[A-Za-z0-9._@\\-]{1,64}");
+        return name != null && name.length() <= MAX_USER_NAME_CHARS && name.matches("[A-Za-z0-9._@\\-]+");
     }
 
     public static boolean validGroup(String name) {
@@ -126,57 +153,107 @@ public final class Directory implements java.io.Closeable {
         return users.size();
     }
 
-    /** Creates or replaces a user, hashing the password unless it is already a bcrypt hash. */
-    public User putUser(String name, String password, boolean admin, List<String> in, List<String> out) {
+    private static void checkName(String name) {
         if (!validName(name)) {
-            throw new IllegalArgumentException("user names use letters, digits and . _ @ - only (1 to 64)");
+            throw new IllegalArgumentException("user names use letters, digits and . _ @ - only (1 to " + MAX_USER_NAME_CHARS + ")");
         }
-        User old = user(name);
-        String hash;
-        if (password == null || password.isEmpty()) {
-            if (old == null) {
-                throw new IllegalArgumentException("a new user needs a password");
-            }
-            hash = old.hash;
-        } else if (Bcrypt.isHash(password)) {
-            hash = password;
-        } else {
-            checkPassword(password);
-            hash = Bcrypt.hash(password);
+    }
+
+    // Hashing takes long enough for the account to change meanwhile, so it always comes before the account is read.
+    private static String hashed(String password) {
+        if (Bcrypt.isHash(password)) {
+            return password;
         }
-        List<String> ins = clean(in);
-        List<String> outs = clean(out);
-        if (old == null && ins.isEmpty() && outs.isEmpty()) {
-            ins = new ArrayList<>(config.get().defaultGroups);
-            outs = new ArrayList<>(config.get().defaultGroups);
+        checkPassword(password);
+        return Bcrypt.hash(password);
+    }
+
+    /** Creates or replaces a user, hashing the password unless it is already a bcrypt hash; an empty password keeps the current one. */
+    public User putUser(String name, String password, boolean admin, List<String> in, List<String> out) {
+        checkName(name);
+        String hash = password == null || password.isEmpty() ? null : hashed(password);
+        User made = hash == null ? null : create(name, hash, admin, in, out, false);
+        if (made != null) {
+            return made;
         }
-        for (String g : ins) {
-            ensureGroup(g);
+        User changed = change(name, hash, u -> u.withAdmin(admin).withGroups(in, out));
+        if (changed == null) {
+            throw new IllegalArgumentException("a new user needs a password");
         }
-        for (String g : outs) {
-            ensureGroup(g);
+        return changed;
+    }
+
+    /** Creates a user, or returns null when the name is taken. */
+    public User createUser(String name, String password, List<String> groups, boolean disabled) {
+        checkName(name);
+        return create(name, hashed(password), false, groups, groups, disabled);
+    }
+
+    private User create(String name, String hash, boolean admin, List<String> in, List<String> out, boolean disabled) {
+        List<String> standard = clean(in).isEmpty() && clean(out).isEmpty() ? config.get().defaultGroups : List.of();
+        User u = new User(name, hash, admin, List.of(), List.of(), disabled, Instant.now().toString())
+                .withGroups(standard.isEmpty() ? in : standard, standard.isEmpty() ? out : standard);
+        if (!users.putIfAbsent(key(name), u.toJson(true))) {
+            return null;
         }
-        User u = new User(old != null ? old.name : name, hash, admin, ins, outs, old != null && old.disabled,
-                old != null ? old.created : Instant.now().toString());
-        users.put(key(name), u.toJson(true));
-        changed(u.name);
-        if (old != null && !hash.equals(old.hash)) {
-            passwordListeners.forEach(l -> l.accept(u.name));
-        }
-        audit(old == null ? "user.created" : "user.changed", Json.map("user", u.name, "admin", admin, "inGroups", ins,
-                "outGroups", outs, "passwordChanged", old == null || !hash.equals(old.hash)));
+        saved(null, u);
         return u;
     }
 
+    /** Changes a user in one step, starting from the account as it is at that moment, or returns null when there is no such user. */
+    public User change(String name, UnaryOperator<User> change) {
+        User[] states = replace(name, change);
+        if (states == null) {
+            return null;
+        }
+        saved(states[0], states[1]);
+        return states[1];
+    }
+
+    /** Changes a user together with the password, which stays as it is when the new one is null or empty. */
+    public User change(String name, String password, UnaryOperator<User> change) {
+        String hash = password == null || password.isEmpty() ? null : hashed(password);
+        return change(name, hash == null ? change : u -> change.apply(u.withHash(hash)));
+    }
+
+    /** Gives a user a new password and nothing else, or returns false when there is no such user. */
+    public boolean setPassword(String name, String password) {
+        String hash = hashed(password);
+        return change(name, u -> u.withHash(hash)) != null;
+    }
+
+    // The account before and after a change, or null when there is no such user.
+    private User[] replace(String name, UnaryOperator<User> change) {
+        User[] states = new User[2];
+        boolean isThere = name != null && users.updateIfPresent(key(name), stored -> {
+            states[0] = User.from(stored);
+            states[1] = change.apply(states[0]);
+            return states[1].toJson(true);
+        });
+        return isThere ? states : null;
+    }
+
+    private void saved(User before, User now) {
+        now.inGroups.forEach(this::ensureGroup);
+        now.outGroups.forEach(this::ensureGroup);
+        changed(now.name);
+        boolean hasNewPassword = before != null && !now.hash.equals(before.hash);
+        if (hasNewPassword) {
+            passwordListeners.forEach(l -> l.accept(now.name));
+            ownPasswordListeners.forEach(l -> l.accept(now.name));
+        }
+        audit(before == null ? "user.created" : "user.changed", Json.map("user", now.name, "admin", now.admin, "inGroups", now.inGroups,
+                "outGroups", now.outGroups, "passwordChanged", before == null || hasNewPassword));
+    }
+
     public void setDisabled(String name, boolean disabled) {
-        User u = user(name);
-        if (u == null) {
+        User[] states = replace(name, u -> u.withDisabled(disabled));
+        if (states == null) {
             throw new IllegalArgumentException("no such user");
         }
-        users.put(key(name), new User(u.name, u.hash, u.admin, u.inGroups, u.outGroups, disabled, u.created)
-                .toJson(true));
-        changed(u.name);
-        audit(disabled ? "user.disabled" : "user.enabled", Json.map("user", u.name));
+        String stored = states[1].name;
+        changed(stored);
+        audit(disabled ? "user.disabled" : "user.enabled", Json.map("user", stored));
     }
 
     public boolean deleteUser(String name) {
@@ -200,9 +277,63 @@ public final class Directory implements java.io.Closeable {
         passwordListeners.add(l);
     }
 
+    /** Like onUserChanged, but only for changes made on this node, for work whose result reaches the other cluster nodes by itself. */
+    public void onUserChangedHere(java.util.function.Consumer<String> l) {
+        ownUserListeners.add(l);
+    }
+
+    /** Like onPasswordChanged, but only for changes made on this node. */
+    public void onPasswordChangedHere(java.util.function.Consumer<String> l) {
+        ownPasswordListeners.add(l);
+    }
+
+    /** Adds a callback that runs with the serial number of a certificate after it is revoked. */
+    public void onCertificateRevoked(java.util.function.Consumer<String> l) {
+        revocationListeners.add(l);
+    }
+
     private void changed(String name) {
-        for (java.util.function.Consumer<String> l : userListeners) {
-            l.accept(name);
+        countChange(name);
+        userListeners.forEach(l -> l.accept(name));
+        ownUserListeners.forEach(l -> l.accept(name));
+    }
+
+    private void countChange(String name) {
+        changes.merge(key(name), 1L, Long::sum);
+    }
+
+    /** Tells, each time it is asked, whether nothing about a user has changed since this call. */
+    public BooleanSupplier unchanged(String name) {
+        String k = key(name);
+        Long before = changes.get(k);
+        return () -> Objects.equals(before, changes.get(k));
+    }
+
+    /** Applies a change another cluster node made to this node's open connections, given the record before the change or null. */
+    public void changedElsewhere(String store, String key, Map<String, Object> before) {
+        if (!store.equals("certificates.jsonl")) {
+            countChange(key);
+        }
+        switch (store) {
+            case "users.jsonl" -> {
+                User old = before == null ? null : User.from(before);
+                User now = user(key);
+                User known = now == null ? old : now;
+                String name = known == null ? key : known.name;
+                userListeners.forEach(l -> l.accept(name));
+                if (old != null && now != null && !old.hash.equals(now.hash)) {
+                    passwordListeners.forEach(l -> l.accept(name));
+                }
+            }
+            case "inactive-groups.jsonl" -> (user(key) != null ? userListeners : outsideSwitchListeners).forEach(l -> l.accept(key));
+            case "certificates.jsonl" -> {
+                Map<String, Object> rec = certs.get(key);
+                if (rec != null && Json.bool(rec, "revoked", false)) {
+                    revocationListeners.forEach(l -> l.accept(key));
+                }
+            }
+            default -> {
+            }
         }
     }
 
@@ -243,12 +374,28 @@ public final class Directory implements java.io.Closeable {
         }
     }
 
+    /** Deletes a group and takes its members out of it. */
     public boolean deleteGroup(String name) {
-        boolean had = groups.delete(name);
+        if (name.equals(config.get().anonymousGroup)) {
+            throw new IllegalArgumentException("the group for people without an account cannot be deleted");
+        }
+        boolean had = false;
+        for (User u : users()) {
+            if (u.inGroups.contains(name) || u.outGroups.contains(name)) {
+                replace(u.name, now -> now.withGroups(without(now.inGroups, name), without(now.outGroups, name)));
+                changed(u.name);
+                had = true;
+            }
+        }
+        had |= groups.delete(name);
         if (had) {
             audit("group.deleted", Json.map("group", name));
         }
         return had;
+    }
+
+    private static List<String> without(List<String> names, String removed) {
+        return names.stream().filter(n -> !n.equals(removed)).toList();
     }
 
     // Records a security event when this directory keeps a log.
@@ -280,12 +427,12 @@ public final class Directory implements java.io.Closeable {
         if (!validGroup(name)) {
             throw new IllegalArgumentException("bad group name");
         }
-        Map<String, Object> g = groups.get(name);
-        if (g == null) {
-            g = Json.map("name", name, "created", Instant.now().toString());
-        }
-        g.put("description", description == null ? "" : description);
-        groups.put(name, g);
+        groups.update(name, group -> {
+            group.putIfAbsent("name", name);
+            group.putIfAbsent("created", Instant.now().toString());
+            group.put("description", description);
+            return group;
+        });
     }
 
     public Identity identity(User u, String via) {
@@ -337,6 +484,7 @@ public final class Directory implements java.io.Closeable {
         if (user(user) != null) {
             changed(user);
         } else {
+            countChange(user);
             outsideSwitchListeners.forEach(l -> l.accept(user));
         }
     }
@@ -359,16 +507,18 @@ public final class Directory implements java.io.Closeable {
             return null;
         }
         String k = key(name);
-        Lockout lock = lockouts.get(k);
-        if (lock != null && lock.until > System.currentTimeMillis()) {
+        if (lockouts.isLocked(k)) {
             Bcrypt.verify(password, DUMMY_HASH);
             return null;
         }
         User u = user(name);
         Identity id = null;
         if (u != null) {
-            if (Bcrypt.verify(password, u.hash) && !u.disabled) {
-                id = identity(u, "password");
+            boolean matches = Bcrypt.verify(password, u.hash);
+            // The account may have been disabled or given another password during the check.
+            User now = user(name);
+            if (matches && now != null && !now.disabled && now.hash.equals(u.hash)) {
+                id = identity(now, "password");
                 if (usesSecondStep.test(u.name)) {
                     id = id.withoutAdmin();
                 }
@@ -380,32 +530,22 @@ public final class Directory implements java.io.Closeable {
             }
         }
         if (id != null) {
-            lockouts.remove(k);
+            lockouts.clear(k);
             return id;
         }
         audit("signin.failed", Json.map("user", name));
-        Lockout counted = lockouts.compute(
-                k,
-                (key, old) -> {
-                    int n = old == null ? 1 : old.failures + 1;
-                    long until =
-                            n >= FREE_ATTEMPTS
-                                    ? System.currentTimeMillis()
-                                            + LOCKOUT_STEP_MS
-                                                    * Math.min(
-                                                            MAX_LOCKOUT_STEPS,
-                                                            n - FREE_ATTEMPTS + 1)
-                                    : 0;
-                    return new Lockout(n, until);
-                });
-        if (counted.until > 0) {
-            audit("signin.locked", Json.map("user", name, "failures", counted.failures,
-                    "until", Instant.ofEpochMilli(counted.until).toString()));
-        }
-        if (lockouts.size() > MAX_TRACKED_LOCKOUTS) {
-            lockouts.values().removeIf(l -> l.until < System.currentTimeMillis());
+        Lockouts.Lockout counted = lockouts.failed(k);
+        if (counted.until() > 0) {
+            audit("signin.locked", Json.map("user", name, "failures", counted.failures(),
+                    "until", Instant.ofEpochMilli(counted.until()).toString()));
         }
         return null;
+    }
+
+    /** A text that is another one after a user's password changed, and empty for people without a local account. */
+    public String passwordMark(String name) {
+        User u = user(name);
+        return u == null ? "" : u.hash;
     }
 
     /** True when a local or LDAP account has this name, or when LDAP cannot be asked. */
@@ -440,6 +580,15 @@ public final class Directory implements java.io.Closeable {
         return now != null && passwordOnly ? now.withoutAdmin() : now;
     }
 
+    /** What the user of a connection may do now, where the serial number is empty for a connection without a certificate. */
+    public Identity refreshed(Identity before, String certSerial) {
+        User u = certSerial.isEmpty() ? null : user(before.name());
+        if (u == null) {
+            return refreshed(before);
+        }
+        return u.disabled ? null : certificateIdentity(u, certSerial);
+    }
+
     /** The identity a certificate gives a user, without administrator rights when a password alone obtained it. */
     public Identity certificateIdentity(User u, String serial) {
         Identity id = identity(u, "certificate");
@@ -449,13 +598,14 @@ public final class Directory implements java.io.Closeable {
 
     /** Resolves the identity of a client certificate by its common name. */
     public Identity identityFor(X509Certificate cert) {
-        if (isRevoked(cert)) {
+        if (isShutOut(cert)) {
             return null;
         }
+        keepOnRecord(cert);
         String cn = org.jtak.pki.CertAuthority.commonName(cert);
         User u = user(cn);
         if (u != null) {
-            return u.disabled ? null : certificateIdentity(u, cert.getSerialNumber().toString(16));
+            return certificateIdentity(u, cert.getSerialNumber().toString(16));
         }
         Identity viaLdap;
         try {
@@ -472,20 +622,32 @@ public final class Directory implements java.io.Closeable {
                 new LinkedHashSet<>(c.defaultGroups), "certificate"));
     }
 
-    public void recordCert(X509Certificate cert, String user, String clientUid, String how) {
-        String der;
-        String hash;
-        try {
-            byte[] enc = cert.getEncoded();
-            der = java.util.Base64.getEncoder().encodeToString(enc);
-            hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(enc));
-        } catch (java.security.cert.CertificateEncodingException | java.security.NoSuchAlgorithmException e) {
-            der = "";
-            hash = "";
+    // Puts a certificate this server signed back on record when its record was lost, so that it can be listed and revoked.
+    private void keepOnRecord(X509Certificate cert) {
+        String serial = cert.getSerialNumber().toString(16);
+        if (certs.has(serial)) {
+            return;
         }
-        certs.put(cert.getSerialNumber().toString(16), Json.map(
-                "der", der,
-                "hash", hash,
+        String user = org.jtak.pki.CertAuthority.commonName(cert);
+        Map<String, Object> rec = certificateRecord(cert, user, "", "unknown");
+        rec.put(RECORD_WAS_LOST, true);
+        rec.put("passwordOnly", usesSecondStep.test(user));
+        if (certs.putIfAbsent(serial, rec)) {
+            LOG.warning(oneLine("a certificate of " + user + " that this server signed was not on record and is listed again; serial " + serial));
+            audit("cert.found", Json.map("user", user, "serial", serial));
+        }
+    }
+
+    public void recordCert(X509Certificate cert, String user, String clientUid, String how) {
+        certs.put(cert.getSerialNumber().toString(16), certificateRecord(cert, user, clientUid, how));
+        audit("cert.issued", Json.map("user", user, "serial", cert.getSerialNumber().toString(16), "how", how,
+                "expires", cert.getNotAfter().toInstant().toString()));
+    }
+
+    private static Map<String, Object> certificateRecord(X509Certificate cert, String user, String clientUid, String how) {
+        return Json.map(
+                "der", Pem.body(cert),
+                "hash", Digests.sha256Hex(Pem.der(cert)),
                 "issuer", cert.getIssuerX500Principal().getName(),
                 "serial", cert.getSerialNumber().toString(16),
                 "user", user,
@@ -495,9 +657,7 @@ public final class Directory implements java.io.Closeable {
                 "expires", cert.getNotAfter().toInstant().toString(),
                 "clientUid", clientUid == null ? "" : clientUid,
                 "how", how,
-                "revoked", false));
-        audit("cert.issued", Json.map("user", user, "serial", cert.getSerialNumber().toString(16), "how", how,
-                "expires", cert.getNotAfter().toInstant().toString()));
+                "revoked", false);
     }
 
     /** True when this server issued the certificate. */
@@ -526,25 +686,23 @@ public final class Directory implements java.io.Closeable {
 
     /** Revokes every certificate issued to a user and returns how many were still valid. */
     public int revokeAll(String user) {
-        int revoked = 0;
-        for (Map<String, Object> rec : certs.values()) {
-            if (user.equalsIgnoreCase(Json.str(rec, "user", "")) && !Json.bool(rec, "revoked", false)
-                    && revoke(Json.str(rec, "serial", ""))) {
-                revoked++;
-            }
-        }
-        return revoked;
+        List<Map<String, Object>> valid = certs.values().stream()
+                .filter(rec -> user.equalsIgnoreCase(Json.str(rec, "user", "")) && !Json.bool(rec, "revoked", false)).toList();
+        return (int) valid.stream().filter(rec -> revoke(Json.str(rec, "serial", ""))).count();
     }
 
     public boolean revoke(String serial) {
-        Map<String, Object> rec = certs.get(serial);
-        if (rec == null) {
+        boolean isKnown = certs.updateIfPresent(serial, rec -> {
+            rec.remove(RECORD_WAS_LOST);
+            rec.put("revoked", true);
+            rec.put("revokedAt", Instant.now().toString());
+            return rec;
+        });
+        if (!isKnown) {
             return false;
         }
-        rec.put("revoked", true);
-        rec.put("revokedAt", Instant.now().toString());
-        certs.put(serial, rec);
-        audit("cert.revoked", Json.map("user", Json.str(rec, "user", ""), "serial", serial));
+        audit("cert.revoked", Json.map("user", certificateUser(serial), "serial", serial));
+        revocationListeners.forEach(l -> l.accept(serial));
         return true;
     }
 
@@ -553,15 +711,31 @@ public final class Directory implements java.io.Closeable {
         if (!revoke(serial)) {
             return false;
         }
-        Map<String, Object> rec = certs.get(serial);
-        rec.put("deleted", true);
-        certs.put(serial, rec);
-        return true;
+        return certs.updateIfPresent(serial, rec -> {
+            rec.put("deleted", true);
+            return rec;
+        });
+    }
+
+    /** Whether a certificate is revoked or belongs to a disabled account. */
+    public boolean isShutOut(X509Certificate cert) {
+        User u = user(org.jtak.pki.CertAuthority.commonName(cert));
+        return isRevoked(cert) || u != null && u.disabled;
     }
 
     public boolean isRevoked(X509Certificate cert) {
-        Map<String, Object> rec = certs.get(cert.getSerialNumber().toString(16));
+        return isRevoked(cert.getSerialNumber().toString(16));
+    }
+
+    public boolean isRevoked(String serial) {
+        Map<String, Object> rec = certs.get(serial);
         return rec != null && Json.bool(rec, "revoked", false);
+    }
+
+    /** The name of the user a certificate was issued to, or an empty text when it is unknown. */
+    public String certificateUser(String serial) {
+        Map<String, Object> rec = certs.get(serial);
+        return rec == null ? "" : Json.str(rec, "user", "");
     }
 
     /** Imports the usable users of an official UserAuthenticationFile.xml and returns how many there were. */

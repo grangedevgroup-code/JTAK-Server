@@ -32,7 +32,8 @@ public final class Rol {
 
     /** One parsed program from a federate, with the sender as the hub policy knows it. */
     public record Incoming(String from, String op, String resource, Map<String, Object> params,
-            List<FigProto.Blob> payload, List<String> groups, String origin, Map<String, Object> sender, Client client) {
+            List<FigProto.Blob> payload, List<String> groups, String origin, Map<String, Object> sender, Client client,
+            List<FedProto.Provenance> passed, long hops) {
     }
 
     /** A program to send, with the local groups that may see it and the federate it came from, or null for this server's own. */
@@ -78,7 +79,7 @@ public final class Rol {
     }
 
     private final Federation fed;
-    private volatile App app;
+    volatile App app;
 
     Rol(Federation fed) {
         this.fed = fed;
@@ -113,6 +114,11 @@ public final class Rol {
         }
     }
 
+    // Whether this is the server at the other end, as far as that server said who it is.
+    private static boolean isAt(Federation.Session s, FedProto.Provenance server) {
+        return !s.node.isEmpty() && s.node.equals(server.serverId());
+    }
+
     /** Sends a program to one federate, carrying on the provenance and hops of a forwarded one. */
     private void send(Federation.Session s, Program p, FigProto.Rol forwarded) {
         Federation.Policy pol = s.policy;
@@ -138,7 +144,7 @@ public final class Rol {
         long hops = 1;
         if (forwarded != null) {
             for (FedProto.Provenance pv : forwarded.provenance()) {
-                if (!s.node.isEmpty() && s.node.equals(pv.serverId())) {
+                if (isAt(s, pv)) {
                     return;
                 }
             }
@@ -234,7 +240,7 @@ public final class Rol {
             }
         }
         String[] f = head.strip().split("\\s+");
-        String op = f.length > 0 ? f[0].toLowerCase(Locale.ROOT) : "";
+        String op = f[0].toLowerCase(Locale.ROOT);
         String res = f.length > 1 ? f[1].toLowerCase(Locale.ROOT) : "";
         return new Parsed(op, res, params);
     }
@@ -295,12 +301,14 @@ public final class Rol {
                                     groups,
                                     origin,
                                     sender,
-                                    ses.client));
+                                    ses.client,
+                                    r.provenance(),
+                                    r.currentHops()));
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "applying a ROL program from " + ses.policy.name() + " failed", e);
             return;
         }
-        if (applied && !p.resource.equals("package")) {
+        if (applied) {
             forward(ses, new Program(program, r.payload(), groups, sender), r);
         }
     }
@@ -335,17 +343,17 @@ public final class Rol {
         if (a == null) {
             return false;
         }
+        long hops = m.hops + 1;
+        List<String> groups = FedPolicies.outboundGroups(ses.policy, m, hops);
+        boolean wasThere = m.passed.stream().anyMatch(pv -> isAt(ses, pv));
+        if (groups == null || hops > ses.policy.maxHops() || wasThere) {
+            return true;
+        }
         Program p = a.announce(m);
         if (p == null) {
             return false;
         }
-        List<String> groups = FedPolicies.outboundGroups(ses.policy, m, 1);
-        if (groups == null) {
-            return true;
-        }
-        String own = fed.server.config().nodeId;
-        byte[] out = FigProto.encodeRol(new FigProto.Rol(p.text(), p.payload(), groups,
-                List.of(new FedProto.Provenance(own, fed.server.config().name)), ses.policy.maxHops(), 1));
+        byte[] out = FigProto.encodeRol(new FigProto.Rol(p.text(), p.payload(), groups, fed.passedAndHere(m), ses.policy.maxHops(), hops));
         try {
             ses.out.rol(out);
         } catch (IOException e) {

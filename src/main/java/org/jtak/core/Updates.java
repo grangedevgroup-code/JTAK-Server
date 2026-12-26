@@ -4,10 +4,14 @@ import org.jtak.Config;
 import org.jtak.agent.Agent;
 import org.jtak.agent.AgentFiles;
 import org.jtak.agent.ReleaseSignature;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
+import org.jtak.util.LimitedStream;
+import org.jtak.util.WebCalls;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -15,11 +19,13 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.PublicKey;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
@@ -30,6 +36,8 @@ public final class Updates {
     private static final String REPO = System.getProperty("jtak.repo",
             System.getenv().getOrDefault("JTAK_REPO", "grangedevgroup-code/JTAK-Server"));
     private static final long MAX_JAR_BYTES = 512L << 20;
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
+    private static final String FILE_TYPE = "application/octet-stream";
     // Automatic updates are on unless the settings turn them off.
     public static final boolean AUTO_BY_DEFAULT = true;
     // An install hour of -1 installs at the next hourly check instead of waiting for one hour of the day.
@@ -44,7 +52,10 @@ public final class Updates {
     private volatile Release latest;
     private volatile Instant checked;
     private volatile String error = "";
-    private volatile boolean busy;
+    // Files that Docker and Podman put into every container.
+    List<Path> containerMarks = List.of(Path.of("/.dockerenv"), Path.of("/run/.containerenv"));
+    Clock clock = Clock.systemDefaultZone();
+    private final AtomicBoolean busy = new AtomicBoolean();
 
     /** A published release and the download addresses of its program, checksums and signature. */
     public record Release(String version, String url, String published, String jarUrl, String sumsUrl, String signatureUrl) {
@@ -67,7 +78,7 @@ public final class Updates {
     }
 
     static int[] parse(String v) {
-        String s = v == null ? "" : v.strip().replaceFirst("^v", "");
+        String s = v.strip().replaceFirst("^v", "");
         if (!s.matches("\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}")) {
             return null;
         }
@@ -95,7 +106,7 @@ public final class Updates {
         if (parse(version) == null) {
             return "this is a development build, so it does not update itself";
         }
-        if (Files.exists(Path.of("/.dockerenv")) || Files.exists(Path.of("/run/.containerenv"))) {
+        if (containerMarks.stream().anyMatch(Files::exists)) {
             return "running in a container: pull the new image and recreate the container instead";
         }
         if (agent.agentStatus() == null) {
@@ -109,37 +120,35 @@ public final class Updates {
         return u.isEmpty() ? "https://api.github.com/repos/" + REPO + "/releases?per_page=20" : u;
     }
 
-    private HttpResponse<InputStream> get(String url, String accept) throws IOException {
+    private HttpRequest request(String url, String accept) throws IOException {
         try {
-            HttpResponse<InputStream> r =
-                    http.send(
-                            HttpRequest.newBuilder(URI.create(url))
-                                    .timeout(Duration.ofMinutes(10))
-                                    .header("Accept", accept)
-                                    .header("User-Agent", "JTAK-Server/" + version)
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofInputStream());
-            if (r.statusCode() != 200) {
-                r.body().close();
-                String where = url.startsWith("https://api.github.com/repos/" + REPO + "/") ? "github.com/" + REPO + "/releases" : url;
-                throw new IOException(r.statusCode() == 404 ? "no published releases were found at " + where
-                        : "the release server answered " + r.statusCode());
-            }
-            return r;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted");
+            return HttpRequest.newBuilder(URI.create(url)).timeout(REQUEST_TIMEOUT).header("Accept", accept)
+                    .header("User-Agent", "JTAK-Server/" + version).GET().build();
+        } catch (IllegalArgumentException e) {
+            throw new IOException("the release server address " + url + " is not a web address", e);
+        }
+    }
+
+    private String text(String url, String accept) throws IOException {
+        HttpResponse<String> answer = WebCalls.text(http, request(url, accept));
+        checkFound(url, answer.statusCode());
+        return answer.body();
+    }
+
+    static void checkFound(String url, int status) throws IOException {
+        if (status == HttpURLConnection.HTTP_NOT_FOUND) {
+            boolean isOurs = url.startsWith("https://api.github.com/repos/" + REPO + "/");
+            throw new IOException("no published releases were found at " + (isOurs ? "github.com/" + REPO + "/releases" : url));
+        }
+        if (status != HttpURLConnection.HTTP_OK) {
+            throw new IOException("the release server answered " + status);
         }
     }
 
     /** Asks the release server for the newest stable release that has a program file. */
     public Release check() {
         try {
-            Object parsed;
-            try (InputStream in = get(releasesUrl(), "application/vnd.github+json").body()) {
-                parsed = Json.parse(new String(in.readNBytes(4 << 20), java.nio.charset.StandardCharsets.UTF_8));
-            }
+            Object parsed = Json.parse(text(releasesUrl(), "application/vnd.github+json"));
             if (!(parsed instanceof List<?> list)) {
                 throw new IOException("the release server sent something other than a release list");
             }
@@ -180,7 +189,7 @@ public final class Updates {
             error = "";
             return best;
         } catch (IOException | RuntimeException e) {
-            error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            error = Failures.reason(e);
             return latest;
         } finally {
             checked = Instant.now();
@@ -188,32 +197,27 @@ public final class Updates {
     }
 
     /** Downloads the newest release, checks its checksum and version, and asks server control to install it. */
-    public synchronized String install(String by) throws IOException {
+    public String install(String by) throws IOException {
         String why = blocked();
         if (!why.isEmpty()) {
             throw new IOException(why);
         }
-        if (busy) {
+        if (!busy.compareAndSet(false, true)) {
             throw new IOException("an update is already being installed");
         }
-        busy = true;
         try {
             Release r = check();
             if (r == null) {
-                throw new IOException(error.isEmpty() ? "no release was found" : error);
+                throw new IOException(error);
             }
             if (!newer(r.version(), version)) {
                 throw new IOException("already up to date");
             }
             String want = "";
-            try (InputStream in = get(r.sumsUrl(), "application/octet-stream").body()) {
-                for (String line :
-                        new String(in.readNBytes(1 << 20), java.nio.charset.StandardCharsets.UTF_8)
-                                .split("\n")) {
-                    String[] p = line.strip().split("\\s+");
-                    if (p.length == 2 && p[1].replaceFirst("^\\*", "").equals(ReleaseSignature.programName(r.version()))) {
-                        want = p[0].toLowerCase(java.util.Locale.ROOT);
-                    }
+            for (String line : text(r.sumsUrl(), FILE_TYPE).split("\n")) {
+                String[] p = line.strip().split("\\s+");
+                if (p.length == 2 && p[1].replaceFirst("^\\*", "").equals(ReleaseSignature.programName(r.version()))) {
+                    want = p[0].toLowerCase(java.util.Locale.ROOT);
                 }
             }
             if (!want.matches("[0-9a-f]{64}")) {
@@ -222,10 +226,7 @@ public final class Updates {
             if (r.signatureUrl().isEmpty()) {
                 throw new IOException("release " + r.version() + " is not signed, so it was not installed");
             }
-            String signature;
-            try (InputStream in = get(r.signatureUrl(), "application/octet-stream").body()) {
-                signature = new String(in.readNBytes(ReleaseSignature.MAX_FILE_BYTES), java.nio.charset.StandardCharsets.UTF_8).strip();
-            }
+            String signature = text(r.signatureUrl(), FILE_TYPE).strip();
             if (!ReleaseSignature.valid(releaseKey, r.version(), want, signature)) {
                 throw new IOException("the signature of release " + r.version() + " is not from the JTAK release key, so it was not installed");
             }
@@ -233,17 +234,10 @@ public final class Updates {
             Path tmp = Files.createTempFile(agent.staged(), ".download-", ".jar");
             String name;
             try {
-                try (InputStream in = get(r.jarUrl(), "application/octet-stream").body();
+                try (WebCalls.Download program = WebCalls.open(http, request(r.jarUrl(), FILE_TYPE), REQUEST_TIMEOUT);
                      var out = Files.newOutputStream(tmp)) {
-                    byte[] buf = new byte[64 * 1024];
-                    long total = 0;
-                    for (int n; (n = in.read(buf)) > 0; ) {
-                        total += n;
-                        if (total > MAX_JAR_BYTES) {
-                            throw new IOException("the release program is larger than the limit");
-                        }
-                        out.write(buf, 0, n);
-                    }
+                    checkFound(r.jarUrl(), program.statusCode());
+                    new LimitedStream(program.body(), MAX_JAR_BYTES).transferTo(out);
                 }
                 if (!Agent.sha256(tmp).equals(want)) {
                     throw new IOException("the downloaded program does not match the release checksum");
@@ -262,10 +256,10 @@ public final class Updates {
             LOG.info("update to " + r.version() + " downloaded, checked and handed to server control by " + by);
             return r.version();
         } catch (IOException e) {
-            error = e.getMessage();
+            error = Failures.reason(e);
             throw e;
         } finally {
-            busy = false;
+            busy.set(false);
         }
     }
 
@@ -283,7 +277,7 @@ public final class Updates {
         if (r == null || !auto() || !newer(r.version(), version) || !blocked().isEmpty()) {
             return;
         }
-        if (hour() == ANY_HOUR || LocalTime.now().getHour() == hour()) {
+        if (hour() == ANY_HOUR || LocalTime.now(clock).getHour() == hour()) {
             install("automatic update");
         }
     }
@@ -293,7 +287,7 @@ public final class Updates {
         Instant c = checked;
         return Json.map("current", version, "latest", r == null ? "" : r.version(), "url", r == null ? "" : r.url(),
                 "published", r == null ? "" : r.published(), "checked", c == null ? "" : c.toString(), "error", error,
-                "available", r != null && newer(r.version(), version), "blocked", blocked(), "busy", busy,
+                "available", r != null && newer(r.version(), version), "blocked", blocked(), "busy", busy.get(),
                 "settings", Json.map("auto", auto(), "hour", hour()));
     }
 }

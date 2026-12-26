@@ -2,13 +2,13 @@ package org.jtak.mesh;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import org.jtak.util.Failures;
 
 /** The parts of the Meshtastic protocol a gateway bridge needs, such as channel keys and MQTT messages. */
 public final class Meshtastic {
@@ -65,7 +65,6 @@ public final class Meshtastic {
         static final int TIME = 4;
         static final int GROUND_SPEED = 15;
         static final int GROUND_TRACK = 16;
-        static final int SATS_IN_VIEW = 19;
     }
 
     private static final class UserField {
@@ -222,13 +221,11 @@ public final class Meshtastic {
         for (int i = 0; i < 4; i++) {
             nonce[8 + i] = (byte) (from >>> (8 * i));
         }
-        try {
+        return Failures.builtIn(() -> {
             Cipher c = Cipher.getInstance("AES/CTR/NoPadding");
             c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(nonce));
             return c.doFinal(data);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        });
     }
 
     public static String nodeId(long n) {
@@ -341,8 +338,13 @@ public final class Meshtastic {
         throw new IllegalArgumentException("meshtastic: malformed message");
     }
 
+    // The bytes of a field, which are none when a sender used another kind of value.
+    private static byte[] content(Field f) {
+        return f.bytes() == null ? new byte[0] : f.bytes();
+    }
+
     static String str(Field f) {
-        return f.bytes() == null ? "" : new String(f.bytes(), StandardCharsets.UTF_8);
+        return new String(content(f), StandardCharsets.UTF_8);
     }
 
     /** Builds a protobuf message field by field. */
@@ -390,7 +392,7 @@ public final class Meshtastic {
         }
 
         Out bytes(int num, byte[] v) {
-            if (v != null && v.length > 0) {
+            if (v.length > 0) {
                 tag(num, 2);
                 raw(v.length);
                 b.writeBytes(v);
@@ -399,7 +401,7 @@ public final class Meshtastic {
         }
 
         Out string(int num, String s) {
-            return bytes(num, s == null ? null : s.getBytes(StandardCharsets.UTF_8));
+            return bytes(num, s.getBytes(StandardCharsets.UTF_8));
         }
 
         Out bool(int num, boolean v) {
@@ -442,7 +444,7 @@ public final class Meshtastic {
 
         public byte[] marshal() {
             return new Out()
-                    .bytes(EnvelopeField.PACKET, packet == null ? null : packet.marshal())
+                    .bytes(EnvelopeField.PACKET, packet.marshal())
                     .string(EnvelopeField.CHANNEL_ID, channelId)
                     .string(EnvelopeField.GATEWAY_ID, gatewayId)
                     .done();
@@ -525,7 +527,7 @@ public final class Meshtastic {
             fields(b, f -> {
                 switch (f.num()) {
                     case DataField.PORTNUM -> d.portnum = (int) f.u();
-                    case DataField.PAYLOAD -> d.payload = f.bytes() == null ? new byte[0] : f.bytes();
+                    case DataField.PAYLOAD -> d.payload = content(f);
                     case DataField.DEST -> d.dest = f.u() & 0xffffffffL;
                     case DataField.SOURCE -> d.source = f.u() & 0xffffffffL;
                     case DataField.REQUEST_ID -> d.requestId = f.u() & 0xffffffffL;
@@ -562,7 +564,6 @@ public final class Meshtastic {
         public boolean hasSpeed;
         public long groundTrack;
         public boolean hasTrack;
-        public long sats;
         public boolean hasPosition;
 
         public static Position parse(byte[] b) {
@@ -591,7 +592,6 @@ public final class Meshtastic {
                         p.groundTrack = f.u() & 0xffffffffL;
                         p.hasTrack = true;
                     }
-                    case PositionField.SATS_IN_VIEW -> p.sats = f.u();
                     default -> {
                     }
                 }
@@ -704,7 +704,7 @@ public final class Meshtastic {
         public String message = "";
         public String to = "";
         public String toCallsign = "";
-        public byte[] detail;
+        public byte[] detail = new byte[0];
 
         public static TakPacket parse(byte[] b) {
             TakPacket t = new TakPacket();
@@ -756,7 +756,7 @@ public final class Meshtastic {
                             }
                         });
                     }
-                    case TakPacketField.DETAIL -> t.detail = f.bytes();
+                    case TakPacketField.DETAIL -> t.detail = content(f);
                     default -> {
                     }
                 }
@@ -799,7 +799,7 @@ public final class Meshtastic {
                                 .string(TakChatField.TO, to)
                                 .string(TakChatField.TO_CALLSIGN, toCallsign)
                                 .done());
-            } else if (detail != null && detail.length > 0) {
+            } else {
                 o.bytes(TakPacketField.DETAIL, detail);
             }
             return o.done();

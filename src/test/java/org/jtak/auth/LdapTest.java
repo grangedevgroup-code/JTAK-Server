@@ -57,6 +57,10 @@ class LdapTest {
         assertEquals(Set.of("Everyone"), ldap.authenticate("plain", PASSWORD).inGroups());
         assertNull(ldap.authenticate("alice", "wrong"));
         assertNull(ldap.authenticate("nobody", PASSWORD));
+        assertTrue(ldap.enabled());
+        config.ldapUserBase = "";
+        assertFalse(ldap.enabled(), "a directory without a place to look for people was used");
+        config.ldapUserBase = "dc=example,dc=org";
         config.ldapGroupPrefix = "";
         assertEquals(Set.of("TAK_Red", "Mail"), ldap.authenticate("alice", PASSWORD).inGroups());
     }
@@ -125,5 +129,25 @@ class LdapTest {
             assertTrue(users.isTaken("somebody"), "an unknown name was free while the directory was down");
             assertNull(users.signedIn("somebody", "session"));
         }
+    }
+
+    @Test
+    void theLastAnswerIsKeptWhileTheDirectoryIsDown() throws Exception {
+        Ldap few = new Ldap(() -> config, java.time.Duration.ZERO, 2);
+        assertEquals(Set.of("Red"), few.lookup("alice").inGroups());
+        server.close();
+        assertEquals(Set.of("Red"), few.lookup("ALICE").inGroups());
+        assertThrows(Ldap.UnavailableException.class, () -> few.lookup("boss"));
+    }
+
+    @Test
+    void onlySoManyAnswersAreRemembered() throws Exception {
+        Ldap few = new Ldap(() -> config, java.time.Duration.ZERO, 2);
+        for (String name : new String[] {"alice", "boss", "plain"}) {
+            few.lookup(name);
+        }
+        server.close();
+        assertThrows(Ldap.UnavailableException.class, () -> few.lookup("alice"), "more answers were kept than allowed");
+        assertEquals(Set.of("Everyone"), few.lookup("plain").inGroups());
     }
 }

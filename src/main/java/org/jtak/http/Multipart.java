@@ -140,14 +140,11 @@ public final class Multipart {
 
     /** Advances to the next part, returning null after the last one. */
     public Part next() throws IOException {
-        if (current == null && !finished) {
+        if (current == null) {
             // Text before the first boundary is skipped like a part nobody asked for.
-            try (Part preamble = new Part(Map.of())) {
-                preamble.skipRest();
-            }
-        } else if (current != null) {
-            current.skipRest();
+            current = new Part(Map.of());
         }
+        current.skipRest();
         if (finished) {
             return null;
         }

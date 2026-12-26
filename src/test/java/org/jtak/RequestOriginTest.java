@@ -1,5 +1,8 @@
 package org.jtak;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import java.io.IOException;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -8,8 +11,6 @@ import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** What the server concludes from the host name, the site and the sign-in a request names. */
 class RequestOriginTest {
@@ -93,5 +94,29 @@ class RequestOriginTest {
         for (String sign : new String[] {"Basic %%%", "Basic " + "bm9jb2xvbg==", "Bearer not-a-token", "Digest x"}) {
             expect("HTTP/1.1 401", raw("GET", "/api/tokens", "", "Host: a", "Authorization: " + sign));
         }
+    }
+
+    @Test
+    void aSessionWithoutAHostNameChangesNothing() throws Exception {
+        Matcher cookie = SESSION.matcher(raw("POST", "/login", SIGN_IN, "Host: tak.example", "Content-Type: application/json"));
+        assertTrue(cookie.find(), "signing in gave no session");
+        expect("cross-site request refused", raw("POST", "/api/tokens", "{}", "Cookie: " + cookie.group(1), "Origin: http://tak.example"));
+    }
+
+    @Test
+    void aRequestCutInItsHeadersGetsNoAnswer() throws Exception {
+        try (Socket s = new Socket("127.0.0.1", live.config.httpPort)) {
+            s.setSoTimeout(TIMEOUT_MS);
+            s.getOutputStream().write("GET /login HTTP/1.1\r\nHost: tak.example\r\n".getBytes(StandardCharsets.ISO_8859_1));
+            s.shutdownOutput();
+            assertEquals("", new String(s.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void aSessionWithoutAHostNameCannotUseALinkFromAPage() throws Exception {
+        Matcher cookie = SESSION.matcher(raw("POST", "/login", SIGN_IN, "Host: tak.example", "Content-Type: application/json"));
+        assertTrue(cookie.find(), "signing in gave no session");
+        expect("cross-site request refused", raw("POST", "/api/tokens", "{}", "Cookie: " + cookie.group(1), "Referer: http://tak.example/users"));
     }
 }

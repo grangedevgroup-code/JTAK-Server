@@ -2,18 +2,19 @@ package org.jtak.core;
 
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Numbers;
+import org.jtak.util.Outbox;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -21,24 +22,48 @@ import java.util.logging.Logger;
 
 /** One connected TAK client with a bounded send queue drained by its own writer thread. */
 public final class Client {
-    private static final int QUEUE_WAIT_SECONDS = 30;
+    private static final Duration QUEUE_WAIT = Duration.ofSeconds(30);
+    private static final Duration SWITCH_WAIT = Duration.ofSeconds(5);
     private static final Logger LOG = Logger.getLogger(Client.class.getName());
     private static final AtomicLong IDS = new AtomicLong();
-    private static final Object SWITCH_TO_PROTO = new Object();
+    private static final Message SWITCH_TO_PROTO = Message.server(new CotEvent());
 
-    /** Where a client's bytes go. */
-    public interface Sink {
-        void write(byte[] data, boolean protobuf) throws IOException;
-
-        /** Writes one routed message, which a federate link encodes its own way. */
-        default void write(Message m, boolean protobuf) throws IOException {
-            write(protobuf ? m.protoFrame() : m.xml(), protobuf);
-        }
+    /** Where a client's messages go. */
+    public interface MessageSink {
+        void write(Message m, boolean protobuf) throws IOException;
 
         void flush() throws IOException;
 
         void close();
     }
+
+    /** Where a client's messages go as the bytes that TAK devices read. */
+    public interface Sink extends MessageSink {
+        void write(byte[] data, boolean protobuf) throws IOException;
+
+        @Override
+        default void write(Message m, boolean protobuf) throws IOException {
+            write(protobuf ? m.protoFrame() : m.xml(), protobuf);
+        }
+    }
+
+    /** For a client that only stands for where events come from. */
+    public static final Sink NOWHERE = new Sink() {
+        @Override
+        public void write(byte[] data, boolean protobuf) {
+            // Nothing is listening.
+        }
+
+        @Override
+        public void flush() {
+            // Nothing was written.
+        }
+
+        @Override
+        public void close() {
+            // Nothing is open.
+        }
+    };
 
     /** A geographic subscription filter sent by the client. */
     public record Box(double minLat, double minLon, double maxLat, double maxLon) {
@@ -72,12 +97,12 @@ public final class Client {
     public final String remote;
     public final Instant connected = Instant.now();
     private volatile Identity identity;
-    private final Sink sink;
-    private final BlockingQueue<Object> queue;
+    private final MessageSink sink;
+    private final Outbox<Message> outbox;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean writerStarted = new AtomicBoolean();
     private volatile boolean protobuf;
-    private final java.util.List<Runnable> onClose = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final List<Runnable> onClose = new ArrayList<>();
 
     /** Serial of the client certificate, in hex, for connections that presented one. */
     public volatile String certSerial = "";
@@ -98,15 +123,17 @@ public final class Client {
     public final AtomicLong received = new AtomicLong();
     public final AtomicLong sent = new AtomicLong();
     public final AtomicLong dropped = new AtomicLong();
+    /** The direct messages that this device may not have. */
+    final Unconfirmed unconfirmed = new Unconfirmed();
     /** Other UIDs relayed through this connection, such as devices behind a mesh gateway. */
     public final Map<String, String> relayed = new ConcurrentHashMap<>();
 
-    public Client(String kind, String remote, Identity identity, Sink sink, int queueLength) {
+    public Client(String kind, String remote, Identity identity, MessageSink sink, int queueLength) {
         this.kind = kind;
         this.remote = remote;
-        this.identity = identity;
+        this.identity = Objects.requireNonNull(identity, "identity");
         this.sink = sink;
-        this.queue = new ArrayBlockingQueue<>(queueLength);
+        this.outbox = new Outbox<>(queueLength);
     }
 
     public Identity identity() {
@@ -115,13 +142,11 @@ public final class Client {
 
     /** The callsign, uid, user, address and connection kind that identify this client in log lines. */
     public String describe() {
-        Identity who = identity;
-        String user = who == null ? "" : who.name();
-        return "callsign=" + callsign + " uid=" + uid + " user=" + user + " remote=" + remote + " kind=" + kind;
+        return "callsign=" + callsign + " uid=" + uid + " user=" + identity.name() + " remote=" + remote + " kind=" + kind;
     }
 
     public void identity(Identity id) {
-        identity = id;
+        identity = Objects.requireNonNull(id, "identity");
     }
 
     public boolean isProtobuf() {
@@ -134,14 +159,30 @@ public final class Client {
 
     /** Adds a callback that runs once when the client closes. */
     public void onClose(Runnable r) {
-        onClose.add(r);
+        synchronized (onClose) {
+            if (!closed.get()) {
+                onClose.add(r);
+                return;
+            }
+        }
+        r.run();
     }
 
     /** Starts the writer thread. */
     public void start() {
         if (writerStarted.compareAndSet(false, true)) {
-            Thread.ofVirtual().name("client-writer-" + id).start(this::writeLoop);
+            Thread.ofVirtual().name("client-writer-" + id).start(Interruptible.loop(this::writeLoop));
         }
+    }
+
+    /** False for a source of events that has no way back, such as a UDP port. */
+    boolean canReceive() {
+        return sink != NOWHERE;
+    }
+
+    // Whether a message to this recipient is for this device itself, and not for one behind it.
+    boolean isNamedBy(CotEvent.Dest to) {
+        return to.uid.isEmpty() ? to.callsign.equals(callsign) : to.uid.equals(uid);
     }
 
     // True for connections to other servers, which need an event's routing to deliver it on their side.
@@ -154,7 +195,7 @@ public final class Client {
         if (closed.get()) {
             return false;
         }
-        if (!queue.offer(m)) {
+        if (!outbox.offer(m)) {
             dropped.incrementAndGet();
             return false;
         }
@@ -163,41 +204,34 @@ public final class Client {
 
     /** Queues a switch to TAK protocol framing after everything already queued. */
     public void switchToProtobuf() {
-        try {
-            if (!queue.offer(SWITCH_TO_PROTO, 5, TimeUnit.SECONDS)) {
-                close();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (!Interruptible.succeeded(() -> outbox.offer(SWITCH_TO_PROTO, SWITCH_WAIT))) {
             close();
         }
     }
 
-    private void writeLoop() {
+    private void writeLoop() throws InterruptedException {
         try {
             while (!closed.get()) {
-                Object item = queue.poll(QUEUE_WAIT_SECONDS, TimeUnit.SECONDS);
-                if (item == null) {
+                Message m = outbox.poll(QUEUE_WAIT);
+                if (m == null) {
                     continue;
                 }
                 do {
-                    if (item == SWITCH_TO_PROTO) {
+                    if (m == SWITCH_TO_PROTO) {
                         sink.flush();
                         protobuf = true;
                     } else {
-                        Message m = (Message) item;
                         String key = flowKey;
                         sink.write(key == null ? m : m.withFlowTag(key), protobuf);
+                        unconfirmed.written(m.event.uid, Instant.now());
                         sent.incrementAndGet();
                     }
-                    item = queue.poll();
-                } while (item != null);
+                    m = outbox.poll();
+                } while (m != null);
                 sink.flush();
             }
         } catch (IOException e) {
             LOG.log(Level.FINE, "write to client failed, closing it: " + describe(), e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } finally {
             close();
         }
@@ -206,10 +240,13 @@ public final class Client {
     public void close() {
         if (closed.compareAndSet(false, true)) {
             sink.close();
-            queue.clear();
-            for (Runnable r : onClose) {
-                r.run();
+            outbox.close();
+            List<Runnable> callbacks;
+            synchronized (onClose) {
+                callbacks = List.copyOf(onClose);
+                onClose.clear();
             }
+            callbacks.forEach(Runnable::run);
         }
     }
 
@@ -217,9 +254,5 @@ public final class Client {
     public boolean wants(Message m) {
         AreaFilter filter = geoFilter;
         return filter == null || filter.wants(m.event);
-    }
-
-    public int queued() {
-        return queue.size();
     }
 }

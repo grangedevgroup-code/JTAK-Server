@@ -6,6 +6,7 @@ import org.jtak.net.Tls;
 import org.jtak.pki.CertAuthority;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -90,6 +91,7 @@ class GroupIsolationTest {
     private static int tls;
     private static int http;
     private static int https;
+    private static String redToken;
     private static ServerTest.TakClient blueStream;
     private static ServerTest.TakClient redStream;
     private static ServerTest.TakClient anonymousStream;
@@ -128,6 +130,7 @@ class GroupIsolationTest {
         server.directory.putUser(BLUE, BLUE_PASSWORD, false, List.of("Blue"), List.of("Blue"));
         server.directory.putUser(RED, RED_PASSWORD, false, List.of("Red"), List.of("Red"));
         server.start();
+        redToken = server.tokens.create(RED, "isolation", 1).token();
         redStream = tlsClient(RED);
         anonymousStream = new ServerTest.TakClient(new Socket("127.0.0.1", tcp));
         blueStream = tlsClient(BLUE);
@@ -180,8 +183,15 @@ class GroupIsolationTest {
         return auth(BLUE, BLUE_PASSWORD);
     }
 
+    // A token spares the thousands of requests made as this user a password check each.
     private static String red() {
-        return auth(RED, RED_PASSWORD);
+        return "Bearer " + redToken;
+    }
+
+    @AfterEach
+    void theTokenStillSignsIn() throws Exception {
+        Reply me = send("GET", "/api/me", red(), null);
+        assertTrue(me.text().contains(RED), "requests were no longer made as " + RED + " but got " + me.text());
     }
 
     // Puts one of each kind of Blue record on the server, each carrying marker text.
@@ -629,7 +639,7 @@ class GroupIsolationTest {
         }
         org.jtak.auth.Directory.User u = server.directory.user(BLUE);
         s.append("user ").append(u == null ? "gone" : u.inGroups() + " " + u.outGroups() + " " + u.disabled()
-                + " " + (server.directory.authenticate(BLUE, BLUE_PASSWORD) != null)).append('\n');
+                + " " + u.hash()).append('\n');
         return s.toString();
     }
 

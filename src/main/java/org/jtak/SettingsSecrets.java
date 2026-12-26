@@ -119,9 +119,6 @@ public final class SettingsSecrets {
 
     // Hides the password in an address such as mqtt://user:password@host.
     private static String maskPassword(String address) {
-        int user = address.indexOf("//") + 2;
-        int colon = address.indexOf(':', user);
-        int host = address.lastIndexOf('@');
-        return user < 2 || colon < 0 || colon > host ? address : address.substring(0, colon + 1) + MASK + address.substring(host);
+        return address.replaceFirst("^(\\w+://)?+([^:]*:).*@", "$1$2" + MASK + "@");
     }
 }

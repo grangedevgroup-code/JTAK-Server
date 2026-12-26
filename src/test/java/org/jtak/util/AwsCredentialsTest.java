@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -13,6 +14,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -143,10 +145,88 @@ class AwsCredentialsTest {
     }
 
     @Test
+    void onlyTheChosenProfileIsRead() {
+        String file = "# work\n\n; old\naws_access_key_id = nobody\n[default]\naws_access_key_id=D\nregion=x\n[profile lab]\nnot a setting\naws_access_key_id = L\naws_secret_access_key = S=1\naws_session_token=T\n";
+        assertEquals(new Aws.Credentials("L", "S=1", "T", null), Aws.Provider.parseShared(file, "lab"));
+        assertNull(Aws.Provider.parseShared(file, "default"), "a profile without a secret was used");
+    }
+
+    @Test
+    void reservedCharactersAreEncodedForTheSignature() {
+        assertEquals("a%20b%2Fc%C3%A9-_.~", Aws.uriEncode("a b/c\u00e9-_.~", false));
+        assertEquals("a%20b/c", Aws.uriEncode("a b/c", true));
+    }
+
+    @Test
+    void containersCanNameAPathOnTheirKeyServer() throws Exception {
+        pages.put("/v2/keys", keys(Instant.now().plusSeconds(3600)));
+        environment.put("AWS_EC2_METADATA_DISABLED", "true");
+        environment.put("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/keys");
+        assertEquals("ROLE", new Aws.Provider(null, environment, address, address).get().accessKeyId());
+    }
+
+    @Test
     void keysWithoutAnExpiryStayValid() {
         Aws.Credentials c = Aws.Provider.role("{\"AccessKeyId\":\"A\",\"SecretAccessKey\":\"S\"}");
         assertNull(c.expires());
         assertTrue(c.valid());
         assertFalse(Aws.Provider.role("{}").valid());
+    }
+
+    @Test
+    void aKeyServerThatStopsHalfwayDoesNotHoldTheCaller() {
+        metadata.removeContext("/");
+        metadata.createContext("/", x -> {
+            x.sendResponseHeaders(200, 100);
+            x.getResponseBody().write('{');
+            x.getResponseBody().flush();
+        });
+        String why = assertTimeoutPreemptively(Duration.ofSeconds(20), () -> assertThrows(IOException.class, provider()::get)).getMessage();
+        assertTrue(why.contains("did not finish its answer in time"), why);
+    }
+
+    @Test
+    void keysNeedBothPartsAndTimeLeft() throws Exception {
+        for (String[] each : new String[][] {{null, "s"}, {"", "s"}, {"a", null}, {"a", ""}}) {
+            assertFalse(new Aws.Credentials(each[0], each[1], null, null).valid(), String.join(",", java.util.Arrays.asList(each)));
+        }
+        assertTrue(new Aws.Credentials("a", "s", null, null).valid());
+        assertNull(Aws.Provider.parseShared("[work\naws_access_key_id=A\naws_secret_access_key=S\n", "work"));
+        assertNull(Aws.Provider.parseShared("[work]\naws_secret_access_key=S\n", "work"));
+        assertTrue(provider().sharedFile().endsWith("none"));
+        environment.put("AWS_SHARED_CREDENTIALS_FILE", " ");
+        assertEquals(Path.of(System.getProperty("user.home"), ".aws", "credentials"), provider().sharedFile());
+        environment.put("AWS_ACCESS_KEY_ID", "NEXT");
+        environment.put("AWS_SECRET_ACCESS_KEY", "s");
+        assertEquals("NEXT", new Aws.Provider(new Aws.Credentials("SAVED", "", null, null), environment, address).get().accessKeyId());
+    }
+
+    @Test
+    void keysThatRanOutAreFetchedAgain() throws Exception {
+        pages.put("/task", keys(Instant.now().plusSeconds(301)));
+        environment.put("AWS_EC2_METADATA_DISABLED", "true");
+        environment.put("AWS_CONTAINER_CREDENTIALS_FULL_URI", address + "/task");
+        Aws.Provider p = provider();
+        Aws.Credentials first = p.get();
+        String next = keys(Instant.now().plusSeconds(3600));
+        pages.put("/task", next);
+        org.jtak.util.Interruptible.pauseUntil(Duration.ofSeconds(10), () -> !first.valid());
+        assertEquals(Aws.Provider.role(next), p.get());
+    }
+
+    @Test
+    void addressesAreWrittenTheSameWayForEverySignature() {
+        Aws.Credentials plain = new Aws.Credentials("a", "s", null, null);
+        for (String token : new String[] {null, "", "session"}) {
+            Map<String, String> headers = Aws.sign("GET", java.net.URI.create("http://127.0.0.1:9000?flag&b=2&a=1"), Map.of(), new byte[0],
+                    new Aws.Credentials("a", "s", token, null), "us-west-2", "monitoring", Instant.EPOCH);
+            assertEquals("session".equals(token), headers.containsKey("X-Amz-Security-Token") || headers.containsKey("x-amz-security-token"), token);
+        }
+        assertTrue(plain.valid());
+        assertEquals("a=1&b=2&flag=", Aws.canonicalQuery("flag&b=2&a=1"));
+        for (String none : new String[] {null, ""}) {
+            assertEquals("", Aws.canonicalQuery(none));
+        }
+        assertTrue(Aws.canonicalRequest("GET", java.net.URI.create("http://127.0.0.1"), Map.of(), "x").startsWith("GET\n/\n\n"));
     }
 }

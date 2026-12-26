@@ -2,7 +2,9 @@ package org.jtak.core;
 
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
+import org.jtak.fed.FedProto;
 import org.jtak.proto.TakProto;
+import org.jtak.util.Outbox;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
@@ -10,7 +12,7 @@ import java.util.List;
 import java.util.Set;
 
 /** A routed CoT event with its sender and lazily built wire encodings. */
-public final class Message {
+public final class Message extends Outbox.Item {
     public final CotEvent event;
     /** The client that sent it, or null for messages the server made. */
     public final Client from;
@@ -28,15 +30,24 @@ public final class Message {
     public volatile boolean viaPublish;
     /** Federation hops the message has already made, zero for local messages. */
     public long hops;
+    /** The servers a federated message went through before this one, first one first. */
+    public List<FedProto.Provenance> passed = List.of();
 
     /** The account that sent it through the web, or null. */
     public Identity author;
     /** Who a message sent to named people is for, by account and device, or null when its groups decide. */
     private Set<String> readers;
 
+    /** Who sent it over a connection or through the web, or null when the server made it. */
+    public Identity sender() {
+        return from == null ? author : from.identity();
+    }
+
     static final String FLOW_TAGS = "_flow-tags_";
     private static final String ROUTING = "marti";
+    private static final int EVENT_BYTES = 1 << 10;
 
+    private volatile long memory;
     private volatile byte[] xml;
     private volatile byte[] proto;
 
@@ -60,6 +71,14 @@ public final class Message {
             xml = b;
         }
         return b;
+    }
+
+    @Override
+    protected long memory() {
+        if (memory == 0) {
+            memory = EVENT_BYTES + event.detail.memory();
+        }
+        return memory;
     }
 
     public byte[] protoFrame() {
@@ -91,6 +110,7 @@ public final class Message {
         m.feed = feed;
         m.noHistory = noHistory;
         m.hops = hops;
+        m.passed = passed;
         m.viaPublish = viaPublish;
         return m;
     }
@@ -125,6 +145,13 @@ public final class Message {
         readers = to;
     }
 
+    /** Lets the people who could look a direct message up before a restart do so again. */
+    void addReaders(List<String> earlier) {
+        if (readers != null) {
+            readers.addAll(earlier);
+        }
+    }
+
     /** True when the event names people to receive it. */
     public static boolean isDirect(CotEvent e) {
         return e.destinations().stream().anyMatch(d -> !d.uid.isEmpty() || !d.callsign.isEmpty());
@@ -145,7 +172,7 @@ public final class Message {
 
     /** True when the event already passed through the server with this flow tag key. */
     public static boolean hasFlowTag(CotEvent e, String key) {
-        org.jtak.util.Xml tags = key == null || key.isEmpty() ? null : e.detail.child(FLOW_TAGS);
+        org.jtak.util.Xml tags = e.detail.child(FLOW_TAGS);
         return tags != null && !tags.attr(key).isEmpty();
     }
 

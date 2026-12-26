@@ -1,6 +1,7 @@
 package org.jtak;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -161,5 +162,28 @@ class TelegramAlertsTest {
             bea.send(direct.toXmlString());
             assertNull(sent.poll(1, TimeUnit.SECONDS), "an empty or a private message was sent");
         }
+    }
+
+    @Test
+    void savingTheSameSettingsKeepsTheBridge() throws Exception {
+        live.server.telegram.apply();
+        expectAlertAfter("SAME-1");
+        live.server.updateConfig(Config.load(live.dir.resolve("config.json")));
+        expectAlertAfter("SAME-2");
+        assertEquals(Boolean.TRUE, live.server.telegram.status().get("running"));
+    }
+
+    @Test
+    void theBridgeCanBeTurnedOffWhileTheBotServiceIsAway() throws Exception {
+        bot.stop(0);
+        ServerTest.waitFor(() -> String.valueOf(live.server.telegram.status().get("error")).isEmpty() ? "fine" : "away", "away", WAIT_SECONDS * 1000L);
+        assertFalse(String.valueOf(live.server.telegram.status().get("error")).isEmpty());
+        live.server.telegram.close();
+        assertEquals("gone", ServerTest.waitFor(() -> Thread.getAllStackTraces().keySet().stream().anyMatch(t -> t.getName().startsWith("telegram-")) ? "running" : "gone", "gone", WAIT_SECONDS * 1000L));
+    }
+
+    private void expectAlertAfter(String uid) throws InterruptedException {
+        live.server.broker.publish(new org.jtak.core.Message(alert(uid, "b-a-o-tbl", "911 Alert", false), null, java.util.Set.of("Blue")));
+        expectSent("911 Alert: BEA");
     }
 }

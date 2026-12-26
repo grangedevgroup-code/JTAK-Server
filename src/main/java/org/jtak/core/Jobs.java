@@ -1,5 +1,6 @@
 package org.jtak.core;
 
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 
 import java.time.Instant;
@@ -46,7 +47,7 @@ public final class Jobs {
         return () -> {
             try {
                 work.run();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 LOG.log(Level.WARNING, "repeated work failed and will be tried again: " + name, e);
             }
         };
@@ -76,7 +77,7 @@ public final class Jobs {
         try {
             j.task.run();
         } catch (Exception | Error e) {
-            err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            err = Failures.reason(e);
             LOG.log(Level.WARNING, "background job " + id + " failed", e);
         }
         synchronized (this) {

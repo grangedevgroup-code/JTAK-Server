@@ -21,7 +21,6 @@ import org.jtak.util.Utm;
 
 /** Publishes drawings made on the dashboard map and answers its position questions. */
 final class DrawingRoutes {
-    private static final String UNNAMED_CREATOR = "Web";
     private final Api api;
 
     DrawingRoutes(Api api) {
@@ -39,10 +38,9 @@ final class DrawingRoutes {
         Identity id = Api.who(q);
         return answer(() -> {
             DrawingRequest request = DrawingRequest.fromJson(Json.parseObject(body));
-            String callsign = id.name() == null || id.name().isBlank() ? UNNAMED_CREATOR : id.name();
-            Drawings.Creator creator = new Drawings.Creator("JTAK-" + api.config().nodeId, callsign);
+            Drawings.Creator creator = new Drawings.Creator("JTAK-" + api.config().nodeId, id.name());
             CotEvent e = Drawings.build(request, creator, Instant.now());
-            Message m = new Message(e, null, api.sendGroups(id));
+            Message m = api.messageFrom(id, e);
             m.everyone = id.admin();
             api.server.broker.publish(m);
             return Response.json(Json.map("ok", true, "uid", e.uid));

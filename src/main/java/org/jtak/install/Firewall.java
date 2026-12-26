@@ -11,10 +11,13 @@ import org.jtak.util.PrivateFiles;
 
 /** Opens and closes the server's ports in whichever firewall is active. */
 public final class Firewall {
+    private static final String MAC_TOOL = "/usr/libexec/ApplicationFirewall/socketfilterfw";
     private static final String TAG = "jtak";
     private static final String PF_MARK = "# JTAK Server";
-    private static final Path PF_CONF = Path.of("/etc/pf.conf");
-    private static final Path PF_RULES = Path.of("/etc/jtak-pf.conf");
+    private static final String PF_ANCHOR = "anchor \"" + TAG + "\"";
+    private static final String PF_LOAD = "load " + PF_ANCHOR;
+    private static final String PF_CONF = "/etc/pf.conf";
+    private static final String PF_RULES = "/etc/jtak-pf.conf";
     private static final int IPFW_TCP = 4100;
     private static final int IPFW_UDP = 4101;
     // The most ports one iptables multiport rule holds, where a range counts as two.
@@ -35,25 +38,25 @@ public final class Firewall {
             case "macos":
                 return Kind.MACOS;
             case "linux":
-                if (Installer.have("firewall-cmd") && in.output("firewall-cmd", "--state").contains("running")) {
+                if (in.computer.have("firewall-cmd") && in.output("firewall-cmd", "--state").contains("running")) {
                     return Kind.FIREWALLD;
                 }
-                if (Installer.have("ufw") && in.output("ufw", "status").contains("Status: active")) {
+                if (in.computer.have("ufw") && in.output("ufw", "status").contains("Status: active")) {
                     return Kind.UFW;
                 }
-                if (Installer.have("iptables") && in.output("iptables", "-V").contains("legacy")
+                if (in.computer.have("iptables") && in.output("iptables", "-V").contains("legacy")
                         && filtersInput(in.output("iptables", "-S", "INPUT"))) {
                     return Kind.IPTABLES;
                 }
-                if (Installer.have("nft") && !nftInputChains(in.output("nft", "list", "ruleset")).isEmpty()) {
+                if (in.computer.have("nft") && !nftInputChains(in.output("nft", "list", "ruleset")).isEmpty()) {
                     return Kind.NFTABLES;
                 }
-                if (Installer.have("iptables") && filtersInput(in.output("iptables", "-S", "INPUT"))) {
+                if (in.computer.have("iptables") && filtersInput(in.output("iptables", "-S", "INPUT"))) {
                     return Kind.IPTABLES;
                 }
                 return Kind.NONE;
             default:
-                if (Installer.have("pfctl") && in.output("pfctl", "-s", "info").contains("Status: Enabled")) {
+                if (in.computer.have("pfctl") && in.output("pfctl", "-s", "info").contains("Status: Enabled")) {
                     return Kind.PF;
                 }
                 if (os.equals("freebsd") || os.equals("dragonfly")) {
@@ -61,7 +64,7 @@ public final class Firewall {
                         return Kind.IPFW;
                     }
                 }
-                if (Installer.have("npfctl") && in.output("npfctl", "show").contains("filtering:")
+                if (in.computer.have("npfctl") && in.output("npfctl", "show").contains("filtering:")
                         && !in.output("npfctl", "show").contains("inactive")) {
                     return Kind.NPF;
                 }
@@ -111,16 +114,7 @@ public final class Firewall {
                             "action=allow", "protocol=UDP", "localport=" + join(udp, "-", ","));
                 }
             }
-            case MACOS -> {
-                String fw = "/usr/libexec/ApplicationFirewall/socketfilterfw";
-                if (Installer.exists(fw)) {
-                    String java = ProcessHandle.current().info().command().orElse("");
-                    if (!java.isEmpty()) {
-                        in.run(fw, "--add", java);
-                        in.run(fw, "--unblockapp", java);
-                    }
-                }
-            }
+            case MACOS -> allowOnMac(in, MAC_TOOL);
             case FIREWALLD -> {
                 for (String p : ranges(tcp, "-")) {
                     in.run("firewall-cmd", "--permanent", "--add-port=" + p + "/tcp");
@@ -145,9 +139,9 @@ public final class Firewall {
                         + join(tcp, "-", " ") + " }\" and the UDP port " + join(udp, "-", " ")
                         + " to /etc/npf.conf, then run npfctl reload";
             }
-            case NONE -> {
+            default -> {
+                return null;
             }
-            default -> throw new IllegalStateException();
         }
         return null;
     }
@@ -169,7 +163,7 @@ public final class Firewall {
             }
             case IPTABLES -> {
                 for (String tool : List.of("iptables", "ip6tables")) {
-                    if (!Installer.have(tool)) {
+                    if (!in.computer.have(tool)) {
                         continue;
                     }
                     removeIptables(in, tool);
@@ -228,25 +222,18 @@ public final class Firewall {
         if (udp.length > 0) {
             rules.append("pass in quick proto udp to port { ").append(join(udp, ":", " ")).append(" } keep state\n");
         }
-        in.write(PF_RULES, rules.toString(), "rw-r--r--");
-        if (in.dryRun || !Files.exists(PF_CONF)) {
-            in.run("pfctl", "-a", TAG, "-f", PF_RULES.toString());
-            return;
-        }
-        String conf = Files.readString(PF_CONF, StandardCharsets.UTF_8);
-        if (!conf.contains(PF_MARK)) {
-            String before = conf;
-            String add = (conf.endsWith("\n") ? "" : "\n") + PF_MARK + "\nanchor \"" + TAG + "\"\nload anchor \""
-                    + TAG + "\" from \"" + PF_RULES + "\"\n";
-            PrivateFiles.update(PF_CONF, conf + add);
-            if (in.run("pfctl", "-nf", PF_CONF.toString()) != 0) {
-                PrivateFiles.update(PF_CONF, before);
-                in.run("pfctl", "-a", TAG, "-f", PF_RULES.toString());
-                return;
+        in.write(in.computer.at(PF_RULES), rules.toString(), "rw-r--r--");
+        Path conf = in.computer.at(PF_CONF);
+        if (!in.dryRun && Files.exists(conf) && SystemFile.lines(conf).stream().noneMatch(line -> line.contains(PF_MARK))) {
+            byte[] before = Files.readAllBytes(conf);
+            SystemFile.append(conf, PF_MARK, PF_ANCHOR, PF_LOAD + " from \"" + PF_RULES + "\"");
+            if (in.run("pfctl", "-nf", PF_CONF) == 0) {
+                in.run("pfctl", "-f", PF_CONF);
+            } else {
+                PrivateFiles.update(conf, before);
             }
-            in.run("pfctl", "-f", PF_CONF.toString());
         }
-        in.run("pfctl", "-a", TAG, "-f", PF_RULES.toString());
+        in.run("pfctl", "-a", TAG, "-f", PF_RULES);
     }
 
     static void close(Installer in, String os) throws IOException, InterruptedException {
@@ -281,7 +268,7 @@ public final class Firewall {
             case NFTABLES -> removeNft(in);
             case IPTABLES -> {
                 for (String tool : List.of("iptables", "ip6tables")) {
-                    if (Installer.have(tool)) {
+                    if (in.computer.have(tool)) {
                         removeIptables(in, tool);
                     }
                 }
@@ -289,19 +276,15 @@ public final class Firewall {
             case IPFW -> in.run("ipfw", "-q", "delete", String.valueOf(IPFW_TCP), String.valueOf(IPFW_UDP));
             case PF -> {
                 in.run("pfctl", "-a", TAG, "-F", "rules");
-                if (!in.dryRun && Files.exists(PF_CONF)) {
-                    StringBuilder kept = new StringBuilder();
-                    for (String line : Files.readAllLines(PF_CONF, StandardCharsets.UTF_8)) {
-                        if (line.equals(PF_MARK) || line.equals("anchor \"" + TAG + "\"")
-                                || line.startsWith("load anchor \"" + TAG + "\"")) {
-                            continue;
-                        }
-                        kept.append(line).append('\n');
-                    }
-                    PrivateFiles.update(PF_CONF, kept.toString());
-                    in.run("pfctl", "-f", PF_CONF.toString());
-                    Files.deleteIfExists(PF_RULES);
+                if (in.dryRun) {
+                    return;
                 }
+                Path conf = in.computer.at(PF_CONF);
+                if (Files.exists(conf)) {
+                    SystemFile.removeLines(conf, line -> line.equals(PF_MARK) || line.equals(PF_ANCHOR) || line.startsWith(PF_LOAD));
+                    in.run("pfctl", "-f", PF_CONF);
+                }
+                Files.deleteIfExists(in.computer.at(PF_RULES));
             }
             default -> {
             }
@@ -351,5 +334,14 @@ public final class Firewall {
             rules.add(String.join(",", rule));
         }
         return rules;
+    }
+
+    // The firewall of macOS lets programs in and not ports, so it is told about the Java that runs the server.
+    static void allowOnMac(Installer in, String tool) throws IOException, InterruptedException {
+        if (in.computer.exists(tool)) {
+            String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+            in.run(tool, "--add", java);
+            in.run(tool, "--unblockapp", java);
+        }
     }
 }

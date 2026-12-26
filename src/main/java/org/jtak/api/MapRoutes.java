@@ -8,12 +8,12 @@ import org.jtak.http.Router;
 import org.jtak.store.Collection;
 import org.jtak.store.History;
 import org.jtak.util.Geo;
+import org.jtak.util.ImageType;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.UncheckedIOException;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.file.Files;
@@ -25,6 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
@@ -53,11 +55,7 @@ final class MapRoutes {
 
     MapRoutes(Api api) {
         this.api = api;
-        try {
-            serverLayers = api.server.store("map-layers.jsonl");
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        serverLayers = api.server.store("map-layers.jsonl");
     }
 
     void register(Router r) {
@@ -134,47 +132,44 @@ final class MapRoutes {
         Identity id = Api.who(q);
         Instant now = Instant.now();
         Instant oldest = now.minus(Duration.ofHours(24));
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (History.Entry e : api.server.history.latestAll()) {
-            CotEvent ev = e.event();
-            if (!Api.mayRead(id, e) || ev.stale.isBefore(oldest)) {
-                continue;
-            }
-            if (ev.type.startsWith("b-t-f") || ev.type.startsWith("b-f-t")) {
-                continue;
-            }
-            Map<String, Object> shape = ev.detail.child("model") == null ? ShapeView.of(ev) : null;
-            Geo.Position position = positionOf(ev, shape);
-            if (position == null) {
-                continue;
-            }
-            Map<String, Object> m = Json.map("uid", ev.uid, "type", ev.type, "callsign", ev.callsign(),
-                    "lat", position.lat(), "lon", position.lon(), "time", ev.time.toString(), "stale", ev.isStale(now),
-                    "team", ev.groupName(), "role", ev.groupRole(), "how", ev.how);
-            if (ev.hae != CotEvent.UNKNOWN) {
-                m.put("hae", ev.hae);
-            }
-            Xml track = ev.detail.child("track");
-            if (track != null) {
-                putNumber(m, "course", track.attr("course"));
-                putNumber(m, "speed", track.attr("speed"));
-            }
-            Xml remarks = ev.detail.child("remarks");
-            if (remarks != null && !remarks.text.isBlank()) {
-                m.put("remarks", remarks.text.strip());
-            }
-            PointStyle.addTo(m, ev);
-            PointStyle.putIfPresent(m, "shape", shape);
-            PointStyle.putIfPresent(m, "medevac", medevacOf(ev.detail));
-            if (DataApiRoutes.imageOf(ev) != null) {
-                m.put("image", true);
-            }
-            if (ev.isSituationalAwareness()) {
-                m.put("chat", true);
-            }
-            out.add(m);
+        Predicate<History.Entry> isShown = e -> Api.mayRead(id, e) && !e.event().stale.isBefore(oldest)
+                && !e.event().type.startsWith("b-t-f") && !e.event().type.startsWith("b-f-t");
+        return Response.jsonItems(() -> api.server.history.latestStream(q.memory()).filter(isShown).map(e -> marker(e.event(), now)).filter(Objects::nonNull).iterator());
+    }
+
+    // What the map shows for an event, or null when it has no position.
+    private Map<String, Object> marker(CotEvent ev, Instant now) {
+        Map<String, Object> shape = ev.detail.child("model") == null ? ShapeView.of(ev) : null;
+        Geo.Position position = positionOf(ev, shape);
+        if (position == null) {
+            return null;
         }
-        return Response.json(out);
+        boolean isStale = ev.isStale(now) && !api.server.broker.isActiveAlert(ev.uid);
+        Map<String, Object> m = Json.map("uid", ev.uid, "type", ev.type, "callsign", ev.callsign(),
+                "lat", position.lat(), "lon", position.lon(), "time", ev.time.toString(), "stale", isStale,
+                "team", ev.groupName(), "role", ev.groupRole(), "how", ev.how);
+        if (ev.hae != CotEvent.UNKNOWN) {
+            m.put("hae", ev.hae);
+        }
+        Xml track = ev.detail.child("track");
+        if (track != null) {
+            putNumber(m, "course", track.attr("course"));
+            putNumber(m, "speed", track.attr("speed"));
+        }
+        Xml remarks = ev.detail.child("remarks");
+        if (remarks != null && !remarks.text.isBlank()) {
+            m.put("remarks", remarks.text.strip());
+        }
+        PointStyle.addTo(m, ev);
+        PointStyle.putIfPresent(m, "shape", shape);
+        PointStyle.putIfPresent(m, "medevac", medevacOf(ev.detail));
+        if (DataApiRoutes.imageOf(ev) != null) {
+            m.put("image", true);
+        }
+        if (ev.isSituationalAwareness()) {
+            m.put("chat", true);
+        }
+        return m;
     }
 
     /** Where an event is drawn, which for a drawing without a position is its first point. */
@@ -217,7 +212,7 @@ final class MapRoutes {
     }
 
     private static void putNumber(Map<String, Object> m, String key, String v) {
-        if (v == null || v.isBlank()) {
+        if (v.isBlank()) {
             return;
         }
         try {
@@ -243,11 +238,11 @@ final class MapRoutes {
                                                 q.query("hours"), DEFAULT_TRACK_HOURS)));
         Instant to = Instant.now();
         List<History.Entry> hits = api.server.history.search(to.minus(Duration.ofHours(hours)), to,
-                rec -> uid.equals(Json.str(rec, "uid", "")), MAX_TRACK_EVENTS);
+                rec -> uid.equals(Json.str(rec, "uid", "")), MAX_TRACK_EVENTS, q.memory());
         List<List<Object>> points = new ArrayList<>();
         for (History.Entry e : hits) {
             CotEvent ev = e.event();
-            if (!Api.mayRead(id, e) || !Geo.isLatitude(ev.lat)) {
+            if (!Api.mayRead(id, e) || !Geo.isOnGlobe(ev.lat, ev.lon)) {
                 continue;
             }
             points.add(List.of(ev.lat, ev.lon, ev.time.toString()));
@@ -302,19 +297,14 @@ final class MapRoutes {
     }
 
     private Response tileResponse(byte[] data) {
-        String type = "image/png";
-        if (data.length > 3 && (data[0] & 0xff) == 0xff && (data[1] & 0xff) == 0xd8) {
-            type = "image/jpeg";
-        } else if (data.length > 4 && data[0] == 'R' && data[1] == 'I') {
-            type = "image/webp";
-        }
+        String type = Objects.requireNonNullElse(ImageType.of(data), "image/png");
         return Response.bytes(200, type, data).header("Cache-Control", "private, max-age=86400");
     }
 
     private byte[] fetch(String url) throws IOException {
         URI uri = URI.create(url);
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (!scheme.equals("https") && !scheme.equals("http")) {
+        if (!List.of("http", "https").contains(scheme)) {
             throw new IOException("tile address must be http or https");
         }
         HttpURLConnection c = (HttpURLConnection) uri.toURL().openConnection();

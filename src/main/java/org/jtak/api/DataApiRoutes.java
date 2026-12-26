@@ -2,13 +2,13 @@ package org.jtak.api;
 
 import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
-import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.History;
+import org.jtak.util.ImageType;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -24,20 +25,24 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.SIGNED_IN;
 
 /** The REST API that scripts and dashboards use for map objects, history, users, certificates and files. */
 final class DataApiRoutes {
+    // The start of one event, which the <events> element around several is not.
+    private static final Pattern EVENT_START = Pattern.compile("<event(?=[\\s/>])");
+    private static final String EVENT_END = "</event>";
     private static final int MAX_QUERY_ROWS = 100_000;
     private static final int MAX_TRACK_POINTS = 200_000;
     private static final double MAX_COURSE_DEGREES = 360;
     private static final double MAX_SPEED_MPS = 100_000;
     private static final int MAX_KML_POINTS = 100_000;
 
-    // A WebP file is a 12-byte RIFF header naming the WEBP format.
-    private static final int RIFF_HEADER_BYTES = 12;
     private final Api api;
 
     DataApiRoutes(Api api) {
@@ -130,16 +135,8 @@ final class DataApiRoutes {
         String prefix = q.query("type", "");
         String uid = q.query("uid", "");
         boolean xml = bool(q, "xml");
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (History.Entry h : api.server.history.latestAll()) {
-            CotEvent e = h.event();
-            if (!Api.mayRead(id, h) || !e.type.startsWith(prefix)
-                    || !uid.isEmpty() && !uid.equals(e.uid)) {
-                continue;
-            }
-            out.add(view(e, xml));
-        }
-        return Response.json(out);
+        Predicate<History.Entry> wanted = h -> Api.mayRead(id, h) && h.event().type.startsWith(prefix) && (uid.isEmpty() || uid.equals(h.event().uid));
+        return Response.jsonItems(() -> api.server.history.latestStream(q.memory()).filter(wanted).map(h -> view(h.event(), xml)).iterator());
     }
 
     private static boolean bool(Request q, String k) {
@@ -153,7 +150,7 @@ final class DataApiRoutes {
         Instant start = end.minus(fallback);
         long ago = MartiRoutes.parseLong(q.query("secago"), 0);
         if (ago > 0) {
-            start = end.minusSeconds(ago);
+            start = org.jtak.util.Times.secondsBefore(end, ago);
         }
         return new Instant[] {Api.requestTime(q.query("start"), start), Api.requestTime(q.query("end"), end)};
     }
@@ -170,20 +167,12 @@ final class DataApiRoutes {
         List<History.Entry> hits = api.server.history.search(w[0], w[1],
                 rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
                         && Json.str(rec, "type", "").startsWith(type)
-                        && Api.mayReadRecord(id, rec), (int) limit);
+                        && Api.mayReadRecord(id, rec), (int) limit, q.memory());
         if ("xml".equals(q.query("format", ""))) {
-            StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
-            for (History.Entry h : hits) {
-                b.append(h.event().toXmlString().replaceFirst("^<\\?xml[^>]*\\?>", ""));
-            }
-            return Response.xml(b.append("</events>").toString());
+            return Response.xmlItems("events", () -> hits.stream().map(h -> h.event().toXml()).iterator());
         }
         boolean xml = bool(q, "xml");
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (History.Entry h : hits) {
-            out.add(view(h.event(), xml));
-        }
-        return Response.json(out);
+        return Response.jsonItems(() -> hits.stream().map(h -> view(h.event(), xml)).iterator());
     }
 
     private Response post(Request q) throws IOException {
@@ -214,6 +203,7 @@ final class DataApiRoutes {
                 continue;
             }
             Message m = new Message(e, null, groups);
+            m.author = id;
             m.everyone = everyone;
             m.feed = feed;
             api.server.broker.publish(m);
@@ -228,25 +218,18 @@ final class DataApiRoutes {
     /** Splits a body holding one or more CoT events into their XML. */
     static List<String> events(String raw) {
         List<String> out = new ArrayList<>();
-        int i = 0;
-        while (true) {
-            int start = raw.indexOf("<event", i);
-            if (start < 0) {
+        Matcher start = EVENT_START.matcher(raw);
+        int from = 0;
+        while (start.find(from)) {
+            int tagEnd = raw.indexOf('>', start.start());
+            int next = raw.indexOf(EVENT_END, start.start());
+            boolean isOneTag = raw.startsWith("/>", tagEnd - 1);
+            // An event without an end is the last one, so nothing after it is searched again.
+            if (!isOneTag && next < 0) {
                 break;
             }
-            int end = raw.indexOf("</event>", start);
-            int selfClose = raw.indexOf("/>", start);
-            int open = raw.indexOf('>', start);
-            if (open > 0 && selfClose == open - 1 && (end < 0 || selfClose < end)) {
-                out.add(raw.substring(start, open + 1));
-                i = open + 1;
-                continue;
-            }
-            if (end < 0) {
-                break;
-            }
-            out.add(raw.substring(start, end + 8));
-            i = end + 8;
+            from = isOneTag ? tagEnd + 1 : next + EVENT_END.length();
+            out.add(raw.substring(start.start(), from));
         }
         return out;
     }
@@ -269,7 +252,7 @@ final class DataApiRoutes {
         CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         e.detail.add("link").attr("uid", uid).attr("relation", "none").attr("type", type);
         e.detail.add("__forcedelete");
-        Message m = new Message(e, null, api.sendGroups(id));
+        Message m = api.messageFrom(id, e);
         m.everyone = id.admin();
         m.noCache = true;
         api.server.broker.publish(m);
@@ -279,37 +262,15 @@ final class DataApiRoutes {
     /** The decoded image an object carries, or null when it has none. */
     static byte[] imageOf(CotEvent e) {
         Xml n = e.detail.child("image");
-        if (n == null || n.text == null || n.text.isBlank()) {
+        if (n == null || n.text.isBlank()) {
             return null;
         }
         try {
             byte[] data = Base64.getMimeDecoder().decode(n.text.strip());
-            return mime(data) == null ? null : data;
+            return ImageType.of(data) == null ? null : data;
         } catch (IllegalArgumentException ex) {
             return null;
         }
-    }
-
-    static String mime(byte[] d) {
-        if (d.length > 3 && (d[0] & 0xff) == 0xff && (d[1] & 0xff) == 0xd8) {
-            return "image/jpeg";
-        }
-        if (d.length > 8 && (d[0] & 0xff) == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') {
-            return "image/png";
-        }
-        if (d.length > 6 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F') {
-            return "image/gif";
-        }
-        if (d.length > RIFF_HEADER_BYTES
-                && d[0] == 'R'
-                && d[1] == 'I'
-                && d[2] == 'F'
-                && d[3] == 'F'
-                && d[8] == 'W'
-                && d[9] == 'E') {
-            return "image/webp";
-        }
-        return null;
     }
 
     private Response image(Request q) {
@@ -318,7 +279,7 @@ final class DataApiRoutes {
         if (data == null) {
             return Response.json(404, Json.map("error", "no image for that object"));
         }
-        return Response.bytes(200, mime(data), data).header("Content-Security-Policy", "sandbox")
+        return Response.bytes(200, ImageType.of(data), data).header("Content-Security-Policy", "sandbox")
                 .header("X-Content-Type-Options", "nosniff").header("Cache-Control", "private, max-age=60");
     }
 
@@ -329,12 +290,10 @@ final class DataApiRoutes {
             minutes = 60;
         }
         Instant to = Instant.now();
-        Instant from = to.minus(Duration.ofMinutes(minutes));
+        Instant from = org.jtak.util.Times.secondsBefore(to, java.util.concurrent.TimeUnit.MINUTES.toSeconds(minutes));
         List<String> uids = splitList(q.query("uid", ""));
         if (uids.isEmpty()) {
-            for (History.Entry shown : api.server.history.latestAll()) {
-                uids.add(shown.event().uid);
-            }
+            api.server.history.latestAll(q.memory()).forEach(shown -> uids.add(shown.event().uid));
         }
         Set<String> want = new LinkedHashSet<>(uids);
         List<History.Entry> hits =
@@ -344,22 +303,38 @@ final class DataApiRoutes {
                         rec ->
                                 want.contains(Json.str(rec, "uid", ""))
                                         && Api.mayReadRecord(id, rec),
-                        MAX_TRACK_POINTS);
+                        MAX_TRACK_POINTS,
+                        q.memory());
         Map<String, String> callsigns = new HashMap<>();
-        Map<String, List<Map<String, Object>>> points = new LinkedHashMap<>();
-        for (History.Entry h : hits) {
-            CotEvent e = h.event();
+        Map<String, List<Integer>> rows = new LinkedHashMap<>();
+        for (int row = 0; row < hits.size(); row++) {
+            CotEvent e = hits.get(row).event();
             if (!org.jtak.util.Geo.isOnGlobe(e.lat, e.lon)) {
                 continue;
             }
             if (!e.callsign().isEmpty()) {
                 callsigns.put(e.uid, e.callsign());
             }
-            points.computeIfAbsent(e.uid, uid -> new ArrayList<>()).add(trackPoint(e));
+            rows.computeIfAbsent(e.uid, uid -> new ArrayList<>()).add(row);
         }
         Map<String, Object> out = new LinkedHashMap<>();
-        points.forEach((uid, track) -> out.put(uid, Json.map("callsign", callsigns.getOrDefault(uid, ""), "points", track)));
+        rows.forEach((uid, track) -> out.put(uid, Json.map("callsign", callsigns.getOrDefault(uid, ""), "points", trackPoints(hits, track))));
         return Response.json(out);
+    }
+
+    // The points of a track, each made when it is written because all of them take much memory.
+    private static List<Map<String, Object>> trackPoints(List<History.Entry> hits, List<Integer> rows) {
+        return new AbstractList<>() {
+            @Override
+            public Map<String, Object> get(int index) {
+                return trackPoint(hits.get(rows.get(index)).event());
+            }
+
+            @Override
+            public int size() {
+                return rows.size();
+            }
+        };
     }
 
     private static Map<String, Object> trackPoint(CotEvent e) {
@@ -378,7 +353,7 @@ final class DataApiRoutes {
         List<String> uids = splitList(q.query("uid", ""));
         List<History.Entry> hits = api.server.history.search(w[0], w[1],
                 rec -> (uids.isEmpty() || uids.contains(Json.str(rec, "uid", "")))
-                        && Api.mayReadRecord(id, rec), MAX_KML_POINTS);
+                        && Api.mayReadRecord(id, rec), MAX_KML_POINTS, q.memory());
         return Response.bytes(200, "application/vnd.google-earth.kml+xml",
                 OpsRoutes.tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("tracks.kml");
     }
@@ -425,22 +400,18 @@ final class DataApiRoutes {
             return Response.json(404, Json.map("error", "no such user"));
         }
         Map<String, Object> b = Json.parseObject(q.bodyText());
-        boolean admin = b.containsKey("admin") ? Json.bool(b, "admin", u.admin()) : u.admin();
-        if (!admin && u.admin() && name.equalsIgnoreCase(Api.who(q).name())) {
-            return Response.json(400, Json.map("error", "you cannot remove your own administrator access"));
-        }
         List<String> groups = Json.strings(b, "groups");
-        List<String> in = groupList(b, "in", "inGroups", groups, u.inGroups());
-        List<String> out = groupList(b, "out", "outGroups", groups, u.outGroups());
         try {
-            api.server.directory.putUser(name, Json.str(b, "password", ""), admin, in, out);
+            Api.keepsOwnAccess(q, name, Json.bool(b, "admin", u.admin()), Json.bool(b, "disabled", false));
+            api.server.directory.change(name, Json.str(b, "password", ""), now -> now.withAdmin(Json.bool(b, "admin", now.admin()))
+                    .withGroups(groupList(b, "in", "inGroups", groups, now.inGroups()), groupList(b, "out", "outGroups", groups, now.outGroups())));
+            if (b.containsKey("disabled")) {
+                api.server.directory.setDisabled(name, Json.bool(b, "disabled", false));
+            }
         } catch (IllegalArgumentException e) {
             return Response.json(400, Json.map("error", e.getMessage()));
         }
-        if (b.containsKey("disabled")) {
-            api.server.directory.setDisabled(name, Json.bool(b, "disabled", false));
-        }
-        return Response.json(userJson(api.server.directory.user(name)));
+        return user(q);
     }
 
     private Response revokeUser(Request q) {
@@ -449,11 +420,6 @@ final class DataApiRoutes {
         if (n == 0 && api.server.directory.user(name) == null) {
             return Response.json(404, Json.map("error", "no such user"));
         }
-        for (Client c : api.server.broker.clients()) {
-            if (name.equalsIgnoreCase(c.identity().name()) && !c.certSerial.isEmpty()) {
-                c.close();
-            }
-        }
         return Response.json(Json.map("ok", true, "revoked", n));
     }
 
@@ -461,11 +427,6 @@ final class DataApiRoutes {
         String serial = q.param("serial").toLowerCase(java.util.Locale.ROOT);
         if (!api.server.directory.revoke(serial)) {
             return Response.json(404, Json.map("error", "no such certificate"));
-        }
-        for (Client c : api.server.broker.clients()) {
-            if (c.certSerial.equalsIgnoreCase(serial)) {
-                c.close();
-            }
         }
         return Response.json(Json.map("ok", true));
     }
@@ -577,7 +538,7 @@ final class DataApiRoutes {
         if (!to.isEmpty()) {
             Xml marti = e.detail.add("marti");
             for (String t : to) {
-                if (api.server.broker.byUid(t) != null) {
+                if (api.isConnected(t)) {
                     marti.add("dest").attr("uid", t);
                 } else if (!t.isBlank()) {
                     marti.add("dest").attr("callsign", t);

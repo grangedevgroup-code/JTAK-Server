@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** The dashboard's own mission endpoints. */
 final class MissionDashboard {
@@ -62,8 +63,8 @@ final class MissionDashboard {
         if (r.status >= 300) {
             return r;
         }
-        Map<String, Object> m = missions.ms().get(nm);
-        return Response.json(m == null ? Json.map("name", nm) : missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE));
+        // Somebody else may have deleted it already.
+        return Response.json(Optional.ofNullable(missions.ms().get(nm)).map(m -> missions.missionJson(Api.who(q), m, MissionRoutes.Opts.NONE)).orElse(Json.map("name", nm)));
     }
 
     Response dashGet(Request q) {
@@ -81,8 +82,7 @@ final class MissionDashboard {
             if (!missions.showsSubscription(q, m, sub)) {
                 continue;
             }
-            org.jtak.core.Client c = api.server.broker.byUid(Json.str(sub, "clientUid", ""));
-            subs.add(Json.map("clientUid", Json.str(sub, "clientUid", ""), "callsign", c == null ? "" : c.callsign,
+            subs.add(Json.map("clientUid", Json.str(sub, "clientUid", ""), "callsign", api.callsign(Json.str(sub, "clientUid", "")),
                     "username", Json.str(sub, "username", ""), "role", Json.str(sub, "role", ""),
                     "created", Json.str(sub, "created", "")));
         }
@@ -97,7 +97,7 @@ final class MissionDashboard {
         if (m == null || !MissionRoutes.visible(id, m)) {
             return Response.json(404, Json.map("error", "mission not found"));
         }
-        if (!id.admin() && (id.anonymous() || !id.name().equals(Json.str(m, "creatorUser", "")))) {
+        if (!id.admin() && !id.name().equals(Json.str(m, "creatorUser", ""))) {
             return Response.json(403, Json.map("error", "only the mission creator or an administrator can delete it"));
         }
         missions.ms().delete(MissionRoutes.name(m));

@@ -2,6 +2,9 @@ package org.jtak.util;
 
 /** Small number helpers shared across the server. */
 public final class Numbers {
+    // Larger whole numbers are written with an exponent.
+    private static final double LARGEST_PLAIN = 1e15;
+
     private Numbers() {
     }
 
@@ -32,5 +35,10 @@ public final class Numbers {
             throw new IllegalArgumentException("\"" + text + "\" is not a finite number");
         }
         return value;
+    }
+
+    /** A number as text, without a decimal part when it is whole. */
+    public static String text(double d) {
+        return d == Math.rint(d) && Math.abs(d) < LARGEST_PLAIN ? Long.toString((long) d) : Double.toString(d);
     }
 }

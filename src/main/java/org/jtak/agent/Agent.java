@@ -3,11 +3,16 @@ package org.jtak.agent;
 import org.jtak.Main;
 import org.jtak.core.Updates;
 import org.jtak.install.Installer;
+import org.jtak.store.DataFolderLock;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
 import org.jtak.util.Proc;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -16,13 +21,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -36,8 +42,7 @@ public final class Agent implements Runnable {
     private static final int CHANGE_TIMEOUT_SECONDS = 90;
     private static final int CHECK_TIMEOUT_SECONDS = 30;
     private static final Logger LOG = Logger.getLogger("jtak.agent");
-    public static final List<String> ACTIONS = List.of("restart", "reboot", "update", "tailscale-up", "tailscale-down",
-            "zerotier-join", "zerotier-leave", "vpn-status", "firewall");
+    public static final List<String> ACTIONS = Action.names();
     private static final Pattern ZT_NETWORK = Pattern.compile("[0-9a-fA-F]{16}");
     private static final Pattern TS_KEY = Pattern.compile("tskey-[A-Za-z0-9-]{1,200}");
     private static final Pattern HOSTNAME = Pattern.compile("[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?");
@@ -48,12 +53,15 @@ public final class Agent implements Runnable {
     private static final String RELAUNCH_VARIABLE = "JTAK_RELAUNCH";
     /** The exit code that asks the launcher or service manager to start the updated agent. */
     public static final int RELAUNCH_EXIT_CODE = 75;
-    // How long the Windows swap waits for the stopped server to let go of its program file.
-    private static final long SWAP_WAIT_MILLIS = 60_000;
     private static final long SWAP_RETRY_MILLIS = 1000;
+    private static final int START_ATTEMPTS = 12;
     // Staged temporary files older than this were left by a crash, since a download takes minutes at most.
-    private static final java.time.Duration UNFINISHED_AGE = java.time.Duration.ofHours(1);
+    private static final Duration UNFINISHED_AGE = Duration.ofHours(1);
 
+    // How long Windows may take to end the server or to start it, which tests shorten.
+    long swapWaitMillis = 60_000;
+    // Whether a server uses the data folder, which tests replace.
+    BooleanSupplier isServerRunning;
     private final AgentFiles files;
     private final Path home;
     private final Path dataDir;
@@ -70,6 +78,7 @@ public final class Agent implements Runnable {
         this.releaseKey = releaseKey;
         this.files = new AgentFiles(dataDir);
         this.dataDir = dataDir;
+        this.isServerRunning = () -> !DataFolderLock.isFree(dataDir);
         this.home = home;
         this.layout = Installer.defaults(home);
     }
@@ -101,10 +110,7 @@ public final class Agent implements Runnable {
                 LOG.log(Level.WARNING, "agent loop error", e);
                 prepareFolders();
             }
-            try {
-                Thread.sleep(POLL_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (!Interruptible.pause(POLL_MS)) {
                 return;
             }
         }
@@ -153,13 +159,17 @@ public final class Agent implements Runnable {
         };
     }
 
-    private List<Path> pending() throws IOException {
+    // Lists the waiting requests and passes over folders, links and pipes, which would keep the service from its work.
+    List<Path> pending() throws IOException {
         List<Path> out = new ArrayList<>();
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(files.requests())) {
             for (Path p : ds) {
+                if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
                 if (REQUEST_NAME.matcher(p.getFileName().toString()).matches()) {
                     out.add(p);
-                } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && isAbandoned(p)) {
+                } else if (isAbandoned(p)) {
                     Files.deleteIfExists(p);
                 }
             }
@@ -169,7 +179,7 @@ public final class Agent implements Runnable {
     }
 
     // True for a file no request writer is still working on.
-    private static boolean isAbandoned(Path p) {
+    static boolean isAbandoned(Path p) {
         FileTime written = modified(p);
         return written != null && written.toInstant().isBefore(Instant.now().minus(UNFINISHED_AGE));
     }
@@ -194,7 +204,7 @@ public final class Agent implements Runnable {
                 files.writeResult(id, result(id, "", new Outcome(false, "request too large", "")));
                 return;
             }
-        } catch (Json.ParseException | ClassCastException e) {
+        } catch (Json.ParseException | ClassCastException | CharacterCodingException e) {
             Files.deleteIfExists(p);
             files.writeResult(id, result(id, "", new Outcome(false, "unreadable request", "")));
             return;
@@ -206,14 +216,11 @@ public final class Agent implements Runnable {
         files.writeResult(id, Json.map("id", id, "action", action, "running", true));
         Outcome o;
         try {
-            o = perform(action, args, true);
+            o = Interruptible.call(() -> perform(action, args, true));
         } catch (IllegalArgumentException e) {
             o = new Outcome(false, e.getMessage(), "");
         } catch (IOException e) {
-            o = new Outcome(false, "failed: " + e.getMessage(), "");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            o = new Outcome(false, "interrupted", "");
+            o = new Outcome(false, "failed: " + Failures.reason(e), "");
         }
         files.writeResult(id, result(id, action, o));
         files.trimResults(KEEP_RESULTS);
@@ -226,16 +233,13 @@ public final class Agent implements Runnable {
 
     /** Checks an action and its arguments without running anything. */
     public static void validate(String action, Map<String, Object> args) {
-        if (!ACTIONS.contains(action)) {
-            throw new IllegalArgumentException("unknown action " + action);
-        }
-        switch (action) {
-            case "update" -> {
+        switch (Action.of(action)) {
+            case UPDATE -> {
                 if (!Json.str(args, "file", "").matches("[0-9a-f]{64}\\.jar")) {
                     throw new IllegalArgumentException("update needs a staged jar");
                 }
             }
-            case "tailscale-up" -> {
+            case TAILSCALE_UP -> {
                 String key = Json.str(args, "authKey", "");
                 if (!key.isEmpty() && !TS_KEY.matcher(key).matches()) {
                     throw new IllegalArgumentException("a Tailscale auth key starts with tskey-");
@@ -245,7 +249,7 @@ public final class Agent implements Runnable {
                     throw new IllegalArgumentException("the host name may hold letters, digits and dashes");
                 }
             }
-            case "zerotier-join", "zerotier-leave" -> {
+            case ZEROTIER_JOIN, ZEROTIER_LEAVE -> {
                 if (!ZT_NETWORK.matcher(Json.str(args, "network", "")).matches()) {
                     throw new IllegalArgumentException("a ZeroTier network id is 16 hexadecimal characters");
                 }
@@ -276,47 +280,26 @@ public final class Agent implements Runnable {
         return Json.map("os", layout.os(), "home", home.toString(), "vpn", vpnStatus());
     }
 
-    /** True when this process runs as root or as a Windows administrator. */
-    static boolean privileged() {
-        if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
-            return "root".equals(System.getProperty("user.name"));
-        }
-        try {
-            return exec(10, "net", "session").ok();
-        } catch (IOException e) {
-            // When the check cannot run, the agent is treated as not elevated.
-            return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-    }
-
     // Runs an action, holding one asked for by the server account to signed releases only.
     Outcome perform(String action, Map<String, Object> args, boolean fromServer) throws IOException, InterruptedException {
         validate(action, args);
-        if (!action.equals("vpn-status") && !privileged()) {
+        if (Action.of(action) != Action.VPN_STATUS && !Proc.isAdministrator()) {
             return new Outcome(false, action + " needs the control service to run with administrator rights", "");
         }
-        return switch (action) {
-            case "restart" -> restart();
-            case "reboot" -> reboot();
-            case "update" -> update(args, fromServer);
-            case "tailscale-up" -> Vpn.tailscaleUp(this, Json.str(args, "authKey", ""), Json.str(args, "hostname", ""));
-            case "tailscale-down" -> Vpn.tailscaleDown();
-            case "zerotier-join" -> Vpn.zerotier(this, "join", Json.str(args, "network", "").toLowerCase(java.util.Locale.ROOT));
-            case "zerotier-leave" -> Vpn.zerotier(this, "leave", Json.str(args, "network", "").toLowerCase(java.util.Locale.ROOT));
-            case "vpn-status" -> {
+        return switch (Action.of(action)) {
+            case RESTART -> restart();
+            case REBOOT -> reboot();
+            case UPDATE -> update(args, fromServer);
+            case TAILSCALE_UP -> Vpn.tailscaleUp(this, Json.str(args, "authKey", ""), Json.str(args, "hostname", ""));
+            case TAILSCALE_DOWN -> Vpn.tailscaleDown();
+            case ZEROTIER_JOIN -> Vpn.zerotier(this, "join", Json.str(args, "network", "").toLowerCase(java.util.Locale.ROOT));
+            case ZEROTIER_LEAVE -> Vpn.zerotier(this, "leave", Json.str(args, "network", "").toLowerCase(java.util.Locale.ROOT));
+            case VPN_STATUS -> {
                 heartbeat();
                 yield new Outcome(true, "status refreshed", "");
             }
-            case "firewall" -> firewall();
-            default -> throw new IllegalArgumentException("unknown action " + action);
+            case FIREWALL -> firewall();
         };
-    }
-
-    Path dataDir() {
-        return dataDir;
     }
 
     /** Opens the ports the saved settings listen on, as the service does before it starts. */
@@ -347,15 +330,17 @@ public final class Agent implements Runnable {
         }
     }
 
-    static String which(String cmd) {
-        String path = System.getenv("PATH");
-        List<String> dirs = new ArrayList<>();
-        if (path != null) {
-            dirs.addAll(List.of(path.split(java.io.File.pathSeparator)));
-        }
+    // The folders to look for programs in, where an empty entry would mean the current folder and is left out.
+    static List<String> searched(String path) {
+        List<String> dirs = new ArrayList<>(List.of(java.util.Objects.requireNonNullElse(path, "").split(java.io.File.pathSeparator)));
+        dirs.removeIf(String::isBlank);
         dirs.addAll(List.of("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
                 "/opt/homebrew/bin", "C:\\Program Files\\Tailscale", "C:\\ProgramData\\ZeroTier\\One"));
-        for (String dir : dirs) {
+        return dirs;
+    }
+
+    static String which(String cmd) {
+        for (String dir : searched(System.getenv("PATH"))) {
             for (String n : List.of(cmd, cmd + ".exe", cmd + ".bat")) {
                 Path p = Path.of(dir, n);
                 if (Files.isExecutable(p)) {
@@ -371,6 +356,12 @@ public final class Agent implements Runnable {
     }
 
     private Outcome restart() throws IOException, InterruptedException {
+        if (manager() == Installer.Manager.WINDOWS) {
+            exec(CHECK_TIMEOUT_SECONDS, Proc.windowsTool("schtasks"), "/End", "/TN", WINDOWS_SERVER_TASK);
+            Interruptible.pauseUntil(Duration.ofMillis(swapWaitMillis), () -> !isServerRunning.getAsBoolean());
+            Run started = startOnWindows();
+            return new Outcome(started.ok(), started.ok() ? "restarted" : "restart failed", started.output());
+        }
         String[] cmd = switch (manager()) {
             case SYSTEMD -> new String[] {"systemctl", "restart", "jtak"};
             case OPENRC -> new String[] {"rc-service", "jtak", "restart"};
@@ -380,16 +371,12 @@ public final class Agent implements Runnable {
             case OPENBSD_RC -> new String[] {"rcctl", "restart", "jtak"};
             case NETBSD_RC -> new String[] {"/etc/rc.d/jtak", "restart"};
             case LAUNCHD -> new String[] {"launchctl", "kickstart", "-k", "system/org.jtak.server"};
-            case WINDOWS -> new String[] {org.jtak.util.Proc.windowsTool("cmd"), "/c",
-                    "\"" + org.jtak.util.Proc.windowsTool("schtasks") + "\" /End /TN \"JTAK Server\" & \""
-                            + org.jtak.util.Proc.windowsTool("timeout") + "\" /t 3 /nobreak & \""
-                            + org.jtak.util.Proc.windowsTool("schtasks") + "\" /Run /TN \"JTAK Server\""};
-            case NONE -> null;
+            case WINDOWS, NONE -> null;
         };
         if (cmd == null) {
             return new Outcome(false, "JTAK is not running as a service here, so it cannot be restarted for you", "");
         }
-        if (manager() == Installer.Manager.WINDOWS || manager() == Installer.Manager.LAUNCHD) {
+        if (manager() == Installer.Manager.LAUNCHD) {
             new ProcessBuilder(cmd).redirectErrorStream(true).start();
             return new Outcome(true, "restarting", "");
         }
@@ -397,12 +384,20 @@ public final class Agent implements Runnable {
         return new Outcome(r.ok(), r.ok() ? "restarted" : "restart failed", r.output());
     }
 
+    private String[] linuxReboot() {
+        if (manager() == Installer.Manager.SYSTEMD) {
+            return new String[] {"systemctl", "reboot"};
+        }
+        // Alpine and other small systems have no shutdown command.
+        String shutdown = which("shutdown");
+        return shutdown != null ? new String[] {shutdown, "-r", "+1"} : new String[] {"reboot"};
+    }
+
     private Outcome reboot() throws IOException, InterruptedException {
         String[] cmd = switch (layout.os()) {
-            case "windows" -> new String[] {"shutdown", "/r", "/t", "10", "/c", "JTAK Server administrator reboot"};
+            case "windows" -> new String[] {Proc.windowsTool("shutdown"), "/r", "/t", "10", "/c", "JTAK Server administrator reboot"};
             case "macos", "freebsd", "openbsd", "netbsd", "dragonfly" -> new String[] {"shutdown", "-r", "+1"};
-            default -> which("systemctl") != null ? new String[] {"systemctl", "reboot"}
-                    : new String[] {"shutdown", "-r", "+1"};
+            default -> linuxReboot();
         };
         Run r = exec(CHECK_TIMEOUT_SECONDS, cmd);
         return new Outcome(r.ok(), r.ok() ? "the host is rebooting" : "reboot failed", r.output());
@@ -410,15 +405,13 @@ public final class Agent implements Runnable {
 
     public static String sha256(Path p) throws IOException {
         try (InputStream in = Files.newInputStream(p)) {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            MessageDigest md = Digests.sha256();
             byte[] buf = new byte[64 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) {
                 md.update(buf, 0, n);
             }
             return HexFormat.of().formatHex(md.digest());
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
         }
     }
 
@@ -509,7 +502,7 @@ public final class Agent implements Runnable {
     }
 
     // Gives the new program the running program's owner, group and permissions, so the service user can read it.
-    private static void matchAccess(Path from, Path to) throws IOException {
+    static void matchAccess(Path from, Path to) throws IOException {
         java.nio.file.attribute.PosixFileAttributeView source =
                 Files.getFileAttributeView(from, java.nio.file.attribute.PosixFileAttributeView.class);
         java.nio.file.attribute.PosixFileAttributeView target =
@@ -551,21 +544,15 @@ public final class Agent implements Runnable {
     }
 
     // True when this agent runs from the given program file, which Windows then keeps from being replaced.
-    private static boolean runsFrom(Path jar) {
-        try {
-            Path self = Path.of(Agent.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            return Files.isSameFile(self, jar);
-        } catch (java.net.URISyntaxException | IOException | RuntimeException e) {
-            return false;
-        }
+    private static boolean runsFrom(Path jar) throws IOException {
+        return Files.isSameFile(Proc.programFile(), jar);
     }
 
     // Stops the Windows server task, which holds its program open, swaps the program in, and starts the task again.
     private Outcome replaceOnWindows(Path next, Path jar, String version) throws IOException, InterruptedException {
-        String schtasks = Proc.windowsTool("schtasks");
-        exec(CHECK_TIMEOUT_SECONDS, schtasks, "/End", "/TN", WINDOWS_SERVER_TASK);
+        exec(CHECK_TIMEOUT_SECONDS, Proc.windowsTool("schtasks"), "/End", "/TN", WINDOWS_SERVER_TASK);
         boolean moved = false;
-        long deadline = System.currentTimeMillis() + SWAP_WAIT_MILLIS;
+        long deadline = System.currentTimeMillis() + swapWaitMillis;
         while (!moved && System.currentTimeMillis() < deadline) {
             try {
                 Files.move(next, jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -580,12 +567,24 @@ public final class Agent implements Runnable {
         } else {
             Files.deleteIfExists(next);
         }
-        Run started = exec(CHECK_TIMEOUT_SECONDS, schtasks, "/Run", "/TN", WINDOWS_SERVER_TASK);
+        Run started = startOnWindows();
         if (!moved) {
             return new Outcome(false, "the server kept its program open, so the update was not installed", started.output());
         }
         return new Outcome(started.ok(), started.ok() ? "updated to " + version + " and restarting"
                 : "updated to " + version + " but the server task did not start", started.output());
+    }
+
+    // Repeats the start until the server runs, because Windows passes over a start while the last run of a task has not quite ended.
+    private Run startOnWindows() throws IOException, InterruptedException {
+        for (int attempt = 1; attempt <= START_ATTEMPTS; attempt++) {
+            Run started = exec(CHECK_TIMEOUT_SECONDS, Proc.windowsTool("schtasks"), "/Run", "/TN", WINDOWS_SERVER_TASK);
+            Interruptible.pauseUntil(Duration.ofMillis(swapWaitMillis / START_ATTEMPTS), isServerRunning);
+            if (!started.ok() || isServerRunning.getAsBoolean()) {
+                return started;
+            }
+        }
+        return new Run(1, "the server did not start; its log file says why");
     }
 
     /** Tailscale and ZeroTier addresses and names found in an agent status report. */

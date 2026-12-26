@@ -47,6 +47,19 @@ public final class H264 {
             this.onAu = onAu;
         }
 
+        /** The bytes of the picture that is not complete yet. */
+        public long waitingBytes() {
+            return size + (fu == null ? 0 : fu.size());
+        }
+
+        /** Forgets the picture that is not complete yet. */
+        public void clear() {
+            fu = null;
+            nalus.clear();
+            size = 0;
+            have = false;
+        }
+
         private void flush() {
             if (nalus.isEmpty()) {
                 have = false;

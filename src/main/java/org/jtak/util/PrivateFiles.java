@@ -1,11 +1,14 @@
 package org.jtak.util;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -25,6 +28,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 // Writes files that hold secrets so only the account running the server and administrators can read them.
@@ -45,6 +49,22 @@ public final class PrivateFiles {
     // Replaces the file with these bytes through a temporary file that is restricted before any byte is written.
     public static void write(Path file, byte[] data) throws IOException {
         replace(new Content(file, data, true));
+    }
+
+    /** Replaces the file with everything a stream holds, without keeping it in memory. */
+    public static void write(Path file, InputStream content) throws IOException {
+        Path dir = file.toAbsolutePath().getParent();
+        Files.createDirectories(dir);
+        Path tmp = createRestricted(dir, file.getFileName().toString());
+        try {
+            try (FileChannel ch = openUnfinished(tmp)) {
+                content.transferTo(Channels.newOutputStream(ch));
+                ch.force(true);
+            }
+            moveOver(tmp, file);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
     }
 
     // The new content of a file, and whether only its owner and administrators may read it.
@@ -96,13 +116,13 @@ public final class PrivateFiles {
         }
     }
 
-    // Replaces the text of a system file, keeping its owner, its permissions and any link that leads to it.
-    public static void update(Path file, String text) throws IOException {
+    // Replaces the content of a system file, keeping its owner, its permissions and any link that leads to it.
+    public static void update(Path file, byte[] data) throws IOException {
         Path real = file.toRealPath();
         PosixFileAttributes old = Files.readAttributes(real, PosixFileAttributes.class);
         Path tmp = createRestricted(real.getParent(), real.getFileName().toString());
         try {
-            fill(tmp, text.getBytes(StandardCharsets.UTF_8));
+            fill(tmp, data);
             PosixFileAttributeView view = Files.getFileAttributeView(tmp, PosixFileAttributeView.class);
             view.setOwner(old.owner());
             view.setGroup(old.group());
@@ -113,8 +133,43 @@ public final class PrivateFiles {
         }
     }
 
+    /** Gives a file the owner of the folder it belongs to and these permissions, so that commands run as root leave nothing the server cannot open. */
+    public static void shareWithOwner(Path folder, Path file, String permissions) {
+        PosixFileAttributeView view = Files.getFileAttributeView(file, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (view == null) {
+            return;
+        }
+        try {
+            if (view.readAttributes().isSymbolicLink()) {
+                LOG.warning(file + " is a link, so what it leads to keeps its owner and permissions");
+                return;
+            }
+            UserPrincipal owner = Files.getOwner(folder);
+            if (!owner.equals(view.getOwner())) {
+                view.setOwner(owner);
+            }
+            view.setPermissions(PosixFilePermissions.fromString(permissions));
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "could not set the owner and permissions of " + file, e);
+        }
+    }
+
+    /** Deletes a file that is no longer needed, where a failure only leaves it behind. */
+    public static void discard(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "could not delete " + file, e);
+        }
+    }
+
+    // Refuses a link, which another program with rights in this folder may have put in place of the new file.
+    private static FileChannel openUnfinished(Path file) throws IOException {
+        return FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS);
+    }
+
     private static void fill(Path file, byte[] data) throws IOException {
-        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+        try (FileChannel ch = openUnfinished(file)) {
             ByteBuffer b = ByteBuffer.wrap(data);
             while (b.hasRemaining()) {
                 ch.write(b);

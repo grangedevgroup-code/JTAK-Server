@@ -1,7 +1,6 @@
 package org.jtak.api;
 
 import org.jtak.auth.Identity;
-import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.core.Missions;
 import org.jtak.cot.CotEvent;
@@ -26,17 +25,6 @@ final class MissionNotices {
         this.missions = missions;
     }
 
-    // The subscription of the user streaming from this device, or null.
-    private static Map<String, Object> senderSub(Map<String, Object> m, String uid, Identity sender) {
-        for (Map<String, Object> s : Missions.list(m, "subs")) {
-            if (uid.equals(Json.str(s, "clientUid", ""))
-                    && sender.name().equalsIgnoreCase(Json.str(s, "username", ""))) {
-                return s;
-            }
-        }
-        return null;
-    }
-
     void notifyFeedChange(Map<String, Object> m, String typ, String author, Map<String, Object> f) {
         CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
         Xml mc = changeXml(m, typ, author, null, null);
@@ -51,7 +39,7 @@ final class MissionNotices {
             mf.add("filterCallsign").text = Json.str(f, "filterCallsign", "");
         }
         e.detail.child("mission").add("MissionChanges").add(mc);
-        sendToSubscribers(m, e, null);
+        sendToSubscribers(m, e);
     }
 
     void notifyMapLayerChange(Map<String, Object> m, String typ, String author, Map<String, Object> l) {
@@ -65,7 +53,21 @@ final class MissionNotices {
             }
         }
         e.detail.child("mission").add("MissionChanges").add(mc);
-        sendToSubscribers(m, e, null);
+        sendToSubscribers(m, e);
+    }
+
+    void notifyLink(Map<String, Object> m, String typ, String author, Map<String, Object> link, String accessToken) {
+        CotEvent e = missionEvent(m, "t-x-m-c-e", "CHANGE", author);
+        Xml mc = changeXml(m, typ, author, null, null);
+        Xml external = mc.add("externalData");
+        MissionRoutes.linkJson(link).forEach((field, value) -> external.add(field).text = String.valueOf(value));
+        if (!accessToken.isEmpty()) {
+            for (String address : List.of("urlData", "urlView")) {
+                external.child(address).text += "?token=" + accessToken;
+            }
+        }
+        e.detail.child("mission").add("MissionChanges").add(mc);
+        sendToSubscribers(m, e);
     }
 
     CotEvent missionEvent(Map<String, Object> m, String cotType, String msgType, String author) {
@@ -75,7 +77,7 @@ final class MissionNotices {
         e.hae = 0;
         Xml mn = e.detail.add("mission").attr("type", msgType).attr("tool", MissionRoutes.first(Json.str(m, "tool", ""), "public"))
                 .attr("name", MissionRoutes.name(m)).attr("guid", Json.str(m, "guid", ""));
-        if (author != null && !author.isEmpty()) {
+        if (!author.isEmpty()) {
             mn.attr("authorUid", author);
         }
         return e;
@@ -100,7 +102,6 @@ final class MissionNotices {
             cr.add("submitter").text = Json.str(res, "submitter", "");
             cr.add("tool").text = MissionRoutes.first(Json.str(res, "tool", ""), "public");
             cr.add("uid").text = Json.str(res, "uid", "");
-            mc.add("contentUid").text = Json.str(res, "uid", "");
         }
         if (it != null) {
             Xml d = mc.add("details").attr("type", Json.str(it, "type", ""));
@@ -113,7 +114,7 @@ final class MissionNotices {
                     .attr("lon", Double.toString(Json.dbl(it, "lon", 0)));
             mc.add("contentUid").text = Json.str(it, "uid", "");
         }
-        mc.add("creatorUid").text = author == null ? "" : author;
+        mc.add("creatorUid").text = author;
         mc.add("isFederatedChange").text = "false";
         mc.add("missionGuid").text = Json.str(m, "guid", "");
         mc.add("missionName").text = MissionRoutes.name(m);
@@ -133,7 +134,7 @@ final class MissionNotices {
                               Map<String, Object> it) {
         CotEvent e = missionEvent(m, "t-x-m-c", "CHANGE", author);
         e.detail.child("mission").add("MissionChanges").add(changeXml(m, typ, author, res, it));
-        sendToSubscribers(m, e, null);
+        sendToSubscribers(m, e);
     }
 
     void notifyAll(Map<String, Object> m, String cotType, String msgType, String author) {
@@ -146,33 +147,22 @@ final class MissionNotices {
     }
 
     void sendToUid(String uid, CotEvent e) {
-        Client c = api.server.broker.byUid(uid);
-        if (c != null) {
-            c.send(Message.server(e));
-        }
+        api.sendToDevices(Set.of(uid), Message.server(e));
     }
 
-    void sendToSubscribers(Map<String, Object> m, CotEvent e, String exceptUid) {
-        deliverToSubscribers(m, Message.server(e), exceptUid);
+    void sendToSubscribers(Map<String, Object> m, CotEvent e) {
+        deliverToSubscribers(m, Message.server(e));
     }
 
-    private void deliverToSubscribers(Map<String, Object> m, Message msg, String exceptUid) {
-        Set<Client> sent = new HashSet<>();
-        for (Map<String, Object> s : Missions.list(m, "subs")) {
-            String uid = Json.str(s, "clientUid", "");
-            if (uid.equals(exceptUid)) {
-                continue;
-            }
-            Client c = api.server.broker.byUid(uid);
-            if (c != null && c != msg.from && sent.add(c)) {
-                c.send(msg);
-            }
-        }
+    private void deliverToSubscribers(Map<String, Object> m, Message msg) {
+        Set<String> uids = new LinkedHashSet<>();
+        Missions.list(m, "subs").forEach(s -> uids.add(Json.str(s, "clientUid", "")));
+        api.sendToDevices(uids, msg);
     }
 
     /** A mission's link to a data feed with its filters ready to test. */
-    record FeedRef(String mission, List<String> types, String callsign, String area, double[][] polygon) {
-        FeedRef(String mission, Map<String, Object> feed) {
+    record FeedRef(Map<String, Object> mission, List<String> types, String callsign, String area, double[][] polygon) {
+        FeedRef(Map<String, Object> mission, Map<String, Object> feed) {
             this(mission, Json.strings(feed, "filterCotTypes"), Json.str(feed, "filterCallsign", ""), Json.str(feed, "filterPolygon", ""),
                     InputRoutes.parsePolygon(Json.str(feed, "filterPolygon", "")));
         }
@@ -197,7 +187,7 @@ final class MissionNotices {
             Map<String, List<FeedRef>> idx = new java.util.HashMap<>();
             for (Map<String, Object> m : missions.ms().all()) {
                 for (Map<String, Object> f : Missions.list(m, "feeds")) {
-                    idx.computeIfAbsent(Json.str(f, "dataFeedUid", ""), k -> new ArrayList<>()).add(new FeedRef(MissionRoutes.name(m), f));
+                    idx.computeIfAbsent(Json.str(f, "dataFeedUid", ""), k -> new ArrayList<>()).add(new FeedRef(m, f));
                 }
             }
             feedIndex = idx;
@@ -210,12 +200,10 @@ final class MissionNotices {
     private void feedToMissions(Message msg) {
         Set<String> done = new HashSet<>();
         for (FeedRef r : feedIndex().getOrDefault(msg.feed, List.of())) {
-            if (!done.contains(r.mission()) && r.matches(msg.event)) {
-                Map<String, Object> m = missions.ms().get(r.mission());
-                if (m != null) {
-                    done.add(r.mission());
-                    deliverToSubscribers(m, msg, null);
-                }
+            String name = MissionRoutes.name(r.mission());
+            if (!done.contains(name) && r.matches(msg.event)) {
+                done.add(name);
+                deliverToSubscribers(r.mission(), msg);
             }
         }
     }
@@ -246,26 +234,12 @@ final class MissionNotices {
             if (m == null) {
                 continue;
             }
-            if (msg.from != null) {
-                Identity id = msg.from.identity();
-                Map<String, Object> sub = senderSub(m, sender, id);
-                String role = "";
-                if (sub != null) {
-                    role = Json.str(sub, "role", "");
-                } else if (MissionRoutes.visible(id, m) && !Json.bool(m, "inviteOnly", false)
-                        && Json.str(m, "passwordHash", "").isEmpty() && !missions.policy().strictUidMembership()) {
-                    role = Missions.normalizeRole(Json.str(m, "defaultRole", ""));
-                }
-                if (id.admin()) {
-                    role = Missions.OWNER;
-                }
-                if (!Missions.allows(role, "MISSION_WRITE") || !missions.fed.mayWrite(msg, m)) {
-                    continue;
-                }
+            if (!Missions.allows(missions.senderRole(msg, m), "MISSION_WRITE") || !missions.fed.mayWrite(msg, m)) {
+                continue;
             }
             boolean delete = e.type.equals("t-x-d-d");
             if (e.type.startsWith("b-t-f") || (e.type.startsWith("t-x") && !delete)) {
-                deliverToSubscribers(m, msg, null);
+                deliverToSubscribers(m, msg);
                 continue;
             }
             if (delete) {
@@ -287,7 +261,7 @@ final class MissionNotices {
                         changed(m, "REMOVE_CONTENT", sender, null, removed[0]);
                     }
                 }
-                deliverToSubscribers(m, msg, null);
+                deliverToSubscribers(m, msg);
                 continue;
             }
             Map<String, Object>[] added = MissionRoutes.newPair();
@@ -306,7 +280,7 @@ final class MissionNotices {
                 Missions.addChange(x, ch);
             });
             missions.ms().setCot(MissionRoutes.name(m), e.uid, e.toXmlString());
-            deliverToSubscribers(m, msg, null);
+            deliverToSubscribers(m, msg);
             if (added[0] != null) {
                 changed(m, "ADD_CONTENT", sender, null, added[0]);
             }

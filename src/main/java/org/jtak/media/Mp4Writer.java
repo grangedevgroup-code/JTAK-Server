@@ -1,6 +1,7 @@
 package org.jtak.media;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -9,8 +10,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.jtak.media.Fmp4.box;
 import static org.jtak.media.Fmp4.cat;
@@ -19,32 +22,82 @@ import static org.jtak.media.Fmp4.u16;
 import static org.jtak.media.Fmp4.u32;
 import static org.jtak.media.Fmp4.u64;
 
-/** Writes live fragments into an ordinary MP4 file with its index at the front, so any player can open and seek it. */
-public final class Mp4Writer implements AutoCloseable {
+/** Writes live fragments into an ordinary MP4 file with its index at the front, so any player can open and seek it, or at the end when the disk is full. */
+public class Mp4Writer implements AutoCloseable {
     private static final String WORKING_PREFIX = ".recording-";
     private static final String WORKING_SUFFIX = ".tmp";
+    private static final String COPY_PREFIX = ".final-";
     // The iso5 brand version and the reserved bytes of a handler box, as the MP4 format writes them.
     private static final int FTYP_MINOR_VERSION = 512;
     private static final int HDLR_RESERVED_BYTES = 12;
+    private static final byte[] FTYP = box("ftyp", "isom".getBytes(StandardCharsets.US_ASCII), u32(FTYP_MINOR_VERSION),
+            "isomiso2avc1mp41".getBytes(StandardCharsets.US_ASCII));
+    private static final int MEDIA_HEADER_BYTES = 16;
+    private static final int HEAD_BYTES = FTYP.length + MEDIA_HEADER_BYTES;
+    // Left free on a full disk for the file that describes the recording.
+    private static final int DETAILS_ROOM_BYTES = 16 * 1024;
     private final Path path;
     private final Path data;
     private final OutputStream out;
-    private final byte[] sps;
-    private final byte[] pps;
-    private final H264.SpsInfo info;
+    private final RecordingIndex index;
+    private final Live.Picture picture;
+    private final Map<String, Object> details;
     private final List<long[]> samples = new ArrayList<>();
     private long bytes;
     private long total;
     private boolean closed;
 
-    public Mp4Writer(Path path, byte[] sps, byte[] pps, H264.SpsInfo info) throws IOException {
-        Files.createDirectories(path.getParent());
+    /** Starts a recording, whose details are kept with it in case the server is killed. */
+    public Mp4Writer(Path path, Live.Picture picture, Map<String, Object> details) throws IOException {
+        this(path, Files.createTempFile(Files.createDirectories(path.getParent()), WORKING_PREFIX, WORKING_SUFFIX), picture, details);
+    }
+
+    private Mp4Writer(Path path, Path data, Live.Picture picture, Map<String, Object> details) throws IOException {
         this.path = path;
-        this.data = Files.createTempFile(path.getParent(), WORKING_PREFIX, WORKING_SUFFIX);
-        this.out = Files.newOutputStream(data);
-        this.sps = sps;
-        this.pps = pps;
-        this.info = info;
+        this.data = data;
+        this.picture = picture;
+        this.details = details;
+        this.index = new RecordingIndex(data);
+        this.out = Files.newOutputStream(data, StandardOpenOption.WRITE);
+    }
+
+    /** Opens a recording that a killed server left behind, with every picture that was written whole, or returns null when the file is not one. */
+    public static Mp4Writer recover(Path working) throws IOException {
+        String name = working.getFileName().toString();
+        if (!name.startsWith(WORKING_PREFIX) || RecordingIndex.isIndex(working) || !RecordingIndex.existsFor(working)) {
+            return null;
+        }
+        RecordingIndex.Contents found = RecordingIndex.read(working);
+        Mp4Writer writer = new Mp4Writer(working.resolveSibling(found.fileName()), working, found.picture(), found.details());
+        long left = Files.size(working) - HEAD_BYTES;
+        for (long[] sample : found.pictures()) {
+            left -= sample[0];
+            if (left < 0) {
+                break;
+            }
+            writer.count(sample);
+        }
+        return writer;
+    }
+
+    /** The file that the recording is saved in. */
+    public Path path() {
+        return path;
+    }
+
+    /** When the last picture was written, for a recording that is not saved yet. */
+    public Instant lastWritten() throws IOException {
+        return Files.getLastModifiedTime(data).toInstant();
+    }
+
+    /** Whether this unfinished recording is kept in the given file. */
+    public boolean uses(Path file) {
+        return file.equals(data) || file.equals(index.file());
+    }
+
+    /** What was known about the recording when it started. */
+    public Map<String, Object> details() {
+        return details;
     }
 
     public long bytes() {
@@ -127,15 +180,26 @@ public final class Mp4Writer implements AutoCloseable {
         if (mdat[0] < 0 || need != mdat[1] - mdat[0]) {
             throw new IOException("fragment sizes do not match its data");
         }
-        out.write(frag, mdat[0], mdat[1] - mdat[0]);
-        for (long[] e : entries) {
-            samples.add(e);
-            bytes += e[0];
-            total += e[1];
+        if (entries.isEmpty()) {
+            return;
         }
+        if (samples.isEmpty()) {
+            out.write(new byte[HEAD_BYTES]);
+            index.begin(path.getFileName().toString(), picture, details);
+        }
+        out.write(frag, mdat[0], mdat[1] - mdat[0]);
+        entries.forEach(this::count);
+        index.add(entries);
+    }
+
+    private void count(long[] sample) {
+        samples.add(sample);
+        bytes += sample[0];
+        total += sample[1];
     }
 
     private byte[] moov(long dataOffset) {
+        H264.SpsInfo info = picture.info();
         int ts = Live.TIMESCALE;
         long durMs = total * 1000 / ts;
         byte[] mvhd =
@@ -177,7 +241,7 @@ public final class Mp4Writer implements AutoCloseable {
         byte[] vmhd = fullBox("vmhd", 0, 1, new byte[8]);
         byte[] dinf = box("dinf", fullBox("dref", 0, 0, u32(1), fullBox("url ", 0, 1)));
         byte[] avc1 = box("avc1", new byte[6], u16(1), new byte[16], u16(info.width()), u16(info.height()), u32(0x00480000),
-                u32(0x00480000), u32(0), u16(1), new byte[32], u16(0x18), u16(0xffff), Fmp4.avcC(sps, pps));
+                u32(0x00480000), u32(0), u16(1), new byte[32], u16(0x18), u16(0xffff), Fmp4.avcC(picture.sps(), picture.pps()));
         java.io.ByteArrayOutputStream stts = new java.io.ByteArrayOutputStream();
         int runs = 0;
         for (int i = 0; i < samples.size(); ) {
@@ -216,40 +280,74 @@ public final class Mp4Writer implements AutoCloseable {
             return;
         }
         closed = true;
-        try {
+        try (index) {
             out.close();
             if (samples.isEmpty()) {
                 throw new NothingRecordedException();
             }
-            dropPartialFrame();
-            byte[] ftyp =
-                    box(
-                            "ftyp",
-                            "isom".getBytes(StandardCharsets.US_ASCII),
-                            u32(FTYP_MINOR_VERSION),
-                            "isomiso2avc1mp41".getBytes(StandardCharsets.US_ASCII));
-            byte[] mdatHdr = cat(u32(1), "mdat".getBytes(StandardCharsets.US_ASCII), u64(bytes + 16));
-            byte[] moov = moov(0);
-            moov = moov(ftyp.length + moov.length + mdatHdr.length);
-            Path fin = Files.createTempFile(path.getParent(), ".final-", ".tmp");
             try {
-                try (OutputStream o = Files.newOutputStream(fin)) {
-                    o.write(cat(ftyp, moov, mdatHdr));
-                    Files.copy(data, o);
-                }
-                Files.move(fin, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } finally {
-                Files.deleteIfExists(fin);
+                saveWithIndexInFront();
+            } catch (IOException e) {
+                saveWithIndexAtEnd(e);
             }
         } finally {
             Files.deleteIfExists(data);
         }
     }
 
+    private void saveWithIndexInFront() throws IOException {
+        dropPartialFrame();
+        byte[] moov = moov(0);
+        moov = moov(HEAD_BYTES + moov.length);
+        Path whole = Files.createTempFile(path.getParent(), COPY_PREFIX, WORKING_SUFFIX);
+        try {
+            try (InputStream recorded = Files.newInputStream(data); OutputStream to = Files.newOutputStream(whole)) {
+                to.write(cat(FTYP, moov, mediaHeader()));
+                recorded.skipNBytes(HEAD_BYTES);
+                recorded.transferTo(to);
+            }
+            Files.move(whole, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(whole);
+        }
+    }
+
+    // A full disk has no room for a copy, so the last frames make room for the index in the file that is already there.
+    private void saveWithIndexAtEnd(IOException reason) throws IOException {
+        try (FileChannel file = FileChannel.open(data, StandardOpenOption.WRITE)) {
+            byte[] moov = moov(HEAD_BYTES);
+            while (HEAD_BYTES + bytes + moov.length + DETAILS_ROOM_BYTES > file.size()) {
+                if (samples.size() == 1) {
+                    throw reason;
+                }
+                long[] last = samples.removeLast();
+                bytes -= last[0];
+                total -= last[1];
+                moov = moov(HEAD_BYTES);
+            }
+            write(file, cat(FTYP, mediaHeader()), 0);
+            write(file, moov, HEAD_BYTES + bytes);
+            file.truncate(HEAD_BYTES + bytes + moov.length);
+        }
+        Files.move(data, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static void write(FileChannel file, byte[] content, long position) throws IOException {
+        ByteBuffer left = ByteBuffer.wrap(content);
+        while (left.hasRemaining()) {
+            file.write(left, position + left.position());
+        }
+    }
+
+    // The header of the box with the video, whose size has the 64-bit form.
+    private byte[] mediaHeader() {
+        return cat(u32(1), "mdat".getBytes(StandardCharsets.US_ASCII), u64(bytes + MEDIA_HEADER_BYTES));
+    }
+
     /** Cuts off what a failed write left after the last whole frame. */
     private void dropPartialFrame() throws IOException {
         try (FileChannel file = FileChannel.open(data, StandardOpenOption.WRITE)) {
-            file.truncate(bytes);
+            file.truncate(HEAD_BYTES + bytes);
         }
     }
 
@@ -262,9 +360,9 @@ public final class Mp4Writer implements AutoCloseable {
         }
     }
 
-    /** True for the file that holds a recording's data until the recording ends. */
+    /** True for the files that a recording needs until it is saved. */
     public static boolean isWorkingFile(Path p) {
         String name = p.getFileName().toString();
-        return name.startsWith(WORKING_PREFIX) && name.endsWith(WORKING_SUFFIX);
+        return (name.startsWith(WORKING_PREFIX) || name.startsWith(COPY_PREFIX)) && name.endsWith(WORKING_SUFFIX);
     }
 }

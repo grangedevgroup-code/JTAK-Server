@@ -18,6 +18,8 @@ public final class CotEvent {
     // A file share offer stays open for ten minutes.
     public static final int FILE_SHARE_STALE_SECONDS = 600;
     private static final DateTimeFormatter TIME = DateTimeFormatter.ISO_INSTANT;
+    private static final Instant FIRST_TIME = Instant.parse("0001-01-01T00:00:00Z");
+    private static final Instant END_OF_TIMES = Instant.parse("+10000-01-01T00:00:00Z");
 
     public String version = "2.0";
     public String uid = "";
@@ -91,8 +93,13 @@ public final class CotEvent {
         return t == null ? Instant.EPOCH : t;
     }
 
-    /** The time a text gives, read as UTC when it names no offset, or null when it is missing or not a time. */
+    /** The time a text gives, read as UTC when it names no offset, or null when it is missing, not a time or has no four-digit year. */
     public static Instant timeOrNull(String s) {
+        Instant t = parsedTime(s);
+        return t == null || t.isBefore(FIRST_TIME) || !t.isBefore(END_OF_TIMES) ? null : t;
+    }
+
+    private static Instant parsedTime(String s) {
         if (s == null || s.isEmpty()) {
             return null;
         }
@@ -117,7 +124,7 @@ public final class CotEvent {
     }
 
     private static double num(String s, double def) {
-        if (s == null || s.isEmpty()) {
+        if (s.isEmpty()) {
             return def;
         }
         try {

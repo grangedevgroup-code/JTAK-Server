@@ -89,7 +89,7 @@ docker run -d --name jtak --restart unless-stopped \
 docker exec jtak cat /var/lib/jtak/admin-password.txt
 ```
 
-Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it goes into the server certificate. `compose.yaml` in this repository publishes every port, federation, video, voice and calls included. Run commands from the list below with `docker exec jtak jtak ...`. Calls relayed through the built-in TURN server need `calls.relayAddress` set to the host's public address on the Settings page, or the container on the host network (`--network host`).
+Set `JTAK_ADDRESS` to the name or address devices use to reach the server; it goes into the server certificate. `compose.yaml` in this repository publishes every port, federation, video, voice and calls included. Run commands from the list below with `docker exec jtak jtak ...`, or with `docker compose exec jtak jtak ...` when the server was started from `compose.yaml`. Calls relayed through the built-in TURN server need `calls.relayAddress` set to the host's public address on the Settings page, or the container on the host network (`--network host`).
 
 ### Updates
 
@@ -107,13 +107,14 @@ An installed server checks the [releases of this repository](https://github.com/
 | 9000 | Federation v1 with other TAK servers, once federation is turned on |
 | 9001 | Federation v2 (gRPC), once federation is turned on |
 | 9002 | Federation sign-in with a token instead of a certificate, off unless turned on |
-| 8554, 1935 | Live video over RTSP and RTMP; watching and publishing need a JTAK user name and password, as in `rtsp://USER:PASSWORD@HOST:8554/PATH`, unless `video.anonymousRead` or `video.anonymousPublish` is true in `config.json` |
+| 8554, 1935 | Live video over RTSP and RTMP; watching and publishing need a JTAK user name and password, as in `rtsp://USER:PASSWORD@HOST:8554/PATH` (the addresses in ATAK's video list already carry a pass to watch, which lasts 7 days), unless `video.anonymousRead` or `video.anonymousPublish` is true in `config.json` |
+| 8000, 8001 UDP | Pictures of cameras that publish over RTSP with UDP |
 | 64738 | Voice (Mumble clients), TCP and UDP |
 | 3478 UDP, 49160-49200 UDP | TURN relay for calls |
 
 The installer and the control service open these ports in the firewall when they are in use. Settings live in `config.json` in the data folder (`/var/lib/jtak` on Linux, `%ProgramData%\JTAK` on Windows), and federation settings in `federation.json` next to it.
 
-Every listening port closes a connection that has not finished its TLS handshake or sign-in within `limits.handshakeTimeoutSec` (60 seconds by default). On the HTTP ports this allowance also covers each request head. `limits.maxConnections` caps the open connections across all ports. The default of 0 follows the system's open file limit and keeps a quarter of it free, at most 1024 descriptors, for stores, logs and outgoing links. A limit of 1024 admits 768 connections. -1 removes the cap. `limits.maxConnectionsPerAddress` caps the connections from one address. It is off (0) by default because many devices behind one NAT gateway share an address. Size it for the largest group of devices behind one address, at about four connections per device.
+Every listening port closes a connection that has not finished its TLS handshake or sign-in within `limits.handshakeTimeoutSec` (60 seconds by default). On the HTTP ports this allowance also covers each request head. `limits.maxConnections` caps the open connections across all ports. The default of 0 follows the system's open file limit and the server's memory. It keeps a quarter of the open files free, at most 1024 descriptors, for stores, logs and outgoing links, so a limit of 1024 admits 768 connections. It also admits no more than about 3,600 connections for each gigabyte of Java memory (a quarter of the computer's memory unless Java is started with `-Xmx`), and no more than half of them without a sign-in. -1 removes the cap. When the server is full, a new connection takes the place of one that nobody has signed in on, starting with the one that has been silent the longest, if that was at least 5 seconds. `limits.maxConnectionsPerAddress` caps the connections from one address. It is off (0) by default because many devices behind one NAT gateway share an address. Size it for the largest group of devices behind one address, at about four connections per device.
 
 Set `hardened` to `true` in `config.json` for deployments that must never carry data or passwords unencrypted. The server then refuses to start, and the dashboard refuses to save settings, while any of these holds, and the refusal names each setting to change:
 
@@ -122,9 +123,10 @@ Set `hardened` to `true` in `config.json` for deployments that must never carry 
 - the HTTPS port accepts callers without a client certificate (`auth.requireClientCert`);
 - the certificate package password is still the default;
 - video ingest over RTSP or RTMP is on;
-- the Meshtastic MQTT broker is listening.
+- the Meshtastic MQTT broker is listening;
+- LDAP, email, the identity provider, Telegram, CloudWatch or the upstream MQTT broker is reached without encryption.
 
-Inputs added while it is on must use TLS.
+Inputs, server links and outgoing subscriptions must use TLS while it is on. Any other stays closed and shows the reason.
 
 Security events go to `audit/audit-YYYY-MM.jsonl` in the data folder:
 
@@ -162,12 +164,21 @@ jtak package cert --user NAME --out NAME.zip
 jtak plugin add NAME [--admin] [--groups A,B] -- COMMAND [ARGS...]
 jtak plugin list
 jtak plugin del NAME
+jtak restore BACKUP.zip
 jtak uninstall
 ```
 
 Run these on the server computer whether or not the server is running; a running server carries out the change itself, so it takes effect at once.
 
+`jtak restore` goes back to a backup from the dashboard's Backup page and restarts the server. The data it replaces stays in a folder named `replaced-DATE` in the data folder. With Docker, copy the backup into the container, run the command there and restart the container:
+
+```sh
+docker cp jtak-backup.zip jtak:/tmp/ && docker exec jtak jtak restore /tmp/jtak-backup.zip && docker restart jtak
+```
+
 `jtak package` makes a connection data package that clients import directly. `enroll` packages ask for a user name and password instead of carrying a certificate.
+
+Give each server its own host name or address. ATAK stores certificates by address, so two servers at one address with different ports overwrite each other's. If enrollment fails, delete that server's entry in ATAK before importing the package again.
 
 ## Plugins
 
@@ -185,7 +196,7 @@ A plugin gets these environment variables, also available with the `GOLANGTAKSER
 | `JTAK_PLUGIN_SETTINGS` | its settings as JSON |
 | `JTAK_PLUGIN_HTTP` | the loopback address to serve a web page on, when it has one |
 
-An optional `plugin.json` in the plugin folder gives a version, description, a settings form (`settings`: key, label, type of text, number, bool, select or secret) and `"http": true` for a web page. That page is served under `/plugins/NAME/` to signed-in users and appears in the tools menu. The request carries `X-JTAK-User`, `X-JTAK-Admin` and `X-JTAK-Groups`, never the user's cookie or password. Plugins run with the server's rights and can act through their account, so install only plugins you trust.
+An optional `plugin.json` in the plugin folder gives a version, description, a settings form (`settings`: key, label, type of text, number, bool, select or secret) and `"http": true` for a web page. That page is served under `/plugins/NAME/` to signed-in users and appears in the tools menu. The request carries `X-JTAK-User`, `X-JTAK-Admin` and `X-JTAK-Groups`, never the user's cookie or password. Group names are separated by commas, and a comma, a percent sign or a letter outside ASCII inside a name is percent-encoded. Plugins run with the server's rights and can act through their account, so install only plugins you trust.
 
 A plugin can also inspect messages before they are delivered: it opens a WebSocket to `/api/plugins/intercept?types=a-f`, receives each matching event as `{"id", "xml", "type", "uid", "source"}` and answers `{"id", "action": "keep" | "drop" | "replace", "xml"}`. Messages pass unchanged if it does not answer in time.
 
@@ -195,7 +206,7 @@ Plugins built for the official TAK Server (jars using the `tak.server.plugins` S
 
 1. Unzip `jtak-plugin-host-VERSION.zip` from the release into the `plugins` folder of the data folder. It creates `plugins/tak-plugins`.
 2. Put plugin jars in `plugins/tak-plugins/lib` and each plugin's settings in `plugins/tak-plugins/conf/plugins/CLASSNAME.yaml`, as on the official server.
-3. On the server computer, run `jtak plugin add tak-plugins --admin -- java -jar jtak-plugin-host.jar`.
+3. On the server computer, run `jtak plugin add tak-plugins --admin -- java -jar jtak-plugin-host.jar`. Run as root, it also makes the server's account the owner of the `plugins` folder.
 
 Senders, receivers and interceptors work as they do on the official server, and so do the plugin data endpoints under `/Marti/api/plugins/CLASSNAME/submit`, the file, mission and data feed APIs, and starting and stopping plugins from the Server plugins page or `/Marti/api/plugins/info`. A message a plugin sends without groups goes to `__ANON__`. Plugins that start external programs or expect files under `/opt/tak` need those paths to exist on the JTAK computer.
 

@@ -4,6 +4,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.Test;
@@ -30,7 +31,7 @@ class QosTest {
     }
 
     private static Client client() {
-        return new Client("tcp", "test", null, null, 1);
+        return new Client("tcp", "test", Identity.anonymous("Blue"), null, 1);
     }
 
     private static CotEvent position(String uid) {
@@ -63,6 +64,9 @@ class QosTest {
         assertTrue(q.allowDelivery(c, position("a"), 1) && q.allowDelivery(c, position("b"), 1));
         assertFalse(q.allowDelivery(c, position("a"), 1));
         assertTrue(q.allowDelivery(c, CotEvent.create("a", "b-t-f", 60), 1));
+        for (int i = 0; i < 2; i++) {
+            assertTrue(q.allowDelivery(c, CotEvent.create("m", "b-m-p-s-m", 60), 1), "only positions are spaced out");
+        }
     }
 
     @Test
@@ -106,8 +110,57 @@ class QosTest {
     void rulesFromTheDashboardAreChecked() {
         Object good = Json.parse("[{\"clientThresholdCount\":3,\"reportingRateLimitSeconds\":4}]");
         assertEquals(List.of(new Qos.Rule(3, 4)), Qos.parseRateRules(good));
-        for (Object bad : new Object[] {null, List.of(), Map.of(), List.of(Map.of("clientThresholdCount", -1))}) {
+        for (Object bad : new Object[] {null, List.of(), Map.of(), List.of(Map.of("clientThresholdCount", -1)), List.of(Map.of("reportingRateLimitSeconds", -1))}) {
             assertThrows(IllegalArgumentException.class, () -> Qos.parseRateRules(bad));
+        }
+    }
+
+    @Test
+    void theListOfPositionsSentToADeviceStaysSmall() throws Exception {
+        Qos q = qos(new Qos.Settings(true, ONE_PER_HOUR, false, OFF, false, 1, OFF));
+        Client c = client();
+        for (int i = 0; i <= 20_000; i++) {
+            assertTrue(q.allowDelivery(c, position("p" + i), 1));
+        }
+        assertTrue(q.allowDelivery(c, position("p1"), 1), "more than 20,000 positions are remembered");
+        assertFalse(q.allowDelivery(c, position("p1"), 1));
+    }
+
+    @Test
+    void limitsStartAgainAfterTheirTime() throws Exception {
+        List<Qos.Rule> perMinute = List.of(new Qos.Rule(0, 60));
+        Qos q = qos(new Qos.Settings(true, perMinute, true, perMinute, true, 60, List.of(new Qos.Rule(0, 1))));
+        java.time.Instant start = java.time.Instant.parse("2026-12-25T10:00:00Z");
+        q.clock = java.time.InstantSource.fixed(start);
+        Client c = client();
+        CotEvent marker = CotEvent.create("m", "b-m-p-s-m", 60);
+        assertTrue(q.allowRead(c, position("a"), 1) && q.allowDelivery(c, position("a"), 1));
+        assertFalse(q.allowRead(c, marker, 1) || q.allowDelivery(c, position("a"), 1));
+        for (int i = 1; i < 20_000; i++) {
+            q.allowDelivery(c, position("old" + i), 1);
+        }
+        q.clock = java.time.InstantSource.fixed(start.plusSeconds(61));
+        assertTrue(q.allowRead(c, position("a"), 1) && q.allowDelivery(c, position("a"), 1));
+        assertTrue(q.allowDelivery(c, position("b"), 1));
+        assertFalse(q.allowDelivery(c, position("a"), 1), "making room forgot a recent position");
+    }
+
+    @Test
+    void nothingIsLimitedWithoutARuleThatApplies() throws Exception {
+        List<Qos.Rule> fromFive = List.of(new Qos.Rule(5, HOUR_SECONDS));
+        Qos q = qos(new Qos.Settings(true, fromFive, true, fromFive, true, HOUR_SECONDS, List.of(new Qos.Rule(5, 1))));
+        Client c = client();
+        for (int i = 0; i < 3; i++) {
+            assertTrue(q.allowRead(c, position("a"), 1) && q.allowDelivery(c, position("a"), 1));
+        }
+        assertTrue(q.allowDelivery(c, position("a"), 5));
+        CotEvent alert = position("a");
+        alert.type = "b-a-o-tbl";
+        assertTrue(q.allowDelivery(c, alert, 5), "an alert was held back");
+        assertFalse(q.allowDelivery(c, position("a"), 5));
+        Qos off = qos(new Qos.Settings(false, ONE_PER_HOUR, false, ONE_PER_HOUR, false, HOUR_SECONDS, List.of(new Qos.Rule(0, 1))));
+        for (int i = 0; i < 3; i++) {
+            assertTrue(off.allowRead(c, position("a"), 1) && off.allowDelivery(c, position("a"), 1));
         }
     }
 }

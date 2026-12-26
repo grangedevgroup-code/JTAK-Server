@@ -1,23 +1,5 @@
 package org.jtak;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
-import org.jtak.core.Message;
-import org.jtak.cot.CotEvent;
-import org.jtak.cot.StreamReader;
-import org.jtak.store.Collection;
-import org.jtak.store.History;
-import org.jtak.util.Json;
-import org.jtak.util.Xml;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,8 +12,33 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+import org.jtak.core.Message;
+import org.jtak.cot.CotEvent;
+import org.jtak.cot.StreamReader;
+import org.jtak.store.Collection;
+import org.jtak.store.DataFolderLock;
+import org.jtak.store.History;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Interruptible;
+import org.jtak.util.Json;
+import org.jtak.util.KeptLog;
+import org.jtak.util.Xml;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Stored records and event streams survive damaged, odd and very large input. */
 class DurableStorageTest {
@@ -97,9 +104,24 @@ class DurableStorageTest {
                 h.record(new Message(CotEvent.create("unit-" + i, "a-f-G", 60), null, Set.of("Blue")));
             }
             Instant now = Instant.now();
-            List<String> found = h.search(now.minusSeconds(60), now.plusSeconds(60), r -> true, 3)
+            List<String> found = h.search(now.minusSeconds(60), now.plusSeconds(60), r -> true, 3, MemoryBudget.UNLIMITED)
                     .stream().map(e -> e.event().uid).toList();
             assertEquals(List.of("unit-7", "unit-8", "unit-9"), found);
+        }
+    }
+
+    @Test
+    void anEventAfterAPowerCutIsNotLostWithTheLineItCut() throws Exception {
+        Path folder = dir.resolve("history");
+        Instant now = Instant.now();
+        try (History h = new History(folder, Config::new)) {
+            h.record(new Message(CotEvent.create("before", "a-f-G", 60), null, Set.of("Blue")));
+        }
+        Files.writeString(dailyLog(folder), "{\"received\":\"2026-", StandardOpenOption.APPEND);
+        try (History h = new History(folder, Config::new)) {
+            h.record(new Message(CotEvent.create("after", "a-f-G", 60), null, Set.of("Blue")));
+            List<String> found = h.search(now.minusSeconds(60), now.plusSeconds(60), r -> true, 10, MemoryBudget.UNLIMITED).stream().map(e -> e.event().uid).toList();
+            assertEquals(List.of("before", "after"), found);
         }
     }
 
@@ -126,6 +148,48 @@ class DurableStorageTest {
     }
 
     @Test
+    void historyIsKeptForeverWithNoNumberOfDays() throws Exception {
+        Path folder = dir.resolve("history");
+        Config config = new Config();
+        config.historyDays = 0;
+        Instant now = Instant.now();
+        try (History h = new History(folder, () -> config)) {
+            h.record(new Message(CotEvent.create("kept", "a-f-G", 1), null, Set.of("Blue")));
+            Path today;
+            try (Stream<Path> files = Files.walk(folder)) {
+                today = files.filter(p -> p.getFileName().toString().equals(LocalDate.now(ZoneOffset.UTC) + ".jsonl")).findFirst().orElseThrow();
+            }
+            Path old = today.resolveSibling("2020-02-03.jsonl");
+            Files.writeString(old, Files.readString(today).replaceAll("\"received\":\"[^\"]*\"", "\"received\":\"2020-02-03T04:05:06Z\""));
+            Files.writeString(today.resolveSibling("notes.jsonl"), "x");
+            h.prune();
+            assertEquals(2, h.search(config.historyStart(now), Instant.now(), r -> true, 10, MemoryBudget.UNLIMITED).size());
+            List<History.Entry> newest = h.searchNewest(config.historyStart(now), Instant.now(), r -> true, 10, MemoryBudget.UNLIMITED);
+            assertEquals(1, newest.size());
+            assertTrue(newest.getFirst().received().isAfter(now.minusSeconds(5)), "the older of two events was returned");
+            config.saveHistory = false;
+            h.record(new Message(CotEvent.create("unsaved", "a-f-G", 1), null, Set.of("Blue")));
+            assertEquals(2, h.search(Instant.EPOCH, Instant.now(), r -> true, 10, MemoryBudget.UNLIMITED).size(), "history was saved while it is off");
+            config.historyDays = 1;
+            h.prune();
+            assertFalse(Files.exists(old));
+            assertTrue(Files.exists(today));
+        }
+    }
+
+    @Test
+    void anOldSettingOfZeroDaysTurnsSavingOff() {
+        Config old = new Config();
+        old.apply(Json.map("retention", Json.map("historyDays", 0)));
+        assertFalse(old.saveHistory);
+        assertTrue(old.historyDays > 0);
+        Config saved = new Config();
+        saved.apply(Json.map("retention", Json.map("historyDays", 0, "saveHistory", true)));
+        assertTrue(saved.saveHistory);
+        assertEquals(0, saved.historyDays);
+    }
+
+    @Test
     void storedEventsThatCannotBeReadAreSkippedAndDropped() throws Exception {
         Path folder = dir.resolve("history");
         try (History h = new History(folder, Config::new)) {
@@ -138,7 +202,9 @@ class DurableStorageTest {
         }));
         try (History h = new History(folder, Config::new)) {
             assertNull(h.latest("bad"));
-            assertEquals(1, h.latestAll().size());
+            List<String> readable = new ArrayList<>();
+            h.latestAll(MemoryBudget.UNLIMITED).forEach(entry -> readable.add(entry.event().uid));
+            assertEquals(List.of("good"), readable);
             h.prune();
             assertFalse(h.forget("bad"), "an event that cannot be read was kept");
             assertTrue(h.forget("good"));
@@ -367,5 +433,124 @@ class DurableStorageTest {
         } finally {
             again.close();
         }
+    }
+
+    private static void onlyReading(Path folder, Use use, Collection c) throws Exception {
+        try (LockedFolder locked = LockedFolder.readOnly(folder)) {
+            use.on(c);
+            assertNotNull(locked);
+        }
+    }
+
+    @Test
+    void aFileThatCannotBeCompactedKeepsEveryChange() throws Exception {
+        Path folder = Files.createDirectories(dir.resolve("closed"));
+        Path file = folder.resolve("busy.jsonl");
+        int changes = 1200;
+        with(file, c -> {
+            c.put("one", Json.map("n", 0));
+            onlyReading(folder, same -> {
+                for (int i = 1; i <= changes; i++) {
+                    same.put("one", Json.map("n", i));
+                }
+            }, c);
+            assertTrue(Files.readAllLines(file).size() > changes, "the file was compacted in a folder that cannot be written to");
+        });
+        with(file, c -> assertEquals(changes, Json.num(c.get("one"), "n", 0)));
+    }
+
+    @Test
+    void replacedContentThatCannotBeDeletedDoesNotStopTheUpload() throws Exception {
+        org.jtak.store.Files files = new org.jtak.store.Files(dir.resolve("stuck"));
+        try {
+            String first = upload(files, "first");
+            files.record(Json.map("uid", "doc", "hash", first));
+            String second = upload(files, "second");
+            onlyReading(files.blob(first).getParent(), nothing -> files.record(Json.map("uid", "doc", "hash", second)), null);
+            assertEquals(second, Json.str(files.get("doc"), "hash", ""));
+            assertTrue(files.exists(first), "the old content is gone although its folder was closed");
+        } finally {
+            files.close();
+        }
+    }
+
+    @Test
+    void someFilesAreKeptPastTheirTime() throws Exception {
+        org.jtak.store.Files files = new org.jtak.store.Files(dir.resolve("aged"));
+        try {
+            String old = "2020-01-01T00:00:00Z";
+            files.record(Json.map("uid", "file", "hash", "aa", "submitted", old));
+            files.record(Json.map("uid", "package", "hash", "bb", "submitted", old, "package", true));
+            files.record(Json.map("uid", "listed", "hash", "cc", "submitted", old));
+            assertEquals(1, files.expireOlderThan(Instant.now(), null, List.of(), "cc"::equals));
+            assertNull(files.get("file"));
+            assertNotNull(files.get("package"), "a package went with the cutoff of other files");
+            assertNotNull(files.get("listed"), "a file that is still needed was removed");
+        } finally {
+            files.close();
+        }
+    }
+
+    @Test
+    void savingGoesOnAfterAFileThatCouldNotBeReplaced() throws Exception {
+        Path file = dir.resolve("kept.jsonl");
+        with(file, c -> {
+            c.put("first", Json.map("n", 1));
+            Path aside = Files.move(file, dir.resolve("aside"));
+            Files.createDirectories(file.resolve("in the way"));
+            assertThrows(IOException.class, c::compact);
+            Files.delete(file.resolve("in the way"));
+            Files.delete(file);
+            Files.move(aside, file);
+            c.put("second", Json.map("n", 2));
+        });
+        with(file, c -> assertEquals(Set.of("first", "second"), Set.copyOf(c.keys())));
+    }
+
+    @Test
+    void aFolderInUseIsWaitedForUntilItIsFree() throws Exception {
+        try (KeptLog log = new KeptLog(DataFolderLock.class)) {
+            DataFolderLock first = DataFolderLock.acquire(dir);
+            CompletableFuture<DataFolderLock> second = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return DataFolderLock.acquire(dir, Duration.ofSeconds(30));
+                } catch (IOException | InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            Interruptible.pauseUntil(Duration.ofSeconds(10), () -> log.has("another server in this process holds"));
+            assertTrue(log.has("another server in this process holds"), "the second server never tried");
+            assertFalse(second.isDone(), "two servers hold one folder");
+            first.close();
+            second.get(10, TimeUnit.SECONDS).close();
+        }
+        assertTrue(DataFolderLock.isFree(dir));
+    }
+
+    @Test
+    void aFolderThatCannotBeWrittenToStopsTheStart() throws Exception {
+        Path folder = Files.createDirectories(dir.resolve("locked"));
+        Path file = folder.resolve("settings.jsonl");
+        with(file, c -> c.put("one", Json.map("n", 1)));
+        onlyReading(folder, none -> assertThrows(IOException.class, () -> new Collection(file)), null);
+        with(file, c -> assertEquals(1L, Json.num(c.get("one"), "n", 0)));
+    }
+
+    @Test
+    void aRecordNeedsAKeyAndClosingTwiceIsHarmless() throws Exception {
+        Path file = dir.resolve("db/x.jsonl");
+        Collection c = new Collection(file);
+        for (String key : new String[] {null, ""}) {
+            assertThrows(IllegalArgumentException.class, () -> c.put(key, Json.map("a", 1)));
+        }
+        c.put("one", Json.map("a", 1));
+        c.close();
+        c.close();
+        assertThrows(IllegalStateException.class, () -> c.put("two", Json.map("a", 2)), "a closed file took a record");
+        Collection again = new Collection(file);
+        c.close();
+        assertEquals(again, Collection.find(dir.resolve("db"), "x.jsonl"), "closing the old one twice hid the new one");
+        assertEquals(1, again.size());
+        again.close();
     }
 }

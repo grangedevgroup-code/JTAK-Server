@@ -2,24 +2,33 @@ package org.jtak.core;
 
 import org.jtak.Config;
 import org.jtak.Server;
+import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.WebSocket;
+import org.jtak.fed.FedProto;
 import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.store.Collection;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.Outbox;
+import org.jtak.util.LimitedStream;
+import org.jtak.util.WebCalls;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -31,29 +40,32 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 /** Joins several JTAK nodes into one server that shares its stores and relays CoT between nodes. */
 public final class Cluster {
     private static final int MAX_RETRY_DELAY_MS = 30_000;
 
     private static final int CONNECT_TIMEOUT_SECONDS = 20;
-    // Copying a whole store to a joining node may take a while.
-    private static final java.time.Duration SYNC_TIMEOUT = java.time.Duration.ofMinutes(30);
-    private static final int QUEUE_WAIT_SECONDS = 20;
-    private static final int HANDOFF_WAIT_SECONDS = 30;
+    // A file copy from another node ends when no data comes for this long.
+    private static final java.time.Duration MAX_QUIET_COPY = java.time.Duration.ofMinutes(1);
+    private static final Duration QUEUE_WAIT = Duration.ofSeconds(20);
+    private static final Duration LONGEST_QUIET = Duration.ofSeconds(1);
+    private static final int BYTES_PER_CHARACTER = 2;
     private static final Logger LOG = Logger.getLogger(Cluster.class.getName());
     public static final String CODE_PREFIX = "jtak-cluster:";
+    // The address of a node is a host and port of sensible length, without a path or a password.
+    private static final Pattern NODE_URL = Pattern.compile("https://[A-Za-z0-9.:\\[\\]-]{1,300}");
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int MAX_MESSAGE_BYTES = 64 << 20;
     private static final int QUEUE = 8192;
@@ -68,7 +80,11 @@ public final class Cluster {
 
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
     private static final Duration DELETION_MEMORY = Duration.ofDays(90);
-    private static final Duration FILE_CHECK_INTERVAL = Duration.ofMinutes(5);
+
+    /** How long a link waits for an answer and for a message to be taken, how often lost files are looked for, and how long a quiet link says nothing. */
+    record Waits(Duration answer, Duration send, Duration fileCheck, Duration quiet) {
+        static final Waits USUAL = new Waits(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofSeconds(20));
+    }
 
     static final List<Store> STORES = List.of(
             new Store("db", "users.jsonl", false), new Store("db", "groups.jsonl", false),
@@ -85,19 +101,23 @@ public final class Cluster {
     private final Server server;
     private final Collection versions;
     private final AtomicLong clock = new AtomicLong();
-    private final Object applying = new Object();
     private final Map<String, Link> links = new ConcurrentHashMap<>();
     private final Map<String, String> dialState = new ConcurrentHashMap<>();
     private final HttpClient http;
+    volatile Waits waits = Waits.USUAL;
     private volatile boolean closed;
     private final AtomicBoolean fetchingMissing = new AtomicBoolean();
+
+    private static <V> Outbox.Sized<V> sized(V message, int characters) {
+        return new Outbox.Sized<>(message, (long) characters * BYTES_PER_CHARACTER);
+    }
 
     /** One connected node. */
     static final class Link {
         final String node;
         final String name;
         final String url;
-        final BlockingQueue<String> out = new LinkedBlockingQueue<>(QUEUE);
+        final Outbox<Outbox.Sized<String>> out = new Outbox<>(QUEUE);
         final Map<String, String> here = new ConcurrentHashMap<>();
         final AtomicLong rx = new AtomicLong();
         final AtomicLong tx = new AtomicLong();
@@ -111,20 +131,7 @@ public final class Cluster {
             this.name = name;
             this.url = url;
             Set<String> none = Set.of();
-            this.client = new Client("cluster", "cluster:" + name, new Identity("cluster:" + name, false, none, none, "cluster"),
-                    new Client.Sink() {
-                        @Override
-                        public void write(byte[] data, boolean protobuf) {
-                        }
-
-                        @Override
-                        public void flush() {
-                        }
-
-                        @Override
-                        public void close() {
-                        }
-                    }, 16);
+            this.client = new Client("cluster", "cluster:" + name, new Identity("cluster:" + name, false, none, none, "cluster"), Client.NOWHERE, 1);
             this.client.uid = "cluster:" + node;
         }
 
@@ -132,26 +139,55 @@ public final class Cluster {
             if (done.get()) {
                 return false;
             }
-            if (!out.offer(msg)) {
+            if (!out.offer(sized(msg, msg.length()))) {
                 LOG.warning("cluster link to " + name + " is too slow; dropping it");
                 done.set(true);
                 return false;
             }
+            tx.incrementAndGet();
             return true;
         }
 
         /** Queues a message, waiting while the queue is full, or returns false when the link ended. */
         boolean sendWaiting(String msg) {
-            try {
-                while (!done.get()) {
-                    if (out.offer(msg, QUEUE_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                        return true;
-                    }
+            while (!done.get() && !Thread.currentThread().isInterrupted()) {
+                if (Interruptible.succeeded(() -> out.offer(sized(msg, msg.length()), QUEUE_WAIT))) {
+                    return true;
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
             }
             return false;
+        }
+    }
+
+    /** The messages read from another node that still have to be handled, in order. */
+    static final class Incoming {
+        private final Outbox<Outbox.Sized<Map<String, Object>>> waiting = new Outbox<>(QUEUE);
+        private volatile boolean ended;
+
+        /** Adds a message that was read from a text of this length, or returns false when there was no room for this long. */
+        boolean add(Map<String, Object> message, int characters, Duration wait) throws InterruptedException {
+            return waiting.offer(sized(message, characters), wait);
+        }
+
+        /** Says that nothing more will be added, and wakes up whoever waits for a message. */
+        void end() {
+            ended = true;
+            waiting.offer(sized(Map.of(), 0));
+        }
+
+        /** The next message, or an empty one when none came for a second. */
+        Map<String, Object> next() throws InterruptedException {
+            Outbox.Sized<Map<String, Object>> message = waiting.poll(LONGEST_QUIET);
+            return message == null ? Map.of() : message.value;
+        }
+
+        boolean isOver() {
+            return ended && waiting.size() == 0;
+        }
+
+        /** Lets go of what nobody will handle any more. */
+        void close() {
+            waiting.close();
         }
     }
 
@@ -201,14 +237,7 @@ public final class Cluster {
     }
 
     private long tick() {
-        while (true) {
-            long now = System.currentTimeMillis() * NANOS_PER_MILLISECOND;
-            long cur = clock.get();
-            long next = Math.max(now, cur + 1);
-            if (clock.compareAndSet(cur, next)) {
-                return next;
-            }
-        }
+        return clock.updateAndGet(last -> Math.max(System.currentTimeMillis() * NANOS_PER_MILLISECOND, last + 1));
     }
 
     private void observe(long ts) {
@@ -240,20 +269,20 @@ public final class Cluster {
         if (!enabled() || store(id) == null) {
             return;
         }
-        long ts = tick();
+        // A version of zero lets the record of any other node win.
+        long ts = !deleted && Json.bool(value, Directory.RECORD_WAS_LOST, false) ? 0 : tick();
         versions.put(vkey(id, key), Json.map("t", ts, "d", deleted));
-        broadcast(Json.write(Json.map("t", "kv", "c", id, "k", key, "v", deleted ? null : value, "d", deleted, "ts", ts)), null);
+        broadcast(Json.write(Json.map("t", "kv", "c", id, "k", key, "v", deleted ? null : value, "d", deleted, "ts", ts)));
     }
 
     // Drops deletion marks older than any node is expected to stay away.
     private void forgetOldDeletions() {
         long oldest = (System.currentTimeMillis() - DELETION_MEMORY.toMillis()) * NANOS_PER_MILLISECOND;
-        for (String k : versions.keys()) {
-            Map<String, Object> v = versions.get(k);
-            if (v != null && Json.bool(v, "d", false) && Json.num(v, "t", 0) < oldest) {
-                versions.delete(k);
+        versions.entries().forEach((key, version) -> {
+            if (Json.bool(version, "d", false) && Json.num(version, "t", 0) < oldest) {
+                versions.delete(key);
             }
-        }
+        });
     }
 
     /** Gives every existing record a version the first time the cluster is turned on. */
@@ -277,16 +306,14 @@ public final class Cluster {
         }
     }
 
-    private void broadcast(String msg, Link except) {
+    private void broadcast(String msg) {
         for (Link l : links.values()) {
-            if (l != except && l.send(msg)) {
-                l.tx.incrementAndGet();
-            }
+            l.send(msg);
         }
     }
 
     private void forward(Message m, boolean routeOnly) {
-        if (links.isEmpty() || !enabled() || m.from != null && m.from.kind.equals("cluster")) {
+        if (links.isEmpty() || m.from != null && m.from.kind.equals("cluster")) {
             return;
         }
         Map<String, Object> out =
@@ -304,15 +331,37 @@ public final class Cluster {
                         "nc",
                         m.noCache,
                         "nh",
-                        m.noHistory);
-        broadcast(Json.write(out), null);
+                        m.noHistory,
+                        "h",
+                        m.hops,
+                        "p",
+                        m.passed.stream().map(p -> Json.map("id", p.serverId(), "name", p.serverName())).toList());
+        broadcast(Json.write(out));
     }
 
     private void presence(Client c, boolean on) {
-        if (links.isEmpty() || !enabled() || c.relay || c.kind.equals("cluster") || c.uid.isEmpty()) {
+        if (links.isEmpty() || !isDevice(c)) {
             return;
         }
-        broadcast(Json.write(Json.map("t", "here", "uid", c.uid, "name", c.callsign, "on", on)), null);
+        broadcast(Json.write(Json.map("t", "here", "uid", c.uid, "name", c.callsign, "on", on)));
+    }
+
+    // Whether a connection is a device that said who it is, and not another server.
+    private static boolean isDevice(Client c) {
+        return !c.relay && !c.uid.isEmpty();
+    }
+
+    /** Whether a change from another node wins, which both nodes decide by the content when the versions are the same. */
+    private static boolean isNewer(long version, Map<String, Object> value, Map<String, Object> current, Map<String, Object> before) {
+        long own = current == null ? -1 : Json.num(current, "t", 0);
+        if (version != own) {
+            return version > own;
+        }
+        return textOf(value).compareTo(textOf(before)) > 0;
+    }
+
+    private static String textOf(Map<String, Object> value) {
+        return value == null ? "" : Json.write(value);
     }
 
     /** Applies a change from another node when it is newer than what this node has. */
@@ -327,17 +376,22 @@ public final class Cluster {
         boolean deleted = Json.bool(m, "d", false);
         observe(ts);
         Map<String, Object> value = deleted ? null : Json.obj(m, "v");
-        synchronized (applying) {
-            Map<String, Object> cur = versions.get(vkey(id, key));
-            if (cur != null && Json.num(cur, "t", 0) >= ts) {
-                return;
-            }
-            Collection c = Collection.find(dir(s), s.name());
-            if (c == null) {
+        Map<String, Object> before;
+        Collection c = Collection.find(dir(s), s.name());
+        if (c == null) {
+            return;
+        }
+        // A local change holds the same lock while it writes the record and its version.
+        synchronized (c) {
+            before = c.get(key);
+            if (!isNewer(ts, value, versions.get(vkey(id, key)), before)) {
                 return;
             }
             c.applyRemote(key, value, deleted);
             versions.put(vkey(id, key), Json.map("t", ts, "d", deleted));
+        }
+        if (s.dir().equals("db")) {
+            server.directory.changedElsewhere(s.name(), key, before);
         }
         if (s.blobs() && !deleted) {
             String hash = Json.str(value, "hash", "");
@@ -383,48 +437,35 @@ public final class Cluster {
                 copyBlob(l.url, s, hash);
                 return;
             } catch (IOException e) {
-                LOG.warning("could not copy a file from cluster node " + l.name + ": " + e.getMessage());
+                LOG.warning("could not copy a file from cluster node " + l.name + ": " + Failures.reason(e));
             }
         }
     }
 
     private void copyBlob(String base, Store s, String hash) throws IOException {
-        HttpResponse<InputStream> r;
-        try {
-            r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/cluster/blob/" + s.dir() + "/" + hash))
-                    .timeout(SYNC_TIMEOUT).header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).GET().build(),
-                    HttpResponse.BodyHandlers.ofInputStream());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted");
+        HttpRequest request = HttpRequest.newBuilder(URI.create(base + "/api/cluster/blob/" + s.dir() + "/" + hash))
+                .timeout(MAX_QUIET_COPY).header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).GET().build();
+        try (WebCalls.Download copy = WebCalls.open(http, request, MAX_QUIET_COPY)) {
+            if (copy.statusCode() != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + copy.statusCode());
+            }
+            storeBlob(copy.body(), s, hash);
         }
-        if (r.statusCode() != 200) {
-            r.body().close();
-            throw new IOException("HTTP " + r.statusCode());
-        }
+    }
+
+    private void storeBlob(InputStream in, Store s, String hash) throws IOException {
         Path target = blobPath(dir(s), hash);
         Files.createDirectories(target.getParent());
         Path tmp = Files.createTempFile(target.getParent(), ".cluster-", ".tmp");
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            long total = 0;
-            try (InputStream in = r.body(); var out = Files.newOutputStream(tmp)) {
-                byte[] buf = new byte[64 * 1024];
-                for (int n; (n = in.read(buf)) > 0; ) {
-                    total += n;
-                    if (total > MAX_BLOB_BYTES) {
-                        throw new IOException("the file is larger than the limit");
-                    }
-                    md.update(buf, 0, n);
-                    out.write(buf, 0, n);
-                }
+            MessageDigest md = Digests.sha256();
+            try (var out = Files.newOutputStream(tmp)) {
+                new DigestInputStream(new LimitedStream(in, MAX_BLOB_BYTES), md).transferTo(out);
             }
             if (!HexFormat.of().formatHex(md.digest()).equals(hash)) {
                 throw new IOException("the copied file does not match its hash");
             }
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IOException(e);
         } finally {
             Files.deleteIfExists(tmp);
         }
@@ -457,33 +498,14 @@ public final class Cluster {
         return Json.write(Json.map("t", "hello", "node", c.nodeId, "name", c.name, "url", nodeUrl()));
     }
 
-    /** Queues the end marker for a link, waiting for room so a full queue cannot swallow it. */
-    private static void endOf(BlockingQueue<Map<String, Object>> incoming) {
-        Thread.ofVirtual().name("cluster-end").start(() -> {
-            try {
-                if (!incoming.offer(Map.of("__end", true), 2, TimeUnit.MINUTES)) {
-                    LOG.fine("cluster link ended while its queue stayed full");
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
-    }
-
     /** Runs a link from its hello to its end, on either side; returns when the link closes. */
-    private void run(
-            Wire wire,
-            Map<String, Object> peerHello,
-            boolean dialer,
-            String dialUrl,
-            BlockingQueue<Map<String, Object>> incoming)
-            throws InterruptedException {
+    private void run(Wire wire, Map<String, Object> peerHello, String dialed, Incoming incoming) throws InterruptedException {
         String node = Json.str(peerHello, "node", "");
         if (!"hello".equals(Json.str(peerHello, "t", "")) || node.isEmpty() || node.equals(server.config().nodeId)) {
             wire.close();
             return;
         }
-        String url = dialer && !dialUrl.isEmpty() ? dialUrl : Json.str(peerHello, "url", "");
+        String url = dialed.isEmpty() ? Json.str(peerHello, "url", "") : dialed;
         Link l = new Link(node, Json.str(peerHello, "name", node), url);
         if (links.putIfAbsent(node, l) != null) {
             LOG.fine("duplicate cluster link to " + l.name + " ignored");
@@ -491,41 +513,23 @@ public final class Cluster {
             return;
         }
         LOG.info("cluster node connected: " + l.name + " " + l.url);
-        Thread writer = Thread.ofPlatform().daemon().name("cluster-out-" + l.name).start(() -> {
-            try {
-                while (!l.done.get()) {
-                    String s = l.out.poll(QUEUE_WAIT_SECONDS, TimeUnit.SECONDS);
-                    wire.sendText(s == null ? "{\"t\":\"ping\"}" : s);
-                }
-            } catch (IOException | InterruptedException e) {
-                l.done.set(true);
-            }
-            wire.close();
-        });
+        Thread writer = Thread.ofPlatform().daemon().name("cluster-out-" + l.name).start(() -> sendQueued(l, wire, waits.quiet));
         try {
-            if (!dialer && !url.isEmpty()) {
+            if (dialed.isEmpty() && !url.isEmpty()) {
                 addMember(url);
-                List<String> others = new ArrayList<>();
-                for (String u : allMembers()) {
-                    if (!u.equals(url) && !others.contains(u)) {
-                        others.add(u);
-                    }
-                }
+                List<String> others = allMembers().stream().filter(member -> !member.equals(url)).toList();
                 l.send(Json.write(Json.map("t", "members", "urls", others)));
             }
             Thread.ofVirtual().name("cluster-snap-" + l.name).start(() -> snapshot(l));
-            Instant nextFileCheck = Instant.now().plus(FILE_CHECK_INTERVAL);
-            while (!l.done.get() && !closed) {
-                Map<String, Object> m = incoming.poll(1, TimeUnit.SECONDS);
+            Instant nextFileCheck = Instant.now().plus(waits.fileCheck);
+            while (!l.done.get() && !closed && !incoming.isOver()) {
+                Map<String, Object> m = incoming.next();
                 if (l.synced && Instant.now().isAfter(nextFileCheck)) {
-                    nextFileCheck = Instant.now().plus(FILE_CHECK_INTERVAL);
+                    nextFileCheck = Instant.now().plus(waits.fileCheck);
                     Thread.ofVirtual().name("cluster-missing-files").start(this::fetchMissingBlobs);
                 }
-                if (m == null) {
+                if (m.isEmpty()) {
                     continue;
-                }
-                if (m.containsKey("__end")) {
-                    break;
                 }
                 l.rx.incrementAndGet();
                 receive(l, m);
@@ -533,27 +537,46 @@ public final class Cluster {
         } finally {
             l.done.set(true);
             writer.interrupt();
+            l.out.close();
+            l.client.close();
             links.remove(node, l);
             LOG.info("cluster node disconnected: " + l.name);
         }
     }
 
-    private void snapshot(Link l) {
-        Map<String, Map<String, Long>> tombs = new LinkedHashMap<>();
-        for (String k : versions.keys()) {
-            Map<String, Object> v = versions.get(k);
-            if (v != null && Json.bool(v, "d", false)) {
-                int i = k.indexOf('\u0000');
-                tombs.computeIfAbsent(k.substring(0, i), x -> new LinkedHashMap<>())
-                        .put(k.substring(i + 1), Json.num(v, "t", 0));
+    /** Sends what is queued for a link, and a ping whenever it was quiet for a while, until the link ends or cannot be written to. */
+    static void sendQueued(Link l, Wire wire, Duration quiet) {
+        try {
+            while (!l.done.get()) {
+                Outbox.Sized<String> next = l.out.poll(quiet);
+                wire.sendText(next == null ? "{\"t\":\"ping\"}" : next.value);
             }
+        } catch (IOException | InterruptedException e) {
+            l.done.set(true);
         }
+        wire.close();
+    }
+
+    /** Sends every record and deletion of this node to a node that just connected. */
+    void snapshot(Link l) {
+        Map<String, Map<String, Long>> tombs = new LinkedHashMap<>();
+        versions.entries().forEach((key, version) -> {
+            if (Json.bool(version, "d", false)) {
+                int separator = key.indexOf('\u0000');
+                tombs.computeIfAbsent(key.substring(0, separator), store -> new LinkedHashMap<>())
+                        .put(key.substring(separator + 1), Json.num(version, "t", 0));
+            }
+        });
         for (Store s : STORES) {
             Collection c = Collection.find(dir(s), s.name());
             if (c != null) {
                 for (String k : c.keys()) {
-                    Map<String, Object> v = c.get(k);
-                    Map<String, Object> ver = versions.get(vkey(s.id(), k));
+                    Map<String, Object> v;
+                    Map<String, Object> ver;
+                    synchronized (c) {
+                        v = c.get(k);
+                        ver = versions.get(vkey(s.id(), k));
+                    }
                     if (v != null && !l.sendWaiting(Json.write(Json.map("t", "kv", "c", s.id(), "k", k, "v", v, "d", false,
                             "ts", ver == null ? 0 : Json.num(ver, "t", 0))))) {
                         return;
@@ -567,7 +590,7 @@ public final class Cluster {
             }
         }
         for (Client c : server.broker.clients()) {
-            if (!c.relay && !c.kind.equals("cluster") && !c.uid.isEmpty()) {
+            if (isDevice(c)) {
                 l.sendWaiting(Json.write(Json.map("t", "here", "uid", c.uid, "name", c.callsign, "on", true)));
             }
         }
@@ -602,6 +625,8 @@ public final class Cluster {
                 msg.everyone = Json.bool(m, "e", false);
                 msg.noCache = Json.bool(m, "nc", false);
                 msg.noHistory = Json.bool(m, "nh", false);
+                msg.hops = Json.num(m, "h", 0);
+                msg.passed = Json.objects(m, "p").stream().map(p -> new FedProto.Provenance(Json.str(p, "id", ""), Json.str(p, "name", ""))).toList();
                 if (Json.bool(m, "r", false)) {
                     server.broker.route(msg);
                 } else {
@@ -615,24 +640,56 @@ public final class Cluster {
                     l.here.remove(Json.str(m, "uid", ""));
                 }
             }
+            case "deliver" -> deliver(m);
             default -> {
             }
         }
     }
 
-    /** True when a device with this uid is connected to another node. */
-    public boolean elsewhere(String uid) {
+    // Hands an event another node addressed to devices of this node to them.
+    private void deliver(Map<String, Object> m) {
+        CotEvent e;
+        try {
+            e = CotEvent.parse(Json.str(m, "x", ""));
+        } catch (RuntimeException ex) {
+            LOG.log(Level.FINE, "cluster event for a device is not valid", ex);
+            return;
+        }
+        Message message = Message.server(e);
+        Json.strings(m, "to").stream().map(server.broker::byUid).filter(Objects::nonNull).forEach(c -> c.send(message));
+    }
+
+    /** Sends an event to those of these devices that are connected to other nodes. */
+    public void sendTo(java.util.Collection<String> uids, CotEvent e) {
         for (Link l : links.values()) {
-            if (l.here.containsKey(uid)) {
-                return true;
+            List<String> there = uids.stream().filter(l.here::containsKey).toList();
+            if (!there.isEmpty()) {
+                l.send(Json.write(Json.map("t", "deliver", "x", e.toXmlString(), "to", there)));
             }
         }
-        return false;
+    }
+
+    /** The callsign of a device that is connected to another node, or null when no other node has it. */
+    public String callsignElsewhere(String uid) {
+        return links.values().stream().map(l -> l.here.get(uid)).filter(Objects::nonNull).findFirst().orElse(null);
+    }
+
+    /** The uid of a device with this callsign that is connected to another node, or null when no other node has it. */
+    public String uidElsewhere(String callsign) {
+        return links.values().stream().flatMap(l -> l.here.entrySet().stream()).filter(e -> e.getValue().equals(callsign))
+                .map(Map.Entry::getKey).findFirst().orElse(null);
+    }
+
+    /** True when another node delivers a message to this recipient or keeps it until the recipient is back. */
+    public boolean takesCareOf(Message m, CotEvent.Dest to) {
+        boolean cameFromNode = m.from != null && m.from.kind.equals("cluster");
+        return cameFromNode || links.values().stream()
+                .anyMatch(l -> to.uid.isEmpty() ? l.here.containsValue(to.callsign) : l.here.containsKey(to.uid));
     }
 
     /** Serves a node that dialed in, on the HTTP connection thread until the link ends. */
     public void accept(WebSocket ws) throws IOException {
-        BlockingQueue<Map<String, Object>> incoming = new LinkedBlockingQueue<>(QUEUE);
+        Incoming incoming = new Incoming();
         ws.sendText(hello());
         WebSocket.Message first = ws.read();
         if (first == null) {
@@ -664,12 +721,10 @@ public final class Cluster {
                             try {
                                 for (WebSocket.Message msg; (msg = ws.read()) != null; ) {
                                     try {
-                                        Map<String, Object> m = Json.parseObject(msg.asText());
+                                        String text = msg.asText();
+                                        Map<String, Object> m = Json.parseObject(text);
                                         if (!"ping".equals(Json.str(m, "t", ""))
-                                                && !incoming.offer(
-                                                        m,
-                                                        HANDOFF_WAIT_SECONDS,
-                                                        TimeUnit.SECONDS)) {
+                                                && !incoming.add(m, text.length(), waits.answer)) {
                                             break;
                                         }
                                     } catch (RuntimeException e) {
@@ -679,21 +734,20 @@ public final class Cluster {
                             } catch (IOException | InterruptedException e) {
                                 LOG.finest("cluster link read ended");
                             }
-                            endOf(incoming);
+                            incoming.end();
                         });
         try {
-            run(wire, peer, false, "", incoming);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            Interruptible.finished(() -> run(wire, peer, "", incoming));
         } finally {
             reader.interrupt();
+            incoming.close();
             ws.close(1000);
         }
     }
 
     /** Opens and runs one outgoing link, returning when it ends. */
     private void dialOnce(String target) throws IOException, InterruptedException {
-        BlockingQueue<Map<String, Object>> incoming = new LinkedBlockingQueue<>(QUEUE);
+        Incoming incoming = new Incoming();
         CompletableFuture<Map<String, Object>> hello = new CompletableFuture<>();
         java.net.http.WebSocket.Listener listener =
                 new java.net.http.WebSocket.Listener() {
@@ -704,7 +758,7 @@ public final class Cluster {
                             java.net.http.WebSocket w, CharSequence data, boolean last) {
                         buf.append(data);
                         if (buf.length() > MAX_MESSAGE_BYTES) {
-                            w.abort();
+                            end(w);
                             return null;
                         }
                         if (last) {
@@ -715,14 +769,12 @@ public final class Cluster {
                                 if (!hello.isDone()) {
                                     hello.complete(m);
                                 } else if (!"ping".equals(Json.str(m, "t", ""))
-                                        && !incoming.offer(
-                                                m, HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                                    w.abort();
+                                        && !Interruptible.succeeded(() -> incoming.add(m, s.length(), waits.answer))) {
+                                    end(w);
+                                    return null;
                                 }
                             } catch (RuntimeException e) {
                                 LOG.finest("bad cluster message");
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
                             }
                         }
                         w.request(1);
@@ -732,33 +784,36 @@ public final class Cluster {
                     @Override
                     public CompletionStage<?> onClose(
                             java.net.http.WebSocket w, int code, String reason) {
-                        endOf(incoming);
-                        hello.complete(Map.of());
+                        end(w);
                         return null;
                     }
 
                     @Override
                     public void onError(java.net.http.WebSocket w, Throwable error) {
-                        endOf(incoming);
+                        end(w);
+                    }
+
+                    // An aborted socket reports nothing more, so the link and the wait for its hello end here.
+                    private void end(java.net.http.WebSocket w) {
+                        w.abort();
+                        incoming.end();
                         hello.complete(Map.of());
                     }
                 };
         String ws = target.replaceFirst("^https://", "wss://").replaceFirst("^http://", "ws://") + "/api/cluster/ws";
         java.net.http.WebSocket sock;
         try {
-            sock = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
-                    .header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).buildAsync(URI.create(ws), listener)
-                    .get(HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
-            Throwable c = e.getCause() == null ? e : e.getCause();
-            throw new IOException(c.getMessage() == null ? c.getClass().getSimpleName() : c.getMessage());
+            sock = Interruptible.answer(http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
+                    .header("Authorization", "Cluster " + Json.str(cfg(), "secret", "")).buildAsync(URI.create(ws), listener), waits.answer.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new IOException("the node did not answer");
         }
         try {
             sock.sendText(hello(), true).join();
             Map<String, Object> peer;
             try {
-                peer = hello.get(HANDOFF_WAIT_SECONDS, TimeUnit.SECONDS);
-            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+                peer = Interruptible.answer(hello, waits.answer.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.TimeoutException e) {
                 throw new IOException("the node did not say hello");
             }
             Object lock = new Object();
@@ -767,12 +822,9 @@ public final class Cluster {
                 public void sendText(String s) throws IOException {
                     synchronized (lock) {
                         try {
-                            sock.sendText(s, true).get(60, TimeUnit.SECONDS);
-                        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
-                            throw new IOException("cluster send failed");
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException("interrupted");
+                            Interruptible.answer(sock.sendText(s, true), waits.send.toMillis(), TimeUnit.MILLISECONDS);
+                        } catch (java.util.concurrent.TimeoutException e) {
+                            throw new IOException("the node stopped reading");
                         }
                     }
                 }
@@ -782,16 +834,14 @@ public final class Cluster {
                     sock.abort();
                 }
             };
-            run(wire, peer, true, target, incoming);
+            run(wire, peer, target, incoming);
         } finally {
+            incoming.close();
             sock.abort();
         }
     }
 
     private void dialAll() {
-        if (!enabled()) {
-            return;
-        }
         for (String u : Json.strings(cfg(), "dial")) {
             dial(u);
         }
@@ -805,36 +855,30 @@ public final class Cluster {
         if (dialState.putIfAbsent(target, "connecting") != null) {
             return;
         }
-        Thread.ofVirtual().name("cluster-dial").start(() -> {
+        Thread.ofVirtual().name("cluster-dial").start(Interruptible.loop(() -> {
             long delay = 1000;
             try {
-                while (!closed && enabled() && Json.strings(cfg(), "dial").contains(target)) {
+                while (!closed && Json.strings(cfg(), "dial").contains(target)) {
                     try {
                         dialOnce(target);
                         dialState.put(target, "disconnected");
                         delay = 1000;
                     } catch (IOException | RuntimeException e) {
-                        dialState.put(target, e.getMessage() == null ? "failed" : e.getMessage());
+                        dialState.put(target, Failures.reason(e));
                     }
                     Thread.sleep(delay);
                     delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
             } finally {
                 dialState.remove(target);
             }
-        });
+        }));
     }
 
-    private synchronized List<String> allMembers() {
-        List<String> out = new ArrayList<>(Json.strings(cfg(), "dial"));
-        for (String u : Json.strings(cfg(), "members")) {
-            if (!out.contains(u)) {
-                out.add(u);
-            }
-        }
-        return out;
+    private synchronized Set<String> allMembers() {
+        Set<String> urls = new LinkedHashSet<>(Json.strings(cfg(), "dial"));
+        urls.addAll(Json.strings(cfg(), "members"));
+        return urls;
     }
 
     private synchronized void addMember(String url) {
@@ -845,7 +889,7 @@ public final class Cluster {
     }
 
     private synchronized boolean addDial(String url) {
-        if (url.isEmpty() || url.equals(nodeUrl()) || allMembers().contains(url) || !url.matches("https://[A-Za-z0-9.:\\[\\]-]{1,300}")) {
+        if (url.equals(nodeUrl()) || allMembers().contains(url) || !NODE_URL.matcher(url).matches()) {
             return false;
         }
         saveAddress("dial", url);
@@ -915,7 +959,7 @@ public final class Cluster {
             throw new IllegalArgumentException("the cluster code is damaged; copy it again in full");
         }
         String url = Json.str(cc, "url", "");
-        if (Json.num(cc, "v", 0) != 1 || !url.matches("https://[A-Za-z0-9.:\\[\\]-]{1,300}") || Json.str(cc, "secret", "").isEmpty()) {
+        if (Json.num(cc, "v", 0) != 1 || !NODE_URL.matcher(url).matches() || Json.str(cc, "secret", "").isEmpty()) {
             throw new IllegalArgumentException("the cluster code is damaged; copy it again in full");
         }
         if (url.equals(nodeUrl())) {
@@ -979,7 +1023,7 @@ public final class Cluster {
             seen.add(l.url);
         }
         for (Map.Entry<String, String> e : dialState.entrySet()) {
-            if (!seen.contains(e.getKey()) && !e.getValue().isEmpty()) {
+            if (!seen.contains(e.getKey())) {
                 nodes.add(Json.map("name", e.getKey(), "url", e.getKey(), "state", "connecting", "error", e.getValue()));
             }
         }

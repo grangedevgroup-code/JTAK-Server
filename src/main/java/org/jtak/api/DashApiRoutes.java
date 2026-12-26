@@ -7,16 +7,21 @@ import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.http.WebSocket;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
 import org.jtak.util.LogBuffer;
 import org.jtak.util.Qr;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.PUBLIC;
@@ -26,7 +31,7 @@ import static org.jtak.api.Api.SIGNED_IN;
 final class DashApiRoutes {
     private static final long MAX_SHARE_MINUTES = 365L * 24 * 60;
 
-    private static final int FRAGMENT_WAIT_SECONDS = 15;
+    private static final Duration FRAGMENT_WAIT = Duration.ofSeconds(15);
     // A snapshot waits this long for a frame, checking on this beat.
     private static final int SNAPSHOT_WAIT_MS = 6000;
     private static final int SNAPSHOT_CHECK_MS = 200;
@@ -34,7 +39,6 @@ final class DashApiRoutes {
     private static final int MAX_EXPORT_HOURS = 24 * 30;
     private static final int MAX_LOG_SOCKET_MESSAGE_BYTES = 4096;
     // The live log sends up to this many lines at a time, checking for more on this beat.
-    private static final int LOG_BATCH_LINES = 500;
     private static final int LOG_POLL_MS = 500;
     private static final String CLUSTER_KEY_MISMATCH = "this server is not in the cluster or the cluster key does not match;"
             + " join with a fresh join code from a node that is already in the cluster";
@@ -221,7 +225,7 @@ final class DashApiRoutes {
                 api.server.telegram.test(api.config().name);
                 return Response.json(api.server.telegram.status());
             } catch (IOException e) {
-                return Response.json(502, Json.map("error", e.getMessage()));
+                return Response.json(502, Json.map("error", Failures.reason(e)));
             }
         });
         r.add("POST", "/api/update/check", ADMIN, q -> {
@@ -232,7 +236,7 @@ final class DashApiRoutes {
             try {
                 return Response.json(Json.map("ok", true, "version", api.server.updates.install(Api.who(q).name())));
             } catch (IOException e) {
-                return Response.json(409, Json.map("error", e.getMessage()));
+                return Response.json(409, Json.map("error", Failures.reason(e)));
             }
         });
         r.add("POST", "/api/letsencrypt", ADMIN, q -> {
@@ -253,6 +257,20 @@ final class DashApiRoutes {
             return Response.json(c.run());
         } catch (IllegalArgumentException e) {
             return Response.json(400, Json.map("error", e.getMessage()));
+        }
+    }
+
+    /** Sends a live stream until it ends, looking at least that often whether it did. */
+    static void sendFragments(org.jtak.media.Live.Viewer v, java.io.OutputStream out, Duration wait) throws IOException, InterruptedException {
+        while (!v.isDone()) {
+            org.jtak.util.Outbox.Sized<byte[]> frag = v.queue.poll(wait);
+            if (frag == null) {
+                continue;
+            }
+            out.write(frag.value);
+            if (v.queue.size() == 0) {
+                out.flush();
+            }
         }
     }
 
@@ -288,18 +306,7 @@ final class DashApiRoutes {
                 out.flush();
                 org.jtak.media.Live.Viewer v = view.watch();
                 try {
-                    while (!v.isDone()) {
-                        byte[] frag = v.queue.poll(FRAGMENT_WAIT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
-                        if (frag == null || frag.length == 0) {
-                            continue;
-                        }
-                        out.write(frag);
-                        if (v.queue.isEmpty()) {
-                            out.flush();
-                        }
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                    Interruptible.finished(() -> sendFragments(v, out, FRAGMENT_WAIT));
                 } finally {
                     view.unwatch(v);
                 }
@@ -334,7 +341,7 @@ final class DashApiRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> f : api.server.inputs.feeds()) {
             out.add(Json.map("name", Json.str(f, "name", ""), "type", Json.str(f, "type", ""),
-                    "enabled", !Json.bool(f, "disabled", false), "status", f));
+                    "enabled", Json.bool(f, "enabled", true), "status", f));
         }
         return out;
     }
@@ -384,32 +391,22 @@ final class DashApiRoutes {
     }
 
     private Response logStream(Request q) {
+        // Taken before the page hears that it is connected, so it misses no line after that.
+        AtomicLong sent = new AtomicLong(LogBuffer.get().last());
         return api.sockets.accept(q, MAX_LOG_SOCKET_MESSAGE_BYTES, ws -> {
-            Thread reader = Thread.ofVirtual().start(() -> {
-                try {
-                    while (ws.read() != null) {
-                        continue;
-                    }
-                } catch (IOException e) {
-                    ws.close(1000);
+            Queue<Map<String, Object>> waiting = new ArrayDeque<>();
+            ws.converse(ignored -> { }, () -> {
+                if (waiting.isEmpty()) {
+                    waiting.addAll(LogBuffer.get().since(sent.get(), Integer.MAX_VALUE));
                 }
-                ws.close(1000);
-            });
-            List<Map<String, Object>> tail = LogBuffer.get().since(0, Integer.MAX_VALUE);
-            long seq = tail.isEmpty() ? 0 : Json.num(tail.getLast(), "seq", 0);
-            try {
-                while (!ws.isClosed()) {
-                    for (Map<String, Object> line : LogBuffer.get().since(seq, LOG_BATCH_LINES)) {
-                        seq = Json.num(line, "seq", seq);
-                        ws.sendText(Json.write(line));
-                    }
+                if (waiting.isEmpty()) {
                     Thread.sleep(LOG_POLL_MS);
+                    return null;
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } finally {
-                reader.interrupt();
-            }
+                Map<String, Object> line = waiting.remove();
+                sent.set(Json.num(line, "seq", 0));
+                return Json.write(line);
+            });
         });
     }
 }

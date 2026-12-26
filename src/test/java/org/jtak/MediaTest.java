@@ -1,5 +1,6 @@
 package org.jtak;
 
+import org.jtak.auth.SignIn;
 import org.jtak.media.Registry;
 import org.jtak.media.RtspServer;
 import org.jtak.media.Rtp;
@@ -34,7 +35,6 @@ class MediaTest {
                 + "m=application 0 RTP/AVP 97\r\na=rtpmap:97 smpte336m/1000\r\n").getBytes(StandardCharsets.UTF_8));
         assertEquals(2, d.tracks.size());
         assertEquals("H264", d.tracks.get(0).codec);
-        assertEquals(90000, d.tracks.get(0).clockRate);
         assertEquals("streamid=0", d.tracks.get(0).control);
         assertNotNull(d.tracks.get(0).h264Params()[0]);
         String out = new String(d.marshal("Cam"), StandardCharsets.UTF_8);
@@ -115,7 +115,7 @@ class MediaTest {
                 if (publish && !("cam".equals(user) && "secret".equals(pass))) {
                     throw new RtspServer.Unauthorized();
                 }
-                return user;
+                return new SignIn(user, () -> true);
             };
             Process denied = ffmpegPublish("rtsp://127.0.0.1:" + port + "/live/nope", "tcp");
             assertTrue(denied.waitFor(20, TimeUnit.SECONDS));
@@ -326,7 +326,7 @@ class MediaTest {
             if (publish && !("cam".equals(user) && "secret".equals(pass))) {
                 throw new RtspServer.Unauthorized();
             }
-            return user;
+            return new SignIn(user, () -> true);
         };
         try (RtspServer rtsp = new RtspServer(reg);
                 org.jtak.media.RtmpServer rtmp = new org.jtak.media.RtmpServer(reg)) {

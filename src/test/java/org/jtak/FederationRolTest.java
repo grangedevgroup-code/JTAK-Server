@@ -3,6 +3,7 @@ package org.jtak;
 import org.jtak.fed.FedConfig;
 import org.jtak.fed.FigProto;
 import org.jtak.fed.Rol;
+import org.jtak.fed.RolAccess;
 import org.jtak.pki.Pem;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
@@ -30,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Missions, files and logs crossing a federation v2 link as ROL programs. */
 class FederationRolTest {
+    private static Rol.App app;
     static Server e;
     static Server f;
     static int eHttp;
@@ -66,6 +68,7 @@ class FederationRolTest {
         f = server("Foxtrot", fHttp);
         e.start();
         f.start();
+        app = RolAccess.appOf(f.federation.rol());
         int v2 = FederationTest.freePort();
         String eCa = Pem.certificate(e.ca.cert());
         String fCa = Pem.certificate(f.ca.cert());
@@ -554,7 +557,20 @@ class FederationRolTest {
                 String size = got.detail.child("fileshare").attr("sizeInBytes");
                 assertEquals(sent.equals(hash) ? "5000" : "unknown", size);
             }
+            org.jtak.cot.CotEvent empty = share(hash, "IdSender", "IdReceiver");
+            empty.uid = "share-of-no-size";
+            empty.detail.child("fileshare").attr("sizeInBytes", "0");
+            empty.detail.child("marti").add("dest").attr("mission", "Nowhere");
+            te.out.write(empty.toXmlString().getBytes(StandardCharsets.UTF_8));
+            te.out.flush();
+            assertEquals("5000", nextShare(tf).detail.child("fileshare").attr("sizeInBytes"), "a size of 0 was believed");
             assertTrue(f.files.exists(hash));
+            org.jtak.cot.CotEvent bare = share(hash, "IdSender", "IdReceiver");
+            bare.uid = "share-of-nothing";
+            bare.detail.children.removeIf(c -> c.name.equals("fileshare"));
+            te.out.write(bare.toXmlString().getBytes(StandardCharsets.UTF_8));
+            te.out.flush();
+            assertEquals("share-of-nothing", nextShare(tf).uid);
         }
     }
 
@@ -600,5 +616,262 @@ class FederationRolTest {
         assertEquals(List.of(), shares.getLast().destinations());
         String name = shares.getFirst().detail.child("fileshare").attr("filename");
         assertEquals(".._pkg_.zip", name);
+        Files.delete(f.files.blob(hash));
+        rol.broadcast(packageProgram("announce", hash, to, null));
+        f.config().maxUploadMB = 0;
+        f.config().httpsPort = 8443;
+        try {
+            rol.broadcast(packageProgram("announce", hash, to, data));
+            settle();
+            assertEquals(2, shares.size(), "a package without its file or over the limit was announced");
+            f.config().maxUploadMB = 1;
+            rol.broadcast(packageProgram("announce", hash, to, data));
+            FederationTest.await(() -> shares.size() == 3, 10_000);
+        } finally {
+            f.config().maxUploadMB = new Config().maxUploadMB;
+            f.config().httpsPort = 0;
+        }
+        assertEquals("https://127.0.0.1:8443/Marti/sync/content?hash=" + hash, shares.getLast().detail.child("fileshare").attr("senderUrl"));
+        assertTrue(f.files.exists(hash));
+    }
+
+    @Test
+    void aFileStaysLongerOrNamesItsPlaceWhenItsServerSaysSo() throws Exception {
+        byte[] data = "a file with a place".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        fileToFoxtrot("create", Json.map("name", "place.txt", "hash", hash, "uid", "PLACE-1", "latitude", 47.5, "longitude", -122.5, "altitude", 90,
+                "tool", "public", "submissionTime", "2026-01-02T03:04:05Z", "expiration", 4_000_000_000L), data);
+        settle();
+        Map<String, Object> made = f.files.get(hash);
+        assertEquals(List.of(47.5, -122.5, 90.0), List.of(Json.dbl(made, "lat", 0), Json.dbl(made, "lon", 0), Json.dbl(made, "alt", 0)));
+        fileToFoxtrot("create", Json.map("name", "again.txt", "hash", hash, "uid", "PLACE-2"), data);
+        fileToFoxtrot("create", Json.map("name", "forged.txt", "hash", hash, "uid", "PLACE-3"), "other content".getBytes(StandardCharsets.UTF_8));
+        for (long expiry : new long[] {5_000_000_000L, 0, 3_000_000_000L}) {
+            toFoxtrot("update", "resource", Json.map("hash", hash, "expiration", expiry, "keywords", List.of("moved")));
+        }
+        toFoxtrot("update", "resource", Json.map("hash", "0".repeat(64), "expiration", 5L));
+        settle();
+        Map<String, Object> now = f.files.get(hash);
+        assertEquals(5_000_000_000L, Json.num(now, "expiration", 0), "a partner shortened the life of a file although deletes are off");
+        assertEquals(List.of("moved"), Json.strings(now, "keywords"));
+        assertEquals("place.txt", now.get("name"));
+        assertTrue(f.files.get("PLACE-3") == null, "a file that does not match its hash was kept");
+    }
+
+    @Test
+    void aFileThatCannotBeSavedIsReportedAndTheLinkStays() throws Exception {
+        byte[] data = "a file for a full disk".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        Path folder = f.files.blob(hash).getParent();
+        Files.createDirectories(folder.getParent());
+        Files.writeString(folder, "a file where the folder should be");
+        try (org.jtak.util.KeptLog log = new org.jtak.util.KeptLog(Class.forName("org.jtak.api.MissionFederation"))) {
+            fileToFoxtrot("create", Json.map("name", "full.txt", "hash", hash, "uid", "FULL-1"), data);
+            settle();
+            assertTrue(log.has("could not save a federated file from "), log.lines.toString());
+        } finally {
+            Files.delete(folder);
+        }
+        assertTrue(f.files.get("FULL-1") == null, "a file without content is listed");
+        fileToFoxtrot("create", Json.map("name", "full.txt", "hash", hash, "uid", "FULL-1"), data);
+        settle();
+        assertEquals("full.txt", f.files.get("FULL-1").get("name"));
+    }
+
+    @Test
+    void aFeedWhoseSourceIsGoneIsStillRemovedOnTheOtherServer() throws Exception {
+        String path = "/Marti/api/missions/Op%20Gone";
+        e.inputs.save(Json.map("kind", "feed", "uuid", "GONE-FEED", "name", "Short lived", "type", "Streaming", "filterGroups", List.of("Blue"), "enabled", true), null);
+        assertEquals(201, call(eHttp, "PUT", path + "?creatorUid=e-1", null).statusCode());
+        assertEquals(200, call(eHttp, "POST", path + "/feed?dataFeedUid=GONE-FEED", null).statusCode());
+        FederationTest.await(() -> mission(f, "Op Gone") != null && !Json.objects(mission(f, "Op Gone"), "feeds").isEmpty(), 10_000);
+        String uid = Json.str(Json.objects(mission(e, "Op Gone"), "feeds").getFirst(), "uid", "");
+        e.inputs.delete(e.inputs.find("GONE-FEED", true));
+        allowDeletes(true);
+        try {
+            assertEquals(200, call(eHttp, "DELETE", path + "/feed/" + uid, null).statusCode());
+            FederationTest.await(() -> Json.objects(mission(f, "Op Gone"), "feeds").isEmpty(), 5_000);
+            assertEquals(List.of(), Json.objects(mission(f, "Op Gone"), "feeds"), "the other server still shows the feed");
+        } finally {
+            allowDeletes(false);
+        }
+    }
+
+    // What Foxtrot does with a program that a partner in the Blue group sends.
+    private static boolean taken(String op, String resource, Map<String, Object> params, byte[]... files) {
+        List<FigProto.Blob> payload = java.util.stream.Stream.of(files).map(data -> new FigProto.Blob(0, data, "file")).toList();
+        return app.apply(new Rol.Incoming("Echo", op, resource, params, payload, List.of("Blue"), null, Map.of("name", "Echo"), null, List.of(), 1));
+    }
+
+    @Test
+    void aMissionFromAPartnerKeepsOnlyWhatIsUsable() {
+        assertFalse(taken("create", "mission", Json.map("name", " ")));
+        assertTrue(taken("create", "mission", Json.map("name", "Got One", "tool", "public", "guid", "GUID-1", "defaultRoleId", 99, "expiration", 4_000_000_000L)));
+        assertTrue(taken("create", "mission", Json.map("name", "Got Two", "guid", "GUID-1", "defaultRoleId", 1)));
+        Map<String, Object> one = mission(f, "Got One");
+        Map<String, Object> two = mission(f, "Got Two");
+        assertEquals(List.of("GUID-1", "MISSION_SUBSCRIBER", 4_000_000_000L, ""),
+                List.of(one.get("guid"), one.get("defaultRole"), Json.num(one, "expiration", 0), one.get("origin")));
+        assertEquals("MISSION_OWNER", two.get("defaultRole"));
+        assertFalse(two.get("guid").equals("GUID-1"), "two missions have the same id");
+        assertEquals(-1, Json.num(two, "expiration", 0));
+        for (String tool : List.of("ExCheck", "public", "")) {
+            assertEquals(!tool.equals("ExCheck"), taken("update", "mission", Json.map("missionName", "Got One", "missionTool", tool, "changeType", "ADD_CONTENT",
+                    "content", Json.map("uids", List.of("ITEM-" + tool)))), tool);
+        }
+        assertFalse(taken("update", "mission", Json.map("missionName", "", "changeType", "ADD_CONTENT")));
+        f.missions.update("Got Two", x -> x.put("groups", new java.util.ArrayList<>()));
+        assertTrue(taken("assign", "mission", Json.map("missionName", "Got Two", "missionExpiration", 0L)), "a mission without groups is open to partners");
+        f.missions.update("Got Two", x -> x.put("tool", "ExCheck"));
+        assertFalse(taken("assign", "mission", Json.map("missionName", "Got Two", "missionExpiration", 0L)), "a checklist mission was changed by a partner");
+    }
+
+    @Test
+    void entriesLayersAndDatesOfAPartnerAreCheckedOneByOne() throws Exception {
+        taken("create", "mission", Json.map("name", "Got Parts"));
+        Map<String, Object> entry = Json.map("missionNames", List.of("Got Parts"), "content", "seen", "keywords", List.of("a"));
+        Map<String, Object> log = Json.map("id", "E-1", "logEntry", entry, "missionUpdateDetailsForLogEntryType", "ADD_UPDATE_LOG_ENTRY");
+        assertTrue(taken("update", "mission", log));
+        assertFalse(taken("update", "mission", log));
+        entry.put("keywords", List.of("b"));
+        assertTrue(taken("update", "mission", log), "new keywords of an entry are lost");
+
+        Map<String, Object> layer = Json.map("uid", "L-1", "name", "Roads", "type", "WMS", "url", "file:///maps/roads");
+        Map<String, Object> add = Json.map("missionName", "Got Parts", "type", "ADD_MAPLAYER_TO_MISSION", "mapLayer", layer);
+        assertTrue(taken("update", "mission", add));
+        for (Map.Entry<String, String> bad : List.of(Map.entry("name", ""), Map.entry("name", "n".repeat(2000)), Map.entry("type", ""), Map.entry("url", "ftp://maps"))) {
+            Map<String, Object> wrong = new java.util.LinkedHashMap<>(layer);
+            wrong.put(bad.getKey(), bad.getValue());
+            assertFalse(taken("update", "mission", Json.map("missionName", "Got Parts", "type", "UPDATE_MAPLAYER", "mapLayer", wrong)), bad.toString());
+        }
+        layer.remove("url");
+        assertTrue(taken("update", "mission", add), "a layer needs no address");
+
+        for (boolean mayDelete : new boolean[] {false, true}) {
+            allowDeletes(mayDelete);
+            assertEquals(mayDelete, taken("assign", "mission", Json.map("missionName", "Got Parts", "missionExpiration", 100L)), "an earlier end is like a delete");
+            assertFalse(taken("update", "mission", Json.map("missionName", "Nowhere", "changeType", "REMOVE_CONTENT")));
+        }
+        allowDeletes(false);
+    }
+
+    @Test
+    void feedsOfAPartnerNeverReplaceOwnOnes() throws Exception {
+        taken("create", "mission", Json.map("name", "Got Feeds"));
+        f.inputs.save(Json.map("kind", "feed", "uuid", "OWN-FEED", "name", "Own", "type", "Streaming", "filterGroups", List.of("Blue"), "enabled", true), null);
+        Map<String, Object> feed = Json.map("missionName", "Got Feeds", "missionFeedUid", "MF-1", "dataFeedUid", "OWN-FEED", "feedName", "Taken over");
+        assertTrue(taken("create", "data_feed", feed));
+        assertEquals("Own", f.inputs.find("OWN-FEED", true).get("name"));
+        assertTrue(taken("rename", "data_feed", Json.map("missionName", "Got Feeds", "dataFeedUid", "NEVER-MADE")));
+        assertEquals(null, f.inputs.find("NEVER-MADE", true));
+        assertFalse(taken("delete", "data_feed", Json.map("missionFeedUid", "MF-1", "dataFeedUid", "OWN-FEED")));
+        f.federation.config.update(x -> x.put("allowDataFeedFederation", false));
+        try {
+            assertFalse(taken("update", "data_feed", Json.map("dataFeedUid", "OFF-FEED")));
+            assertEquals(null, f.inputs.find("OFF-FEED", true));
+        } finally {
+            f.federation.config.update(x -> x.put("allowDataFeedFederation", true));
+        }
+        assertFalse(taken("create", "weather", Json.map()));
+    }
+
+    @Test
+    void aFileKeepsItsRecordWhenItsContentIsSentAgain() throws Exception {
+        byte[] data = "content that was lost here".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        f.files.record(Json.map("uid", "LOST-1", "hash", hash, "name", "lost.txt", "groups", List.of("Blue")));
+        f.files.record(Json.map("uid", "LOST-2", "hash", "1".repeat(64), "name", "other.txt", "groups", List.of("Blue")));
+        fileToFoxtrot("create", Json.map("name", "found.txt", "hash", hash, "uid", "LOST-1", "latitude", 47.5), data);
+        settle();
+        assertTrue(f.files.exists(hash));
+        assertEquals("found.txt", f.files.get("LOST-1").get("name"));
+        assertFalse(f.files.get("LOST-1").containsKey("lat"), "half a position was kept");
+        byte[] second = "a file with a taken id".getBytes(StandardCharsets.UTF_8);
+        fileToFoxtrot("create", Json.map("name", "second.txt", "hash", sha256(second), "uid", "LOST-2"), second);
+        settle();
+        assertEquals("other.txt", f.files.get("LOST-2").get("name"), "a partner replaced a file that is not the same");
+        assertEquals("second.txt", f.files.get(sha256(second)).get("name"));
+
+        allowDeletes(true);
+        try {
+            toFoxtrot("update", "resource", Json.map("hash", hash, "expiration", 4_000_000_000L));
+            toFoxtrot("update", "resource", Json.map("hash", hash, "expiration", 0L, "name", "renamed.txt"));
+            settle();
+            assertEquals(4_000_000_000L, Json.num(f.files.get("LOST-1"), "expiration", 0));
+            assertEquals("renamed.txt", f.files.get("LOST-1").get("name"));
+        } finally {
+            allowDeletes(false);
+        }
+    }
+
+    private static boolean hasLog(String mission, String text) {
+        return Json.objects(mission(f, mission), "logs").stream().anyMatch(l -> text.equals(l.get("content")));
+    }
+
+    @Test
+    void removedFilesAndLogEntriesAreRemovedOnTheOtherServer() throws Exception {
+        String path = "/Marti/api/missions/Op%20Shrink";
+        assertEquals(201, call(eHttp, "PUT", path + "?creatorUid=e-1", null).statusCode());
+        FederationTest.await(() -> mission(f, "Op Shrink") != null, 10_000);
+        // Missions saved by older versions name neither their tool nor the partner they came from.
+        e.missions.update("Op Shrink", m -> {
+            m.remove("tool");
+            m.remove("receivedFrom");
+            m.put("origin", "somewhere");
+        });
+        byte[] data = "a file that goes again".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        assertEquals(200, uploadPackage(data, hash, ALICE).statusCode());
+        assertEquals(200, call(eHttp, "PUT", path + "/contents?creatorUid=e-1", "{\"hashes\":[\"" + hash + "\"]}").statusCode());
+        HttpResponse<String> entry = call(eHttp, "POST", "/Marti/api/missions/logs/entries", "{\"missionNames\":[\"Op Shrink\"],\"content\":\"struck out\",\"creatorUid\":\"e-1\"}");
+        String id = ServerTest.between(entry.body(), "\"id\":\"", "\"");
+        FederationTest.await(() -> hasLog("Op Shrink", "struck out") && !Json.objects(mission(f, "Op Shrink"), "contents").isEmpty(), 10_000);
+        assertTrue(hasLog("Op Shrink", "struck out"));
+        allowDeletes(true);
+        try {
+            assertEquals(200, call(eHttp, "DELETE", "/Marti/api/missions/logs/entries/" + id, null).statusCode());
+            assertEquals(200, call(eHttp, "DELETE", path + "/contents?creatorUid=e-1&hash=" + hash, null).statusCode());
+            FederationTest.await(() -> !hasLog("Op Shrink", "struck out") && Json.objects(mission(f, "Op Shrink"), "contents").isEmpty(), 10_000);
+            assertFalse(hasLog("Op Shrink", "struck out"));
+            assertEquals(List.of(), Json.objects(mission(f, "Op Shrink"), "contents"));
+        } finally {
+            allowDeletes(false);
+        }
+    }
+
+    @Test
+    void feedsStayHomeWhenTheyAreNotShared() throws Exception {
+        String path = "/Marti/api/missions/Op%20Quiet";
+        e.inputs.save(Json.map("kind", "feed", "uuid", "QUIET-FEED", "name", "Quiet", "type", "Streaming", "filterGroups", List.of("Blue"), "enabled", true), null);
+        assertEquals(201, call(eHttp, "PUT", path + "?creatorUid=e-1", null).statusCode());
+        FederationTest.await(() -> mission(f, "Op Quiet") != null, 10_000);
+        e.federation.config.update(x -> x.put("allowDataFeedFederation", false));
+        try {
+            assertEquals(200, call(eHttp, "POST", path + "/feed?dataFeedUid=QUIET-FEED", null).statusCode());
+        } finally {
+            e.federation.config.update(x -> x.put("allowDataFeedFederation", true));
+        }
+        assertEquals(201, call(eHttp, "PUT", "/Marti/api/missions/Op%20Own?creatorUid=e-1&tool=ExCheck", null).statusCode());
+        assertEquals(200, call(eHttp, "POST", "/Marti/api/missions/Op%20Own/feed?dataFeedUid=QUIET-FEED", null).statusCode());
+        settle();
+        assertEquals(List.of(), Json.objects(mission(f, "Op Quiet"), "feeds"));
+        assertEquals(null, mission(f, "Op Own"));
+    }
+
+    @Test
+    void aFileWithLittleKnownAboutItIsSent() throws Exception {
+        assertEquals(201, call(eHttp, "PUT", "/Marti/api/missions/Op%20Plain?creatorUid=e-1", null).statusCode());
+        FederationTest.await(() -> mission(f, "Op Plain") != null, 10_000);
+        byte[] data = "a file from an older version".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(data);
+        assertEquals(200, uploadPackage(data, hash, ALICE).statusCode());
+        Map<String, Object> rec = e.files.get(hash);
+        rec.remove("submitted");
+        rec.put("lat", 47.0);
+        e.files.update(Json.str(rec, "uid", ""), rec);
+        assertEquals(200, call(eHttp, "PUT", "/Marti/api/missions/Op%20Plain/contents?creatorUid=e-1", "{\"hashes\":[\"" + hash + "\"]}").statusCode());
+        FederationTest.await(() -> f.files.get(hash) != null, 10_000);
+        assertTrue(f.files.exists(hash));
+        assertFalse(f.files.get(hash).containsKey("lat"), "half a position was passed on");
     }
 }

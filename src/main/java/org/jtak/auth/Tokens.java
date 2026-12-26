@@ -1,19 +1,18 @@
 package org.jtak.auth;
 
 import org.jtak.store.Collection;
+import org.jtak.util.Digests;
 import org.jtak.util.Json;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -39,12 +38,16 @@ public final class Tokens implements java.io.Closeable {
     public Created createEnrollment(String user, Duration life) {
         Instant now = Instant.now();
         for (Map<String, Object> rec : store.values()) {
-            String exp = Json.str(rec, "expires", "");
-            if ("enroll".equals(Json.str(rec, "scope", "")) && !exp.isEmpty() && Instant.parse(exp).isBefore(now)) {
+            if ("enroll".equals(Json.str(rec, "scope", "")) && isOver(rec, now)) {
                 store.delete(Json.str(rec, "id", ""));
             }
         }
         return create(user, "QR enrollment", life, "enroll");
+    }
+
+    private static boolean isOver(Map<String, Object> rec, Instant now) {
+        String expires = Json.str(rec, "expires", "");
+        return !expires.isEmpty() && Instant.parse(expires).isBefore(now);
     }
 
     private Created create(String user, String name, Duration life, String scope) {
@@ -109,8 +112,7 @@ public final class Tokens implements java.io.Closeable {
                     Json.str(rec, "hash", "").getBytes(StandardCharsets.US_ASCII))) {
                 continue;
             }
-            String exp = Json.str(rec, "expires", "");
-            if (!scope.equals(Json.str(rec, "scope", "api")) || !exp.isEmpty() && Instant.parse(exp).isBefore(now)) {
+            if (!scope.equals(Json.str(rec, "scope", "api")) || isOver(rec, now)) {
                 return null;
             }
             String last = Json.str(rec, "lastUsed", "");
@@ -132,12 +134,7 @@ public final class Tokens implements java.io.Closeable {
     }
 
     private static String hash(String token) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(token.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.sha256Hex(token);
     }
 
     @Override

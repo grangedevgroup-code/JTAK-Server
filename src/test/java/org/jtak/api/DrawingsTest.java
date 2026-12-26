@@ -1,11 +1,5 @@
 package org.jtak.api;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,10 +7,17 @@ import java.util.Map;
 import org.jtak.cot.CotEvent;
 import org.jtak.util.Geo;
 import org.jtak.util.Json;
+import org.jtak.util.Utm;
 import org.jtak.util.Xml;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Covers drawings made on the dashboard map and how ATAK's own drawings are read back. */
 class DrawingsTest {
@@ -44,6 +45,14 @@ class DrawingsTest {
             }
         }
         return names;
+    }
+
+    @Test
+    void aPolygonIsClosedOnceEvenWhenItsFirstPointIsRepeated() {
+        String repeated = SQUARE.replace("]]", "],[38.89,-77.05]]");
+        long corners = sent("\"kind\":\"polygon\",\"points\":" + SQUARE).detail.children.stream().filter(c -> c.name.equals("link")).count();
+        assertEquals(5, corners);
+        assertEquals(corners, sent("\"kind\":\"polygon\",\"points\":" + repeated).detail.children.stream().filter(c -> c.name.equals("link")).count());
     }
 
     @ParameterizedTest
@@ -126,6 +135,12 @@ class DrawingsTest {
         assertEquals("metric", shape.get("units"));
         double turned = Geo.normalizeBearing(Json.dbl(shape, "shownBearing", 0) - Json.dbl(shape, "bearing", 0));
         assertEquals(11, Math.round(turned), "magnetic north lies about 11 degrees west in Washington");
+        Map<String, Object> onTheGrid = shown("\"kind\":\"range-bearing\",\"northRef\":2,\"units\":1,"
+                + "\"points\":[[38.8890549,-77.0368314],[38.8885549,-77.0354314]]");
+        assertEquals("grid", onTheGrid.get("northRef"));
+        double convergence = Json.dbl(onTheGrid, "bearing", 0) - Json.dbl(onTheGrid, "shownBearing", 0);
+        assertEquals(Utm.gridConvergence(38.8890549, -77.0368314), convergence, 1e-9);
+        assertEquals(-1.28, convergence, 0.01, "grid north lies about 1.3 degrees west of true north in Washington");
     }
 
     @ParameterizedTest
@@ -144,6 +159,19 @@ class DrawingsTest {
         "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":10,\"minutes\":525601 | minutes must be at most",
         "\"kind\":\"range-bearing\",\"points\":[[1,1],[1,1]] | two different points",
         "\"kind\":\"freehand\",\"lines\":[[[1,1]]] | freehand line needs",
+        "\"kind\":\"freehand\",\"lines\":[] | needs lines",
+        "\"kind\":\"freehand\",\"lines\":7 | needs lines",
+        "\"kind\":\"line\",\"points\":7 | at least 2 points",
+        "\"kind\":\"line\",\"points\":[7,7] | every point must be",
+        "\"kind\":\"line\",\"points\":[[1,1,1],[1,1]] | every point must be",
+        "\"kind\":\"line\",\"points\":[[\"1\",1],[1,1]] | every point must be",
+        "\"kind\":\"circle\",\"points\":[[1,1],[2,2]],\"radius\":10 | exactly 1 point ",
+        "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":0 | radius must be",
+        "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":1e12 | radius must be",
+        "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":10,\"weight\":0.5 | weight must be from 1 to 10",
+        "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":10,\"stroke\":1.5 | stroke must be",
+        "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":10,\"stroke\":-2147483649 | stroke must be",
+        "\"kind\":\"circle\",\"points\":[[1,1]],\"radius\":10,\"fill\":\"red\" | fill must be",
         "\"kind\":\"bpha\",\"points\":[[1,1],[1,2]] | four corners",
     })
     void aBadRequestSaysWhatToSend(String fields, String expected) {
@@ -167,5 +195,12 @@ class DrawingsTest {
 
     private static CotEvent event(String type, String detail) {
         return CotEvent.parse("<event uid='e1' type='" + type + "'><point lat='38.9' lon='-77'/><detail>" + detail + "</detail></event>");
+    }
+
+    @Test
+    void aBattlePositionIsACenterOrFourCorners() {
+        for (String points : List.of("[[38.89,-77.05]]", SQUARE)) {
+            assertNotNull(shown("\"kind\":\"bpha\",\"points\":" + points), points);
+        }
     }
 }

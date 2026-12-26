@@ -1,7 +1,5 @@
 package org.jtak.net;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -11,7 +9,6 @@ import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -24,13 +21,18 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.logging.Logger;
 import java.util.zip.CRC32;
 
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
+
 /** A STUN and TURN relay over UDP for browser calls, using time-limited credentials signed with a shared secret. */
 public final class Turn implements AutoCloseable {
-    private static final int JANITOR_INTERVAL_MS = 30_000;
+    private static final Duration JANITOR_INTERVAL = Duration.ofSeconds(30);
     private static final long FULL_WARNING_INTERVAL_MS = 60_000;
 
     private static final Logger LOG = Logger.getLogger(Turn.class.getName());
@@ -68,10 +70,12 @@ public final class Turn implements AutoCloseable {
     static final int A_SOFTWARE = 0x8022;
     static final int A_FINGERPRINT = 0x8028;
 
-    // A STUN header is a 2-byte type, a 2-byte length, the 4-byte magic cookie and a 12-byte transaction id.
     // UDP ports relayed media uses unless settings say otherwise.
     public static final int DEFAULT_RELAY_PORT_MIN = 49160;
     public static final int DEFAULT_RELAY_PORT_MAX = 49200;
+    // How many relay addresses one user may hold at a time unless settings say otherwise.
+    public static final int DEFAULT_MAX_PER_USER = 10;
+    // A STUN header is a 2-byte type, a 2-byte length, the 4-byte magic cookie and a 12-byte transaction id.
     static final int TXID_OFFSET = 8;
     static final int TXID_BYTES = 12;
     // Message integrity is an HMAC-SHA1 of 20 bytes after its 4-byte attribute header.
@@ -85,6 +89,8 @@ public final class Turn implements AutoCloseable {
     private static final int NONCE_MAC_BYTES = 8;
     private static final int NONCE_MAC_CHARS = NONCE_MAC_BYTES * 2;
 
+    // How many addresses one client may let through at a time.
+    static final int MAX_PERMISSIONS = 1000;
     private static final Duration DEFAULT_LIFE = Duration.ofMinutes(10);
     private static final Duration MAX_LIFE = Duration.ofHours(1);
     private static final Duration PERMISSION_LIFE = Duration.ofMinutes(5);
@@ -92,7 +98,7 @@ public final class Turn implements AutoCloseable {
     private static final Duration NONCE_LIFE = Duration.ofHours(1);
 
     /** Relay settings, where allowPeer may be null to refuse loopback, link-local, multicast and unspecified peers. */
-    public record Settings(String realm, byte[] secret, InetAddress relayIp, int portMin, int portMax, int maxPerUser,
+    public record Settings(String realm, Function<String, byte[]> secretOf, InetAddress relayIp, int portMin, int portMax, int maxPerUser,
                            Predicate<InetAddress> allowPeer) {
     }
 
@@ -117,6 +123,13 @@ public final class Turn implements AutoCloseable {
         }
     }
 
+    /** A peer whose messages carry a channel number instead of its address until the channel runs out. */
+    record Channel(InetSocketAddress peer, Instant expires) {
+        boolean isOpen() {
+            return Instant.now().isBefore(expires);
+        }
+    }
+
     /** One client's relayed transport address and what it may reach. */
     static final class Allocation {
         final String key;
@@ -125,9 +138,8 @@ public final class Turn implements AutoCloseable {
         final DatagramSocket relay;
         volatile Instant expires;
         final Map<InetAddress, Instant> perms = new HashMap<>();
-        final Map<Integer, InetSocketAddress> channels = new HashMap<>();
+        final Map<Integer, Channel> channels = new HashMap<>();
         final Map<InetSocketAddress, Integer> byPeer = new HashMap<>();
-        final Map<Integer, Instant> chExpire = new HashMap<>();
 
         Allocation(String key, String user, InetSocketAddress client, DatagramSocket relay, Instant expires) {
             this.key = key;
@@ -141,31 +153,52 @@ public final class Turn implements AutoCloseable {
             Instant exp = perms.get(ip);
             return exp != null && Instant.now().isBefore(exp);
         }
+
+        /** Lets a peer through for a while, or returns false when the client already lets too many through. */
+        synchronized boolean permit(InetAddress ip) {
+            Instant now = Instant.now();
+            if (!perms.containsKey(ip) && perms.size() >= MAX_PERMISSIONS) {
+                perms.values().removeIf(now::isAfter);
+                if (perms.size() >= MAX_PERMISSIONS) {
+                    return false;
+                }
+            }
+            perms.put(ip, now.plus(PERMISSION_LIFE));
+            return true;
+        }
     }
 
     private final Settings cfg;
-    private final DatagramSocket socket;
+    final DatagramSocket socket;
     private final Map<String, Allocation> allocs = new ConcurrentHashMap<>();
     private final byte[] nonceKey = new byte[32];
-    private volatile boolean closed;
+    private final Thread reader = Thread.ofVirtual().name("turn").unstarted(this::serve);
+    private final Thread janitor = Thread.ofVirtual().name("turn-janitor").unstarted(this::dropExpiredForEver);
 
-    private Turn(Settings cfg, DatagramSocket socket) {
+    private final Duration sweepEvery;
+
+    private Turn(Settings cfg, DatagramSocket socket, Duration sweepEvery) {
         this.cfg = cfg;
+        this.sweepEvery = sweepEvery;
         this.socket = socket;
         RANDOM.nextBytes(nonceKey);
     }
 
     /** Opens the relay on the given address and port and starts serving. */
     public static Turn listen(String bind, int port, Settings s) throws IOException {
-        String host = bind == null || bind.isBlank() ? "0.0.0.0" : bind;
+        return listen(bind, port, s, JANITOR_INTERVAL);
+    }
+
+    static Turn listen(String bind, int port, Settings s, Duration sweepEvery) throws IOException {
+        String host = bind.isBlank() ? "0.0.0.0" : bind;
+        boolean hasPorts = s.portMin > 0 && s.portMax >= s.portMin;
         DatagramSocket sock = new DatagramSocket(null);
         Ports.bind(sock, new InetSocketAddress(host, port), "call relay (TURN)");
-        Turn t = new Turn(new Settings(s.realm == null || s.realm.isBlank() ? "jtak" : s.realm, s.secret, s.relayIp,
-                s.portMin > 0 && s.portMax >= s.portMin ? s.portMin : DEFAULT_RELAY_PORT_MIN,
-                s.portMin > 0 && s.portMax >= s.portMin ? s.portMax : DEFAULT_RELAY_PORT_MAX,
-                s.maxPerUser > 0 ? s.maxPerUser : 10, s.allowPeer), sock);
-        Thread.ofVirtual().name("turn").start(t::serve);
-        Thread.ofVirtual().name("turn-janitor").start(t::janitor);
+        Turn t = new Turn(new Settings(s.realm.isBlank() ? "jtak" : s.realm, s.secretOf, s.relayIp,
+                hasPorts ? s.portMin : DEFAULT_RELAY_PORT_MIN, hasPorts ? s.portMax : DEFAULT_RELAY_PORT_MAX,
+                s.maxPerUser > 0 ? s.maxPerUser : DEFAULT_MAX_PER_USER, s.allowPeer), sock, sweepEvery);
+        t.reader.start();
+        t.janitor.start();
         return t;
     }
 
@@ -183,34 +216,43 @@ public final class Turn implements AutoCloseable {
         return new String[] {
             name,
             Base64.getEncoder()
-                    .encodeToString(hmac("HmacSHA1", secret, name.getBytes(StandardCharsets.UTF_8)))
+                    .encodeToString(Digests.hmac("HmacSHA1", secret, name.getBytes(StandardCharsets.UTF_8)))
         };
     }
 
     @Override
     public void close() {
-        closed = true;
-        socket.close();
+        janitor.interrupt();
+        Datagrams.stop(socket, reader);
         for (Allocation a : allocs.values()) {
             a.relay.close();
         }
         allocs.clear();
     }
 
-    private void janitor() {
-        while (!closed) {
-            try {
-                Thread.sleep(JANITOR_INTERVAL_MS);
-            } catch (InterruptedException e) {
-                return;
-            }
+    private void dropExpiredForEver() {
+        while (Interruptible.pause(sweepEvery.toMillis())) {
             dropExpired(Instant.now());
         }
     }
 
     void dropExpired(Instant now) {
+        dropWhere(a -> now.isAfter(a.expires));
+    }
+
+    /** One relay of an account, or null when it has none. */
+    Allocation allocationOf(String user) {
+        return allocs.values().stream().filter(a -> a.user.equalsIgnoreCase(user)).findFirst().orElse(null);
+    }
+
+    /** Ends every relay of an account. */
+    public void dropUser(String user) {
+        dropWhere(a -> a.user.equalsIgnoreCase(user));
+    }
+
+    private void dropWhere(Predicate<Allocation> isOver) {
         allocs.values().removeIf(a -> {
-            if (now.isAfter(a.expires)) {
+            if (isOver.test(a)) {
                 a.relay.close();
                 return true;
             }
@@ -219,23 +261,8 @@ public final class Turn implements AutoCloseable {
     }
 
     private void serve() {
-        byte[] buf = new byte[UDP_PACKET_BYTES];
-        while (!closed) {
-            DatagramPacket p = new DatagramPacket(buf, buf.length);
-            try {
-                socket.receive(p);
-            } catch (IOException e) {
-                if (closed) {
-                    return;
-                }
-                continue;
-            }
-            try {
-                packet((InetSocketAddress) p.getSocketAddress(), Arrays.copyOf(p.getData(), p.getLength()));
-            } catch (RuntimeException e) {
-                LOG.fine("dropped a bad TURN packet: " + e);
-            }
-        }
+        Datagrams.serve(socket, UDP_PACKET_BYTES, "the call relay",
+                p -> packet((InetSocketAddress) p.getSocketAddress(), Arrays.copyOf(p.getData(), p.getLength())));
     }
 
     private void packet(InetSocketAddress from, byte[] b) {
@@ -249,11 +276,11 @@ public final class Turn implements AutoCloseable {
         }
     }
 
-    private void send(InetSocketAddress to, byte[] b) {
+    void send(InetSocketAddress to, byte[] b) {
         try {
             socket.send(new DatagramPacket(b, b.length, to));
         } catch (IOException e) {
-            LOG.fine("TURN send failed: " + e.getMessage());
+            LOG.fine("TURN send failed: " + Failures.reason(e));
         }
     }
 
@@ -335,7 +362,7 @@ public final class Turn implements AutoCloseable {
 
         Builder integrity(byte[] key) {
             put16(2, len - HEADER + 24);
-            byte[] mac = hmac("HmacSHA1", key, Arrays.copyOf(buf, len));
+            byte[] mac = Digests.hmac("HmacSHA1", key, Arrays.copyOf(buf, len));
             return add(A_INTEGRITY, mac);
         }
 
@@ -350,16 +377,6 @@ public final class Turn implements AutoCloseable {
 
         byte[] bytes() {
             return Arrays.copyOf(buf, len);
-        }
-    }
-
-    static byte[] hmac(String alg, byte[] key, byte[] data) {
-        try {
-            Mac mac = Mac.getInstance(alg);
-            mac.init(new SecretKeySpec(key, alg));
-            return mac.doFinal(data);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
         }
     }
 
@@ -416,12 +433,7 @@ public final class Turn implements AutoCloseable {
     }
 
     static byte[] longTermKey(String user, String realm, String pass) {
-        try {
-            return MessageDigest.getInstance("MD5")
-                    .digest((user + ":" + realm + ":" + pass).getBytes(StandardCharsets.UTF_8));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.digest("MD5").digest((user + ":" + realm + ":" + pass).getBytes(StandardCharsets.UTF_8));
     }
 
     static boolean checkIntegrity(Msg m, byte[] key) {
@@ -438,7 +450,7 @@ public final class Turn implements AutoCloseable {
                 int n = pos - HEADER + 24;
                 cp[2] = (byte) (n >>> 8);
                 cp[3] = (byte) n;
-                return MessageDigest.isEqual(hmac("HmacSHA1", key, cp), Arrays.copyOfRange(raw, pos + 4, pos + 24));
+                return MessageDigest.isEqual(Digests.hmac("HmacSHA1", key, cp), Arrays.copyOfRange(raw, pos + 4, pos + 24));
             }
             pos += 4 + ((l + 3) & ~3);
         }
@@ -454,7 +466,7 @@ public final class Turn implements AutoCloseable {
         return HexFormat.of()
                 .formatHex(
                         Arrays.copyOf(
-                                hmac("HmacSHA256", nonceKey, ts.getBytes(StandardCharsets.UTF_8)),
+                                Digests.hmacSha256(nonceKey, ts.getBytes(StandardCharsets.UTF_8)),
                                 NONCE_MAC_BYTES));
     }
 
@@ -465,14 +477,15 @@ public final class Turn implements AutoCloseable {
         String ts = n.substring(0, n.length() - NONCE_MAC_CHARS);
         if (!MessageDigest.isEqual(
                 nonceMac(ts).getBytes(StandardCharsets.UTF_8),
-                n.substring(n.length() - 16).getBytes(StandardCharsets.UTF_8))) {
+                n.substring(n.length() - NONCE_MAC_CHARS).getBytes(StandardCharsets.UTF_8))) {
             return false;
         }
-        try {
-            return Instant.ofEpochSecond(Long.parseLong(ts, 16)).plus(NONCE_LIFE).isAfter(Instant.now());
-        } catch (NumberFormatException e) {
-            return false;
-        }
+        return Instant.ofEpochSecond(Long.parseLong(ts, 16)).plus(NONCE_LIFE).isAfter(Instant.now());
+    }
+
+    /** The account in a user name of the form time:account. */
+    private static String owner(String user) {
+        return user.substring(user.indexOf(':') + 1);
     }
 
     private String password(String user) {
@@ -487,7 +500,7 @@ public final class Turn implements AutoCloseable {
         } catch (NumberFormatException e) {
             return null;
         }
-        return Base64.getEncoder().encodeToString(hmac("HmacSHA1", cfg.secret, user.getBytes(StandardCharsets.UTF_8)));
+        return Base64.getEncoder().encodeToString(Digests.hmac("HmacSHA1", cfg.secretOf.apply(owner(user)), user.getBytes(StandardCharsets.UTF_8)));
     }
 
     private void reply(InetSocketAddress to, Msg m, int cls, byte[] key, Attr... attrs) {
@@ -548,7 +561,7 @@ public final class Turn implements AutoCloseable {
             fail(from, m, 401, "Unauthorized", null);
             return;
         }
-        String who = name.substring(name.indexOf(':') + 1);
+        String who = owner(name);
         switch (m.method) {
             case ALLOCATE -> allocate(from, m, key, who);
             case REFRESH -> refresh(from, m, key);
@@ -682,10 +695,9 @@ public final class Turn implements AutoCloseable {
             fail(from, m, 400, "Bad Request", key);
             return;
         }
-        synchronized (a) {
-            for (InetSocketAddress p : peers) {
-                a.perms.put(p.getAddress(), Instant.now().plus(PERMISSION_LIFE));
-            }
+        if (!peers.stream().allMatch(p -> a.permit(p.getAddress()))) {
+            fail(from, m, 508, "Insufficient Capacity", key);
+            return;
         }
         reply(from, m, SUCCESS, key);
     }
@@ -708,16 +720,18 @@ public final class Turn implements AutoCloseable {
             return;
         }
         synchronized (a) {
-            InetSocketAddress old = a.channels.get(ch);
+            Channel old = a.channels.get(ch);
             Integer oldCh = a.byPeer.get(peer);
-            if ((old != null && !old.equals(peer)) || (oldCh != null && oldCh != ch)) {
+            if ((old != null && !old.peer().equals(peer)) || (oldCh != null && oldCh != ch)) {
                 fail(from, m, 400, "Bad Request", key);
                 return;
             }
-            a.channels.put(ch, peer);
+            if (!a.permit(peer.getAddress())) {
+                fail(from, m, 508, "Insufficient Capacity", key);
+                return;
+            }
+            a.channels.put(ch, new Channel(peer, Instant.now().plus(CHANNEL_LIFE)));
             a.byPeer.put(peer, ch);
-            a.chExpire.put(ch, Instant.now().plus(CHANNEL_LIFE));
-            a.perms.put(peer.getAddress(), Instant.now().plus(PERMISSION_LIFE));
         }
         reply(from, m, SUCCESS, key);
     }
@@ -742,36 +756,28 @@ public final class Turn implements AutoCloseable {
         if (4 + n > b.length) {
             return;
         }
-        InetSocketAddress peer;
-        Instant exp;
+        Channel channel;
         synchronized (a) {
-            peer = a.channels.get(ch);
-            exp = a.chExpire.get(ch);
+            channel = a.channels.get(ch);
         }
-        if (peer == null || exp == null || Instant.now().isAfter(exp) || !a.permitted(peer.getAddress())) {
+        if (channel == null || !channel.isOpen() || !a.permitted(channel.peer().getAddress())) {
             return;
         }
-        relaySend(a, Arrays.copyOfRange(b, 4, 4 + n), peer);
+        relaySend(a, Arrays.copyOfRange(b, 4, 4 + n), channel.peer());
     }
 
     private static void relaySend(Allocation a, byte[] data, InetSocketAddress peer) {
         try {
             a.relay.send(new DatagramPacket(data, data.length, peer));
         } catch (IOException e) {
-            LOG.fine("TURN relay send failed: " + e.getMessage());
+            LOG.fine("TURN relay send failed: " + Failures.reason(e));
         }
     }
 
     private void relayLoop(Allocation a) {
         byte[] buf = new byte[UDP_PACKET_BYTES];
-        while (!a.relay.isClosed()) {
-            DatagramPacket p = new DatagramPacket(buf, buf.length);
-            try {
-                a.relay.receive(p);
-            } catch (IOException e) {
-                // The relay socket was closed, which ends this loop.
-                return;
-            }
+        DatagramPacket p = new DatagramPacket(buf, buf.length);
+        while (Datagrams.receive(a.relay, p, "a relay port for calls")) {
             InetSocketAddress peer = (InetSocketAddress) p.getSocketAddress();
             if (!a.permitted(peer.getAddress())) {
                 continue;
@@ -780,8 +786,7 @@ public final class Turn implements AutoCloseable {
             Integer ch;
             synchronized (a) {
                 ch = a.byPeer.get(peer);
-                Instant exp = ch == null ? null : a.chExpire.get(ch);
-                if (exp != null && Instant.now().isAfter(exp)) {
+                if (ch != null && !a.channels.get(ch).isOpen()) {
                     ch = null;
                 }
             }

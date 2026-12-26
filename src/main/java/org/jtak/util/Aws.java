@@ -10,8 +10,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -22,8 +20,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /** AWS Signature Version 4 signing and the standard credential chain, without the AWS SDK. */
 public final class Aws {
@@ -47,21 +43,11 @@ public final class Aws {
     }
 
     static byte[] hmac(byte[] key, String data) {
-        try {
-            Mac m = Mac.getInstance("HmacSHA256");
-            m.init(new SecretKeySpec(key, "HmacSHA256"));
-            return m.doFinal(data.getBytes(StandardCharsets.UTF_8));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.hmacSha256(key, data.getBytes(StandardCharsets.UTF_8));
     }
 
     static String sha256Hex(byte[] b) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(b));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.sha256Hex(b);
     }
 
     public static byte[] signingKey(String secret, String date, String region, String service) {
@@ -104,7 +90,7 @@ public final class Aws {
 
     /** The canonical request string for these headers, which must be lower case and sorted. */
     public static String canonicalRequest(String method, URI uri, Map<String, String> headers, String payloadHash) {
-        String path = uri.getRawPath() == null || uri.getRawPath().isEmpty() ? "/" : uri.getRawPath();
+        String path = uri.getRawPath().isEmpty() ? "/" : uri.getRawPath();
         StringBuilder h = new StringBuilder();
         for (Map.Entry<String, String> e : headers.entrySet()) {
             h.append(e.getKey()).append(':').append(e.getValue().strip().replaceAll("\\s+", " ")).append('\n');
@@ -163,6 +149,7 @@ public final class Aws {
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
         private final Map<String, String> environment;
         private final String instanceMetadata;
+        private final String containerKeys;
         private Credentials current;
 
         public Provider(Credentials fixed) {
@@ -170,6 +157,11 @@ public final class Aws {
         }
 
         Provider(Credentials fixed, Map<String, String> environment, String instanceMetadata) {
+            this(fixed, environment, instanceMetadata, ECS);
+        }
+
+        Provider(Credentials fixed, Map<String, String> environment, String instanceMetadata, String containerKeys) {
+            this.containerKeys = containerKeys;
             this.fixed = fixed;
             this.environment = environment;
             this.instanceMetadata = instanceMetadata;
@@ -196,7 +188,7 @@ public final class Aws {
                         return c;
                     }
                 } catch (IOException | RuntimeException e) {
-                    why.add(e.getMessage());
+                    why.add(Failures.reason(e));
                 }
             }
             throw new IOException("no AWS credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, a shared credentials file, "
@@ -219,9 +211,13 @@ public final class Aws {
             return id.isEmpty() || secret.isEmpty() ? null : new Credentials(id, secret, env("AWS_SESSION_TOKEN"), null);
         }
 
-        Credentials fromSharedFile() throws IOException {
+        Path sharedFile() {
             String f = env("AWS_SHARED_CREDENTIALS_FILE");
-            Path p = f.isEmpty() ? Path.of(System.getProperty("user.home"), ".aws", "credentials") : Path.of(f);
+            return f.isEmpty() ? Path.of(System.getProperty("user.home"), ".aws", "credentials") : Path.of(f);
+        }
+
+        Credentials fromSharedFile() throws IOException {
+            Path p = sharedFile();
             if (!Files.isRegularFile(p)) {
                 return null;
             }
@@ -294,16 +290,11 @@ public final class Aws {
         }
 
         private String send(HttpRequest r) throws IOException {
-            try {
-                HttpResponse<String> resp = http.send(r, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() != 200) {
-                    throw new IOException("HTTP " + resp.statusCode());
-                }
-                return resp.body();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("interrupted");
+            HttpResponse<String> resp = WebCalls.text(http, r);
+            if (resp.statusCode() != 200) {
+                throw new IOException("HTTP " + resp.statusCode());
             }
+            return resp.body();
         }
 
         static Credentials role(String json) {
@@ -317,7 +308,7 @@ public final class Aws {
             String rel = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
             String full = env("AWS_CONTAINER_CREDENTIALS_FULL_URI");
             if (!rel.isEmpty()) {
-                return role(get(ECS + rel, Map.of()));
+                return role(get(containerKeys + rel, Map.of()));
             }
             if (full.isEmpty()) {
                 return null;

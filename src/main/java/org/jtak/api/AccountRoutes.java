@@ -7,7 +7,6 @@ import org.jtak.core.Missions;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
-import org.jtak.store.Collection;
 import org.jtak.util.Json;
 
 import java.io.ByteArrayOutputStream;
@@ -29,22 +28,15 @@ import java.util.zip.ZipOutputStream;
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.USER;
 
-/** The official certificate admin, file user account, property, token and subscription APIs. */
+/** The official certificate admin, file user account, token and subscription APIs. */
 final class AccountRoutes {
-    private static final int MAX_KEY_CHARS = 256;
     private static final Logger LOG = Logger.getLogger(AccountRoutes.class.getName());
     private static final String CERT_TYPE = "com.bbn.marti.remote.groups.Certificate";
 
     private final Api api;
-    private final Collection properties;
 
     AccountRoutes(Api api) {
         this.api = api;
-        try {
-            this.properties = api.server.store("properties.jsonl");
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
-        }
     }
 
     void register(Router r) {
@@ -73,12 +65,6 @@ final class AccountRoutes {
             r.add("DELETE", base + "/delete-user/{username}", ADMIN, this::deleteUser);
         }
 
-        r.add("GET", "/Marti/api/properties/uids", USER, q -> Response.apiResult("String", propertyUids()));
-        r.add("GET", "/Marti/api/properties/{uid}/all", USER, q -> Response.apiResult("Map", propsOf(q.param("uid"))));
-        r.add("DELETE", "/Marti/api/properties/{uid}/all", USER, this::clearAllProps);
-        r.add("GET", "/Marti/api/properties/{uid}/{key}", USER, this::getProp);
-        r.add("DELETE", "/Marti/api/properties/{uid}/{key}", USER, this::clearProp);
-        r.add("PUT", "/Marti/api/properties/{uid}", USER, this::putProp);
 
         r.add("GET", "/Marti/api/token", ADMIN, this::tokens);
         r.add("DELETE", "/Marti/api/token/{token}", ADMIN, q -> revokeTokens(List.of(q.param("token"))));
@@ -114,7 +100,7 @@ final class AccountRoutes {
             return false;
         }
         for (Map<String, Object> o : api.server.directory.certificates()) {
-            if (o != c && user.equalsIgnoreCase(Json.str(o, "user", "")) && uid.equals(Json.str(o, "clientUid", ""))
+            if (user.equalsIgnoreCase(Json.str(o, "user", "")) && uid.equals(Json.str(o, "clientUid", ""))
                     && Json.str(o, "issued", "").compareTo(issued) > 0) {
                 return true;
             }
@@ -240,11 +226,6 @@ final class AccountRoutes {
             } else {
                 api.server.directory.revoke(serial);
             }
-            for (Client cl : api.server.broker.clients()) {
-                if (cl.certSerial.equalsIgnoreCase(serial)) {
-                    cl.close();
-                }
-            }
             LOG.info("certificate " + serial + " of " + Json.str(c, "user", "") + (delete ? " deleted" : " revoked"));
         }
         return Response.empty(200);
@@ -291,19 +272,22 @@ final class AccountRoutes {
         return u == null ? Response.text(404, "user not found") : Response.json(userModel(u));
     }
 
-    private static List<String> union(List<String> a, List<String> b) {
-        Set<String> s = new LinkedHashSet<>(a);
-        s.addAll(b);
+    // The groups for one direction, which are those for both directions and its own.
+    private static List<String> groups(Map<String, Object> m, String direction) {
+        Set<String> s = new LinkedHashSet<>(Json.strings(m, "groupList"));
+        s.addAll(Json.strings(m, direction));
         return new ArrayList<>(s);
     }
 
-    private Directory.User save(Map<String, Object> m, String password) {
+    private void save(Map<String, Object> m, String password) {
         String name = Json.str(m, "username", "");
-        Directory.User old = api.server.directory.user(name);
-        List<String> both = Json.strings(m, "groupList");
-        List<String> in = union(both, Json.strings(m, "groupListIN"));
-        List<String> out = union(both, Json.strings(m, "groupListOUT"));
-        return api.server.directory.putUser(name, password, old != null && old.admin(), in, out);
+        List<String> in = groups(m, "groupListIN");
+        List<String> out = groups(m, "groupListOUT");
+        if (api.server.directory.user(name) == null) {
+            api.server.directory.putUser(name, password, false, in, out);
+        } else {
+            api.server.directory.change(name, password, u -> u.withGroups(in, out));
+        }
     }
 
     private Response newUser(Request q) throws IOException {
@@ -352,22 +336,20 @@ final class AccountRoutes {
 
     private Response updateGroups(Request q) throws IOException {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        if (api.server.directory.user(Json.str(m, "username", "")) == null) {
+        String name = Json.str(m, "username", "");
+        if (api.server.directory.change(name, u -> u.withGroups(groups(m, "groupListIN"), groups(m, "groupListOUT"))) == null) {
             return Response.text(404, "user not found");
         }
-        save(m, null);
-        kickUser(Json.str(m, "username", ""));
+        kickUser(name);
         return Response.empty(200);
     }
 
     private Response changePassword(Request q) throws IOException {
         Map<String, Object> m = Json.parseObject(q.bodyText());
-        Directory.User u = api.server.directory.user(Json.str(m, "username", ""));
-        if (u == null) {
-            return Response.text(404, "user not found");
-        }
         try {
-            api.server.directory.putUser(u.name(), Json.str(m, "password", ""), u.admin(), u.inGroups(), u.outGroups());
+            if (!api.server.directory.setPassword(Json.str(m, "username", ""), Json.str(m, "password", ""))) {
+                return Response.text(404, "user not found");
+            }
         } catch (IllegalArgumentException e) {
             return Response.text(400, e.getMessage());
         }
@@ -376,7 +358,7 @@ final class AccountRoutes {
 
     private Response deleteUser(Request q) {
         String name = q.param("username");
-        if (name.equalsIgnoreCase(Api.who(q).name())) {
+        if (Api.isOwnAccount(q, name)) {
             return Response.text(400, "you cannot delete your own account");
         }
         if (!api.server.directory.deleteUser(name)) {
@@ -388,75 +370,10 @@ final class AccountRoutes {
 
     private void kickUser(String name) {
         for (Client c : api.server.broker.clients()) {
-            if (c.identity() != null && c.identity().name().equalsIgnoreCase(name)) {
+            if (c.identity().name().equalsIgnoreCase(name)) {
                 c.close();
             }
         }
-    }
-
-    private List<String> propertyUids() {
-        Set<String> out = new java.util.TreeSet<>();
-        for (Map<String, Object> rec : properties.values()) {
-            out.add(Json.str(rec, "uid", ""));
-        }
-        return new ArrayList<>(out);
-    }
-
-    private Map<String, Object> propsOf(String uid) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        for (Map<String, Object> rec : properties.values()) {
-            if (uid.equals(Json.str(rec, "uid", ""))) {
-                out.put(Json.str(rec, "key", ""), rec.get("values"));
-            }
-        }
-        return out;
-    }
-
-    private static String propKey(String uid, String key) {
-        return uid + "\u0000" + key;
-    }
-
-    private Response getProp(Request q) {
-        Map<String, Object> rec = properties.get(propKey(q.param("uid"), q.param("key")));
-        return rec == null ? Response.text(404, "no such property") : Response.apiResult("String", rec.get("values"));
-    }
-
-    private Response putProp(Request q) throws IOException {
-        Map<String, Object> m = Json.parseObject(q.bodyText());
-        String key = Json.str(m, "key", "");
-        if (key.isEmpty() || key.length() > MAX_KEY_CHARS) {
-            return Response.text(400, "a property needs a key of 1 to 256 characters");
-        }
-        Object value = m.get("value");
-        String uid = q.param("uid");
-        Map<String, Object> rec = properties.get(propKey(uid, key));
-        List<Object> values = new ArrayList<>();
-        if (rec != null && rec.get("values") instanceof List<?> l) {
-            values.addAll(l);
-        }
-        if (value instanceof List<?> l) {
-            values.addAll(l);
-        } else if (value != null) {
-            values.add(value);
-        }
-        properties.put(propKey(uid, key), Json.map("uid", uid, "key", key, "values", values,
-                "updated", Missions.iso(Instant.now())));
-        return Response.empty(200);
-    }
-
-    private Response clearProp(Request q) {
-        properties.delete(propKey(q.param("uid"), q.param("key")));
-        return Response.empty(200);
-    }
-
-    private Response clearAllProps(Request q) {
-        String uid = q.param("uid");
-        for (Map<String, Object> rec : properties.values()) {
-            if (uid.equals(Json.str(rec, "uid", ""))) {
-                properties.delete(propKey(uid, Json.str(rec, "key", "")));
-            }
-        }
-        return Response.empty(200);
     }
 
     private Response tokens(Request q) {
@@ -474,7 +391,7 @@ final class AccountRoutes {
         }
         for (Map<String, Object> t : api.server.oauth.list()) {
             String exp = Json.str(t, "expires", "");
-            boolean isExpired = !exp.isEmpty() && Instant.parse(exp).isBefore(now);
+            boolean isExpired = Instant.parse(exp).isBefore(now);
             if (expired || !isExpired) {
                 out.add(Json.map("token", Json.str(t, "jti", ""), "username", Json.str(t, "user", ""),
                         "name", "OAuth " + Json.str(t, "use", ""), "issuedAt", Json.str(t, "issued", ""),
@@ -488,8 +405,9 @@ final class AccountRoutes {
         int n = 0;
         for (String id : ids) {
             Map<String, Object> token = api.server.tokens.get(id.strip());
-            boolean deleted = api.server.tokens.delete(id.strip());
-            if (deleted && token != null) {
+            boolean deleted = token != null;
+            if (deleted) {
+                api.server.tokens.delete(id.strip());
                 api.sockets.endTokenSignIns(Json.str(token, "user", ""));
             }
             boolean revoked = api.server.oauth.revoke(id.strip());
@@ -501,8 +419,8 @@ final class AccountRoutes {
     }
 
     private boolean visible(Identity id, Client c) {
-        if (id.admin() || c.identity() == null) {
-            return id.admin();
+        if (id.admin()) {
+            return true;
         }
         for (String g : c.identity().outGroups()) {
             if (id.inGroups().contains(g)) {
@@ -523,9 +441,9 @@ final class AccountRoutes {
             long ago = now - c.lastSeen.toEpochMilli();
             out.add(Json.map("dn", "", "callsign", c.callsign, "clientUid", c.uid, "lastReportMillisecondsAgo", ago,
                     "takClient", !c.takv.isEmpty(), "lastReportDiffMillis", ago,
-                    "username", c.identity() == null ? "" : c.identity().name(), "protocol", c.kind, "xpath", "",
+                    "username", c.identity().name(), "protocol", c.kind, "xpath", "",
                     "subscriptionUid", c.id, "team", c.team, "role", c.role, "takv", c.takv,
-                    "groups", c.identity() == null ? List.of() : new ArrayList<>(c.identity().outGroups()),
+                    "groups", new ArrayList<>(c.identity().outGroups()),
                     "incognito", c.incognito, "handlerType", c.kind, "ipAddress", c.remote));
         }
         return Response.apiResult("SubscriptionInfo", out);
@@ -554,7 +472,7 @@ final class AccountRoutes {
         if (c == null) {
             return Response.text(404, "no such subscription");
         }
-        if (!id.admin() && (c.identity() == null || !c.identity().name().equalsIgnoreCase(id.name()))) {
+        if (!id.admin() && !c.identity().name().equalsIgnoreCase(id.name())) {
             return Response.text(403, "you may only change your own devices");
         }
         c.incognito = !c.incognito;
@@ -578,19 +496,19 @@ final class AccountRoutes {
             if (wantIn == u.inGroups().contains(group) && wantOut == u.outGroups().contains(group)) {
                 continue;
             }
-            List<String> in = new ArrayList<>(u.inGroups());
-            List<String> out = new ArrayList<>(u.outGroups());
-            in.remove(group);
-            out.remove(group);
-            if (wantIn) {
-                in.add(group);
-            }
-            if (wantOut) {
-                out.add(group);
-            }
-            api.server.directory.putUser(u.name(), "", u.admin(), in, out);
+            api.server.directory.change(u.name(), now -> now.withGroups(member(now.inGroups(), group, wantIn), member(now.outGroups(), group, wantOut)));
         }
         return Response.empty(200);
+    }
+
+    // The groups with one of them added at the end or taken out.
+    private static List<String> member(List<String> groups, String group, boolean isMember) {
+        List<String> changed = new ArrayList<>(groups);
+        changed.remove(group);
+        if (isMember) {
+            changed.add(group);
+        }
+        return changed;
     }
 
     private Response groupsUpdated(Request q) {

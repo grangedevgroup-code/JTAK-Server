@@ -7,17 +7,19 @@ import org.jtak.core.Missions.MissionException;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
-import org.jtak.store.Files;
 import org.jtak.store.History;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /** The mission API's files and map items, and the ways to download them. */
 final class MissionContents {
@@ -73,21 +75,20 @@ final class MissionContents {
         List<String> hashes = Json.strings(body, "hashes");
         List<String> uids = Json.strings(body, "uids");
         Identity id = Api.who(q);
+        List<Map<String, Object>> files = new ArrayList<>();
         for (String h : hashes) {
-            if (api.visibleFile(id, h) == null) {
+            Map<String, Object> file = api.visibleFile(id, h);
+            if (file == null) {
                 return MissionRoutes.error(404, "no file with hash " + h);
             }
+            files.add(file);
         }
         String creator = missions.callerUid(q);
         List<Map<String, Object>> newRes = new ArrayList<>();
         List<Map<String, Object>> newItems = new ArrayList<>();
         m = missions.ms().update(MissionRoutes.name(m), x -> {
             List<Map<String, Object>> contents = Missions.list(x, "contents");
-            for (String h : hashes) {
-                Map<String, Object> res = api.visibleFile(id, h);
-                if (res == null) {
-                    continue;
-                }
+            for (Map<String, Object> res : files) {
                 String hash = Json.str(res, "hash", "");
                 if (Missions.find(contents, "hash", hash) != null) {
                     continue;
@@ -112,10 +113,7 @@ final class MissionContents {
             }
         });
         for (Map<String, Object> it : newItems) {
-            Message c = api.server.broker.latest(Json.str(it, "uid", ""));
-            if (c != null && readable(c, id)) {
-                missions.ms().setCot(MissionRoutes.name(m), Json.str(it, "uid", ""), c.event.toXmlString());
-            }
+            keepItem(m, Json.str(it, "uid", ""), id);
         }
         for (Map<String, Object> res : newRes) {
             missions.notices.changed(m, "ADD_CONTENT", creator, res, null);
@@ -267,37 +265,39 @@ final class MissionContents {
         } catch (MissionException e) {
             return MissionRoutes.error(e.status, e.getMessage());
         }
-        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c", "CHANGE", creator), null);
+        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c", "CHANGE", creator));
         return Response.empty(200);
     }
 
     Response cot(Request q, MissionRoutes.Target t) {
         Map<String, Object> m = missions.load(q, t);
         Identity id = Api.who(q);
-        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
-        for (Map<String, Object> it : Missions.list(m, "items")) {
-            String uid = Json.str(it, "uid", "");
-            String x = missions.ms().cot(MissionRoutes.name(m), uid);
-            if (x == null) {
-                CotEvent latest = latestVisible(uid, id);
-                x = latest == null ? null : latest.toXmlString();
-            }
-            if (x != null) {
-                b.append(stripDeclaration(x));
-            }
-        }
-        return Response.xml(b.append("</events>").toString());
+        return Response.xmlItems("events", () -> Missions.list(m, "items").stream().map(it -> itemXml(m, Json.str(it, "uid", ""), id))
+                .filter(Objects::nonNull).map(MissionContents::stripDeclaration).iterator());
     }
 
-    // True when the caller's groups may read a live message.
-    static boolean readable(Message live, Identity id) {
-        return live.visibleTo(id);
+    /** Stores the item someone adds with the mission, so everyone who gets the mission gets the item too. */
+    void keepItem(Map<String, Object> m, String uid, Identity adder) {
+        CotEvent latest = latestVisible(uid, adder);
+        if (latest != null) {
+            missions.ms().setCot(MissionRoutes.name(m), uid, latest.toXmlString());
+        }
+    }
+
+    /** A map item as the mission keeps it, or else the newest one the caller may see, or null when there is none. */
+    private String itemXml(Map<String, Object> m, String uid, Identity id) {
+        String kept = missions.ms().cot(MissionRoutes.name(m), uid);
+        if (kept != null) {
+            return kept;
+        }
+        CotEvent latest = latestVisible(uid, id);
+        return latest == null ? null : latest.toXmlString();
     }
 
     // The newest event for a uid that the caller's groups may see, from live traffic or else from history.
     CotEvent latestVisible(String uid, Identity id) {
         Message live = api.server.broker.latest(uid);
-        if (live != null && readable(live, id)) {
+        if (live != null && live.visibleTo(id)) {
             return live.event;
         }
         History.Entry stored = api.server.history.latest(uid);
@@ -308,12 +308,7 @@ final class MissionContents {
     }
 
     private static String stripDeclaration(String x) {
-        String s = x.strip();
-        if (s.startsWith("<?xml")) {
-            int end = s.indexOf("?>");
-            return end > 0 ? s.substring(end + 2).strip() : s;
-        }
-        return s;
+        return x.strip().replaceFirst("^<\\?xml[^>]*\\?>\\s*", "");
     }
 
     Response kml(Request q, MissionRoutes.Target t) {
@@ -332,7 +327,8 @@ final class MissionContents {
                 b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).attachment(MissionRoutes.name(m) + ".kml");
     }
 
-    byte[] archiveBytes(Map<String, Object> m) throws IOException {
+    /** The mission as a data package, with the items whose event the given lookup finds by uid. */
+    List<Packages.Entry> archiveOf(Map<String, Object> m, UnaryOperator<String> itemXml) {
         List<Packages.Entry> entries = new ArrayList<>();
         List<String> names = new ArrayList<>();
         for (Map<String, Object> c : Missions.list(m, "contents")) {
@@ -341,19 +337,18 @@ final class MissionContents {
                 continue;
             }
             String hash = Json.str(res, "hash", "");
-            if (!Files.validHash(hash) || !api.server.files.exists(hash)) {
+            if (!api.server.files.exists(hash)) {
                 continue;
             }
             String n = hash.substring(0, 16) + "/" + MissionRoutes.first(SyncRoutes.safeName(Json.str(res, "name", "")), hash);
-            entries.add(new Packages.Entry(n, java.nio.file.Files.readAllBytes(api.server.files.blob(hash))));
+            entries.add(new Packages.Entry(n, api.server.files.blob(hash)));
             names.add(n);
         }
         for (Map<String, Object> it : Missions.list(m, "items")) {
             String uid = Json.str(it, "uid", "");
-            String x = missions.ms().cot(MissionRoutes.name(m), uid);
-            if (x != null) {
+            if (itemXml.apply(uid) != null) {
                 String n = "cot/" + MissionRoutes.first(SyncRoutes.safeName(uid), "item") + ".cot";
-                entries.add(new Packages.Entry(n, x.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                entries.add(new Packages.Entry(n, out -> out.write(Objects.requireNonNullElse(itemXml.apply(uid), "").getBytes(StandardCharsets.UTF_8))));
                 names.add(n);
             }
         }
@@ -361,11 +356,12 @@ final class MissionContents {
         all.add(new Packages.Entry("MANIFEST/manifest.xml", Packages.manifest(Json.str(m, "guid", ""), MissionRoutes.name(m), false,
                 names).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         all.addAll(entries);
-        return Packages.zip(all);
+        return all;
     }
 
     Response archive(Request q, MissionRoutes.Target t) throws IOException {
         Map<String, Object> m = missions.load(q, t);
-        return Response.bytes(200, "application/zip", archiveBytes(m)).attachment(MissionRoutes.name(m) + ".zip");
+        List<Packages.Entry> archive = archiveOf(m, uid -> itemXml(m, uid, Api.who(q)));
+        return Response.written("application/zip", out -> Packages.writeZip(archive, out)).attachment(MissionRoutes.name(m) + ".zip");
     }
 }

@@ -1,4 +1,5 @@
 import { btn, h, panel } from "../dom.js";
+import { saveLargeFile } from "../download.js";
 
 export async function pageBackup() {
   return panel(
@@ -20,21 +21,17 @@ export async function pageBackup() {
         "p",
         null,
         btn("Download backup", {
-          onclick: () => {
-            location.href = "/api/backup";
-          },
+          onclick: () => saveLargeFile("/api/backup"),
         }),
         " ",
         btn("Download backup with data packages", {
-          onclick: () => {
-            location.href = "/api/backup?files=1";
-          },
+          onclick: () => saveLargeFile("/api/backup?files=1"),
         }),
       ),
       h(
         "p",
         { class: "hint" },
-        "To restore, stop the service, unpack the backup into the data folder and start it again.",
+        "To restore, run this on the server computer as root or administrator: jtak restore BACKUP.zip. The data it replaces is kept in a folder of its own.",
       ),
     ),
   );

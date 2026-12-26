@@ -3,12 +3,15 @@ package org.jtak.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -17,6 +20,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import javax.net.ssl.SSLContext;
@@ -148,6 +152,35 @@ class MailTest {
     }
 
     @Test
+    void theStandardPortFollowsTheEncryption() {
+        assertEquals(config.emailPort, Mail.port(config));
+        config.emailPort = 0;
+        assertEquals(587, Mail.port(config));
+        config.emailSecurity = "tls";
+        assertEquals(465, Mail.port(config));
+    }
+
+    // An address of this computer that other computers reach it by.
+    private static Optional<InetAddress> networkAddress() throws IOException {
+        return NetworkInterface.networkInterfaces().flatMap(NetworkInterface::inetAddresses)
+                .filter(a -> a instanceof Inet4Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()).findFirst();
+    }
+
+    @Test
+    void thePasswordNeverCrossesANetworkUnencrypted() throws Exception {
+        Optional<InetAddress> address = networkAddress();
+        assumeTrue(address.isPresent(), "this computer has no network address");
+        server.close();
+        server = new ServerSocket(0, 5, address.get());
+        Thread.ofVirtual().start(this::accept);
+        config.emailHost = address.get().getHostAddress();
+        config.emailPort = server.getLocalPort();
+        config.emailSecurity = "none";
+        assertEquals("refusing to send the mail password over an unencrypted connection", problem());
+        assertTrue(lines.stream().noneMatch(l -> l.startsWith("AUTH")), lines.toString());
+    }
+
+    @Test
     void badMailServersAreExplained() {
         replies.put("EHLO", "250-mail\r\n250 AUTH CRAM-MD5");
         assertTrue(problem().contains("does not offer STARTTLS"));
@@ -175,6 +208,57 @@ class MailTest {
                 }
             });
             assertTrue(assertThrows(IOException.class, this::send).getMessage().matches("the mail server closed the connection|Connection reset"));
+        }
+    }
+
+    @Test
+    void answersAreReadByTheirNumber() throws Exception {
+        config.emailUsername = "";
+        config.emailSecurity = "none";
+        for (String unreadable : List.of("25", "2/0 ok", "25: ok", "", "250_ok")) {
+            replies.put("EHLO", unreadable + (unreadable.equals("250_ok") ? "\r\nend" : ""));
+            assertEquals("the mail server sent an unreadable reply", problem(), unreadable);
+        }
+        replies.put("EHLO", "250");
+        replies.put("RCPT", "251 forwarded");
+        send();
+        assertTrue(lines.contains("DATA"), lines.toString());
+        replies.put("DATA", "251 go");
+        assertEquals("the mail server answered 251 go", problem());
+        replies.put("EHLO", "250-mail\r\n250-\r\n250 AUTH=LOGIN");
+        replies.put("DATA", "354 go");
+        config.emailUsername = "mailer";
+        lines.clear();
+        send();
+        assertTrue(lines.contains("AUTH LOGIN"), lines.toString());
+    }
+
+    @Test
+    void namesAndAddressesAreCheckedBeforeTheyAreSent() {
+        assertTrue(!Mail.validAddress(null) && !Mail.validAddress("a..b@example.org") && !Mail.validAddress("a") && Mail.validAddress("a@example.org"));
+        assertEquals("one two", Mail.header("one\r\ntwo"));
+        assertEquals("=?utf-8?B?YQli?=", Mail.header("a\tb"));
+        assertEquals("=?utf-8?B?YX8=?=", Mail.header("a\u007f"));
+        assertEquals("localhost", Mail.greetingName("\u00fc_"));
+        assertEquals("my-pc.example", Mail.greetingName("my-pc.example"));
+        for (String from : List.of("a@example.org>", ">a@example.org<", "<a@example.org")) {
+            config.emailFrom = from;
+            assertEquals("bad sender address: " + from, problem());
+        }
+    }
+
+    /** A certificate that is trusted but belongs to another computer must not get the password. */
+    @Test
+    void aMailServerWithTheCertificateOfAnotherIsRefused() throws Exception {
+        CertAuthority ca = CertAuthority.loadOrCreate(dir.resolve("other"), "Mail", "Test", 2048);
+        CertAuthority.Issued other = ca.issueServer("mail.example.org", List.of("mail.example.org"), Duration.ofDays(1));
+        tls = Tls.context(other.key(), new X509Certificate[] {other.cert(), ca.cert()}, List.of(ca.cert()));
+        Mail.useTlsFactory(tls.getSocketFactory());
+        for (String security : List.of("starttls", "tls")) {
+            lines.clear();
+            config.emailSecurity = security;
+            assertTrue(assertThrows(javax.net.ssl.SSLException.class, this::send).getMessage().contains("127.0.0.1"), security);
+            assertTrue(lines.stream().noneMatch(line -> line.startsWith("AUTH") || line.startsWith("MAIL")), lines.toString());
         }
     }
 }

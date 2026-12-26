@@ -87,21 +87,20 @@ public final class FedHub {
         int paren = n.indexOf(" (");
         String cn = paren >= 0 ? n.substring(0, paren) : n;
         Pattern g = glob(p);
-        return g.matcher(n).matches() || g.matcher(cn).matches() || p.equals(cn)
-                || (n.startsWith("link-") && n.substring(5).equals(p));
+        return g.matcher(n).matches() || g.matcher(cn).matches() || n.equals("link-" + p);
     }
 
     private static Pattern glob(String p) {
         StringBuilder b = new StringBuilder();
-        for (char ch : p.toCharArray()) {
+        p.codePoints().forEach(ch -> {
             if (ch == '*') {
                 b.append("[^/]*");
             } else if (ch == '?') {
                 b.append("[^/]");
             } else {
-                b.append(Pattern.quote(String.valueOf(ch)));
+                b.append(Pattern.quote(Character.toString(ch)));
             }
-        }
+        });
         return Pattern.compile(b.toString());
     }
 
@@ -197,9 +196,9 @@ public final class FedHub {
         if (from.isEmpty() || to.isEmpty()) {
             return false;
         }
-        for (String id : from) {
-            Map<String, Object> n = node(id);
-            if (n != null && Json.bool(n, "interconnected", false) && to.contains(id)) {
+        for (Map<String, Object> n : Json.objects(policy, "nodes")) {
+            String id = Json.str(n, "id", "");
+            if (Json.bool(n, "interconnected", false) && from.contains(id) && to.contains(id)) {
                 return true;
             }
         }
@@ -380,7 +379,7 @@ public final class FedHub {
             next = validate(raw);
             save(next);
         }
-        fed.enforceHubAdmission();
+        fed.recheck();
         return policy();
     }
 
@@ -452,7 +451,7 @@ public final class FedHub {
             }
             save(next);
         }
-        fed.dropToken(nodeId, tokenId);
+        fed.recheck();
         return true;
     }
 

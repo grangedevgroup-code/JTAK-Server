@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.LinkedHashSet;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
@@ -32,7 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Covers points placed on the dashboard map and the icon sets they use. */
-class MapPointsTest {
+public class MapPointsTest {
     private static final HttpClient CLIENT = HttpClient.newHttpClient();
     private static final long WAIT_MS = 5000;
     private static final long POLL_MS = 20;
@@ -142,6 +143,9 @@ class MapPointsTest {
         assertEquals("C-130", Json.obj(shown, "model").get("name"));
         assertEquals("rgba(255,0,0,0.00)", Json.obj(shown, "model").get("fill"));
         assertFalse(shown.containsKey("shape"));
+        CotEvent solid = place("/api/markers", "{\"name\":\"C-131\",\"lat\":38.87,\"lon\":-77.03,\"color\":\"-65536\","
+                + "\"model\":{\"name\":\"C-130\",\"category\":\"Aircraft\",\"height\":11.6}}");
+        assertEquals("-65536", solid.detail.child("fillColor").attr("value"));
     }
 
     @Test
@@ -236,6 +240,7 @@ class MapPointsTest {
         assertEquals(-11, Math.round(Json.dbl(north, "magnetic", 0)));
         assertEquals(-1.28, Json.dbl(north, "grid", 0), 0.01);
         assertEquals(400, get("/api/declination?lat=north&lon=0").statusCode());
+        assertEquals(400, get("/api/declination?lat=91&lon=0").statusCode());
     }
 
     @Test
@@ -257,14 +262,20 @@ class MapPointsTest {
 
     @Test
     void badPointsSayWhatToSend() throws Exception {
-        Map<String, String> wrong = Map.of(
-                "\"color\":\"red\"", "color",
-                "\"course\":361", "course",
-                "\"icon\":\"set/../a.png\"", "icon",
-                "\"icon\":\"a.png\"", "icon",
-                "\"model\":{}", "model",
-                "\"model\":{\"name\":\"C-130\",\"height\":1001}", "height",
-                "\"box\":{\"background\":-1}", "box");
+        Map<String, String> wrong = Map.ofEntries(
+                Map.entry("\"color\":\"red\"", "color"),
+                Map.entry("\"course\":361", "course"),
+                Map.entry("\"icon\":\"set/../a.png\"", "icon"),
+                Map.entry("\"icon\":\"a.png\"", "icon"),
+                Map.entry("\"model\":{}", "model"),
+                Map.entry("\"model\":{\"name\":\"C-130\",\"height\":1001}", "height"),
+                Map.entry("\"box\":{\"background\":-1}", "box"),
+                Map.entry("\"course\":-1", "course"),
+                Map.entry("\"model\":{\"name\":\"" + "n".repeat(201) + "\"}", "model"),
+                Map.entry("\"model\":{\"name\":\"C\",\"category\":\"" + "n".repeat(201) + "\"}", "model"),
+                Map.entry("\"model\":{\"name\":\"C\",\"height\":-1}", "height"),
+                Map.entry("\"box\":{\"text\":-1}", "box"),
+                Map.entry("\"icon\":\"a/b/" + "c".repeat(513) + "\"", "icon"));
         for (Map.Entry<String, String> field : wrong.entrySet()) {
             HttpResponse<String> r = post("/api/markers", "{\"lat\":1,\"lon\":1," + field.getKey() + "}");
             assertEquals(400, r.statusCode(), field.getKey());
@@ -290,7 +301,7 @@ class MapPointsTest {
         assertEquals("rgba(255,0,0,0.30)", sensor.get("fill"));
     }
 
-    static byte[] zip(Map<String, String> textByName) throws IOException {
+    public static byte[] zip(Map<String, String> textByName) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream z = new ZipOutputStream(out)) {
             for (Map.Entry<String, String> file : textByName.entrySet()) {
@@ -339,7 +350,55 @@ class MapPointsTest {
         assertEquals(400, empty.statusCode());
         assertTrue(empty.body().contains("no icons"), empty.body());
         assertEquals(400, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", "<iconset", "g/a.png", "a"))).statusCode());
+        java.util.Map<String, String> many = new java.util.HashMap<>(Map.of("iconset.xml", manifest));
+        for (int i = 0; i < 5000; i++) {
+            many.put("g/" + i + ".png", "x");
+        }
+        String large = "0".repeat(10 << 20);
+        java.util.Map<String, String> heavy = new java.util.HashMap<>(Map.of("iconset.xml", manifest));
+        for (int i = 0; i < 13; i++) {
+            heavy.put("g/" + i + ".png", large);
+        }
+        for (Map<String, String> tooMuch : List.of(many, heavy, Map.of("iconset.xml", manifest, "g/a.png", large + "0"))) {
+            assertEquals(413, send("POST", "/Marti/api/iconset", "root", zip(tooMuch)).statusCode());
+        }
         assertEquals("a", get("/Marti/api/icon/keep-1/g/a.png").body());
+        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", "<iconset uid='plain-1'/>", "g/a.png", "a"))).statusCode());
+        assertEquals("plain-1", listOf("/api/iconsets").stream().filter(s -> "plain-1".equals(s.get("uid"))).findFirst().orElseThrow().get("name"));
+    }
+
+    @Test
+    void anUploadThatCannotBeSavedLeavesTheOldSet() throws Exception {
+        String manifest = "<iconset uid='safe-1' name='Safe'/>";
+        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", manifest, "g/a.png", "old"))).statusCode());
+        try (LockedFolder full = LockedFolder.readOnly(dir.resolve("iconsets"))) {
+            assertTrue(full != null);
+            assertEquals(500, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", manifest, "g/a.png", "new"))).statusCode());
+        }
+        assertEquals("old", get("/Marti/api/icon/safe-1/g/a.png").body());
+    }
+
+    @Test
+    void aNewUploadReplacesTheWholeSet() throws Exception {
+        String manifest = "<iconset uid='again-1' name='Again'><icon name='a.png' type2525b='not a type'/></iconset>";
+        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip(Map.of("iconset.xml", manifest, "g/a.png", "old", "g/b.png", "b"))).statusCode());
+        assertEquals(200, send("POST", "/Marti/api/iconset", "root", zip(Map.of("folder/", "", "iconset.xml", manifest, "g/a.png", "new"))).statusCode());
+        assertEquals("new", get("/Marti/api/icon/again-1/g/a.png").body());
+        assertEquals(404, get("/Marti/api/icon/again-1/g/b.png").statusCode());
+        Map<String, Object> listed = listOf("/api/iconsets").stream().filter(s -> "again-1".equals(s.get("uid"))).findFirst().orElseThrow();
+        assertEquals(List.of(Json.map("group", "g", "name", "a.png")), Json.objects(listed, "icons"), "a type that is not a CoT type was kept");
+        try (var left = Files.list(dir.resolve("iconsets"))) {
+            assertTrue(left.noneMatch(f -> f.getFileName().toString().startsWith(".upload-")), "a half-finished upload was left behind");
+        }
+    }
+
+    @Test
+    void aDamagedIconSetIsRefused() throws Exception {
+        byte[] set = zip(Map.of("iconset.xml", "<iconset uid='torn-1' name='Torn'/>".repeat(50)));
+        set[45] ^= 0x55;
+        set[46] ^= 0x55;
+        HttpResponse<String> answer = send("POST", "/Marti/api/iconset", "root", set);
+        assertEquals(400, answer.statusCode(), answer.body());
     }
 
     @Test
@@ -377,5 +436,51 @@ class MapPointsTest {
         }
         assertEquals(400, get("/Marti/api/icon/find-1/g/a%3Fb.png").statusCode());
         assertEquals(400, get("/Marti/api/iconimage?iconsetpath=find-1/../config.json").statusCode());
+    }
+
+    @Test
+    void aMarkerKeepsItsRemarksAndRefusesAnEndlessName() throws Exception {
+        CotEvent e = place("/api/markers", "{\"name\":\"Bridge\",\"lat\":38.87,\"lon\":-77.03,\"remarks\":\"out of use\"}");
+        assertEquals("out of use", e.detail.child("remarks").text);
+        HttpResponse<String> refused = post("/api/markers", "{\"name\":\"" + "n".repeat(201) + "\",\"lat\":38.87,\"lon\":-77.03}");
+        assertEquals(400, refused.statusCode());
+        assertTrue(refused.body().contains("name must be at most 200 characters"), refused.body());
+    }
+
+    @Test
+    void theMapLeavesOutWhatIsEmptyOrImpossible() throws Exception {
+        CotEvent blank = CotEvent.create("casevac-2", "b-r-f-h-c", 600);
+        blank.lat = 38.91;
+        blank.detail.add("_medevac_").attr("title", " ");
+        blank.detail.add("track").attr("course", "Infinity").attr("speed", " ");
+        publish(blank);
+        assertEquals(List.of(false, false, false), List.of(onMap(blank.uid).containsKey("medevac"), onMap(blank.uid).containsKey("course"), onMap(blank.uid).containsKey("speed")));
+        CotEvent many = CotEvent.create("casevac-3", "b-r-f-h-c", 600);
+        many.lon = -77.01;
+        org.jtak.util.Xml report = many.detail.add("_medevac_");
+        for (int i = 0; i < 100; i++) {
+            report.attr("field" + i, "x");
+        }
+        publish(many);
+        assertEquals(64, ((Map<?, ?>) onMap(many.uid).get("medevac")).size());
+        CotEvent nowhere = CotEvent.create("nowhere-1", "a-n-G", 600);
+        publish(nowhere);
+        assertFalse(listOf("/api/map").stream().anyMatch(m -> "nowhere-1".equals(m.get("uid"))), "something without a position was drawn at 0, 0");
+    }
+
+    @Test
+    void aMarkerKeepsTheUidItIsGivenAndDropsValuesThatMakeNoSense() throws Exception {
+        CotEvent own = place("/api/markers", "{\"uid\":\"MY-PLACE\",\"lat\":1,\"lon\":2,\"hae\":1e999,\"minutes\":5}");
+        assertEquals("MY-PLACE", own.uid);
+        assertEquals(CotEvent.UNKNOWN, own.hae);
+        assertEquals(Duration.ofMinutes(5), Duration.between(own.start, own.stale));
+        for (String minutes : List.of("0", "-3", "99999999")) {
+            CotEvent usual = place("/api/markers", "{\"uid\":\"no spaces allowed\",\"lat\":1,\"lon\":2,\"minutes\":" + minutes + "}");
+            assertEquals(Duration.ofDays(1), Duration.between(usual.start, usual.stale), minutes);
+            assertFalse(usual.uid.contains(" "));
+        }
+        CotEvent outline = place("/api/markers", "{\"lat\":1,\"lon\":2,\"color\":\"-65536\",\"model\":{\"name\":\"C-130\",\"outline\":true}}");
+        assertEquals("true", outline.detail.child("model").attr("outline"));
+        assertEquals(String.valueOf(-65536 & 0xffffff), outline.detail.child("fillColor").attr("value"), "ATAK draws only the outline when the fill is clear");
     }
 }

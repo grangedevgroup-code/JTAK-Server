@@ -8,7 +8,7 @@ export function h(tag, attrs, ...kids) {
     else if (k === "checked") el.checked = !!v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  for (const kid of kids.flat()) {
+  for (const kid of kids.flat(Infinity)) {
     if (kid === null || kid === undefined || kid === false) continue;
     el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
@@ -85,6 +85,21 @@ export function field(label, input, hint) {
 
 export function btn(label, attrs) {
   return h("button", Object.assign({ type: "button" }, attrs || {}), label);
+}
+
+/** A button that copies what a box holds, or selects it for the keyboard where the browser does not allow copying. */
+export function copyButton(label, box) {
+  const result = h("span", { class: "hint" });
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(box.value);
+      result.textContent = " Copied.";
+    } catch (ex) {
+      box.select();
+      result.textContent = " Press Ctrl+C to copy.";
+    }
+  };
+  return h("span", null, btn(label, { onclick: copy }), result);
 }
 
 // Wraps a click handler so a failure is shown in the note.

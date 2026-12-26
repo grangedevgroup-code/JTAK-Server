@@ -21,13 +21,20 @@ final class FedPolicies {
         this.federation = federation;
     }
 
-    List<String> linkGroups(Federation.Session s) {
+    /** The rules that apply to a live session now. */
+    Federation.Policy current(Map<String, Object> c, Federation.Session s) {
+        Federation.Policy old = s.policy;
         for (Federation.Link l : federation.links.values()) {
             if (l.session == s) {
-                return Json.strings(l.cfg, "groups");
+                return linkPolicy(c, l, old.id(), old.caFingerprint());
             }
         }
-        return List.of();
+        return policy(c, old.id(), old.name(), old.caFingerprint(), List.of());
+    }
+
+    /** The rules for the federate at the other end of a link, which keeps the name of the link. */
+    Federation.Policy linkPolicy(Map<String, Object> c, Federation.Link l, String id, String caFp) {
+        return policy(c, id, l.name, caFp, Json.strings(l.cfg, "groups")).named(l.name);
     }
 
     Federation.Policy policy(Map<String, Object> c, String id, String name, String caFp, List<String> linkGroups) {

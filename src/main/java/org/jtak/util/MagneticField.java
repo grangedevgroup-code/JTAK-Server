@@ -1,14 +1,13 @@
 package org.jtak.util;
 
-import java.io.IOException;
 import java.io.InputStream;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Scanner;
 
 /** The angle between true and magnetic north, from the World Magnetic Model that NOAA publishes. */
@@ -57,13 +56,9 @@ public final class MagneticField {
     }
 
     private static MagneticField load() {
-        try (InputStream in = MagneticField.class.getResourceAsStream(COEFFICIENT_FILE)) {
-            if (in == null) {
-                throw new IllegalStateException(COEFFICIENT_FILE + " is missing from the program");
-            }
-            return read(new Scanner(in, StandardCharsets.UTF_8).useLocale(Locale.ROOT));
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+        InputStream in = Objects.requireNonNull(MagneticField.class.getResourceAsStream(COEFFICIENT_FILE), COEFFICIENT_FILE + " is missing from the program");
+        try (Scanner file = new Scanner(in, StandardCharsets.UTF_8)) {
+            return read(file.useLocale(Locale.ROOT));
         }
     }
 

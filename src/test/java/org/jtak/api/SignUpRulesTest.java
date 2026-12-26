@@ -39,11 +39,13 @@ class SignUpRulesTest {
         c.registrationWhitelist = List.of(
                 Json.map("token", "fire-2026", "group", "Fire", "groups", List.of("Radio")),
                 Json.map("domain", "@Police.test", "privateGroup", true),
-                Json.map("domain", ".county.test"));
+                Json.map("domain", ".county.test", "privateGroup", false));
         assertEquals(List.of("Fire", "Radio"), groups(c, "a@any.test", "fire-2026"));
         assertNull(groups(c, "a@any.test", "wrong"));
         assertEquals(List.of("police.test"), groups(c, "a@police.test", ""));
         assertEquals(List.of("New"), groups(c, "a@ems.county.test", ""));
         assertNull(groups(c, "a@any.test", ""));
+        c.registrationWhitelist = List.of(Json.map("privateGroup", true));
+        assertEquals(List.of("New"), groups(c, "a@any.test", ""), "a group cannot be named after every domain");
     }
 }

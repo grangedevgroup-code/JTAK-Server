@@ -1,14 +1,12 @@
 package org.jtak.net;
 
+import org.jtak.util.Closing;
+
 import java.io.Closeable;
 import java.io.IOException;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /** An outgoing connection that another thread can stop at any time, even before its socket exists. */
 public class Stoppable {
-    private static final Logger LOG = Logger.getLogger(Stoppable.class.getName());
-
     private volatile boolean stopped;
     private volatile Closeable socket;
 
@@ -31,13 +29,6 @@ public class Stoppable {
     }
 
     public final void closeSocket() {
-        Closeable open = socket;
-        if (open != null) {
-            try {
-                open.close();
-            } catch (IOException e) {
-                LOG.log(Level.FINE, "socket close failed", e);
-            }
-        }
+        Closing.quietly(socket);
     }
 }

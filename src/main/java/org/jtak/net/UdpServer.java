@@ -16,6 +16,7 @@ import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -25,11 +26,11 @@ public final class UdpServer implements AutoCloseable {
     private static final int UDP_PACKET_BYTES = 65536;
     private static final Logger LOG = Logger.getLogger(UdpServer.class.getName());
 
-    private final DatagramSocket socket;
+    final DatagramSocket socket;
     private final Broker broker;
     private final Client client;
     private final org.jtak.core.Inputs.Run input;
-    private volatile boolean running = true;
+    private volatile Thread reader;
 
     private UdpServer(DatagramSocket socket, Broker broker, Supplier<Config> config, String kind,
                       org.jtak.core.Inputs.Run input) {
@@ -37,41 +38,31 @@ public final class UdpServer implements AutoCloseable {
         this.socket = socket;
         this.broker = broker;
         Config c = config.get();
-        Client.Sink none = new Client.Sink() {
-            @Override
-            public void write(byte[] data, boolean protobuf) {
-            }
-
-            @Override
-            public void flush() {
-            }
-
-            @Override
-            public void close() {
-            }
-        };
         this.client = new Client(kind, "udp:" + socket.getLocalPort(),
-                input != null ? input.anonymousIdentity() : Identity.anonymous(c.anonymousGroup), none, 16);
+                input != null ? input.anonymousIdentity() : Identity.anonymous(c.anonymousGroup), Client.NOWHERE, 16);
     }
 
     public static UdpServer unicast(String bind, int port, Broker broker, Supplier<Config> config)
             throws IOException {
-        DatagramSocket s = new DatagramSocket(null);
-        s.setReuseAddress(true);
-        Ports.bind(s, new InetSocketAddress(bind, port), "TAK UDP");
-        return new UdpServer(s, broker, config, "udp", null);
+        return new UdpServer(bound(new DatagramSocket(null), new InetSocketAddress(bind, port), "TAK UDP"), broker, config, "udp", null);
     }
 
-    /** Opens a UDP or multicast listener for an added input. */
+    private static <S extends DatagramSocket> S bound(S socket, InetSocketAddress at, String what) throws IOException {
+        try {
+            socket.setReuseAddress(true);
+            Ports.bind(socket, at, what);
+            return socket;
+        } catch (IOException e) {
+            socket.close();
+            throw e;
+        }
+    }
+
+    /** Opens a listener for an added input, on a multicast group or on plain UDP when the group is null. */
     public static UdpServer input(String bind, int port, String group, String iface, Broker broker,
                                   Supplier<Config> config, org.jtak.core.Inputs.Run run) throws IOException {
-        if (group == null || group.isEmpty()) {
-            DatagramSocket s = new DatagramSocket(null);
-            s.setReuseAddress(true);
-            Ports.bind(s, new InetSocketAddress(bind, port), "input " + run.name());
-            return new UdpServer(s, broker, config, run.feed() ? "feed" : "input", run);
-        }
-        MulticastSocket s = joined(group, port, iface);
+        DatagramSocket s = group == null ? bound(new DatagramSocket(null), new InetSocketAddress(bind, port), "input " + run.name())
+                : joined(group, port, iface);
         return new UdpServer(s, broker, config, run.feed() ? "feed" : "input", run);
     }
 
@@ -85,10 +76,8 @@ public final class UdpServer implements AutoCloseable {
         if (!g.isMulticastAddress()) {
             throw new IOException(group + " is not a multicast address");
         }
-        MulticastSocket s = new MulticastSocket(null);
+        MulticastSocket s = bound(new MulticastSocket(null), new InetSocketAddress(port), "multicast " + group);
         try {
-            s.setReuseAddress(true);
-            Ports.bind(s, new InetSocketAddress(port), "multicast " + group);
             join(s, new InetSocketAddress(g, port), iface);
             return s;
         } catch (IOException e) {
@@ -107,8 +96,13 @@ public final class UdpServer implements AutoCloseable {
             s.joinGroup(group, ni);
             return;
         }
+        joinEvery(s, group, Collections.list(NetworkInterface.getNetworkInterfaces()));
+    }
+
+    // Without any usable network the system chooses one, or says that there is none.
+    static void joinEvery(MulticastSocket s, InetSocketAddress group, List<NetworkInterface> networks) throws IOException {
         int joined = 0;
-        for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+        for (NetworkInterface ni : networks) {
             try {
                 if (ni.isUp() && ni.supportsMulticast() && !ni.isLoopback()) {
                     s.joinGroup(group, ni);
@@ -128,32 +122,22 @@ public final class UdpServer implements AutoCloseable {
     }
 
     public void start() {
-        Thread.ofVirtual().name("udp-" + port()).start(this::loop);
+        reader = Thread.ofVirtual().name("udp-" + port()).start(this::loop);
     }
 
     private void loop() {
-        byte[] buf = new byte[UDP_PACKET_BYTES];
-        DatagramPacket p = new DatagramPacket(buf, buf.length);
-        while (running) {
-            try {
-                p.setLength(buf.length);
-                socket.receive(p);
-                CotEvent e = decode(buf, p.getLength());
-                if (e != null && input != null && input.feed()) {
-                    input.ingest(e, p.getLength());
-                } else if (e != null) {
-                    if (input != null) {
-                        input.counted(p.getLength());
-                    }
-                    broker.receive(client, e);
-                }
-            } catch (IOException e) {
-                if (running) {
-                    LOG.log(Level.WARNING, "UDP receive failed", e);
-                }
-            } catch (RuntimeException e) {
-                LOG.fine("dropped malformed datagram: " + e.getMessage());
+        Datagrams.serve(socket, UDP_PACKET_BYTES, "UDP port " + port(), this::handle);
+    }
+
+    private void handle(DatagramPacket p) {
+        CotEvent e = decode(p.getData(), p.getLength());
+        if (e != null && input != null && input.feed()) {
+            input.ingest(e, p.getLength());
+        } else if (e != null) {
+            if (input != null) {
+                input.counted(p.getLength());
             }
+            broker.receive(client, e);
         }
     }
 
@@ -167,7 +151,7 @@ public final class UdpServer implements AutoCloseable {
 
     @Override
     public void close() {
-        running = false;
-        socket.close();
+        Datagrams.stop(socket, reader);
+        client.close();
     }
 }

@@ -14,6 +14,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -24,13 +25,20 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.jtak.auth.SignIn;
+import org.jtak.net.ConnectionGuard;
+import org.jtak.net.ConnectionThreads;
+import org.jtak.net.Datagrams;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Outbox;
 
 import static org.jtak.voice.MumbleProtocol.*;
 
@@ -42,8 +50,11 @@ public final class Mumble implements AutoCloseable {
     static final Logger LOG = Logger.getLogger(Mumble.class.getName());
 
     public static final int DEFAULT_MAX_USERS = 200;
-    private static final int WRITE_WAIT_SECONDS = 30;
     private static final int MAX_NAME_CHARS = 128;
+    // A message starts with two bytes for its type and four for its length.
+    private static final int HEADER_BYTES = 6;
+    private static final int MAX_WAITING_MESSAGES = 1024;
+    private static final Duration LONGEST_QUIET = Duration.ofSeconds(1);
     // Clients pick voice targets 1 to 30, and target 31 sends their voice back to them as a test.
     private static final int LAST_VOICE_TARGET = 30;
 
@@ -55,7 +66,10 @@ public final class Mumble implements AutoCloseable {
     }
 
     /** Who signed in, as the server's accounts see them. */
-    public record Identity(String name, Set<String> groups, boolean admin) {
+    public record Identity(String name, Set<String> groups, boolean admin, BooleanSupplier unchanged) {
+        public Identity(String name, Set<String> groups, boolean admin) {
+            this(name, groups, admin, () -> true);
+        }
     }
 
     /** Checks a sign-in and returns the identity, or null to refuse it. */
@@ -93,16 +107,17 @@ public final class Mumble implements AutoCloseable {
         final Socket sock;
         final String remote;
         final InetAddress remoteIp;
-        final BlockingQueue<byte[]> out = new ArrayBlockingQueue<>(1024);
+        final Outbox<Outbox.Sized<byte[]>> out = new Outbox<>(MAX_WAITING_MESSAGES);
         final AtomicBoolean closed = new AtomicBoolean();
         final Instant since = Instant.now();
         final AtomicLong lastSeen = new AtomicLong(System.currentTimeMillis());
         volatile SocketAddress udpAddr;
-        volatile OcbCrypt crypt;
+        final OcbCrypt crypt = new OcbCrypt();
         int session;
         String name = "";
         Set<String> groups = Set.of();
         boolean admin;
+        SignIn signIn = SignIn.NOBODY;
         int channel;
         boolean selfMute;
         boolean selfDeaf;
@@ -120,10 +135,12 @@ public final class Mumble implements AutoCloseable {
         }
 
         void send(int type, byte[] payload) {
-            if (closed.get()) {
-                return;
-            }
-            if (!out.offer(frame(type, payload)) && type != UDP_TUNNEL) {
+            send(type, message(type, payload));
+        }
+
+        // Voice that comes too late is worth nothing, but a client that misses anything else has to start again.
+        void send(int type, Outbox.Sized<byte[]> message) {
+            if (!closed.get() && !out.offer(message) && type != UDP_TUNNEL) {
                 close();
             }
         }
@@ -136,33 +153,33 @@ public final class Mumble implements AutoCloseable {
                     o.flush();
                 }
             } catch (IOException e) {
-                LOG.finest("voice write failed: " + e.getMessage());
+                LOG.finest("voice write failed: " + Failures.reason(e));
             }
+        }
+
+        /** Sends a last message and disconnects, also when the client stopped reading. */
+        void end(int type, byte[] payload) {
+            if (!Interruptible.inTime(Closing.GOODBYE_LIMIT, () -> sendNow(type, payload))) {
+                LOG.fine("voice user " + name + " stopped reading and is cut off");
+            }
+            close();
         }
 
         void close() {
             if (closed.compareAndSet(false, true)) {
-                out.offer(new byte[0]);
-                try {
-                    sock.close();
-                } catch (IOException e) {
-                    LOG.finest("voice close: " + e.getMessage());
-                }
+                out.close();
+                Closing.quietly(sock);
             }
         }
 
-        byte[] state(boolean full) {
+        byte[] state() {
             Pb.Buf b =
                     new Pb.Buf()
                             .uint(UserState.SESSION, session)
                             .str(UserState.NAME, name)
-                            .uint(UserState.CHANNEL, channel);
-            if (full || selfMute) {
-                b.bool(UserState.SELF_MUTE, selfMute);
-            }
-            if (full || selfDeaf) {
-                b.bool(UserState.SELF_DEAF, selfDeaf);
-            }
+                            .uint(UserState.CHANNEL, channel)
+                            .bool(UserState.SELF_MUTE, selfMute)
+                            .bool(UserState.SELF_DEAF, selfDeaf);
             if (mute) {
                 b.bool(UserState.MUTE, true);
             }
@@ -180,14 +197,13 @@ public final class Mumble implements AutoCloseable {
 
         void sendVoice(byte[] pkt) {
             SocketAddress a = udpAddr;
-            DatagramSocket u = udp;
-            if (a != null && u != null && crypt != null) {
+            if (a != null) {
                 byte[] c = crypt.encrypt(pkt);
                 try {
-                    u.send(new DatagramPacket(c, c.length, a));
+                    udp.send(new DatagramPacket(c, c.length, a));
                     return;
                 } catch (IOException e) {
-                    LOG.finest("voice UDP send failed: " + e.getMessage());
+                    LOG.finest("voice UDP send failed: " + Failures.reason(e));
                 }
             }
             send(UDP_TUNNEL, pkt);
@@ -205,11 +221,12 @@ public final class Mumble implements AutoCloseable {
     private int nextSession = 1;
     private final List<ServerSocket> listeners = new ArrayList<>();
     volatile DatagramSocket udp;
+    volatile Thread udpReader;
     private volatile boolean closed;
     public final AtomicLong voicePackets = new AtomicLong();
 
     // Caps connections and closes those that do not sign in within the handshake allowance.
-    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
+    public volatile ConnectionGuard guard = ConnectionGuard.uncapped();
 
     public Mumble(String name, Auth auth, int maxUsers, String welcome) {
         this.name = name;
@@ -220,8 +237,14 @@ public final class Mumble implements AutoCloseable {
         channels.put(0, new Chan(0, 0, name, "", "", 0));
     }
 
+    // One message, which waits in memory once however many users it is for.
+    private static Outbox.Sized<byte[]> message(int type, byte[] payload) {
+        byte[] frame = frame(type, payload);
+        return new Outbox.Sized<>(frame, frame.length);
+    }
+
     static byte[] frame(int type, byte[] payload) {
-        byte[] out = new byte[6 + payload.length];
+        byte[] out = new byte[HEADER_BYTES + payload.length];
         out[0] = (byte) (type >>> 8);
         out[1] = (byte) type;
         int n = payload.length;
@@ -229,7 +252,7 @@ public final class Mumble implements AutoCloseable {
         out[3] = (byte) (n >>> 16);
         out[4] = (byte) (n >>> 8);
         out[5] = (byte) n;
-        System.arraycopy(payload, 0, out, 6, n);
+        System.arraycopy(payload, 0, out, HEADER_BYTES, n);
         return out;
     }
 
@@ -295,12 +318,11 @@ public final class Mumble implements AutoCloseable {
     public synchronized List<UserInfo> users() {
         List<UserInfo> out = new ArrayList<>();
         for (User u : users.values()) {
-            Chan c = channels.get(u.channel);
             out.add(
                     new UserInfo(
                             u.session,
                             u.name,
-                            c == null ? "" : c.name,
+                            channels.get(u.channel).name,
                             u.remote,
                             u.mute || u.selfMute,
                             u.deaf || u.selfDeaf,
@@ -319,8 +341,7 @@ public final class Mumble implements AutoCloseable {
         if (u == null) {
             return false;
         }
-        u.sendNow(USER_REMOVE, new Pb.Buf().uint(UserRemove.SESSION, session).str(UserRemove.REASON, reason).toBytes());
-        u.close();
+        u.end(USER_REMOVE, new Pb.Buf().uint(UserRemove.SESSION, session).str(UserRemove.REASON, reason).toBytes());
         return true;
     }
 
@@ -336,33 +357,36 @@ public final class Mumble implements AutoCloseable {
         }
     }
 
+    /** Disconnects a user who signed in before the last change to the account. */
+    public void dropOutdated(String name) {
+        List<User> outdated;
+        synchronized (this) {
+            outdated = users.values().stream().filter(u -> u.signIn.isOutdated(name)).toList();
+        }
+        for (User u : outdated) {
+            kick(u.session, "your account changed; connect again");
+        }
+    }
+
     /** Accepts TLS connections on the listener until it closes. */
     public void serve(ServerSocket ln) {
         synchronized (this) {
             if (closed) {
-                closeQuietly(ln);
+                Closing.quietly(ln);
                 return;
             }
             listeners.add(ln);
         }
         Thread.ofVirtual().name("voice-accept").start(() -> guard.accept(ln, "voice port " + ln.getLocalPort(),
-                Thread.ofVirtual().name("voice-conn"), s -> {
+                ConnectionThreads.named("voice-conn"), s -> {
                     try {
                         serveConn(s);
                     } catch (RuntimeException e) {
                         LOG.log(Level.WARNING, "voice connection from " + org.jtak.util.Hosts.remoteOf(s) + " failed", e);
                     } finally {
-                        closeQuietly(s);
+                        Closing.quietly(s);
                     }
                 }));
-    }
-
-    private static void closeQuietly(AutoCloseable c) {
-        try {
-            c.close();
-        } catch (Exception e) {
-            LOG.finest("close: " + e.getMessage());
-        }
     }
 
     @Override
@@ -371,16 +395,15 @@ public final class Mumble implements AutoCloseable {
         synchronized (this) {
             closed = true;
             for (ServerSocket l : listeners) {
-                closeQuietly(() -> guard.stop(l));
+                Closing.quietly(() -> guard.stop(l));
             }
             all = new ArrayList<>(users.values());
-            if (udp != null) {
-                udp.close();
-            }
         }
-        for (User u : all) {
-            u.close();
+        // The reader of the UDP port may be waiting for the lock above.
+        if (udp != null) {
+            Datagrams.stop(udp, udpReader);
         }
+        Closing.all(all, User::close);
     }
 
     private void broadcast(int type, byte[] payload) {
@@ -388,8 +411,9 @@ public final class Mumble implements AutoCloseable {
         synchronized (this) {
             all = new ArrayList<>(users.values());
         }
+        Outbox.Sized<byte[]> message = message(type, payload);
         for (User u : all) {
-            u.send(type, payload);
+            u.send(type, message);
         }
     }
 
@@ -434,8 +458,8 @@ public final class Mumble implements AutoCloseable {
             return;
         }
         User u = new User(sock);
-        Thread writer = Thread.ofVirtual().name("voice-write").start(() -> writer(u));
-        try {
+        Thread writer = Thread.ofVirtual().name("voice-write").start(Interruptible.loop(() -> writer(u)));
+        try (MemoryBudget.Holding memory = MemoryBudget.SERVER.holdingOfStranger(() -> cutOff(u))) {
             u.send(
                     VERSION,
                     new Pb.Buf()
@@ -445,16 +469,19 @@ public final class Mumble implements AutoCloseable {
                             .str(Version.OS, "JTAK Server")
                             .str(Version.OS_VERSION, "")
                             .toBytes());
-            DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 64 << 10));
+            DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), ConnectionGuard.BUFFER_BYTES));
             boolean authed = false;
             while (!u.closed.get()) {
+                memory.holdOne(0);
                 int type = in.readUnsignedShort();
                 int n = in.readInt();
-                if (n < 0 || n > MAX_MESSAGE_BYTES) {
+                if (n < 0 || n > (authed ? MAX_MESSAGE_BYTES : MAX_SIGN_IN_MESSAGE_BYTES)) {
                     return;
                 }
-                byte[] payload = new byte[n];
-                in.readFully(payload);
+                byte[] payload = memory.read(in, n);
+                if (payload.length < n) {
+                    return;
+                }
                 u.lastSeen.set(System.currentTimeMillis());
                 if (!authed) {
                     if (type == VERSION) {
@@ -466,39 +493,45 @@ public final class Mumble implements AutoCloseable {
                     }
                     if (type == AUTHENTICATE && authenticate(u, payload)) {
                         authed = true;
-                        guard.ready(sock);
+                        guard.signedIn(sock);
+                        memory.signedIn();
                         continue;
                     }
                     return;
                 }
                 handle(u, type, payload);
             }
+        } catch (MemoryBudget.ShortException e) {
+            LOG.warning("closing the connection of voice user " + u.name + " because " + e.getMessage());
         } catch (IOException e) {
-            LOG.finest("voice connection ended: " + e.getMessage());
+            LOG.finest("voice connection ended: " + Failures.reason(e));
         } finally {
             remove(u);
             writer.interrupt();
         }
     }
 
-    private void writer(User u) {
-        try (OutputStream o = new BufferedOutputStream(u.sock.getOutputStream(), 64 << 10)) {
+    private static void cutOff(User u) {
+        LOG.warning("closing the connection of voice user " + u.name + " because a large message takes too long while memory is short");
+        u.close();
+    }
+
+    private void writer(User u) throws InterruptedException {
+        try (OutputStream o = new BufferedOutputStream(u.sock.getOutputStream(), ConnectionGuard.BUFFER_BYTES)) {
             while (!u.closed.get()) {
-                byte[] b = u.out.poll(WRITE_WAIT_SECONDS, TimeUnit.SECONDS);
-                if (b == null || b.length == 0) {
+                Outbox.Sized<byte[]> message = u.out.poll(LONGEST_QUIET);
+                if (message == null) {
                     continue;
                 }
                 synchronized (u) {
-                    o.write(b);
-                    if (u.out.isEmpty()) {
+                    o.write(message.value);
+                    if (u.out.size() == 0) {
                         o.flush();
                     }
                 }
             }
         } catch (IOException e) {
             u.close();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
     }
 
@@ -534,9 +567,11 @@ public final class Mumble implements AutoCloseable {
         u.name = id.name();
         u.groups = id.groups();
         u.admin = id.admin();
+        u.signIn = new SignIn(id.name(), id.unchanged());
         User old = null;
         List<Chan> chans;
         List<User> others;
+        boolean isFull;
         synchronized (this) {
             if (closed) {
                 return false;
@@ -546,24 +581,29 @@ public final class Mumble implements AutoCloseable {
                     old = o;
                 }
             }
-            if (old == null && users.size() >= maxUsers) {
-                refuse(u, RejectType.SERVER_FULL, "the voice server is full");
-                return false;
+            isFull = old == null && users.size() >= maxUsers;
+            if (!isFull) {
+                u.session = nextSession++;
+                users.put(u.session, u);
             }
-            u.session = nextSession++;
-            u.crypt = new OcbCrypt();
-            users.put(u.session, u);
             chans = new ArrayList<>(channels.values());
             others = new ArrayList<>(users.values());
         }
+        if (isFull) {
+            refuse(u, RejectType.SERVER_FULL, "the voice server is full");
+            return false;
+        }
         if (old != null) {
-            old.sendNow(
+            old.end(
                     USER_REMOVE,
                     new Pb.Buf()
                             .uint(UserRemove.SESSION, old.session)
                             .str(UserRemove.REASON, "signed in from another device")
                             .toBytes());
-            old.close();
+        }
+        // The account may have changed after its rights were read and before it was among the users.
+        if (!u.signIn.isCurrent()) {
+            return false;
         }
         welcome(u, chans, others);
         LOG.info("voice user " + u.name + " connected from " + u.remote);
@@ -599,10 +639,10 @@ public final class Mumble implements AutoCloseable {
             }
             for (User o : others) {
                 if (o != u) {
-                    u.send(USER_STATE, o.state(true));
+                    u.send(USER_STATE, o.state());
                 }
             }
-            byte[] mine = u.state(true);
+            byte[] mine = u.state();
             for (User o : others) {
                 o.send(USER_STATE, mine);
             }
@@ -632,10 +672,7 @@ public final class Mumble implements AutoCloseable {
         u.close();
         boolean was;
         synchronized (this) {
-            was = u.session != 0 && users.get(u.session) == u;
-            if (was) {
-                users.remove(u.session);
-            }
+            was = users.remove(u.session, u);
         }
         if (was) {
             broadcast(USER_REMOVE, new Pb.Buf().uint(UserRemove.SESSION, u.session).toBytes());
@@ -811,7 +848,7 @@ public final class Mumble implements AutoCloseable {
         }
         if (sessions.isEmpty() && chans.isEmpty()) {
             u.targets.remove(id);
-        } else if (u.targets.size() < LAST_VOICE_TARGET || u.targets.containsKey(id)) {
+        } else {
             u.targets.put(id, new Target(sessions, chans, children));
         }
     }
@@ -870,12 +907,12 @@ public final class Mumble implements AutoCloseable {
                 out.bool(UserState.SELF_DEAF, t.selfDeaf);
                 changed = true;
             }
-            if (u.admin && !self && m.has(UserState.MUTE)) {
+            if (!self && m.has(UserState.MUTE)) {
                 t.mute = m.bool(UserState.MUTE);
                 out.bool(UserState.MUTE, t.mute);
                 changed = true;
             }
-            if (u.admin && !self && m.has(UserState.DEAF)) {
+            if (!self && m.has(UserState.DEAF)) {
                 t.deaf = m.bool(UserState.DEAF);
                 out.bool(UserState.DEAF, t.deaf);
                 changed = true;
@@ -913,7 +950,7 @@ public final class Mumble implements AutoCloseable {
     void channelTree(int id, Set<Integer> out) {
         out.add(id);
         for (Chan c : channels.values()) {
-            if (c.id != 0 && c.parent == id && !out.contains(c.id)) {
+            if (c.parent == id && !out.contains(c.id)) {
                 channelTree(c.id, out);
             }
         }
@@ -967,9 +1004,9 @@ public final class Mumble implements AutoCloseable {
             msg.uint(TextMessage.TREE, cid);
         }
         msg.str(TextMessage.MESSAGE, text);
-        byte[] b = msg.toBytes();
+        Outbox.Sized<byte[]> message = message(TEXT_MESSAGE, msg.toBytes());
         for (User o : recipients) {
-            o.send(TEXT_MESSAGE, b);
+            o.send(TEXT_MESSAGE, message);
         }
     }
 
@@ -982,13 +1019,13 @@ public final class Mumble implements AutoCloseable {
             SSLServerSocket tcp,
             String bind,
             int port,
-            org.jtak.net.ConnectionGuard guard) {
+            ConnectionGuard guard) {
         Mumble m = new Mumble(name, auth, maxUsers, welcome);
         m.guard = guard;
         try {
             m.voice.listenUdp(new DatagramSocket(new InetSocketAddress(bind == null || bind.isBlank() ? "0.0.0.0" : bind, port)));
         } catch (IOException e) {
-            LOG.warning("voice UDP unavailable on " + port + ", clients use TCP: " + e.getMessage());
+            LOG.warning("voice UDP unavailable on " + port + ", clients use TCP: " + Failures.reason(e));
         }
         m.serve(tcp);
         return m;

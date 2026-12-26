@@ -90,4 +90,48 @@ class FedProtoTest {
             assertThrows(Wire.WireException.class, () -> FedProto.decode(sent));
         }
     }
+
+    @Test
+    void whatASmallFieldCannotHoldStaysInTheDetail() {
+        for (String kept : List.of("<track speed=\"5\"/>", "<track course=\"5\"/>", "<status battery=\"5\" readiness=\"true\"/>", "<status readiness=\"true\"/>",
+                "<precisionlocation altsrc=\"GPS\"/>", "<precisionlocation geopointsrc=\"GPS\"/>")) {
+            Xml sent = Xml.parse(kept);
+            Xml got = copy(event(kept)).event.detail.child(sent.name);
+            assertEquals(sent.attrs, got.attrs, kept);
+        }
+        assertEquals(List.of("track"), copy(event("")).event.detail.children.stream().map(c -> c.name).toList());
+    }
+
+    @Test
+    void anEmptyBatteryReachesThePartner() {
+        for (String level : List.of("0", "1", "100")) {
+            assertEquals(level, copy(event("<status battery=\"" + level + "\"/>")).event.detail.child("status").attr("battery"));
+        }
+    }
+
+    @Test
+    void partsSentTwiceAreTakenFromTheDetail() {
+        Wire.Writer geo = new Wire.Writer().str(UID, "unit").str(TYPE, "a-f-G").uint(13, 9).str(14, "GPS").str(23, "u1")
+                .str(12, "<detail><track speed='1' course='2'/><status readiness='true'/><precisionlocation altsrc='X'/><marti><dest uid='u2'/></marti></detail>");
+        Xml detail = FedProto.decode(new Wire.Writer().msg(1, geo).toByteArray()).event.detail;
+        assertEquals(List.of("1", "", "X", "u2"), List.of(detail.child("track").attr("speed"), detail.child("status").attr("battery"),
+                detail.child("precisionlocation").attr("altsrc"), detail.child("marti").child("dest").attr("uid")));
+        for (int field : new int[] {23, 24, 26}) {
+            Wire.Writer one = new Wire.Writer().str(UID, "unit").str(TYPE, "a-f-G").str(field, "x").str(15, "DTED");
+            Xml only = FedProto.decode(new Wire.Writer().msg(1, one).toByteArray()).event.detail;
+            assertEquals(1, only.child("marti").children.size());
+            assertEquals("DTED", only.child("precisionlocation").attr("altsrc"));
+        }
+    }
+
+    @Test
+    void theNumberOfHopsIsOnlySentWhenThereIsOne() {
+        FedProto.Event f = event("");
+        for (long[] hops : new long[][] {{0, 0}, {3, 0}, {0, 2}}) {
+            f.maxHops = hops[0];
+            f.currentHops = hops[1];
+            FedProto.Event got = copy(f);
+            assertEquals(List.of(hops[0], hops[1]), List.of(got.maxHops, got.currentHops));
+        }
+    }
 }

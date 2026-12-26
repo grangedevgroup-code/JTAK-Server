@@ -12,6 +12,11 @@ done
 echo "server answers"
 ps -axwwo user,command | grep '[j]tak-server.jar run' | grep -q '^jtak ' || { ps -axwwo user,command | grep '[j]ava'; fail "the server does not run as jtak"; }
 ps -axwwo user,command | grep -q '[j]tak-server.jar agent' || fail "the control agent is not running"
+sudo jtak user add install-check --password "Install-check-2026"
+sudo jtak user list | grep -q '^install-check in=' || fail "the new account is not in the list"
+data=$(ps -axwwo command | sed -n 's/.*[j]tak-server.jar run --data \([^ ]*\).*/\1/p' | head -1)
+others=$(sudo find "$data" ! -user jtak)
+[ -n "$data" ] && [ -z "$others" ] || fail "commands left files of another account in $data: $others"
 sudo jtak uninstall
 sleep 8
 ! ps -axwwo command | grep -q '[j]tak-server.jar' || fail "JTAK still runs after uninstall"

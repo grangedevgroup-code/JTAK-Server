@@ -5,22 +5,33 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+import org.jtak.util.Closing;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
 
 /** A server side WebSocket connection (RFC 6455) over an upgraded HTTP connection. */
 public final class WebSocket implements AutoCloseable {
-    private static final int PING_INTERVAL_MS = 30_000;
-    private static final int SILENCE_LIMIT_MS = 90_000;
+    private static final Logger LOG = Logger.getLogger(WebSocket.class.getName());
+    private static final Duration PING_INTERVAL = Duration.ofSeconds(30);
+    // A connection without any frame for this many ping intervals is dropped.
+    private static final int SILENT_INTERVALS = 3;
 
     private static final String GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    // Close codes for a server going away, a broken frame and a message that is too big.
+    // Close codes from RFC 6455.
+    public static final int CLOSE_NORMAL = 1000;
     public static final int CLOSE_GOING_AWAY = 1001;
     public static final int CLOSE_PROTOCOL_ERROR = 1002;
     public static final int CLOSE_UNSUPPORTED_DATA = 1003;
@@ -45,6 +56,11 @@ public final class WebSocket implements AutoCloseable {
         void run(WebSocket ws) throws IOException;
     }
 
+    /** The next text to send, or null when nothing came up for a while. */
+    public interface Outgoing {
+        String next() throws InterruptedException;
+    }
+
     /** One whole message, text or binary. */
     public record Message(boolean text, byte[] data) {
         public String asText() {
@@ -52,20 +68,24 @@ public final class WebSocket implements AutoCloseable {
         }
     }
 
+    private final Socket socket;
     private final InputStream in;
     private final OutputStream out;
     private final int maxMessage;
     private final ReentrantLock sendLock = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final MemoryBudget.Holding memory;
     private volatile long lastHeard = System.currentTimeMillis();
     /** Subprotocol the server picked, or empty. */
     public final String protocol;
 
-    private WebSocket(InputStream in, OutputStream out, int maxMessage, String protocol) {
+    private WebSocket(Socket socket, InputStream in, OutputStream out, int maxMessage, String protocol) {
+        this.socket = socket;
         this.in = in;
         this.out = out;
         this.maxMessage = maxMessage;
         this.protocol = protocol;
+        this.memory = MemoryBudget.SERVER.holding(() -> Closing.quietly(socket));
     }
 
     /** True when the request asks to upgrade to a WebSocket. */
@@ -78,6 +98,10 @@ public final class WebSocket implements AutoCloseable {
 
     /** Answers the handshake and runs the session on the upgraded connection, or returns an error response. */
     public static Response accept(Request q, String[] protocols, int maxMessage, Session session) {
+        return accept(q, protocols, maxMessage, PING_INTERVAL, session);
+    }
+
+    static Response accept(Request q, String[] protocols, int maxMessage, Duration pingInterval, Session session) {
         if (!q.method.equals("GET") || !isUpgrade(q)) {
             return Response.text(426, "this address only accepts WebSocket connections");
         }
@@ -108,9 +132,9 @@ public final class WebSocket implements AutoCloseable {
             r.header("Sec-WebSocket-Protocol", picked);
         }
         String chosen = picked;
-        r.upgrade = (sin, sout) -> {
-            try (WebSocket ws = new WebSocket(sin, sout, maxMessage, chosen)) {
-                Thread pinger = Thread.ofVirtual().start(() -> ws.keepAlive(sin));
+        r.upgrade = (socket, in, out) -> {
+            try (WebSocket ws = new WebSocket(socket, in, out, maxMessage, chosen)) {
+                Thread pinger = Thread.ofVirtual().start(Interruptible.loop(() -> ws.keepAlive(pingInterval)));
                 try {
                     session.run(ws);
                 } finally {
@@ -121,48 +145,42 @@ public final class WebSocket implements AutoCloseable {
         return r;
     }
 
-    /** Pings every 30 seconds and drops the connection after 90 seconds without any frame. */
-    private void keepAlive(InputStream sin) {
-        try {
-            while (!closed.get()) {
-                Thread.sleep(PING_INTERVAL_MS);
-                // A send that holds the lock this long is stuck on a peer that stopped reading.
-                if (!sendLock.tryLock(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
-                    closed.set(true);
-                    sin.close();
-                    return;
-                }
-                try {
-                    if (System.currentTimeMillis() - lastHeard > SILENCE_LIMIT_MS) {
-                        close(CLOSE_GOING_AWAY);
-                        sin.close();
-                        return;
-                    }
-                    ping();
-                } finally {
-                    sendLock.unlock();
-                }
+    /** Pings until the connection is over, and cuts it when the other side is silent, stops reading or does not answer a close. */
+    private void keepAlive(Duration interval) throws InterruptedException {
+        long silenceLimitMs = interval.toMillis() * SILENT_INTERVALS;
+        while (!closed.get()) {
+            Thread.sleep(interval);
+            if (System.currentTimeMillis() - lastHeard > silenceLimitMs) {
+                close(CLOSE_GOING_AWAY);
+            } else if (!closed.get() && !Interruptible.inTime(interval, this::pingOrGiveUp)) {
+                closed.set(true);
+                Closing.quietly(socket);
+                return;
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        }
+        Thread.sleep(interval);
+        Closing.quietly(socket);
+    }
+
+    private void pingOrGiveUp() {
+        try {
+            ping();
         } catch (IOException e) {
+            LOG.log(Level.FINEST, "WebSocket ping not sent", e);
             closed.set(true);
         }
     }
 
     static String acceptKey(String key) {
-        try {
-            byte[] d = MessageDigest.getInstance("SHA-1").digest((key + GUID).getBytes(StandardCharsets.US_ASCII));
-            return Base64.getEncoder().encodeToString(d);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        byte[] d = Digests.digest("SHA-1").digest((key + GUID).getBytes(StandardCharsets.US_ASCII));
+        return Base64.getEncoder().encodeToString(d);
     }
 
     /** Reads the next whole message, answering pings, or returns null when the peer closed. */
     public Message read() throws IOException {
         ByteArrayOutputStream msg = null;
         boolean text = false;
+        memory.holdOne(0);
         while (true) {
             int b0 = in.read();
             if (b0 < 0) {
@@ -191,6 +209,9 @@ public final class WebSocket implements AutoCloseable {
                 close(CLOSE_TOO_BIG);
                 throw new IOException("WebSocket frame too large");
             }
+            if (len > 0) {
+                memory.holdOne(len + (msg == null ? 0 : msg.size()));
+            }
             byte[] mask = in.readNBytes(4);
             byte[] data = in.readNBytes((int) len);
             if (mask.length < 4 || data.length < len) {
@@ -199,9 +220,13 @@ public final class WebSocket implements AutoCloseable {
             for (int i = 0; i < data.length; i++) {
                 data[i] ^= mask[i & 3];
             }
+            if (op != CLOSE && closed.get()) {
+                // Whoever was told to leave has nothing more to say.
+                return null;
+            }
             switch (op) {
                 case CLOSE -> {
-                    close(data.length >= 2 ? ((data[0] & 0xff) << 8 | data[1] & 0xff) : 1000);
+                    close(data.length >= 2 ? ((data[0] & 0xff) << 8 | data[1] & 0xff) : CLOSE_NORMAL);
                     return null;
                 }
                 case PING -> send(PONG, data);
@@ -213,6 +238,7 @@ public final class WebSocket implements AutoCloseable {
                     }
                     text = op == TEXT;
                     if (fin) {
+                        memory.holdDocument(data);
                         return new Message(text, data);
                     }
                     msg = new ByteArrayOutputStream();
@@ -228,12 +254,44 @@ public final class WebSocket implements AutoCloseable {
                     }
                     msg.write(data);
                     if (fin) {
-                        return new Message(text, msg.toByteArray());
+                        byte[] whole = msg.toByteArray();
+                        memory.holdDocument(whole);
+                        return new Message(text, whole);
                     }
                 }
                 default -> throw protocolError("unknown opcode " + op);
             }
         }
+    }
+
+    /** Handles what the other side sends on a second thread while this one sends what comes next, until the connection ends. */
+    public void converse(Consumer<Message> onMessage, Outgoing outgoing) throws IOException {
+        Thread reader = Thread.ofVirtual().start(() -> handleAll(onMessage));
+        try {
+            Interruptible.finished(() -> sendAll(outgoing));
+        } finally {
+            reader.interrupt();
+        }
+    }
+
+    private void sendAll(Outgoing outgoing) throws IOException, InterruptedException {
+        while (!isClosed()) {
+            String next = outgoing.next();
+            if (next != null) {
+                sendText(next);
+            }
+        }
+    }
+
+    private void handleAll(Consumer<Message> onMessage) {
+        try {
+            for (Message m = read(); m != null; m = read()) {
+                onMessage.accept(m);
+            }
+        } catch (IOException e) {
+            LOG.finest("a WebSocket ended without saying goodbye: " + Failures.reason(e));
+        }
+        close(CLOSE_NORMAL);
     }
 
     private int readByte() throws IOException {
@@ -298,20 +356,24 @@ public final class WebSocket implements AutoCloseable {
         return closed.get();
     }
 
-    /** Sends a close frame with the given status code once. */
+    /** Sends a close frame with the given status code once, and cuts the connection when the other side no longer reads. */
     public void close(int code) {
-        if (closed.compareAndSet(false, true)) {
-            try {
-                send(CLOSE, new byte[] {(byte) (code >>> Byte.SIZE), (byte) code});
-            } catch (IOException e) {
-                // The peer is already gone, so there is nobody to tell.
-                return;
-            }
+        if (closed.compareAndSet(false, true) && !Interruptible.inTime(Closing.GOODBYE_LIMIT, () -> sendClose(code))) {
+            Closing.quietly(socket);
+        }
+    }
+
+    private void sendClose(int code) {
+        try {
+            send(CLOSE, new byte[] {(byte) (code >>> Byte.SIZE), (byte) code});
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "WebSocket close not sent, the peer is gone", e);
         }
     }
 
     @Override
     public void close() {
-        close(1000);
+        memory.close();
+        close(CLOSE_NORMAL);
     }
 }

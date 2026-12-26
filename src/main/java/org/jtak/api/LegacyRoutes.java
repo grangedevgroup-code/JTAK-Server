@@ -11,15 +11,19 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Collection;
 import org.jtak.store.History;
+import org.jtak.util.Failures;
 import org.jtak.util.Geo;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Numbers;
 import org.jtak.util.Xml;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.UncheckedIOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
@@ -30,6 +34,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -37,12 +42,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.IntStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
-import java.util.zip.ZipOutputStream;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.USER;
@@ -53,7 +62,7 @@ final class LegacyRoutes {
     private static final int MAX_QUERY_ROWS = 100_000;
     private static final int DEFAULT_QUERY_ROWS = 10_000;
     // A send job stops after an hour, and replay waits at most ten minutes between two events.
-    private static final long MAX_SEND_MS = Duration.ofHours(1).toMillis();
+    private static final Duration MAX_SEND_TIME = Duration.ofHours(1);
     private static final long MAX_REPLAY_GAP_MS = Duration.ofMinutes(10).toMillis();
     private static final int SEND_READ_TIMEOUT_MS = 30_000;
     private static final int SEND_CONNECT_TIMEOUT_MS = 10_000;
@@ -64,6 +73,8 @@ final class LegacyRoutes {
     private static final String KML = "application/vnd.google-earth.kml+xml";
     private static final int MAX_CLIENT_LOGS = 5000;
     private static final int MAX_UNPACKED_LOG_BYTES = 64 << 20;
+    // A zip starts with four bytes, of which the first two are the letters PK.
+    private static final int ZIP_MARK_BYTES = 4;
 
     private final Api api;
     private final Collection clientLogs;
@@ -73,14 +84,9 @@ final class LegacyRoutes {
 
     LegacyRoutes(Api api) {
         this.api = api;
-        try {
-            clientLogs = api.server.store("client-logs.jsonl");
-            signal = api.server.store("signal-prekeys.jsonl");
-            logDir = api.server.dataDir.resolve("client-logs");
-            Files.createDirectories(logDir);
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        clientLogs = api.server.store("client-logs.jsonl");
+        signal = api.server.store("signal-prekeys.jsonl");
+        logDir = api.server.dataDir.resolve("client-logs");
     }
 
     void register(Router r) {
@@ -199,7 +205,7 @@ final class LegacyRoutes {
         List<String> types = list(p.getOrDefault("cotType", ""));
         Identity id = Api.who(q);
         Instant now = Instant.now();
-        String base = (q.secure ? "https://" : "http://") + q.header("host");
+        String base = api.baseUrl(q);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document><name>")
                 .append(Xml.escape(api.config().name)).append(" latest</name>");
         List<Message> msgs = new ArrayList<>(api.server.broker.latest());
@@ -207,8 +213,9 @@ final class LegacyRoutes {
         for (Message m : msgs) {
             CotEvent e = m.event;
             if (!m.visibleTo(id)
-                    || secago > 0 && e.time.isBefore(now.minusSeconds(secago))
-                    || !types.isEmpty() && !typeMatches(e.type, types) || e.lat == 0 && e.lon == 0) {
+                    || secago > 0 && e.time.isBefore(org.jtak.util.Times.secondsBefore(now, secago))
+                    || !types.isEmpty() && !typeMatches(e.type, types) || e.lat == 0 && e.lon == 0
+                    || !Geo.isOnGlobe(e.lat, e.lon)) {
                 continue;
             }
             String name = e.callsign().isEmpty() ? e.uid : e.callsign();
@@ -232,7 +239,7 @@ final class LegacyRoutes {
         Identity id = Api.who(q);
         List<History.Entry> hits = api.server.history.search(start, end,
                 rec -> (uids.isEmpty() || uids.contains(Json.str(rec, "uid", "")))
-                        && Api.mayReadRecord(id, rec), MAX_KML_POINTS);
+                        && Api.mayReadRecord(id, rec), MAX_KML_POINTS, q.memory());
         return Response.bytes(200, KML, OpsRoutes.tracksKml(hits).getBytes(StandardCharsets.UTF_8)).attachment("export.kml");
     }
 
@@ -246,6 +253,34 @@ final class LegacyRoutes {
         } catch (NumberFormatException e) {
             return 0;
         }
+    }
+
+    private static double areaNumber(Map<String, String> p, String name) {
+        try {
+            return Numbers.decimal(p.getOrDefault(name, ""));
+        } catch (IllegalArgumentException e) {
+            throw new HttpException(400, name + " must be a number");
+        }
+    }
+
+    // The area a search form asks for, or null when it names none.
+    private static Predicate<CotEvent> searchArea(Map<String, String> p) {
+        String area = p.getOrDefault("searchArea", "").toLowerCase(Locale.ROOT);
+        if (area.equals("rectangle")) {
+            double top = areaNumber(p, "rectangleTop");
+            double bottom = areaNumber(p, "rectangleBottom");
+            double left = areaNumber(p, "rectangleLeft");
+            double right = areaNumber(p, "rectangleRight");
+            Predicate<CotEvent> isBetweenSides = left <= right
+                    ? e -> e.lon >= left && e.lon <= right : e -> e.lon >= left || e.lon <= right;
+            return isBetweenSides.and(e -> e.lat <= top && e.lat >= bottom);
+        }
+        if (area.equals("circle")) {
+            Geo.Position center = new Geo.Position(areaNumber(p, "centerLatitude"), areaNumber(p, "centerLongitude"));
+            double radius = areaNumber(p, "radius");
+            return e -> Geo.distanceMeters(new Geo.Position(e.lat, e.lon), center) <= radius;
+        }
+        return null;
     }
 
     /** Sends matching history to a TCP or UDP endpoint, optionally replayed at its original pace. */
@@ -262,52 +297,40 @@ final class LegacyRoutes {
         if (host.isBlank() || port <= 0 || port > org.jtak.net.Ports.MAX_PORT) {
             return Response.text(400, "Invalid port number");
         }
+        try {
+            api.config().checkPlain("the connection to " + proto + "://" + host + ":" + port);
+        } catch (IOException e) {
+            return Response.text(400, e.getMessage());
+        }
         Instant now = Instant.now();
-        Instant start = time(p.getOrDefault("minimumStartTime", ""), now.minus(Duration.ofDays(Math.max(1, api.config().historyDays))));
+        Instant start = time(p.getOrDefault("minimumStartTime", ""), api.config().historyStart(now));
         Instant end = time(p.getOrDefault("maximumStartTime", ""), now);
         int limit = (int) num(p, "maximumResults");
         if (limit <= 0 || limit > MAX_QUERY_ROWS) {
             limit = DEFAULT_QUERY_ROWS;
         }
         String uid = p.getOrDefault("uid", "");
-        Identity id = Api.who(q);
-        List<History.Entry> hits =
-                api.server.history.search(
-                        start,
-                        end,
-                        rec ->
-                                (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
-                                        && Api.mayReadRecord(id, rec),
-                        limit);
-        if ("true".equals(p.get("latestByUid"))) {
-            Map<String, History.Entry> last = new LinkedHashMap<>();
-            for (History.Entry e : hits) {
-                last.put(e.event().uid, e);
-            }
-            hits = new ArrayList<>(last.values());
-        }
         List<String> types = list(p.getOrDefault("cotType", ""));
-        String area = p.getOrDefault("searchArea", "").toLowerCase(Locale.ROOT);
-        List<CotEvent> keep = new ArrayList<>();
-        for (History.Entry h : hits) {
-            CotEvent e = h.event();
-            if (!types.isEmpty() && !typeMatches(e.type, types)) {
-                continue;
-            }
-            if (area.equals("rectangle") && (e.lat > num(p, "rectangleTop") || e.lat < num(p, "rectangleBottom")
-                    || e.lon < num(p, "rectangleLeft") || e.lon > num(p, "rectangleRight"))) {
-                continue;
-            }
-            if (area.equals("circle") && Geo.distanceMeters(new Geo.Position(e.lat, e.lon),
-                    new Geo.Position(num(p, "centerLatitude"), num(p, "centerLongitude"))) > num(p, "radius")) {
-                continue;
-            }
-            keep.add(e);
+        Predicate<CotEvent> inArea = searchArea(p);
+        Predicate<Map<String, Object>> wanted = rec -> (uid.isEmpty() || uid.equals(Json.str(rec, "uid", "")))
+                && (types.isEmpty() || typeMatches(Json.str(rec, "type", ""), types))
+                && (inArea == null || inArea.test(CotEvent.parse(Json.str(rec, "xml", ""))));
+        History history = api.server.history;
+        AtomicReference<Thread> sender = new AtomicReference<>();
+        MemoryBudget.Holding memory = MemoryBudget.SERVER.holding(() -> Optional.ofNullable(sender.get()).ifPresent(Thread::interrupt));
+        List<History.Entry> hits;
+        try {
+            MemoryBudget.Room room = Request.orBusy(memory);
+            hits = "true".equals(p.get("latestByUid"))
+                    ? history.searchNewest(start, end, wanted, limit, room) : history.search(start, end, wanted, limit, room);
+        } catch (IOException | RuntimeException e) {
+            memory.close();
+            throw e;
         }
-        keep.sort(Comparator.comparing(e -> e.time));
+        Iterable<CotEvent> events = byTime(hits);
         String searchId = CotEvent.newUid();
         Map<String, Object> s = new ConcurrentHashMap<>(Json.map("id", searchId, "status", "SUBMITTED", "message", "",
-                "count", keep.size(), "bytesSent", 0L, "timestamp", now.toString(), "active", true,
+                "count", hits.size(), "bytesSent", 0L, "timestamp", now.toString(), "active", true,
                 "target", proto + "://" + host + ":" + port));
         searches.put(searchId, s);
         if (searches.size() > MAX_SAVED_SEARCHES) {
@@ -318,39 +341,49 @@ final class LegacyRoutes {
         boolean replay = "true".equals(p.get("replayMode"));
         double speed = num(p, "replaySpeed") > 0 ? num(p, "replaySpeed") : 1;
         int fport = port;
-        Thread.ofVirtual().name("cot-query-" + searchId).start(() -> deliver(s, proto, host, fport, keep, replay, speed));
-        LOG.info("CoT query " + searchId + " sends " + keep.size() + " events to " + s.get("target") + " for " + id.name());
+        Delivery to = new Delivery(proto, host, fport, replay, speed);
+        Thread sending = Thread.ofVirtual().name("cot-query-" + searchId).unstarted(Interruptible.loop(() -> {
+            try (memory) {
+                deliver(s, to, events, MAX_SEND_TIME);
+            }
+        }));
+        sender.set(sending);
+        sending.start();
+        LOG.info("CoT query " + searchId + " sends " + hits.size() + " events to " + s.get("target") + " for " + Api.who(q).name());
         return Response.ok(searchId);
     }
 
-    private void deliver(
-            Map<String, Object> s,
-            String proto,
-            String host,
-            int port,
-            List<CotEvent> events,
-            boolean replay,
-            double speed) {
-        long deadline = System.currentTimeMillis() + MAX_SEND_MS;
-        try (AutoCloseable conn = proto.equals("udp") ? new DatagramSocket() : new Socket()) {
+    // The events in the order of their own times, each parsed when its turn comes.
+    private static Iterable<CotEvent> byTime(List<History.Entry> hits) {
+        Instant[] times = hits.stream().map(hit -> hit.event().time).toArray(Instant[]::new);
+        int[] order = IntStream.range(0, times.length).boxed().sorted(Comparator.comparing(index -> times[index])).mapToInt(index -> index).toArray();
+        return () -> Arrays.stream(order).mapToObj(index -> hits.get(index).event()).iterator();
+    }
+
+    /** Where stored events go, and whether they are sent with the pauses they came with, divided by the speed. */
+    record Delivery(String proto, String host, int port, boolean isReplay, double speed) {
+    }
+
+    /** Sends the events and keeps the state of the search up to date, giving up after the time limit. */
+    static void deliver(Map<String, Object> s, Delivery to, Iterable<CotEvent> events, Duration limit) throws InterruptedException {
+        Instant deadline = Instant.now().plus(limit);
+        try (Closeable conn = to.proto().equals("udp") ? new DatagramSocket() : new Socket()) {
             OutputStream out = null;
-            InetSocketAddress to = new InetSocketAddress(host, port);
+            InetSocketAddress address = new InetSocketAddress(to.host(), to.port());
             if (conn instanceof Socket sock) {
-                sock.connect(to, SEND_CONNECT_TIMEOUT_MS);
+                sock.connect(address, SEND_CONNECT_TIMEOUT_MS);
                 sock.setSoTimeout(SEND_READ_TIMEOUT_MS);
                 out = sock.getOutputStream();
             }
-            s.put("status", replay ? "REPLAYING" : "SENDING");
+            s.put("status", to.isReplay() ? "REPLAYING" : "SENDING");
             Instant prev = null;
             for (CotEvent e : events) {
-                if (replay && prev != null) {
-                    long gap = (long) (Duration.between(prev, e.time).toMillis() / speed);
-                    if (gap > 0) {
-                        Thread.sleep(Math.min(gap, MAX_REPLAY_GAP_MS));
-                    }
+                if (to.isReplay() && prev != null) {
+                    long gap = (long) (Duration.between(prev, e.time).toMillis() / to.speed());
+                    Thread.sleep(Math.clamp(gap, 0, MAX_REPLAY_GAP_MS));
                 }
-                if (System.currentTimeMillis() > deadline) {
-                    throw new IOException("the query ran past one hour");
+                if (Instant.now().isAfter(deadline)) {
+                    throw new IOException("the query took longer than " + limit.toMinutes() + " minutes; ask for fewer events or a higher replay speed");
                 }
                 prev = e.time;
                 byte[] b = e.toBytes();
@@ -358,17 +391,18 @@ final class LegacyRoutes {
                     out.write(b);
                     out.flush();
                 } else {
-                    ((DatagramSocket) conn).send(new DatagramPacket(b, b.length, to));
+                    ((DatagramSocket) conn).send(new DatagramPacket(b, b.length, address));
                 }
                 s.put("bytesSent", Json.num(s, "bytesSent", 0) + b.length);
             }
             s.put("status", "DONE");
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+        } catch (InterruptedException e) {
             s.put("status", "ERROR");
-            s.put("message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            s.put("message", "stopped because the server closed or needed the memory; ask for fewer events");
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            s.put("status", "ERROR");
+            s.put("message", Failures.reason(e));
         } finally {
             s.put("active", false);
         }
@@ -423,13 +457,8 @@ final class LegacyRoutes {
     }
 
     private void storeLogs(Map<String, String> p, Map<String, byte[]> files, Identity id) throws IOException {
-        long next = clientLogs.keys().stream().mapToLong(k -> {
-            try {
-                return Long.parseLong(k);
-            } catch (NumberFormatException e) {
-                return 0;
-            }
-        }).max().orElse(0) + 1;
+        long next = clientLogs.keys().stream().mapToLong(Long::parseLong).max().orElse(0) + 1;
+        Files.createDirectories(logDir);
         for (Map.Entry<String, byte[]> f : files.entrySet()) {
             String key = Long.toString(next++);
             Files.write(logDir.resolve(key + ".log"), f.getValue());
@@ -444,11 +473,11 @@ final class LegacyRoutes {
     private Response logUpload(Request q) throws IOException {
         byte[] body = q.body(q.maxBody());
         Map<String, String> p = new LinkedHashMap<>();
-        Request.parseQuery(q.rawQuery).forEach((k, v) -> p.put(k, v.isEmpty() ? "" : v.getFirst()));
+        Request.parseQuery(q.rawQuery).forEach((k, v) -> p.put(k, v.getFirst()));
         if (p.getOrDefault("uid", "").isEmpty()) {
             return Response.text(400, "uid is required");
         }
-        Map<String, byte[]> files = unpackLogs(body);
+        Map<String, byte[]> files = unpackLogs(body, q.memory());
         if (files.isEmpty()) {
             return Response.text(400, "the upload contained no logs");
         }
@@ -472,45 +501,57 @@ final class LegacyRoutes {
         return n.isEmpty() || n.startsWith(".") ? "log.txt" : n;
     }
 
-    private static Map<String, byte[]> unpackLogs(byte[] body) throws IOException {
-        byte[] data = body;
+    private static boolean isZip(byte[] data) {
+        return data.length > ZIP_MARK_BYTES && data[0] == 'P' && data[1] == 'K';
+    }
+
+    // The zip some devices send as base64 text, or the upload as it came when it holds none.
+    private static byte[] withoutBase64(byte[] body) {
         String text = new String(body, StandardCharsets.US_ASCII).strip();
-        if (!text.isEmpty() && text.matches("[A-Za-z0-9+/=_\\-\\s]+")) {
-            try {
-                data = Base64.getMimeDecoder().decode(text.replace('-', '+').replace('_', '/'));
-            } catch (IllegalArgumentException e) {
-                data = body;
-            }
+        try {
+            byte[] decoded = Base64.getMimeDecoder().decode(text.replace('-', '+').replace('_', '/'));
+            return isZip(decoded) ? decoded : body;
+        } catch (IllegalArgumentException e) {
+            return body;
         }
+    }
+
+    private static Map<String, byte[]> unpackLogs(byte[] body, MemoryBudget.Room room) throws IOException {
+        byte[] data = isZip(body) ? body : withoutBase64(body);
+        Map<String, byte[]> out = isZip(data) ? filesIn(data, room) : new LinkedHashMap<>();
+        if (out.isEmpty() && data.length > 0) {
+            out.put("log-" + Instant.now().toString().replace(':', '-') + ".txt", data);
+        }
+        return out;
+    }
+
+    // The files in a zip of logs, or none when it is damaged.
+    private static Map<String, byte[]> filesIn(byte[] data, MemoryBudget.Room room) throws IOException {
         Map<String, byte[]> out = new LinkedHashMap<>();
         Set<String> names = new HashSet<>();
         long unpacked = 0;
-        if (data.length > 4 && data[0] == 'P' && data[1] == 'K') {
-            try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(data))) {
-                ZipEntry ze;
-                while ((ze = z.getNextEntry()) != null) {
-                    if (ze.isDirectory() || ze.getName().startsWith("MANIFEST/")) {
-                        continue;
-                    }
-                    ByteArrayOutputStream b = new ByteArrayOutputStream();
-                    byte[] buf = new byte[COPY_BUFFER_BYTES];
-                    int n;
-                    while ((n = z.read(buf)) > 0) {
-                        unpacked += n;
-                        if (unpacked > MAX_UNPACKED_LOG_BYTES) {
-                            throw new HttpException(413, "the logs are larger than 64 MB when unpacked");
-                        }
-                        b.write(buf, 0, n);
-                    }
-                    out.put(Packages.freeName(safeName(ze.getName()), names), b.toByteArray());
+        try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(data))) {
+            ZipEntry ze;
+            while ((ze = z.getNextEntry()) != null) {
+                if (ze.isDirectory() || ze.getName().startsWith("MANIFEST/")) {
+                    continue;
                 }
+                ByteArrayOutputStream b = new ByteArrayOutputStream();
+                byte[] buf = new byte[COPY_BUFFER_BYTES];
+                int n;
+                while ((n = z.read(buf)) > 0) {
+                    unpacked += n;
+                    if (unpacked > MAX_UNPACKED_LOG_BYTES) {
+                        throw new HttpException(413, "the logs are larger than 64 MB when unpacked");
+                    }
+                    b.write(buf, 0, n);
+                }
+                room.resize(unpacked);
+                out.put(Packages.freeName(safeName(ze.getName()), names), b.toByteArray());
             }
-            if (!out.isEmpty()) {
-                return out;
-            }
-        }
-        if (data.length > 0) {
-            out.put("log-" + Instant.now().toString().replace(':', '-') + ".txt", data);
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "kept device logs as they came, because their zip is damaged", e);
+            return new LinkedHashMap<>();
         }
         return out;
     }
@@ -547,22 +588,18 @@ final class LegacyRoutes {
             if (!Files.exists(f)) {
                 return Response.text(404, "log content missing");
             }
-            return Response.bytes(200, "text/plain; charset=utf-8", Files.readAllBytes(f))
+            return Response.file(f, "text/plain; charset=utf-8")
                     .attachment(Json.str(list.getFirst(), "filename", "log.txt"));
         }
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        try (ZipOutputStream z = new ZipOutputStream(bo)) {
-            for (Map<String, Object> l : list) {
-                Path f = logDir.resolve(Json.num(l, "id", 0) + ".log");
-                if (Files.exists(f)) {
-                    String who = Json.str(l, "callsign", "").isEmpty() ? Json.str(l, "uid", "") : Json.str(l, "callsign", "");
-                    z.putNextEntry(new ZipEntry(Json.num(l, "id", 0) + "_" + safeName(who) + "_" + Json.str(l, "filename", "log.txt")));
-                    z.write(Files.readAllBytes(f));
-                    z.closeEntry();
-                }
+        List<Packages.Entry> logs = new ArrayList<>();
+        for (Map<String, Object> l : list) {
+            Path f = logDir.resolve(Json.num(l, "id", 0) + ".log");
+            if (Files.exists(f)) {
+                String who = Json.str(l, "callsign", "").isEmpty() ? Json.str(l, "uid", "") : Json.str(l, "callsign", "");
+                logs.add(new Packages.Entry(Json.num(l, "id", 0) + "_" + safeName(who) + "_" + Json.str(l, "filename", "log.txt"), f));
             }
         }
-        return Response.bytes(200, "application/zip", bo.toByteArray()).attachment("logs_" + Instant.now().toString().replace(':', '-') + ".zip");
+        return Response.written("application/zip", out -> Packages.writeZip(logs, out)).attachment("logs_" + Instant.now().toString().replace(':', '-') + ".zip");
     }
 
     private Response logDelete(Request q) throws IOException {
@@ -720,7 +757,7 @@ final class LegacyRoutes {
         if (!Json.bool(api.server.federation.config.snapshot(), "caDownload", false)) {
             return Response.apiResult("error", "CA download is disabled");
         }
-        String pem = org.jtak.pki.CertAuthority.pem(api.server.ca.cert());
+        String pem = org.jtak.pki.Pem.certificate(api.server.ca.cert());
         return Response.bytes(200, "application/x-pem-file", pem.getBytes(StandardCharsets.US_ASCII))
                 .attachment(safeName(api.config().name) + "-ca.pem");
     }

@@ -1,6 +1,7 @@
 package org.jtak;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.InetSocketAddress;
@@ -110,5 +111,28 @@ class ProviderProblemsTest {
         HttpRequest r = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + live.config.httpPort + "/api/me"))
                 .header("Authorization", "Bearer " + part("{\"alg\":\"RS256\"}") + "." + part("{}") + ".AAAA").build();
         assertEquals(401, http.send(r, HttpResponse.BodyHandlers.ofString()).statusCode());
+    }
+
+    @Test
+    void aProviderThatWasReplacedByItsKeysIsNoLongerDescribed() throws Exception {
+        discovery("issuer", issuer, "token_endpoint", issuer + "/token");
+        assertTrue(get(DISCOVERY, "a=b").body().contains(issuer + "/token"));
+        live.server.changeConfig(c -> c.oauth = new LinkedHashMap<>(Json.map("enabled", true, "jwksUrl", issuer + "/keys")));
+        String own = get(DISCOVERY, "a=b").body();
+        assertTrue(own.contains("/oauth/token") && !own.contains(issuer + "/token"), "the old provider is still described in " + own);
+    }
+
+    @Test
+    void theAddressToComeBackToCanBeFixed() throws Exception {
+        discovery("issuer", issuer, "authorization_endpoint", issuer + "/auth", "token_endpoint", issuer + "/token", "jwks_uri", issuer + "/keys");
+        HttpResponse<String> open = get("/login/auth", "a=b");
+        assertFalse(open.headers().firstValue("set-cookie").orElse("").contains("Secure"));
+        assertTrue(open.headers().firstValue("location").orElse("").contains("redirect_uri=http%3A%2F%2F127.0.0.1"));
+        live.server.config().oauth.put("redirectUri", " https://tak.example.org/back ");
+        try (HttpClient secure = HttpClient.newBuilder().sslContext(org.jtak.net.Tls.withoutCertificate(List.of(live.server.ca.cert()))).build()) {
+            HttpResponse<String> away = secure.send(HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + live.config.httpsPort + "/login/auth")).build(), HttpResponse.BodyHandlers.ofString());
+            assertTrue(away.headers().firstValue("location").orElse("").contains("redirect_uri=https%3A%2F%2Ftak.example.org%2Fback&"), away.headers().toString());
+            assertTrue(away.headers().firstValue("set-cookie").orElse("").endsWith("; Secure"), away.headers().toString());
+        }
     }
 }

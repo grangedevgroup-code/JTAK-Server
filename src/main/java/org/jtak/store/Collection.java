@@ -3,8 +3,10 @@ package org.jtak.store;
 import org.jtak.util.Json;
 
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -13,17 +15,40 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 
 /** A keyed set of JSON objects kept in memory and persisted as an append-only log. */
 public final class Collection {
     private static final Logger LOG = Logger.getLogger(Collection.class.getName());
 
+    private static final int CLEANED_FROM_WRITES = 1000;
+    private static final long CLEANED_FROM_BYTES = 64L << 20;
+    // How many times larger than its live records a file may become.
+    private static final int CLEANED_AT_FACTOR = 4;
+    // About what a record takes in memory besides its text.
+    private static final int RECORD_BYTES = 1 << 10;
+    // Room is made for a tenth of the limit at once, so that a full collection does not look for old records at every change.
+    private static final int SHARE_FREED = 10;
+    private static final Limit NO_LIMIT = new Limit(Long.MAX_VALUE, record -> false);
+
+    /** A record that never changes once it is stored, with the length of its line in the file. */
+    private record Kept(Map<String, Object> value, int bytes) {
+    }
+
+    /** About how much memory the records may take before the oldest are dropped, and which records go only when no others are left. */
+    public record Limit(long bytes, Predicate<Map<String, Object>> isDroppedLast) {
+    }
+
+    private final Limit limit;
     private final Path path;
-    private final Map<String, Map<String, Object>> data = new LinkedHashMap<>();
+    // The record that changed longest ago comes first.
+    private final Map<String, Kept> data = new LinkedHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger OPEN =
             new java.util.concurrent.atomic.AtomicInteger();
 
@@ -44,9 +69,16 @@ public final class Collection {
     private boolean closed;
     private int writes;
     private int skipped;
+    private long liveBytes;
+    private long fileBytes;
 
     public Collection(Path path) throws IOException {
+        this(path, NO_LIMIT);
+    }
+
+    public Collection(Path path, Limit limit) throws IOException {
         this.path = path;
+        this.limit = limit;
         if (!OWNED.add(owned(path))) {
             throw new IllegalStateException(path + " is already open in this program");
         }
@@ -69,30 +101,88 @@ public final class Collection {
         Files.createDirectories(path.getParent());
         if (Files.exists(path)) {
             // Decoding this way replaces a character that a power cut left half written.
-            for (String line : new String(Files.readAllBytes(path), StandardCharsets.UTF_8).split("\n")) {
-                if (line.isBlank()) {
-                    continue;
-                }
-                try {
-                    Map<String, Object> rec = Json.parseObject(line);
-                    String k = Json.str(rec, "k", "");
-                    if (k.isEmpty()) {
-                        skipped++;
-                    } else if (Json.bool(rec, "d", false)) {
-                        data.remove(k);
-                    } else {
-                        data.put(k, Json.obj(rec, "v"));
+            try (BufferedReader lines = new BufferedReader(new InputStreamReader(Files.newInputStream(path), StandardCharsets.UTF_8))) {
+                for (String line = lines.readLine(); line != null; line = lines.readLine()) {
+                    if (!line.isBlank()) {
+                        load(line);
                     }
-                    writes++;
-                } catch (Json.ParseException e) {
-                    skipped++;
                 }
             }
             if (skipped > 0) {
                 LOG.warning("skipped " + skipped + " damaged records in " + path);
             }
         }
-        compact();
+        try {
+            compact();
+        } catch (IOException e) {
+            // A full disk must not keep the server from starting, but a folder that cannot be written to at all must.
+            if (!Files.isWritable(path.getParent())) {
+                throw e;
+            }
+            behind = true;
+            LOG.log(java.util.logging.Level.WARNING, "could not save " + path + "; free some disk space", e);
+        }
+    }
+
+    private void load(String line) {
+        try {
+            Map<String, Object> rec = Json.parseObject(line);
+            String k = Json.str(rec, "k", "");
+            if (k.isEmpty()) {
+                skipped++;
+            } else if (Json.bool(rec, "d", false)) {
+                remove(k);
+            } else {
+                keep(k, new Kept(Json.obj(rec, "v"), line.getBytes(StandardCharsets.UTF_8).length + 1));
+                makeRoom(k);
+            }
+            writes++;
+        } catch (Json.ParseException e) {
+            skipped++;
+        }
+    }
+
+    private void keep(String key, Kept record) {
+        remove(key);
+        data.put(key, record);
+        liveBytes += record.bytes();
+    }
+
+    private boolean remove(String key) {
+        Kept old = data.remove(key);
+        if (old != null) {
+            liveBytes -= old.bytes();
+        }
+        return old != null;
+    }
+
+    /** About how many bytes the records take in memory. */
+    public synchronized long memory() {
+        return liveBytes + (long) data.size() * RECORD_BYTES;
+    }
+
+    // Drops what changed longest ago once the records take too much memory, and returns the keys of what went.
+    private List<String> makeRoom(String newest) {
+        List<String> gone = new ArrayList<>();
+        if (memory() > limit.bytes()) {
+            dropOldest(record -> !limit.isDroppedLast().test(record), newest, gone);
+            dropOldest(record -> true, newest, gone);
+            LOG.info("dropped the " + gone.size() + " oldest records of " + path + " because they take too much memory");
+        }
+        return gone;
+    }
+
+    private void dropOldest(Predicate<Map<String, Object>> which, String newest, List<String> gone) {
+        long wanted = limit.bytes() - limit.bytes() / SHARE_FREED;
+        Iterator<Map.Entry<String, Kept>> oldest = data.entrySet().iterator();
+        while (memory() > wanted && oldest.hasNext()) {
+            Map.Entry<String, Kept> next = oldest.next();
+            if (!next.getKey().equals(newest) && which.test(next.getValue().value())) {
+                oldest.remove();
+                liveBytes -= next.getValue().bytes();
+                gone.add(next.getKey());
+            }
+        }
     }
 
     private static Path dirKey(Path p) {
@@ -153,8 +243,8 @@ public final class Collection {
     }
 
     public synchronized Map<String, Object> get(String key) {
-        Map<String, Object> v = data.get(key);
-        return v == null ? null : copy(v);
+        Kept found = data.get(key);
+        return found == null ? null : copy(found.value());
     }
 
     public synchronized boolean has(String key) {
@@ -163,9 +253,25 @@ public final class Collection {
 
     public synchronized List<Map<String, Object>> values() {
         List<Map<String, Object>> out = new ArrayList<>(data.size());
-        for (Map<String, Object> v : data.values()) {
-            out.add(copy(v));
+        for (Kept record : data.values()) {
+            out.add(copy(record.value()));
         }
+        return out;
+    }
+
+    /** Copies of every record, each made when it is read, so that a large collection does not take its memory twice. */
+    public Stream<Map<String, Object>> stream() {
+        List<Kept> now;
+        synchronized (this) {
+            now = new ArrayList<>(data.values());
+        }
+        return now.stream().map(record -> copy(record.value()));
+    }
+
+    /** A copy of every record with its key. */
+    public synchronized Map<String, Map<String, Object>> entries() {
+        Map<String, Map<String, Object>> out = new java.util.LinkedHashMap<>();
+        data.forEach((key, record) -> out.put(key, copy(record.value())));
         return out;
     }
 
@@ -182,13 +288,24 @@ public final class Collection {
             throw new IllegalArgumentException("empty key");
         }
         Map<String, Object> v = copy(value);
-        data.remove(key);
-        data.put(key, v);
+        byte[] line = line(Json.map("k", key, "v", v));
+        keep(key, new Kept(v, line.length));
+        List<String> gone = makeRoom(key);
         try {
-            append(Json.map("k", key, "v", v));
+            append(line);
+            gone.forEach(old -> append(deletion(old)));
         } finally {
             changed(key, v, false);
         }
+    }
+
+    /** Adds a record, or returns false when the key is taken. */
+    public synchronized boolean putIfAbsent(String key, Map<String, Object> value) {
+        if (has(key)) {
+            return false;
+        }
+        put(key, value);
+        return true;
     }
 
     /** Reads, changes and writes back one record in a single step, starting from an empty record when missing. */
@@ -207,11 +324,11 @@ public final class Collection {
     }
 
     public synchronized boolean delete(String key) {
-        if (data.remove(key) == null) {
+        if (!remove(key)) {
             return false;
         }
         try {
-            append(Json.map("k", key, "d", true));
+            append(deletion(key));
         } finally {
             changed(key, null, true);
         }
@@ -223,7 +340,7 @@ public final class Collection {
     }
 
     // A change that cannot be saved stays in memory and is saved with the next one.
-    private void append(Map<String, Object> rec) {
+    private void append(byte[] line) {
         if (closed) {
             throw new IllegalStateException("the data file " + path + " is closed; restart the server");
         }
@@ -235,13 +352,14 @@ public final class Collection {
             if (out == null) {
                 out = openForAppend();
             }
-            out.write(line(rec));
+            out.write(line);
             writes++;
+            fileBytes += line.length;
         } catch (IOException e) {
             behind = true;
             throw new UncheckedIOException(e);
         }
-        if (writes > 1000 && writes > data.size() * 4) {
+        if (isMostlyOld()) {
             try {
                 compact();
             } catch (IOException e) {
@@ -250,8 +368,17 @@ public final class Collection {
         }
     }
 
+    private boolean isMostlyOld() {
+        return writes > CLEANED_FROM_WRITES && writes > data.size() * CLEANED_AT_FACTOR
+                || fileBytes > CLEANED_FROM_BYTES && fileBytes > liveBytes * CLEANED_AT_FACTOR;
+    }
+
     private static byte[] line(Map<String, Object> rec) {
         return (Json.write(rec) + "\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] deletion(String key) {
+        return line(Json.map("k", key, "d", true));
     }
 
     private OutputStream openForAppend() throws IOException {
@@ -273,14 +400,15 @@ public final class Collection {
             throw e;
         }
         writes = data.size();
+        fileBytes = liveBytes;
         behind = false;
         out = openForAppend();
     }
 
     private void writeAll(Path tmp) throws IOException {
         try (FileOutputStream file = new FileOutputStream(tmp.toFile()); OutputStream w = new BufferedOutputStream(file)) {
-            for (Map.Entry<String, Map<String, Object>> e : data.entrySet()) {
-                w.write(line(Json.map("k", e.getKey(), "v", e.getValue())));
+            for (Map.Entry<String, Kept> e : data.entrySet()) {
+                w.write(line(Json.map("k", e.getKey(), "v", e.getValue().value())));
             }
             w.flush();
             // Without this a power cut after the move can leave an empty file.
@@ -289,7 +417,14 @@ public final class Collection {
     }
 
     public synchronized void close() throws IOException {
-        if (behind && !closed) {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        OPEN.decrementAndGet();
+        OWNED.remove(owned(path));
+        BY_DIR.get(dirKey(path)).remove(name(), this);
+        if (behind) {
             try {
                 compact();
             } catch (IOException e) {
@@ -299,15 +434,6 @@ public final class Collection {
         if (out != null) {
             out.close();
             out = null;
-        }
-        if (!closed) {
-            closed = true;
-            OPEN.decrementAndGet();
-            OWNED.remove(owned(path));
-            Map<String, Collection> m = BY_DIR.get(dirKey(path));
-            if (m != null) {
-                m.remove(name(), this);
-            }
         }
     }
 }

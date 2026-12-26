@@ -1,7 +1,8 @@
 import { btn, field, flash, h, panel, table } from "../dom.js";
+import { saveLargeFile } from "../download.js";
 import { fmtSize, fmtTime } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api, requireUploaded } from "../session.js";
+import { api, changesSaver, requireAccepted } from "../session.js";
 
 const PROFILE_TYPES = [
   ["CONNECTION", "Sent when a device connects"],
@@ -113,6 +114,10 @@ function profileSettingsPanel(base, p, files, act) {
   const onConnect = h("input", { type: "checkbox", checked: p.applyOnConnect });
   const onEnroll = h("input", { type: "checkbox", checked: p.applyOnEnrollment });
   const profileType = { TOOL: "Tool " + p.tool, ENROLLMENT: "Enrollment" }[p.type] || "Connection";
+  const save = changesSaver(
+    () => [{ active: active.checked }, { applyOnConnect: onConnect.checked }, { applyOnEnrollment: onEnroll.checked }],
+    (changes) => api("PUT", base, changes),
+  );
   return panel(
     p.name,
     h(
@@ -124,15 +129,7 @@ function profileSettingsPanel(base, p, files, act) {
           class: "fields",
           onsubmit: (e) => {
             e.preventDefault();
-            act(
-              () =>
-                api("PUT", base, {
-                  active: active.checked,
-                  applyOnConnect: onConnect.checked,
-                  applyOnEnrollment: onEnroll.checked,
-                }),
-              "Profile saved.",
-            );
+            act(save, "Profile saved.");
           },
         },
         field("Type", profileType),
@@ -147,9 +144,7 @@ function profileSettingsPanel(base, p, files, act) {
           " ",
           files.length
             ? btn("Download as data package", {
-                onclick: () => {
-                  location.href = base + "/missionpackage";
-                },
+                onclick: () => saveLargeFile(base + "/missionpackage"),
               })
             : null,
           " ",
@@ -201,14 +196,13 @@ function profileFilesPanel(base, files, act) {
             onsubmit: (e) => {
               e.preventDefault();
               const f = pick.files[0];
-              if (!f) return;
               act(async () => {
                 const r = await fetch(base + "/file?filename=" + encodeURIComponent(f.name), {
                   method: "PUT",
                   credentials: "same-origin",
                   body: f,
                 });
-                await requireUploaded(r);
+                await requireAccepted(r);
               }, "File added.");
             },
           },

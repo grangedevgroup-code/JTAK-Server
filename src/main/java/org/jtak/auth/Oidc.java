@@ -1,7 +1,10 @@
 package org.jtak.auth;
 
 import org.jtak.Config;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
+import org.jtak.util.WebCalls;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -14,7 +17,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
-import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
@@ -44,6 +46,8 @@ import java.util.regex.Pattern;
 public final class Oidc {
     private static final int MAX_TOKEN_CHARS = 16_384;
     private static final int MAX_PENDING_LOGINS = 10_000;
+    // How far the clock of the provider may differ from this server's.
+    private static final int CLOCK_DIFFERENCE_SECONDS = 60;
 
     private static final int REQUEST_TIMEOUT_SECONDS = 15;
     // Signing keys fetched within this long are not fetched again for an unknown key id.
@@ -57,15 +61,15 @@ public final class Oidc {
     private final Directory directory;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NEVER).build();
-    private final Map<String, Pending> pending = new ConcurrentHashMap<>();
-    private volatile Discovery discovery;
-    private volatile Keys keys;
+    final Map<String, Pending> pending = new ConcurrentHashMap<>();
+    volatile Discovery discovery;
+    volatile Keys keys;
 
     /** A sign-in that went to the provider and has not come back yet. */
     public record Pending(String verifier, String next, Instant expires) {
     }
 
-    record Discovery(String source, Map<String, Object> doc, String raw, Instant fetched) {
+    record Discovery(String source, Map<String, Object> doc, Instant fetched) {
     }
 
     record Keys(String source, Map<String, PublicKey> byKid, List<PublicKey> unnamed, Instant fetched) {
@@ -115,28 +119,27 @@ public final class Oidc {
         }
     }
 
-    private Map<String, Object> getJson(String url) throws IOException {
+    // Whoever answers at this address decides who signs in, so the hardened profile takes only encrypted ones.
+    private URI address(String url) throws IOException {
         URI u = URI.create(url);
-        if (!"https".equals(u.getScheme()) && !"http".equals(u.getScheme())) {
-            throw new IOException("identity provider addresses must use https");
+        boolean isAllowed = "https".equals(u.getScheme()) || "http".equals(u.getScheme()) && !config.get().hardened;
+        if (!isAllowed) {
+            throw new IOException("identity provider addresses must start with https://, unlike " + url);
         }
-        try {
-            HttpResponse<String> r =
-                    http.send(
-                            HttpRequest.newBuilder(u)
-                                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
-                                    .header("Accept", "application/json")
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofString());
-            if (r.statusCode() != 200) {
-                throw new IOException("the identity provider answered " + r.statusCode() + " for " + url);
-            }
-            return providerAnswer(r.body());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted");
+        return u;
+    }
+
+    private Map<String, Object> getJson(String url) throws IOException {
+        HttpRequest request = HttpRequest.newBuilder(address(url))
+                .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> r = WebCalls.text(http, request);
+        if (r.statusCode() != 200) {
+            throw new IOException("the identity provider answered " + r.statusCode() + " for " + url);
         }
+        return providerAnswer(r.body());
     }
 
     /** The provider's discovery document, from its issuer or a configured address, cached for ten minutes. */
@@ -153,7 +156,7 @@ public final class Oidc {
             return d.doc;
         }
         Map<String, Object> doc = getJson(url);
-        discovery = new Discovery(url, doc, Json.write(doc), Instant.now());
+        discovery = new Discovery(url, doc, Instant.now());
         return doc;
     }
 
@@ -276,7 +279,7 @@ public final class Oidc {
     }
 
     static boolean looksLikeJwt(String t) {
-        return t != null && t.length() < MAX_TOKEN_CHARS && t.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
+        return t.length() < MAX_TOKEN_CHARS && t.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
     }
 
     private static Map<String, Object> tokenPart(String encoded) throws GeneralSecurityException {
@@ -311,10 +314,10 @@ public final class Oidc {
         Map<String, Object> claims = tokenPart(parts[1]);
         long now = Instant.now().getEpochSecond();
         Object exp = claims.get("exp");
-        if (!(exp instanceof Number n) || now > n.longValue() + 60) {
+        if (!(exp instanceof Number n) || now - CLOCK_DIFFERENCE_SECONDS > n.longValue()) {
             throw new GeneralSecurityException("the token has expired");
         }
-        if (claims.get("nbf") instanceof Number nbf && now + 60 < nbf.longValue()) {
+        if (claims.get("nbf") instanceof Number nbf && now + CLOCK_DIFFERENCE_SECONDS < nbf.longValue()) {
             throw new GeneralSecurityException("the token is not valid yet");
         }
         String issuer = opt("issuer").isEmpty() ? Json.str(discover(), "issuer", "") : opt("issuer");
@@ -469,13 +472,7 @@ public final class Oidc {
         String state = random(16);
         String verifier = random(32);
         pending.put(state, new Pending(verifier, next, Instant.now().plus(LOGIN_TIME)));
-        String challenge;
-        try {
-            challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
-                    MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)));
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IOException(e);
-        }
+        String challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(Digests.sha256().digest(verifier.getBytes(StandardCharsets.US_ASCII)));
         String scope = opt("scope").isEmpty() ? "openid profile email" : opt("scope");
         String q = "response_type=code&client_id=" + enc(opt("clientId")) + "&redirect_uri=" + enc(redirectUri)
                 + "&scope=" + enc(scope) + "&state=" + enc(state) + "&code_challenge=" + enc(challenge)
@@ -506,21 +503,13 @@ public final class Oidc {
         if (!opt("clientSecret").isEmpty()) {
             form.append("&client_secret=").append(enc(Json.str(cfg(), "clientSecret", "")));
         }
-        HttpResponse<String> r;
-        try {
-            r =
-                    http.send(
-                            HttpRequest.newBuilder(URI.create(tokenUrl))
-                                    .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
-                                    .header("Content-Type", "application/x-www-form-urlencoded")
-                                    .header("Accept", "application/json")
-                                    .POST(HttpRequest.BodyPublishers.ofString(form.toString()))
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofString());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted");
-        }
+        HttpRequest request = HttpRequest.newBuilder(address(tokenUrl))
+                .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(form.toString()))
+                .build();
+        HttpResponse<String> r = WebCalls.text(http, request);
         if (r.statusCode() != 200) {
             throw new IOException("the identity provider refused the code (" + r.statusCode() + ")");
         }
@@ -543,13 +532,12 @@ public final class Oidc {
     public String openIdConfiguration(String base) {
         if (usable()) {
             try {
-                discover();
-                Discovery d = discovery;
-                if (d != null) {
-                    return d.raw;
+                Map<String, Object> found = discover();
+                if (!found.isEmpty()) {
+                    return Json.write(found);
                 }
             } catch (IOException e) {
-                LOG.fine("discovery failed: " + e.getMessage());
+                LOG.fine("discovery failed: " + Failures.reason(e));
             }
         }
         return Json.write(Json.map("issuer", base, "token_endpoint", base + "/oauth/token",

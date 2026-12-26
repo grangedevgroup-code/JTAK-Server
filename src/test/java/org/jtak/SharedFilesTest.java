@@ -152,7 +152,9 @@ class SharedFilesTest {
         String hash = r.body().substring(r.body().indexOf("hash=") + "hash=".length()).strip();
         live.get(RED, "/Marti/api/files/metadata?missionPackage=true&name=PLAN&sort=size&ascending=true", "plan.zip", hash);
         live.get(BLUE, "/Marti/api/files/metadata?missionPackage=true&name=plan", "!plan.zip");
-        live.get(RED, "/Marti/api/files/metadata?page=9&limit=1", "\"data\":[]");
+        for (String page : List.of("9&limit=1", "2000000000&limit=2")) {
+            live.get(RED, "/Marti/api/files/metadata?page=" + page, "\"data\":[]");
+        }
         live.get(RED, "/Marti/sync/missionquery?hash=" + hash, "/Marti/sync/content?hash=" + hash);
     }
 
@@ -163,5 +165,32 @@ class SharedFilesTest {
         live.expect(403, BLUE, "GET", "/api/files", null);
         live.expect(204, ADMIN, "DELETE", "/api/files/R-1", null);
         live.expect(404, ADMIN, "DELETE", "/api/files/R-1", null, "no such file");
+    }
+
+    private static String form(String partHeaders, String content) {
+        return "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--B\r\n" + partHeaders + "\r\n\r\n" + content + "\r\n--B--\r\n";
+    }
+
+    @Test
+    void theFileOfAFormIsFoundByNameOrByHavingAFileName() throws Exception {
+        String type = "multipart/form-data; boundary=B";
+        String resource = upload(BLUE, "name=map.png", type, form("Content-Disposition: form-data; name=\"resource\"\r\nContent-Type: multipart/mixed", "one"));
+        live.get(BLUE, "/Marti/sync/" + resource + "/metadata", "\"Name\":\"map.png\"", "\"MIMEType\":\"image/png\"");
+        String unnamed = upload(BLUE, "", type, form("Content-Disposition: form-data; name=\"assetfile\"", "two"));
+        live.get(BLUE, "/Marti/sync/" + unnamed + "/metadata", "\"Name\":\"" + unnamed.substring(0, 12) + "\"");
+        String other = upload(BLUE, "", type, form("Content-Disposition: form-data; name=\"other\"; filename=\"o.txt\"", "three"));
+        live.get(BLUE, "/Marti/sync/" + other + "/metadata", "\"Name\":\"o.txt\"");
+    }
+
+    @Test
+    void packagesAreCountedApart() throws Exception {
+        String count = "/Marti/api/files/metadata/count";
+        long files = Json.num(Json.parseObject(live.get(BLUE, count)), "data", -1);
+        long packages = Json.num(Json.parseObject(live.get(BLUE, count + "?missionPackage=true")), "data", -1);
+        live.server.files.record(Json.map("uid", "COUNT-1", "hash", "a".repeat(64), "name", "a.zip", "package", true, "groups", java.util.List.of("Blue")));
+        live.server.files.record(Json.map("uid", "COUNT-2", "hash", "b".repeat(64), "name", "b.txt", "groups", java.util.List.of("Blue")));
+        live.server.files.record(Json.map("uid", "COUNT-3", "hash", "c".repeat(64), "name", "c.zip", "package", true, "groups", java.util.List.of("Red")));
+        live.get(BLUE, count, "\"data\":" + (files + 2));
+        live.get(BLUE, count + "?missionPackage=true", "\"data\":" + (packages + 1));
     }
 }

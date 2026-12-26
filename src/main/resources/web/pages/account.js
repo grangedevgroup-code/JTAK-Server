@@ -4,12 +4,8 @@ import { api } from "../session.js";
 
 export async function pageAccount() {
   const info = await api("GET", "/api/me");
-  let acct = null;
-  try {
-    acct = await api("GET", "/api/account");
-  } catch (ex) {
-    acct = null;
-  }
+  // Someone whose name comes from a directory or an identity provider has no account here.
+  const acct = await api("GET", "/api/account").catch(() => null);
   const note = h("div");
   const cur = h("input", { type: "password", autocomplete: "current-password" });
   const nw = h("input", { type: "password", autocomplete: "new-password" });

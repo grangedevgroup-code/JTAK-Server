@@ -16,11 +16,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
 
 import static org.jtak.mqtt.Packets.encode;
 import static org.jtak.mqtt.Packets.str;
@@ -30,14 +32,14 @@ import static org.jtak.mqtt.Packets.u16;
 public final class MqttClient implements AutoCloseable {
     private static final int ACK_TIMEOUT_MS = 15_000;
 
-    private static final Logger LOG = Logger.getLogger(MqttClient.class.getName());
     // Standard MQTT ports without and with TLS.
     private static final int DEFAULT_PORT = 1883;
     private static final int DEFAULT_TLS_PORT = 8883;
     // Reads time out after two keep-alive periods.
     private static final int READ_TIMEOUT_MS_PER_KEEP_ALIVE_SECOND = 2000;
+    // A ping goes out twice in every keep-alive period.
+    private static final long PING_EVERY_MS_PER_KEEP_ALIVE_SECOND = 500;
     private static final int MAX_PACKET_ID = 65535;
-    private static final int ACK_WAIT_SECONDS = 20;
     private static final int KEEP_ALIVE_SECONDS = 60;
     private static final Map<Integer, String> REFUSED = Map.of(1, "unsupported protocol version", 2, "client id rejected",
             3, "server unavailable", 4, "bad user name or password", 5, "not authorized");
@@ -51,8 +53,10 @@ public final class MqttClient implements AutoCloseable {
     private final AtomicInteger nextId = new AtomicInteger();
     private final CompletableFuture<String> done = new CompletableFuture<>();
     private final int keepAlive;
+    private final int answerTimeoutMs;
 
-    private MqttClient(Socket socket, int keepAlive) throws IOException {
+    private MqttClient(Socket socket, int keepAlive, int answerTimeoutMs) throws IOException {
+        this.answerTimeoutMs = answerTimeoutMs;
         this.socket = socket;
         this.in = new BufferedInputStream(socket.getInputStream());
         this.out = socket.getOutputStream();
@@ -61,7 +65,7 @@ public final class MqttClient implements AutoCloseable {
 
     /** Connects and signs in, failing with the broker's reason when it refuses. */
     public static MqttClient connect(String url, String clientId, String user, String pass) throws IOException {
-        return connect(url, clientId, user, pass, (SSLSocketFactory) SSLSocketFactory.getDefault(), ACK_TIMEOUT_MS);
+        return connect(url, clientId, user, pass, (SSLSocketFactory) SSLSocketFactory.getDefault(), ACK_TIMEOUT_MS, KEEP_ALIVE_SECONDS);
     }
 
     // A socket that also checks that the certificate names the broker it connects to.
@@ -73,7 +77,7 @@ public final class MqttClient implements AutoCloseable {
         return s;
     }
 
-    static MqttClient connect(String url, String clientId, String user, String pass, SSLSocketFactory secure, int answerTimeoutMs)
+    static MqttClient connect(String url, String clientId, String user, String pass, SSLSocketFactory secure, int answerTimeoutMs, int keepAliveSeconds)
             throws IOException {
         URI u;
         try {
@@ -86,10 +90,10 @@ public final class MqttClient implements AutoCloseable {
         }
         if (u.getRawUserInfo() != null) {
             String[] ui = u.getRawUserInfo().split(":", 2);
-            if (user == null || user.isEmpty()) {
+            if (user.isEmpty()) {
                 user = URLDecoder.decode(ui[0], StandardCharsets.UTF_8);
             }
-            if ((pass == null || pass.isEmpty()) && ui.length > 1) {
+            if (pass.isEmpty() && ui.length > 1) {
                 pass = URLDecoder.decode(ui[1], StandardCharsets.UTF_8);
             }
         }
@@ -111,14 +115,14 @@ public final class MqttClient implements AutoCloseable {
             if (s instanceof SSLSocket ss) {
                 ss.startHandshake();
             }
-            c = new MqttClient(s, KEEP_ALIVE_SECONDS);
+            c = new MqttClient(s, keepAliveSeconds, answerTimeoutMs);
             int flags = 0x02;
             java.io.ByteArrayOutputStream payload = new java.io.ByteArrayOutputStream();
             payload.writeBytes(str(clientId));
-            if (user != null && !user.isEmpty()) {
+            if (!user.isEmpty()) {
                 flags |= 0x80;
                 payload.writeBytes(str(user));
-                if (pass != null && !pass.isEmpty()) {
+                if (!pass.isEmpty()) {
                     flags |= 0x40;
                     payload.writeBytes(str(pass));
                 }
@@ -131,7 +135,7 @@ public final class MqttClient implements AutoCloseable {
                             new byte[] {4, (byte) flags},
                             u16(c.keepAlive),
                             payload.toByteArray()));
-            Packets.Packet p = Packets.read(c.in, 1024);
+            Packets.Packet p = Packets.read(c.in, 1024, MemoryBudget.UNLIMITED);
             if (p.kind() != Packets.CONNACK || p.body().length < 2) {
                 throw new IOException("mqtt: malformed packet");
             }
@@ -145,7 +149,7 @@ public final class MqttClient implements AutoCloseable {
             throw e;
         }
         Thread.ofPlatform().daemon().name("mqtt-client").start(c::readLoop);
-        Thread.ofPlatform().daemon().name("mqtt-ping").start(c::pingLoop);
+        Thread.ofPlatform().daemon().name("mqtt-ping").start(Interruptible.loop(c::pingLoop));
         return c;
     }
 
@@ -158,12 +162,8 @@ public final class MqttClient implements AutoCloseable {
 
     private void fail(String why) {
         done.complete(why);
-        acks.values().forEach(ack -> ack.completeExceptionally(new IOException(why)));
-        try {
-            socket.close();
-        } catch (IOException e) {
-            LOG.log(Level.FINEST, "mqtt close failed", e);
-        }
+        acks.values().forEach(ack -> ack.completeExceptionally(new IOException("mqtt: the connection ended before the broker answered: " + why)));
+        Closing.quietly(socket);
     }
 
     public boolean isClosed() {
@@ -176,7 +176,7 @@ public final class MqttClient implements AutoCloseable {
     }
 
     public void subscribe(String... filters) throws IOException {
-        int id = nextId.updateAndGet(v -> v >= MAX_PACKET_ID ? 1 : v + 1);
+        int id = Math.floorMod(nextId.getAndIncrement(), MAX_PACKET_ID) + 1;
         CompletableFuture<byte[]> ack = new CompletableFuture<>();
         acks.put(id, ack);
         try {
@@ -187,19 +187,14 @@ public final class MqttClient implements AutoCloseable {
                 b.write(0);
             }
             write(encode(Packets.SUBSCRIBE, 2, b.toByteArray()));
-            byte[] codes = ack.get(ACK_WAIT_SECONDS, TimeUnit.SECONDS);
+            byte[] codes = Interruptible.answer(ack, answerTimeoutMs, TimeUnit.MILLISECONDS);
             for (int i = 0; i < codes.length; i++) {
                 if ((codes[i] & 0xff) == 0x80) {
                     throw new IOException("mqtt: subscription to " + filters[Math.min(i, filters.length - 1)] + " refused");
                 }
             }
-        } catch (java.util.concurrent.ExecutionException e) {
-            throw new IOException("mqtt: the connection ended before the broker answered: " + error());
         } catch (java.util.concurrent.TimeoutException e) {
             throw new IOException("mqtt: no acknowledgement from the broker");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted");
         } finally {
             acks.remove(id);
         }
@@ -212,23 +207,21 @@ public final class MqttClient implements AutoCloseable {
         write(Packets.publish(topic, payload));
     }
 
-    private void pingLoop() {
+    private void pingLoop() throws InterruptedException {
         try {
             while (!isClosed()) {
-                Thread.sleep(keepAlive * 500L);
+                Thread.sleep(keepAlive * PING_EVERY_MS_PER_KEEP_ALIVE_SECOND);
                 write(encode(Packets.PINGREQ, 0));
             }
         } catch (IOException e) {
-            fail(e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            fail(Failures.reason(e));
         }
     }
 
     private void readLoop() {
         try {
-            while (!isClosed()) {
-                Packets.Packet p = Packets.read(in, 1 << 20);
+            while (true) {
+                Packets.Packet p = Packets.read(in, 1 << 20, MemoryBudget.UNLIMITED);
                 switch (p.kind()) {
                     case Packets.PUBLISH -> {
                         int qos = p.flags() >> 1 & 3;

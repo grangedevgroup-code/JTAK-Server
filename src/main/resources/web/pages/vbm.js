@@ -1,5 +1,5 @@
 import { field, flash, h, panel } from "../dom.js";
-import { api } from "../session.js";
+import { api, changesSaver } from "../session.js";
 
 export async function pageVbm() {
   const cfg = await api("GET", "/vbm/api/config");
@@ -7,6 +7,19 @@ export async function pageVbm() {
   const on = h("input", { type: "checkbox", checked: cfg.vbmEnabled });
   const sipr = h("input", { type: "checkbox", checked: cfg.sipShVbmEnabled });
   const cls = h("textarea", { rows: 4, value: (cfg.classifications || []).join("\n") });
+  const save = changesSaver(
+    () => [
+      { vbmEnabled: on.checked },
+      { sipShVbmEnabled: sipr.checked },
+      {
+        classifications: cls.value
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      },
+    ],
+    (changes) => api("POST", "/vbm/api/config", changes),
+  );
   return panel(
     "VBM settings",
     h(
@@ -20,14 +33,7 @@ export async function pageVbm() {
           onsubmit: async (e) => {
             e.preventDefault();
             try {
-              await api("POST", "/vbm/api/config", {
-                vbmEnabled: on.checked,
-                sipShVbmEnabled: sipr.checked,
-                classifications: cls.value
-                  .split("\n")
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              });
+              await save();
               flash(note, "ok", "Saved.");
             } catch (ex) {
               flash(note, "error", ex.message);

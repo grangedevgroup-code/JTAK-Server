@@ -17,10 +17,12 @@ import org.junit.jupiter.api.Test;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
+import org.jtak.util.HeldMemory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -30,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Two servers federated over v2 (gRPC over HTTP/2), each with its own certificate authority. */
 class FederationV2Test {
+    private static final int LARGE_BYTES = 256 << 10;
+
     static Server c;
     static Server d;
     static int cTcp;
@@ -101,6 +105,9 @@ class FederationV2Test {
             assertNull(td.next("a-f-G-U-C", "V2-DELTA-1", 700), "Delta's own position came back through the federation");
 
             FederationTest.await(() -> d.federation.contacts("Charlie").stream().anyMatch(m -> "V2-CHARLIE-1".equals(m.get("uid"))), 5000);
+            String id = d.federation.connections().getFirst().get("federateId").toString();
+            assertEquals(java.util.List.of(true, true, true, false), java.util.stream.Stream.of(id, id.toUpperCase(java.util.Locale.ROOT).replace(':', '-'), "charlie", "Somebody else")
+                    .map(who -> d.federation.contacts(who).stream().anyMatch(m -> "V2-CHARLIE-1".equals(m.get("uid")))).toList());
             tc.socket.close();
             assertNotNull(td.next("t-x-d-d", "V2-CHARLIE-1", 5000), "Delta was not told that Charlie's client left");
         }
@@ -254,8 +261,22 @@ class FederationV2Test {
                 byte[] ok = Grpc.unary(t, "x", svc + "HealthCheck", Http2.fields("authorization", "Bearer " + token), health, 1 << 20, 5);
                 assertEquals(FigProto.SERVING, FigProto.decodeHealth(ok));
             }
+            assertUnfinishedCallCountsForPartner(h2(trustOnly(c.ca.cert()), tokenPort), "Bearer " + token);
+            assertUnfinishedCallCountsForPartner(h2(d.federationContext(List.of(c.ca.cert())), c.federation.v2Port()), "none");
         } finally {
             c.federation.config.update(x -> FedConfig.list(x, "federateCAs").clear());
+        }
+    }
+
+    private static void assertUnfinishedCallCountsForPartner(SSLSocket socket, String authorization) throws Exception {
+        try (Http2 connection = Http2.client(socket)) {
+            Http2.Stream call = connection.open(Http2.fields(":method", "POST", ":scheme", "https", ":authority", "x", ":path",
+                    "/com.atakmap.FederatedChannel/HealthCheck", "content-type", "application/grpc", "authorization", authorization), false);
+            // A message starts with a byte for its compression and four for its length.
+            byte[] unfinished = ByteBuffer.allocate(LARGE_BYTES).put((byte) 0).putInt(LARGE_BYTES).array();
+            call.sendData(unfinished, 0, unfinished.length, false);
+            HeldMemory.assertHeldBySignedIn(LARGE_BYTES);
+            call.reset(Http2.CANCEL);
         }
     }
 

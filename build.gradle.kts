@@ -82,6 +82,7 @@ tasks.test {
         excludeTags("load")
     }
     maxHeapSize = "1g"
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
     systemProperty("junit.jupiter.execution.timeout.default", "3 m")
     systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
     systemProperty("junit.jupiter.execution.timeout.threaddump.enabled", "true")

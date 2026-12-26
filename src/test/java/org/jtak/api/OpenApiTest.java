@@ -53,4 +53,12 @@ class OpenApiTest {
         Map<String, Object> version = (Map<String, Object>) ((Map<String, Object>) paths.get("/Marti/api/version")).get("get");
         assertTrue(!version.containsKey("security"), "public routes need no credentials");
     }
+
+    @Test
+    void aPathIsGroupedByTheWordAfterApi() {
+        assertEquals("missions", OpenApi.tag("/Marti/api/missions/{name}"));
+        assertEquals("files", OpenApi.tag("/files/{name}"));
+        assertEquals("own", OpenApi.tag("/own/api/{name}"), "a parameter became the name of a group");
+        assertEquals("root", OpenApi.tag("/"));
+    }
 }

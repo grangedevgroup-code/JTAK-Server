@@ -3,17 +3,19 @@ package org.jtak.http;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.EOFException;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -29,6 +31,11 @@ import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 
+import org.jtak.net.ConnectionGuard;
+import org.jtak.net.ConnectionThreads;
+import org.jtak.util.Closing;
+import org.jtak.util.MemoryBudget;
+
 /** HTTP/1.1 server with keep-alive, chunked bodies and protocol upgrades, one virtual thread per connection. */
 public final class HttpServer implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(HttpServer.class.getName());
@@ -36,11 +43,13 @@ public final class HttpServer implements AutoCloseable {
     private static final int MAX_HEADERS = 100;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
     private static final int COPY_BUFFER_BYTES = 8192;
+    // Answers up to this size are sent even when the memory for requests is used up.
+    private static final int SMALL_ANSWER_BYTES = 64 * 1024;
     private static final int HEADER_START_CHARS = 256;
     // After an early reply, the rest of the request is read and dropped for this long so the client sees the reply.
     private static final int DRAIN_TIMEOUT_MS = 2000;
+    private static final Duration DRAIN_LIMIT = Duration.ofSeconds(10);
     private static final int IDLE_TIMEOUT_MS = 60_000;
-    private static final ThreadLocal<Socket> CURRENT = new ThreadLocal<>();
 
     /** How a listener treats client certificates. */
     public enum ClientAuth { NONE, WANT, NEED }
@@ -49,11 +58,11 @@ public final class HttpServer implements AutoCloseable {
     private final Function<Request, Response> handler;
     private final LongSupplier maxBody;
     private final boolean secure;
-    private final org.jtak.net.ConnectionGuard guard;
+    private final ConnectionGuard guard;
     private volatile boolean running = true;
 
     private HttpServer(ServerSocket server, Function<Request, Response> handler, LongSupplier maxBody,
-                       boolean secure, org.jtak.net.ConnectionGuard guard) {
+                       boolean secure, ConnectionGuard guard) {
         this.server = server;
         this.guard = guard;
         this.handler = handler;
@@ -62,7 +71,7 @@ public final class HttpServer implements AutoCloseable {
     }
 
     public static HttpServer plain(String bind, int port, Function<Request, Response> handler, LongSupplier maxBody,
-                                   org.jtak.net.ConnectionGuard guard) throws IOException {
+                                   ConnectionGuard guard) throws IOException {
         ServerSocket s = new ServerSocket();
         s.setReuseAddress(true);
         org.jtak.net.Ports.bind(s, new InetSocketAddress(bind, port), org.jtak.net.Ports.BACKLOG, "HTTP");
@@ -71,7 +80,7 @@ public final class HttpServer implements AutoCloseable {
 
     public static HttpServer tls(String bind, int port, SSLContext ctx, ClientAuth auth,
                                  Function<Request, Response> handler, LongSupplier maxBody,
-                                 org.jtak.net.ConnectionGuard guard) throws IOException {
+                                 ConnectionGuard guard) throws IOException {
         SSLServerSocket s = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
         s.setReuseAddress(true);
         s.setEnabledProtocols(org.jtak.net.Tls.PROTOCOLS);
@@ -90,32 +99,28 @@ public final class HttpServer implements AutoCloseable {
 
     public void start() {
         Thread.ofVirtual().name("http-accept-" + port()).start(
-                () -> guard.accept(server, "HTTP port " + port(), Thread.ofVirtual().name("http-conn"), this::serve));
+                () -> guard.accept(server, "HTTP port " + port(), ConnectionThreads.named("http-conn"), this::serve));
     }
 
     private void serve(Socket s) {
-        CURRENT.set(s);
-        try (s) {
+        try (MemoryBudget.Holding memory = MemoryBudget.SERVER.holdingOfStranger(() -> cutOff(s))) {
             s.setSoTimeout(IDLE_TIMEOUT_MS);
             s.setTcpNoDelay(true);
             X509Certificate cert = null;
             if (s instanceof SSLSocket ssl) {
                 ssl.startHandshake();
                 try {
-                    Certificate[] chain = ssl.getSession().getPeerCertificates();
-                    if (chain.length > 0 && chain[0] instanceof X509Certificate x) {
-                        cert = x;
-                    }
+                    cert = (X509Certificate) ssl.getSession().getPeerCertificates()[0];
                 } catch (SSLPeerUnverifiedException e) {
                     cert = null;
                 }
             }
-            InputStream in = new BufferedInputStream(s.getInputStream(), 16 * 1024);
-            OutputStream out = new BufferedOutputStream(s.getOutputStream(), 32 * 1024);
+            InputStream in = new BufferedInputStream(s.getInputStream(), ConnectionGuard.BUFFER_BYTES);
+            OutputStream out = new BufferedOutputStream(guard.limited(s, s.getOutputStream()), ConnectionGuard.BUFFER_BYTES);
             String remote = s.getInetAddress().getHostAddress();
             while (running) {
-                if (!handleOne(s, in, out, remote, cert)) {
-                    lingerClose(s, in, out);
+                if (!handleOne(s, in, out, remote, cert, memory)) {
+                    lingerClose(s, in, out, DRAIN_LIMIT);
                     return;
                 }
                 guard.expect(s);
@@ -124,11 +129,74 @@ public final class HttpServer implements AutoCloseable {
             LOG.log(Level.FINEST, "HTTP connection closed", e);
         } catch (IOException e) {
             LOG.log(Level.FINE, "HTTP connection failed", e);
+        } finally {
+            Closing.quietly(s);
         }
     }
 
+    private static void writeBody(Response r, HeadedStream out, boolean chunked, long length) throws IOException {
+        if (chunked) {
+            ChunkedOutputStream chunks = new ChunkedOutputStream(out);
+            r.writer.write(chunks);
+            chunks.finish();
+        } else {
+            Response.CountingStream sent = new Response.CountingStream(out);
+            r.writer.write(sent);
+            if (length >= 0 && sent.bytes != length) {
+                throw new EOFException("the content changed while it was sent");
+            }
+        }
+        out.begin();
+        out.flush();
+    }
+
+    /** Sends the head of an answer with the first bytes of the body, so that an early refusal can still be answered. */
+    private static final class HeadedStream extends FilterOutputStream {
+        private byte[] head;
+
+        HeadedStream(byte[] head, OutputStream out) {
+            super(out);
+            this.head = head;
+        }
+
+        boolean hasBegun() {
+            return head == null;
+        }
+
+        void begin() throws IOException {
+            if (head != null) {
+                byte[] first = head;
+                head = null;
+                out.write(first);
+            }
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            begin();
+            out.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int offset, int length) throws IOException {
+            begin();
+            out.write(b, offset, length);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            begin();
+            out.flush();
+        }
+    }
+
+    private static void cutOff(Socket s) {
+        LOG.warning("closing a web connection because it needs too long for a large request while memory is short: " + s.getRemoteSocketAddress());
+        Closing.quietly(s);
+    }
+
     /** Sends the buffered reply, then drains the request briefly so the client sees the reply and not a reset. */
-    private static void lingerClose(Socket s, InputStream in, OutputStream out) {
+    static void lingerClose(Socket s, InputStream in, OutputStream out, Duration limit) {
         if (s instanceof SSLSocket) {
             return;
         }
@@ -136,19 +204,34 @@ public final class HttpServer implements AutoCloseable {
             out.flush();
             s.shutdownOutput();
             s.setSoTimeout(DRAIN_TIMEOUT_MS);
-            byte[] buf = new byte[COPY_BUFFER_BYTES];
-            long left = 1 << 20;
-            int n;
-            while (left > 0 && (n = in.read(buf)) > 0) {
-                left -= n;
-            }
+            passOver(in, 1 << 20, limit);
         } catch (IOException e) {
             LOG.log(Level.FINEST, "HTTP linger ended", e);
         }
     }
 
+    private static void passOver(InputStream in, long most, Duration limit) throws IOException {
+        byte[] buf = new byte[COPY_BUFFER_BYTES];
+        long left = most;
+        long end = System.nanoTime() + limit.toNanos();
+        int n;
+        while (left > 0 && end - System.nanoTime() > 0 && (n = in.read(buf)) > 0) {
+            left -= n;
+        }
+    }
+
+    /** Reads the rest of what was refused already, because closing sooner would take the reason from a client that still sends. */
+    private static void passOverRest(Socket s, InputStream rest) {
+        try {
+            s.setSoTimeout(DRAIN_TIMEOUT_MS);
+            passOver(rest, Long.MAX_VALUE, DRAIN_LIMIT);
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.FINEST, "a refused client stopped sending", e);
+        }
+    }
+
     /** Reads one request and writes its response, returning whether the connection stays open. */
-    private boolean handleOne(Socket s, InputStream in, OutputStream out, String remote, X509Certificate cert)
+    private boolean handleOne(Socket s, InputStream in, OutputStream out, String remote, X509Certificate cert, MemoryBudget.Holding memory)
             throws IOException {
         int localPort = s.getLocalPort();
         String line = readLine(in, true);
@@ -173,9 +256,6 @@ public final class HttpServer implements AutoCloseable {
         int total = 0;
         while (true) {
             String h = readLine(in, false);
-            if (h == null) {
-                return false;
-            }
             if (h.isEmpty()) {
                 break;
             }
@@ -194,6 +274,7 @@ public final class HttpServer implements AutoCloseable {
             headers.merge(k, v, (a, b) -> k.equals("cookie") ? a + "; " + b : a + ", " + b);
         }
         guard.ready(s);
+        guard.heardFrom(s);
         if (!target.startsWith("/")) {
             writeSimple(out, 400, "bad request target");
             return false;
@@ -234,7 +315,11 @@ public final class HttpServer implements AutoCloseable {
         Request req;
         try {
             req = new Request(method, target, headers, remote, cert, localPort, secure, body, length,
-                    maxBody.getAsLong());
+                    maxBody.getAsLong(), memory);
+            req.onSignedIn = () -> {
+                guard.signedIn(s);
+                memory.signedIn();
+            };
             resp = handler.apply(req);
         } catch (HttpException e) {
             resp = Response.text(e.status, e.getMessage());
@@ -251,15 +336,27 @@ public final class HttpServer implements AutoCloseable {
         if (!drained) {
             keepAlive = false;
         }
-        writeResponse(out, method, resp, keepAlive);
-        if (resp.upgrade != null && resp.status == 101) {
+        if (resp.body.length > SMALL_ANSWER_BYTES && !memory.tryResize(resp.body.length)) {
+            resp = Response.text(503, "the server has no memory left for this answer; try again later or give the server more memory");
+        }
+        boolean mayChunk = !http10;
+        keepAlive &= mayChunk || resp.writer == null;
+        writeResponse(out, method, resp, keepAlive, mayChunk);
+        memory.resize(0);
+        if (resp.upgrade != null) {
             out.flush();
-            Socket sock = CURRENT.get();
-            if (sock != null) {
-                sock.setSoTimeout(0);
+            s.setSoTimeout(0);
+            try {
+                resp.upgrade.run(s, in, out);
+            } catch (IOException e) {
+                LOG.log(Level.FINEST, "a WebSocket ended early", e);
+                passOverRest(s, in);
             }
-            resp.upgrade.run(in, out);
             return false;
+        }
+        if (!drained) {
+            out.flush();
+            passOverRest(s, body);
         }
         return keepAlive && req != null;
     }
@@ -300,15 +397,15 @@ public final class HttpServer implements AutoCloseable {
 
     private static final DateTimeFormatter DATE = DateTimeFormatter.RFC_1123_DATE_TIME;
 
-    private void writeResponse(OutputStream out, String method, Response r, boolean keepAlive) throws IOException {
+    private void writeResponse(OutputStream out, String method, Response r, boolean keepAlive, boolean mayChunk) throws IOException {
         StringBuilder h = new StringBuilder(HEADER_START_CHARS);
         h.append("HTTP/1.1 ").append(r.status).append(' ').append(reason(r.status)).append("\r\n");
         h.append("Date: ").append(DATE.format(ZonedDateTime.now(ZoneOffset.UTC))).append("\r\n");
         h.append("Server: JTAK\r\n");
-        boolean noBody = method.equals("HEAD") || r.status == 204 || r.status == 304 || r.status == 101
-                || r.status < 200;
+        boolean isBodiless = r.status == 101 || r.status == 204 || r.status == 304;
+        boolean noBody = isBodiless || method.equals("HEAD");
         long len = r.length();
-        boolean chunked = len < 0 && !noBody;
+        boolean chunked = len < 0 && !noBody && mayChunk;
         for (Map.Entry<String, String> e : r.headers.entrySet()) {
             String v = e.getValue().replace("\r", "").replace("\n", "");
             h.append(e.getKey()).append(": ").append(v).append("\r\n");
@@ -322,36 +419,42 @@ public final class HttpServer implements AutoCloseable {
         if (r.status != 101) {
             if (chunked) {
                 h.append("Transfer-Encoding: chunked\r\n");
-            } else if (len >= 0 && !(r.status == 204 || r.status == 304 || r.status < 200)) {
+            } else if (len >= 0 && !isBodiless) {
                 h.append("Content-Length: ").append(len).append("\r\n");
             }
             h.append(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
         }
         h.append("\r\n");
-        out.write(h.toString().getBytes(StandardCharsets.ISO_8859_1));
+        byte[] head = h.toString().getBytes(StandardCharsets.ISO_8859_1);
+        if (r.writer != null && !noBody) {
+            HeadedStream headed = new HeadedStream(head, out);
+            try {
+                writeBody(r, headed, chunked, len);
+            } catch (HttpException | UncheckedIOException e) {
+                LOG.warning("could not finish an answer: " + e.getMessage());
+                if (headed.hasBegun()) {
+                    throw new IOException(e.getMessage(), e);
+                }
+                writeResponse(out, method, Response.text(e instanceof HttpException refused ? refused.status : 500, e.getMessage()), keepAlive, mayChunk);
+            }
+            return;
+        }
+        out.write(head);
         if (!noBody) {
-            if (r.writer != null) {
-                ChunkedOutputStream co = new ChunkedOutputStream(out);
-                r.writer.write(co);
-                co.finish();
-            } else if (r.file != null) {
+            if (r.file != null) {
                 try (InputStream fin = Files.newInputStream(r.file)) {
                     if (r.fileOffset > 0) {
                         fin.skipNBytes(r.fileOffset);
                     }
-                    if (r.fileLength >= 0) {
-                        long left = r.fileLength;
-                        byte[] buf = new byte[64 * 1024];
-                        while (left > 0) {
-                            int n = fin.read(buf, 0, (int) Math.min(buf.length, left));
-                            if (n < 0) {
-                                break;
-                            }
-                            out.write(buf, 0, n);
-                            left -= n;
+                    byte[] buf = new byte[COPY_BUFFER_BYTES];
+                    long left = len;
+                    while (left > 0) {
+                        int n = fin.read(buf, 0, (int) Math.min(buf.length, left));
+                        if (n < 0) {
+                            throw new EOFException("the file became shorter while it was sent");
                         }
-                    } else {
-                        fin.transferTo(out);
+                        out.write(buf, 0, n);
+                        left -= n;
                     }
                 }
             } else {

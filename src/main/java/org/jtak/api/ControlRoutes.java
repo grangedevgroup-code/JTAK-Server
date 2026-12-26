@@ -5,11 +5,13 @@ import org.jtak.agent.ReleaseSignature;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.PublicKey;
 import java.util.Map;
 import java.util.logging.Logger;
 
@@ -21,9 +23,12 @@ final class ControlRoutes {
     private static final long MAX_UPDATE_BYTES = 512L << 20;
     private static final String SIGNATURE_HEADER = "X-JTAK-Signature";
     private final Api api;
+    private final PublicKey releaseKey;
 
-    ControlRoutes(Api api) {
+    /** Takes programs signed with the given key. */
+    ControlRoutes(Api api, PublicKey releaseKey) {
         this.api = api;
+        this.releaseKey = releaseKey;
     }
 
     void register(Router r) {
@@ -49,7 +54,7 @@ final class ControlRoutes {
         Map<String, Object> body;
         try {
             body = Json.parseObject(new String(q.body(64 << 10), StandardCharsets.UTF_8));
-        } catch (Json.ParseException | ClassCastException e) {
+        } catch (Json.ParseException e) {
             return error(400, "expected an action");
         }
         String action = Json.str(body, "action", "");
@@ -74,7 +79,7 @@ final class ControlRoutes {
             LOG.info(by + " asked for " + action);
             return Response.json(202, Json.map("id", id, "action", action));
         } catch (IOException e) {
-            return error(503, "could not reach server control: " + e.getMessage());
+            return error(503, "could not reach server control: " + Failures.reason(e));
         }
     }
 
@@ -91,7 +96,7 @@ final class ControlRoutes {
         try {
             name = api.server.agentFiles.stage(SyncRoutes.openUpload(q).in(), MAX_UPDATE_BYTES);
         } catch (IOException e) {
-            return error(400, e.getMessage());
+            return error(400, Failures.reason(e));
         }
         var staged = api.server.agentFiles.staged().resolve(name);
         String version = Agent.jarVersion(staged);
@@ -101,15 +106,12 @@ final class ControlRoutes {
         }
         String sha = name.replace(".jar", "");
         String signature = q.header(SIGNATURE_HEADER);
-        if (signature == null || !ReleaseSignature.valid(ReleaseSignature.releaseKey(), version, sha, signature)) {
+        if (signature == null || !ReleaseSignature.valid(releaseKey, version, sha, signature)) {
             Files.deleteIfExists(staged);
             return error(400, "that program is not signed with the JTAK release key. Choose " + ReleaseSignature.programName(version)
                     + " and its .sig file from the release, or run jtak update FILE.jar as an administrator for your own build");
         }
-        Response r = enqueue("update", Json.map("file", name, "sha256", sha, "version", version, "signature", signature), Api.who(q).name());
-        if (r.status == 202) {
-            LOG.info("update to " + version + " staged");
-        }
-        return r;
+        LOG.info("update to " + version + " staged");
+        return enqueue("update", Json.map("file", name, "sha256", sha, "version", version, "signature", signature), Api.who(q).name());
     }
 }

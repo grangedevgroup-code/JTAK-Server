@@ -1,6 +1,12 @@
 package org.jtak;
 
+import org.jtak.auth.Identity;
+import org.jtak.core.Client;
+import org.jtak.core.Message;
+import org.jtak.cot.CotEvent;
 import org.jtak.store.DataFolderLock;
+import org.jtak.store.Restore;
+import org.jtak.util.Json;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -10,13 +16,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -49,6 +58,25 @@ class DataFolderTest {
         c.httpsPort = 0;
         c.enrollPort = 0;
         c.save(dir.resolve("config.json"));
+    }
+
+    /** Partners and cluster nodes know a server by its id, so settings written by hand without one must not change it each time. */
+    @Test
+    void aServerKeepsItsIdWhenItsSettingsNameNone(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        Path file = dir.resolve("config.json");
+        Map<String, Object> settings = org.jtak.util.Json.parseObject(Files.readString(file));
+        settings.remove("nodeId");
+        settings.put("name", "By hand");
+        Files.writeString(file, org.jtak.util.Json.write(settings));
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            try (Server server = new Server(dir, "test")) {
+                ids.add(server.config().nodeId);
+                assertEquals("By hand", server.config().name);
+            }
+        }
+        assertEquals(ids.get(0), ids.get(1));
     }
 
     private record Cli(int code, String output) {
@@ -117,6 +145,87 @@ class DataFolderTest {
     }
 
     @Test
+    void onlyAlertsNobodyCancelledGoOnAfterARestart(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        try (Server s = new Server(dir, "test")) {
+            s.broker.publish(blueAlert("HURT-9-1-1", "b-a-o-tbl"));
+            s.broker.publish(blueAlert("SAFE-9-1-1", "b-a-o-tbl"));
+            s.broker.publish(blueAlert("SAFE-9-1-1", "b-a-o-can"));
+        }
+        try (Server s = new Server(dir, "test")) {
+            assertEquals(List.of("HURT-9-1-1"), s.broker.repeating().stream().map(m -> m.event.uid).toList());
+            assertEquals(Set.of("Blue"), s.broker.repeating().iterator().next().groups);
+            s.broker.publish(blueAlert("HURT-9-1-1", "b-a-o-can"));
+        }
+        try (Server s = new Server(dir, "test")) {
+            assertTrue(s.broker.repeating().isEmpty(), "a cancelled alert came back");
+        }
+    }
+
+    @Test
+    void anAlertForOnePersonStaysPrivateAfterARestart(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        Set<String> readers;
+        try (Server s = new Server(dir, "test")) {
+            Message alert = blueAlert("QUIET-9-1-1", "b-a-o-tbl");
+            alert.event.detail.add("marti").add("dest").attr("uid", "MEDIC");
+            s.broker.publish(alert);
+            readers = s.broker.repeating().iterator().next().readers();
+        }
+        assertNotNull(readers, "the alert was not limited to the person it named");
+        try (Server s = new Server(dir, "test")) {
+            assertEquals(readers, s.broker.repeating().iterator().next().readers());
+        }
+    }
+
+    /** Who has a callsign is only known while that device is connected. */
+    @Test
+    void somebodyNamedByCallsignCanEndTheAlertAfterARestart(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        Identity medic = new Identity("medic", false, Set.of("Blue"), Set.of("Blue"), "tcp");
+        Identity other = new Identity("other", false, Set.of("Blue"), Set.of("Blue"), "tcp");
+        try (Server s = new Server(dir, "test")) {
+            Client device = new Client("tcp", "test", medic, new Unread(), 10);
+            assertTrue(s.broker.register(device));
+            CotEvent position = CotEvent.create("MEDIC-1", "a-f-G-U-C", 60);
+            position.detail.add("contact").attr("callsign", "MEDIC").attr("endpoint", "*:-1:stcp");
+            s.broker.receive(device, position);
+            Message alert = blueAlert("CALL-9-1-1", "b-a-o-tbl");
+            alert.event.detail.add("marti").add("dest").attr("callsign", "MEDIC");
+            s.broker.publish(alert);
+            assertTrue(s.broker.repeating().iterator().next().visibleTo(medic));
+        }
+        try (Server s = new Server(dir, "test")) {
+            assertFalse(s.broker.cancelRepeat("CALL-9-1-1", other), "somebody the alert did not name ended it");
+            assertTrue(s.broker.cancelRepeat("CALL-9-1-1", medic), "the person the alert named cannot end it any more");
+        }
+    }
+
+    /** A device whose messages nobody looks at. */
+    private static final class Unread implements Client.Sink {
+        @Override
+        public void write(byte[] data, boolean protobuf) {
+            assertTrue(data.length > 0);
+        }
+
+        @Override
+        public void flush() {
+            // Nothing is held back.
+        }
+
+        @Override
+        public void close() {
+            // Nothing is open.
+        }
+    }
+
+    private static Message blueAlert(String uid, String type) {
+        CotEvent e = CotEvent.create(uid, type, 10);
+        e.detail.add("emergency").attr("type", "911 Alert");
+        return new Message(e, null, Set.of("Blue"));
+    }
+
+    @Test
     void aServerThatFailsToOpenLetsGoOfTheFolder(@TempDir Path dir) throws Exception {
         Files.writeString(dir.resolve("config.json"), "{ not json");
         assertThrows(RuntimeException.class, () -> new Server(dir, "test"));
@@ -144,6 +253,97 @@ class DataFolderTest {
             assertNotNull(s.directory.user("carol"), "a change the server made after the command was lost");
         }
         assertEquals(List.of(), leftoverRequests(dir));
+    }
+
+    private static Path backupOf(Path data, Path file) throws IOException {
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(file)); Stream<Path> all = Files.walk(data)) {
+            for (Path each : all.filter(Files::isRegularFile).filter(f -> !f.endsWith(DataFolderLock.FILE_NAME)).toList()) {
+                zip.putNextEntry(Restore.entry(each, data.relativize(each).toString().replace('\\', '/')));
+                Files.copy(each, zip);
+            }
+        }
+        return file;
+    }
+
+    @Test
+    void theRestoreCommandBringsBackTheAccountsOfTheBackup(@TempDir Path folder) throws Exception {
+        Path dir = Files.createDirectory(folder.resolve("data"));
+        quietConfig(dir);
+        try (Server s = new Server(dir, "test")) {
+            s.directory.putUser("bob", OLD_PASSWORD, false, List.of("Blue"), List.of("Blue"));
+        }
+        Path backup = backupOf(dir, folder.resolve("backup.zip"));
+        try (Server s = new Server(dir, "test")) {
+            s.directory.deleteUser("bob");
+            s.directory.putUser("carol", OLD_PASSWORD, false, List.of("Red"), List.of("Red"));
+        }
+        assertEquals(1, jtak(dir, "restore", folder.resolve("missing.zip").toString()).code());
+        assertEquals(2, jtak(dir, "restore").code());
+        Cli restore = jtak(dir, "restore", backup.toString());
+        assertTrue(restore.output().contains("takes effect when JTAK Server starts"), restore.output());
+        Process server = startJtak(dir);
+        try {
+            Cli users = jtak(dir, "user", "list");
+            assertEquals(0, users.code(), users.output());
+        } finally {
+            server.destroy();
+            assertTrue(server.waitFor(CLI_TIMEOUT_SECONDS, TimeUnit.SECONDS), "the server did not stop");
+        }
+        try (Server s = new Server(dir, "test")) {
+            assertNotNull(s.directory.authenticate("bob", OLD_PASSWORD), "the account of the backup is missing");
+            assertNull(s.directory.user("carol"), "an account made after the backup is still there");
+        }
+    }
+
+    @Test
+    void aDataFolderOfAnotherAccountIsExplained(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        Files.createDirectories(dir.resolve("db"));
+        try (LockedFolder locked = LockedFolder.readOnly(dir.resolve("db"))) {
+            Cli run = jtak(dir, "run");
+            assertEquals(1, run.code(), run.output());
+            assertTrue(run.output().contains("may not change " + dir.resolve("db")), locked + " " + run.output());
+            assertTrue(run.output().contains("Make it the owner"), run.output());
+        }
+        try (LockedFolder locked = LockedFolder.closed(dir)) {
+            Cli run = jtak(dir, "run");
+            assertEquals(1, run.code(), run.output());
+            assertTrue(run.output().contains("may not change " + dir + ","), locked + " " + run.output());
+        }
+    }
+
+    // Answers one command in place of the server, as a program that took over the server's account could.
+    private static Cli answered(Path dir, Map<String, Object> answer, String... args) throws Exception {
+        try (DataFolderLock lock = DataFolderLock.acquire(dir)) {
+            Process command = startJtak(dir, args);
+            String id = Json.str(Json.parseObject(waitingRequest(dir, command)), "id", "");
+            Files.delete(AdminRequests.requests(dir).resolve(id + ".json"));
+            Path unfinished = Files.writeString(AdminRequests.results(dir).resolve(id + ".part"), Json.write(answer));
+            Files.move(unfinished, AdminRequests.results(dir).resolve(id + ".json"));
+            Cli result = finish(command);
+            assertFalse(DataFolderLock.isFree(dir), "the test lost " + lock);
+            return result;
+        }
+    }
+
+    /** An administrator may run the command as root, and the answer comes from an account with fewer rights. */
+    @Test
+    void anAnswerOnlyFillsTheFileTheCommandAskedFor(@TempDir Path folder) throws Exception {
+        Path dir = Files.createDirectory(folder.resolve("data"));
+        quietConfig(dir);
+        Path wanted = folder.resolve("wanted.zip");
+        Path other = folder.resolve("other");
+        String content = Base64.getEncoder().encodeToString("planted".getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> planted = Json.map("code", 0, "files", Json.map(other.toString(), content));
+        for (List<String> command : List.of(List.of("user", "list"), List.of("init"), List.of("package", "tcp", "--out", wanted.toString()))) {
+            Cli run = answered(dir, planted, command.toArray(String[]::new));
+            assertFalse(Files.exists(other), command + " wrote a file nobody asked for");
+            assertEquals(1, run.code(), run.output());
+            assertTrue(run.output().contains("did not ask for"), run.output());
+        }
+        Cli run = answered(dir, Json.map("code", 0, "files", Json.map(wanted.toString(), content)), "package", "tcp", "--out", wanted.toString());
+        assertEquals(0, run.code(), run.output());
+        assertEquals("planted", Files.readString(wanted));
     }
 
     @Test
@@ -264,6 +464,14 @@ class DataFolderTest {
         try (Server s = new Server(dir, "test")) {
             assertNotNull(s.directory.user("admin"), "the stopped server lost the account it made");
         }
+        Process again = startJtak(dir);
+        try (java.io.BufferedReader printed = again.inputReader(StandardCharsets.UTF_8)) {
+            assertFalse(readUntil(printed, "started: tcp=0").contains("created user admin"), "a second start made the account again");
+            again.destroy();
+            assertTrue(again.waitFor(CLI_TIMEOUT_SECONDS, TimeUnit.SECONDS), "the server did not stop");
+        } finally {
+            again.destroyForcibly();
+        }
     }
 
     @Test
@@ -276,6 +484,19 @@ class DataFolderTest {
             Cli ended = jtak(dir, "run");
             assertTrue(ended.code() != 0, ended.output());
             assertTrue(ended.output().contains(String.valueOf(taken.getLocalPort())), ended.output());
+        }
+    }
+
+    @Test
+    void commandsThatMakeNoSenseSaySo(@TempDir Path dir) throws Exception {
+        quietConfig(dir);
+        AdminCommands.Result unknown = Main.adminResult(dir, "dance", List.of("dance"), Map.of(), List.of());
+        assertEquals(List.of(2, "unknown command dance"), List.of(unknown.code(), unknown.err().strip()));
+        AdminCommands.Result nameless = Main.adminResult(dir, "user", List.of("user", "add"), Map.of(), List.of());
+        assertEquals(List.of(2, "user add needs a name"), List.of(nameless.code(), nameless.err().strip()));
+        for (List<String> words : List.of(List.of("users"), List.of("users", "export", "x"), List.of("users", "import", "x"))) {
+            AdminCommands.Result usage = Main.adminResult(dir, "users", words, Map.of(), List.of());
+            assertEquals(List.of(2, Main.USAGE), List.of(usage.code(), usage.err()));
         }
     }
 }

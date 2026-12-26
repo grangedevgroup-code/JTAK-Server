@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Converts CoT events to and from TAK protocol version 1 messages. */
 public final class TakProto {
@@ -105,6 +106,9 @@ public final class TakProto {
             "takv", Set.of("device", "platform", "os", "version"),
             "track", Set.of("speed", "course"));
 
+    // A whole number without leading zeros, of at most nine digits so that it fits the 32-bit battery field.
+    private static final Pattern BATTERY_LEVEL = Pattern.compile("0|[1-9][0-9]{0,8}");
+
     /** True when an element fits its protobuf form with nothing lost. */
     private static boolean structured(Xml el) {
         Set<String> allowed = STRUCTURED.get(el.name);
@@ -115,27 +119,13 @@ public final class TakProto {
             return false;
         }
         if (el.name.equals("status")) {
-            return isUint(el.attr("battery"));
+            return BATTERY_LEVEL.matcher(el.attr("battery")).matches();
         }
         if (el.name.equals("track")) {
             return isNum(el.attr("speed")) && isNum(el.attr("course"));
         }
-        if (el.name.equals("contact")) {
-            return el.attrs.containsKey("callsign");
-        }
-        return true;
-    }
-
-    private static boolean isUint(String s) {
-        if (s.isEmpty() || s.length() > 9) {
-            return false;
-        }
-        for (int k = 0; k < s.length(); k++) {
-            if (!Character.isDigit(s.charAt(k))) {
-                return false;
-            }
-        }
-        return true;
+        boolean isNamed = !el.name.equals("contact") || el.attrs.containsKey("callsign");
+        return isNamed && el.attrs.values().stream().noneMatch(String::isEmpty);
     }
 
     private static boolean isNum(String s) {
@@ -184,48 +174,37 @@ public final class TakProto {
         d.str(DetailField.XML, xml.toString());
         Xml contact = typed.get("contact");
         if (contact != null) {
-            d.msg(
-                    DetailField.CONTACT,
-                    new Wire.Writer()
-                            .str(ContactField.ENDPOINT, contact.attr("endpoint"))
-                            .str(ContactField.CALLSIGN, contact.attr("callsign")));
+            present(d, DetailField.CONTACT, new Wire.Writer().str(ContactField.ENDPOINT, contact.attr("endpoint")).str(ContactField.CALLSIGN, contact.attr("callsign")));
         }
         Xml group = typed.get("__group");
         if (group != null) {
-            d.msg(
-                    DetailField.GROUP,
-                    new Wire.Writer()
-                            .str(GroupField.NAME, group.attr("name"))
-                            .str(GroupField.ROLE, group.attr("role")));
+            present(d, DetailField.GROUP, new Wire.Writer().str(GroupField.NAME, group.attr("name")).str(GroupField.ROLE, group.attr("role")));
         }
         Xml precision = typed.get("precisionlocation");
         if (precision != null) {
-            d.msg(
-                    DetailField.PRECISION_LOCATION,
-                    new Wire.Writer()
-                            .str(PrecisionField.GEOPOINT_SOURCE, precision.attr("geopointsrc"))
-                            .str(PrecisionField.ALTITUDE_SOURCE, precision.attr("altsrc")));
+            present(d, DetailField.PRECISION_LOCATION, new Wire.Writer().str(PrecisionField.GEOPOINT_SOURCE, precision.attr("geopointsrc"))
+                    .str(PrecisionField.ALTITUDE_SOURCE, precision.attr("altsrc")));
         }
         Xml status = typed.get("status");
         if (status != null) {
-            d.msg(DetailField.STATUS, new Wire.Writer().uint(StatusField.BATTERY, Long.parseLong(status.attr("battery"))));
+            present(d, DetailField.STATUS, new Wire.Writer().uint(StatusField.BATTERY, Long.parseLong(status.attr("battery"))));
         }
         Xml takv = typed.get("takv");
         if (takv != null) {
-            d.msg(
-                    DetailField.TAKV,
-                    new Wire.Writer()
-                            .str(TakvField.DEVICE, takv.attr("device"))
-                            .str(TakvField.PLATFORM, takv.attr("platform"))
-                            .str(TakvField.OS, takv.attr("os"))
-                            .str(TakvField.VERSION, takv.attr("version")));
+            present(d, DetailField.TAKV, new Wire.Writer().str(TakvField.DEVICE, takv.attr("device")).str(TakvField.PLATFORM, takv.attr("platform"))
+                    .str(TakvField.OS, takv.attr("os")).str(TakvField.VERSION, takv.attr("version")));
         }
         Xml track = typed.get("track");
         if (track != null) {
-            d.msg(DetailField.TRACK, new Wire.Writer().dbl(TrackField.SPEED, Double.parseDouble(track.attr("speed")))
+            present(d, DetailField.TRACK, new Wire.Writer().dbl(TrackField.SPEED, Double.parseDouble(track.attr("speed")))
                     .dbl(TrackField.COURSE, Double.parseDouble(track.attr("course"))));
         }
         return d;
+    }
+
+    // Writes a detail even when all its values are zero or empty, because its presence says something too.
+    private static void present(Wire.Writer detail, int field, Wire.Writer values) {
+        detail.bytes(field, values.toByteArray());
     }
 
     /** Encodes a TakControl-only message. */
@@ -371,7 +350,7 @@ public final class TakProto {
     private static Xml strings(Wire.Reader r, String name, String... fields) {
         String[] vals = new String[fields.length];
         while (r.next()) {
-            if (r.field >= 1 && r.field <= fields.length && r.wireType == Wire.BYTES) {
+            if (r.field <= fields.length && r.wireType == Wire.BYTES) {
                 vals[r.field - 1] = r.string();
             } else {
                 r.skip();

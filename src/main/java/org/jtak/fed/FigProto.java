@@ -153,7 +153,7 @@ public final class FigProto {
     public static byte[] encodeBlob(Blob blob) {
         Wire.Writer w = new Wire.Writer();
         w.uint(1, blob.type());
-        if (blob.data() != null && blob.data().length > 0) {
+        if (blob.data().length > 0) {
             w.bytes(2, blob.data());
         }
         w.str(3, blob.filename());

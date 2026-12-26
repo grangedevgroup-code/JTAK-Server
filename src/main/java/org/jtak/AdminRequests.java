@@ -2,6 +2,7 @@ package org.jtak;
 
 import org.jtak.store.DataFolderLock;
 import org.jtak.util.Json;
+import org.jtak.util.PrivateFiles;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -11,8 +12,6 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.nio.file.attribute.UserPrincipal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -28,7 +27,7 @@ import java.util.logging.Logger;
 // Hands command line requests to the server that holds the data folder, through files in that folder.
 public final class AdminRequests {
     private static final Logger LOG = Logger.getLogger(AdminRequests.class.getName());
-    private static final Duration ANSWER_TIMEOUT = Duration.ofSeconds(30);
+    static final Duration ANSWER_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration POLL_INTERVAL = Duration.ofMillis(100);
     private static final Duration UNCLAIMED_RESULT_AGE = Duration.ofMinutes(10);
     private static final String JSON = ".json";
@@ -51,25 +50,25 @@ public final class AdminRequests {
     static void prepare(Path data) throws IOException {
         for (Path dir : List.of(requests(data), results(data))) {
             Files.createDirectories(dir);
-            restrict(data, dir.getParent(), "rwx------");
-            restrict(data, dir, "rwx------");
+            PrivateFiles.shareWithOwner(data, dir.getParent(), "rwx------");
+            PrivateFiles.shareWithOwner(data, dir, "rwx------");
         }
     }
 
     // Sends a request to the server holding the folder and waits for its answer, or returns empty when the
     // folder became free before anyone took the request, so the caller can run the command itself.
     static Optional<AdminCommands.Result> send(Path data, String cmd, List<String> rest, Map<String, String> opts,
-                                               List<String> flags) throws IOException, InterruptedException {
+                                               List<String> flags, Duration wait) throws IOException, InterruptedException {
         prepare(data);
         String id = UUID.randomUUID().toString();
         Path request = requests(data).resolve(id + JSON);
         Path tmp = requests(data).resolve(id + ".tmp");
         Map<String, Object> body = Json.map("id", id, "command", cmd, "rest", rest, "opts", opts, "flags", flags);
         Files.writeString(tmp, Json.write(body), StandardCharsets.UTF_8);
-        restrict(data, tmp, "rw-------");
+        PrivateFiles.shareWithOwner(data, tmp, "rw-------");
         Files.move(tmp, request, StandardCopyOption.ATOMIC_MOVE);
         Path result = results(data).resolve(id + JSON);
-        Instant deadline = Instant.now().plus(ANSWER_TIMEOUT);
+        Instant deadline = Instant.now().plus(wait);
         while (Instant.now().isBefore(deadline)) {
             if (Files.exists(result)) {
                 Map<String, Object> m = Json.parseObject(Files.readString(result, StandardCharsets.UTF_8));
@@ -82,7 +81,7 @@ public final class AdminRequests {
             Thread.sleep(POLL_INTERVAL);
         }
         Files.deleteIfExists(request);
-        throw new IOException("the JTAK Server using " + data + " did not answer within " + ANSWER_TIMEOUT.toSeconds()
+        throw new IOException("the JTAK Server using " + data + " did not answer within " + wait.toSeconds()
                 + " seconds; check that it is running and read its log");
     }
 
@@ -100,17 +99,12 @@ public final class AdminRequests {
             return;
         }
         for (Path p : waiting) {
-            try {
-                answer(s, p);
-            } catch (RuntimeException e) {
-                LOG.log(Level.WARNING, "could not answer the command line request " + p, e);
-                deleteQuietly(p);
-            }
+            answer(s, p);
         }
         removeUnclaimedResults(s.dataDir);
     }
 
-    private static void answer(Server s, Path request) {
+    static void answer(Server s, Path request) {
         Map<String, Object> m;
         try {
             m = Json.parseObject(Files.readString(request, StandardCharsets.UTF_8));
@@ -119,7 +113,7 @@ public final class AdminRequests {
             return;
         } catch (IOException | Json.ParseException e) {
             LOG.log(Level.WARNING, "dropped an unreadable command line request " + request, e);
-            deleteQuietly(request);
+            PrivateFiles.discard(request);
             return;
         }
         String id = Json.str(m, "id", "");
@@ -135,7 +129,7 @@ public final class AdminRequests {
         Path tmp = results(s.dataDir).resolve(id + ".tmp");
         try {
             Files.writeString(tmp, Json.write(toJson(r)), StandardCharsets.UTF_8);
-            restrict(s.dataDir, tmp, "rw-------");
+            PrivateFiles.shareWithOwner(s.dataDir, tmp, "rw-------");
             Files.move(tmp, results(s.dataDir).resolve(id + JSON), StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
             LOG.log(Level.WARNING, "could not write the answer to command line request " + id, e);
@@ -148,7 +142,7 @@ public final class AdminRequests {
             for (Path p : ds) {
                 FileTime t = Files.getLastModifiedTime(p);
                 if (t.toInstant().isBefore(cut)) {
-                    deleteQuietly(p);
+                    PrivateFiles.discard(p);
                 }
             }
         } catch (IOException e) {
@@ -156,39 +150,18 @@ public final class AdminRequests {
         }
     }
 
-    private static Map<String, Object> toJson(AdminCommands.Result r) {
+    static Map<String, Object> toJson(AdminCommands.Result r) {
         Map<String, Object> files = new LinkedHashMap<>();
         r.files().forEach((name, bytes) -> files.put(name, Base64.getEncoder().encodeToString(bytes)));
         return Json.map("code", r.code(), "out", r.out(), "err", r.err(), "values", r.values(), "files", files);
     }
 
-    private static AdminCommands.Result fromJson(Map<String, Object> m) {
+    static AdminCommands.Result fromJson(Map<String, Object> m) {
         Map<String, String> values = new LinkedHashMap<>();
         Json.obj(m, "values").forEach((k, v) -> values.put(k, String.valueOf(v)));
         Map<String, byte[]> files = new LinkedHashMap<>();
         Json.obj(m, "files").forEach((k, v) -> files.put(k, Base64.getDecoder().decode(String.valueOf(v))));
         return new AdminCommands.Result((int) Json.num(m, "code", 1), Json.str(m, "out", ""), Json.str(m, "err", ""),
                 values, files);
-    }
-
-    // Gives a file the data folder's owner and the given permissions where the file system supports them.
-    private static void restrict(Path data, Path p, String mode) {
-        try {
-            UserPrincipal owner = Files.getOwner(data);
-            if (!owner.equals(Files.getOwner(p))) {
-                Files.setOwner(p, owner);
-            }
-            Files.setPosixFilePermissions(p, PosixFilePermissions.fromString(mode));
-        } catch (UnsupportedOperationException | IOException e) {
-            LOG.log(Level.FINE, "could not set the owner and permissions of " + p, e);
-        }
-    }
-
-    private static void deleteQuietly(Path p) {
-        try {
-            Files.deleteIfExists(p);
-        } catch (IOException e) {
-            LOG.log(Level.FINE, "could not delete " + p, e);
-        }
     }
 }

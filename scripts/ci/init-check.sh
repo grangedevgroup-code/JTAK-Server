@@ -13,6 +13,13 @@ owner() { stat -c %U "/proc/$1"; }
 as_jtak() {
 	if command -v su >/dev/null 2>&1; then su -s /bin/sh jtak -c "$1"; else chpst -u jtak sh -c "$1"; fi
 }
+# Runs commands as root and checks that the server's account can still open everything in its folder.
+check_commands() {
+	jtak user add "$1" --password "Install-check-2026" >/tmp/commands.log 2>&1 && jtak user list >>/tmp/commands.log 2>&1 || { cat /tmp/commands.log; fail "commands with a $1 server"; }
+	grep -q "^$1 in=" /tmp/commands.log || { cat /tmp/commands.log; fail "the new account is not in the list"; }
+	others=$(ls -lAR "$data" | grep '^[-dl]' | grep -v ' jtak  *jtak ' || true)
+	[ -z "$others" ] || fail "commands with a $1 server left files of another account: $others"
+}
 fw=none
 case "$kind" in
 	openrc)
@@ -80,6 +87,21 @@ i=0
 until [ -n "$(pids run)" ] && [ "$(pids run)" != "$old" ] && [ -n "$(pids agent)" ] && [ "$(pids agent)" != "$old_agent" ]; do
 	i=$((i + 1)); [ $i -lt 60 ] || fail "the server and agent did not both restart after an update"; sleep 1
 done
+i=0
+until curl -fs http://127.0.0.1:8080/Marti/api/version >/dev/null; do
+	i=$((i + 1)); [ $i -lt 60 ] || fail "the server did not answer after an update"; sleep 1
+done
+check_commands running
+case "$kind" in
+	openrc) rc-service jtak stop ;;
+	sysvinit) service jtak stop ;;
+	runit) sv stop jtak ;;
+esac >/dev/null 2>&1
+i=0
+while [ -n "$(pids run)" ]; do
+	i=$((i + 1)); [ $i -lt 30 ] || fail "the server did not stop"; sleep 1
+done
+check_commands stopped
 jtak uninstall >/tmp/uninstall.log 2>&1 || { cat /tmp/uninstall.log; fail "uninstall"; }
 sleep 8
 [ -z "$(pids run)" ] || fail "the server still runs after uninstall"

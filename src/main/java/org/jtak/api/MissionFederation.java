@@ -7,21 +7,21 @@ import org.jtak.cot.CotEvent;
 import org.jtak.fed.FigProto;
 import org.jtak.fed.Rol;
 import org.jtak.store.Files;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 
 /** Sends mission, file and data package changes to v2 federates as ROL programs and applies theirs. */
 final class MissionFederation implements Rol.App {
@@ -89,24 +89,23 @@ final class MissionFederation implements Rol.App {
     void deleted(Map<String, Object> m, String creator) {
         if (federates(m)) {
             Map<String, Object> md = Json.map("type", "MissionMetadata", "name", MissionRoutes.name(m),
-                    "creatorUid", creator == null ? "" : creator, "tool", tool(m));
+                    "creatorUid", creator, "tool", tool(m));
             send(m, new Rol.Program("delete", "mission", md, groups(m)));
         }
     }
 
     void changed(Map<String, Object> m, String type, String creator, Map<String, Object> res, Map<String, Object> it) {
-        if (!federates(m) || !type.equals("ADD_CONTENT") && !type.equals("REMOVE_CONTENT")) {
+        if (!federates(m)) {
             return;
         }
         List<String> hashes = new ArrayList<>();
         List<String> uids = new ArrayList<>();
         if (res != null) {
             if (type.equals("ADD_CONTENT")) {
-                send(m, programs.resource(res, groups(m), true));
+                send(m, programs.resource(res, groups(m)));
             }
             hashes.add(Json.str(res, "hash", ""));
-        }
-        if (it != null) {
+        } else {
             uids.add(Json.str(it, "uid", ""));
         }
         send(m, MissionPrograms.contentUpdate(m, type, creator, hashes, uids));
@@ -133,10 +132,7 @@ final class MissionFederation implements Rol.App {
 
     void feed(Map<String, Object> m, Map<String, Object> mf, String op) {
         if (federates(m) && rol().feedsOn()) {
-            Rol.Program p = programs.feedProgram(m, mf, op);
-            if (p != null) {
-                send(m, p);
-            }
+            Stream.ofNullable(programs.feedProgram(m, mf, op)).forEach(p -> send(m, p));
         }
     }
 
@@ -163,7 +159,7 @@ final class MissionFederation implements Rol.App {
             for (Map<String, Object> c : Missions.list(m, "contents")) {
                 Map<String, Object> res = files().get(Json.str(c, "uid", ""));
                 if (res != null) {
-                    if (!t.push(programs.resource(res, g, true).from(from))) {
+                    if (!t.push(programs.resource(res, g).from(from))) {
                         return;
                     }
                     hashes.add(Json.str(res, "hash", ""));
@@ -209,7 +205,7 @@ final class MissionFederation implements Rol.App {
     public Rol.Program announce(Message msg) {
         Xml fs = msg.event.detail.child("fileshare");
         String hash = fs.attr("sha256").toLowerCase(Locale.ROOT);
-        Map<String, Object> res = msg.from == null ? files().get(hash) : api.visibleFile(msg.from.identity(), hash);
+        Map<String, Object> res = msg.sender() == null ? files().get(hash) : api.visibleFile(msg.sender(), hash);
         if (res == null) {
             return null;
         }
@@ -277,7 +273,7 @@ final class MissionFederation implements Rol.App {
 
     /** Whether an event's sender may change a mission, which only limits other servers. */
     boolean mayWrite(Message sent, Map<String, Object> m) {
-        return !sent.from.kind.equals("federate")
+        return sent.from == null || !sent.from.kind.equals("federate")
                 || accepts(m, List.copyOf(sent.groups)) && api.server.federation.missionAllowed(sent.from, MissionRoutes.name(m));
     }
 
@@ -434,10 +430,7 @@ final class MissionFederation implements Rol.App {
             }
         });
         for (Map<String, Object> it : newItems) {
-            Message cached = api.server.broker.latest(Json.str(it, "uid", ""));
-            if (cached != null && MissionContents.readable(cached, who)) {
-                ms().setCot(MissionRoutes.name(m), Json.str(it, "uid", ""), cached.event.toXmlString());
-            }
+            routes.contents.keepItem(m, Json.str(it, "uid", ""), who);
             routes.notices.notifyChange(m, "ADD_CONTENT", creator, null, it);
         }
         for (Map<String, Object> res : newRes) {
@@ -549,7 +542,7 @@ final class MissionFederation implements Rol.App {
             });
             if (changed[0]) {
                 any = true;
-                routes.notices.sendToSubscribers(m, routes.notices.missionEvent(m, "t-x-m-c-l", "CHANGE", Json.str(le, "creatorUid", "")), null);
+                routes.notices.sendToSubscribers(m, routes.notices.missionEvent(m, "t-x-m-c-l", "CHANGE", Json.str(le, "creatorUid", "")));
             }
         }
         return any;
@@ -578,26 +571,20 @@ final class MissionFederation implements Rol.App {
         String pn = Json.str(p, "parentMissionName", "");
         if (!pn.isEmpty()) {
             Map<String, Object> pm = ms().get(pn);
-            if (!accepts(pm, in.groups()) || MissionRoutes.name(pm).equalsIgnoreCase(MissionRoutes.name(m))) {
+            if (!accepts(pm, in.groups())) {
                 return false;
-            }
-            for (String cur = MissionRoutes.name(pm); !cur.isEmpty(); ) {
-                Map<String, Object> up = ms().get(cur);
-                if (up == null) {
-                    break;
-                }
-                if (MissionRoutes.name(up).equalsIgnoreCase(MissionRoutes.name(m))) {
-                    return false;
-                }
-                cur = Json.str(up, "parent", "");
             }
             parent = MissionRoutes.name(pm);
         }
-        String set = parent;
-        if (set.equals(Json.str(m, "parent", ""))) {
+        if (parent.equals(Json.str(m, "parent", ""))) {
             return false;
         }
-        ms().update(MissionRoutes.name(m), x -> x.put("parent", set));
+        try {
+            ms().setParent(MissionRoutes.name(m), parent);
+        } catch (Missions.MissionException e) {
+            LOG.fine("did not take a parent mission from " + in.from() + " because " + e.getMessage());
+            return false;
+        }
         return true;
     }
 
@@ -782,14 +769,14 @@ final class MissionFederation implements Rol.App {
                 return;
             }
             byte[] data = in.payload().getFirst().data();
-            if (data.length > (long) api.config().maxUploadMB << 20 || !sha256(data).equals(hash)) {
+            if (data.length > (long) api.config().maxUploadMB << 20 || !Digests.sha256Hex(data).equals(hash)) {
                 LOG.warning("federated data package " + name + " from " + in.from() + " does not match its hash");
                 return;
             }
             try {
                 files().put(data);
             } catch (IOException e) {
-                LOG.warning("could not save federated data package " + name + " from " + in.from() + ": " + e.getMessage());
+                LOG.warning("could not save federated data package " + name + " from " + in.from() + ": " + Failures.reason(e));
                 return;
             }
             files().recordUnlessTaken(Json.map("uid", hash, "hash", hash, "name", name, "mimeType", "application/x-zip-compressed",
@@ -823,7 +810,7 @@ final class MissionFederation implements Rol.App {
                 marti.add("dest").attr("callsign", c);
             }
         }
-        api.server.broker.receiveFederated(in.client(), e, new LinkedHashSet<>(in.groups()), 1, true);
+        api.server.broker.receiveFederated(in.client(), e, new LinkedHashSet<>(in.groups()), Math.max(1, in.hops()), in.passed(), true);
         LOG.info("federated data package " + name + " announced from " + in.from());
     }
 
@@ -835,20 +822,8 @@ final class MissionFederation implements Rol.App {
                 + "/Marti/sync/content?hash=" + hash;
     }
 
-    static String firstOf(String... v) {
-        for (String s : v) {
-            if (s != null && !s.isEmpty()) {
-                return s;
-            }
-        }
-        return "";
-    }
-
-    static String sha256(byte[] data) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+    /** The first of the texts that is not empty, or nothing. */
+    static String firstOf(String... texts) {
+        return Stream.of(texts).filter(text -> !text.isEmpty()).findFirst().orElse("");
     }
 }

@@ -279,7 +279,7 @@ final class FederationRoutes {
     }
 
     private static boolean[] direction(String v) {
-        return switch (v == null ? "" : v.toUpperCase(Locale.ROOT)) {
+        return switch (v.toUpperCase(Locale.ROOT)) {
             case "IN", "INBOUND" -> new boolean[] {true, false};
             case "OUT", "OUTBOUND" -> new boolean[] {false, true};
             default -> new boolean[] {true, true};
@@ -365,8 +365,7 @@ final class FederationRoutes {
         }
         String id = Json.str(f, "id", "");
         String name = Json.str(f, "name", "");
-        change(c -> FedConfig.list(c, "federates").removeIf(o -> o instanceof Map<?, ?> m
-                && id.equals(m.get("id")) && (!id.isEmpty() || name.equals(m.get("name")))));
+        change(c -> FedConfig.remove(c, "federates", m -> id.equals(Json.str(m, "id", "")) && name.equals(Json.str(m, "name", ""))));
         fed().forgetSeen(id);
         return Response.empty(200);
     }
@@ -632,9 +631,6 @@ final class FederationRoutes {
         } catch (GeneralSecurityException | RuntimeException e) {
             return Response.text(400, "upload a PEM or DER certificate");
         }
-        if (certs.isEmpty()) {
-            return Response.text(400, "upload a PEM or DER certificate");
-        }
         List<String> added = new ArrayList<>();
         Set<String> have = new HashSet<>();
         for (X509Certificate x : fed().trustedCas()) {
@@ -660,25 +656,21 @@ final class FederationRoutes {
             List<Object> keep = new ArrayList<>();
             for (Object pem : FedConfig.list(c, "trustedCAs")) {
                 try {
+                    List<Object> others = new ArrayList<>();
                     List<X509Certificate> certs = Pem.readCertificates(String.valueOf(pem));
-                    if (certs.size() == 1
-                            && FedConfig.norm(CertAuthority.fingerprint(certs.getFirst()))
-                                    .equals(fp)) {
-                        removed[0] = true;
-                        continue;
+                    for (X509Certificate cert : certs) {
+                        if (!FedConfig.norm(CertAuthority.fingerprint(cert)).equals(fp)) {
+                            others.add(Pem.certificate(cert));
+                        }
                     }
+                    removed[0] |= others.size() < certs.size();
+                    keep.addAll(others.size() < certs.size() ? others : List.of(pem));
                 } catch (GeneralSecurityException | RuntimeException e) {
                     keep.add(pem);
-                    continue;
                 }
-                keep.add(pem);
             }
             c.put("trustedCAs", keep);
-            FedConfig.list(c, "federateCAs")
-                    .removeIf(o ->
-                            o instanceof Map<?, ?> m
-                                    && fp.equals(
-                                            FedConfig.norm(String.valueOf(m.get("fingerprint")))));
+            FedConfig.remove(c, "federateCAs", m -> fp.equals(FedConfig.norm(String.valueOf(m.get("fingerprint")))));
         });
         return removed[0] ? Response.empty(200) : Response.text(404, "no trusted certificate with that fingerprint");
     }
@@ -805,7 +797,7 @@ final class FederationRoutes {
         if (FedConfig.outgoing(fed().config.snapshot(), name) == null) {
             return Response.text(404, "no outgoing connection with that name");
         }
-        change(c -> FedConfig.list(c, "outgoing").removeIf(o -> o instanceof Map<?, ?> m && name.equals(m.get("name"))));
+        change(c -> FedConfig.remove(c, "outgoing", m -> name.equals(m.get("name"))));
         return Response.empty(200);
     }
 

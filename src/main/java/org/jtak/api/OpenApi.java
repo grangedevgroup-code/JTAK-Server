@@ -61,7 +61,7 @@ final class OpenApi {
         op.put("x-access", route.access());
         List<Object> params = new ArrayList<>();
         for (String segment : route.segments()) {
-            if (segment.startsWith("{") && segment.endsWith("}")) {
+            if (Router.isParameter(segment)) {
                 String name = segment.substring(1, segment.length() - 1).replace("*", "");
                 params.add(Json.map("name", name, "in", "path", "required", true, "schema", Json.map("type", "string")));
             }
@@ -80,7 +80,7 @@ final class OpenApi {
     static String tag(String path) {
         String[] parts = path.split("/");
         for (int i = 0; i < parts.length - 1; i++) {
-            if (parts[i].equals("api") && !parts[i + 1].startsWith("{")) {
+            if (parts[i].equals("api") && !Router.isParameter(parts[i + 1])) {
                 return parts[i + 1];
             }
         }

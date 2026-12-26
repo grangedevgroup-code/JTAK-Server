@@ -133,11 +133,9 @@ final class TlsRoutes {
             if (extra.isEmpty()) {
                 return Response.empty(204);
             }
-            return Response.bytes(200, "application/zip",
-                    DeviceProfileRoutes.packageOf(c.name + " Connection Profile", extra));
+            return Packages.download(DeviceProfileRoutes.packageOf(c.name + " Connection Profile", extra));
         }
         byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), api.server.ca.cert());
-        byte[] zip = Packages.profile(c, true, trust, List.of(), extra);
-        return Response.bytes(200, "application/zip", zip);
+        return Packages.download(Packages.profile(c, true, trust, List.of(), extra));
     }
 }

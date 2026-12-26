@@ -1,16 +1,16 @@
 import { btn, errorReporter, field, flash, h, kv, message, panel } from "../dom.js";
 import { fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api } from "../session.js";
+import { api, changeConfig, requireAccepted } from "../session.js";
 
 // Waiting for a restarted server, checked every RESTART_POLL_MS up to RESTART_POLL_TRIES times.
 const RESTART_POLL_MS = 2000;
 
 const RESTART_POLL_TRIES = 300;
 
-export async function runAction(note, action, args, doneText) {
+export async function runAction(note, action, args, doneText = "Done.") {
   flash(note, "notice", "Working on it...");
-  const r = await api("POST", "/api/control/actions", { action, args: args || {} });
+  const r = await api("POST", "/api/control/actions", { action, args });
   for (let i = 0; i < RESTART_POLL_TRIES; i++) {
     await new Promise((res) => setTimeout(res, RESTART_POLL_MS));
     let res;
@@ -21,7 +21,7 @@ export async function runAction(note, action, args, doneText) {
     }
     if (res.pending || res.running) continue;
     note.replaceChildren(
-      message(res.ok ? "ok" : "error", res.message || doneText || "Done."),
+      message(res.ok ? "ok" : "error", res.message || doneText),
       ...(res.output ? [h("pre", { class: "log" }, res.output)] : []),
     );
     return res;
@@ -43,6 +43,7 @@ export async function updatesPanel() {
   ]);
   const wrap = errorReporter(note);
   const latest = latestVersion(u);
+  const shown = { updates: { auto: u.settings.auto, hour: u.settings.hour } };
   return panel(
     "Updates",
     h(
@@ -90,9 +91,9 @@ export async function updatesPanel() {
           onsubmit: (e) => {
             e.preventDefault();
             wrap(async () => {
-              const c = await api("GET", "/api/config");
-              c.updates = Object.assign({}, c.updates || {}, { auto: auto.checked, hour: Number(hour.value) });
-              await api("PUT", "/api/config", c);
+              await changeConfig(shown, (c) => {
+                c.updates = { auto: auto.checked, hour: Number(hour.value) };
+              });
               flash(note, "ok", "Update settings saved.");
             })();
           },
@@ -214,8 +215,7 @@ function installBuildForm(note, wrap) {
             },
             body: f,
           });
-          const j = await r.json().catch(() => ({}));
-          if (!r.ok) throw new Error(j.error || "upload failed (" + r.status + ")");
+          await requireAccepted(r);
           flash(note, "ok", "Update uploaded. The server installs it and restarts; this page reloads when it is back.");
         })();
       },

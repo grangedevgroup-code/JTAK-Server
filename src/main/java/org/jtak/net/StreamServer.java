@@ -8,7 +8,10 @@ import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
 import org.jtak.cot.StreamReader;
+import org.jtak.pki.CertAuthority;
 import org.jtak.proto.TakProto;
+import org.jtak.util.Closing;
+import org.jtak.util.MemoryBudget;
 import org.jtak.util.Xml;
 
 import java.io.BufferedOutputStream;
@@ -18,13 +21,12 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
-import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 
@@ -101,7 +103,7 @@ public final class StreamServer implements AutoCloseable {
     }
 
     private void acceptLoop() {
-        guard.accept(server, kind + " port " + server.getLocalPort(), Thread.ofVirtual().name(kind + "-conn"), this::serve);
+        guard.accept(server, kind + " port " + server.getLocalPort(), ConnectionThreads.named(kind + "-conn"), this::serve);
     }
 
     private void serve(Socket s) {
@@ -111,22 +113,26 @@ public final class StreamServer implements AutoCloseable {
             s.setTcpNoDelay(true);
             s.setKeepAlive(true);
             Identity id;
-            String serial = "";
+            X509Certificate peer = null;
+            BooleanSupplier isStillAllowed = () -> true;
             if (s instanceof SSLSocket ssl) {
                 ssl.setSoTimeout(TLS_HANDSHAKE_TIMEOUT_MS);
                 ssl.startHandshake();
                 ssl.setSoTimeout(0);
-                X509Certificate peer = peerCert(ssl);
-                id = peer == null ? null : directory.identityFor(peer);
-                serial = peer == null ? "" : peer.getSerialNumber().toString(16);
+                X509Certificate shown = (X509Certificate) ssl.getSession().getPeerCertificates()[0];
+                BooleanSupplier unchanged = directory.unchanged(CertAuthority.commonName(shown));
+                isStillAllowed = () -> unchanged.getAsBoolean() && !directory.isShutOut(shown);
+                peer = shown;
+                id = directory.identityFor(peer);
                 if (id == null) {
                     LOG.info("refused TLS client without a valid certificate from " + remote);
                     org.jtak.core.Audit.context("", s.getInetAddress().getHostAddress());
-                    directory.audit("stream.refused", org.jtak.util.Json.map("serial", serial, "port", s.getLocalPort()));
+                    directory.audit("stream.refused", org.jtak.util.Json.map("serial", serialOf(peer), "port", s.getLocalPort()));
                     org.jtak.core.Audit.clearContext();
                     s.close();
                     return;
                 }
+                guard.signedIn(s);
             } else if (input != null) {
                 id = input.anonymousIdentity();
             } else {
@@ -152,27 +158,27 @@ public final class StreamServer implements AutoCloseable {
 
                 @Override
                 public void close() {
-                    try {
-                        s.close();
-                    } catch (IOException e) {
-                        LOG.log(Level.FINE, "socket close failed", e);
-                    }
+                    Closing.quietly(s);
                 }
             };
             Config cfg = config.get();
             client = new Client(kind, remote, id, sink, cfg.queueLength);
-            client.certSerial = serial;
+            client.certSerial = serialOf(peer);
             if (input != null && input.feed()) {
                 input.stats.clients.incrementAndGet();
                 client.start();
                 try {
-                    readLoop(s, client, cfg.maxMessageBytes);
+                    readLoop(s, client, peer, cfg.maxMessageBytes);
                 } finally {
                     input.stats.clients.decrementAndGet();
                 }
                 return;
             }
             if (!broker.register(client)) {
+                return;
+            }
+            // The account may have changed after its groups were read and before the broker knew the connection.
+            if (!isStillAllowed.getAsBoolean()) {
                 return;
             }
             if (input != null) {
@@ -182,7 +188,7 @@ public final class StreamServer implements AutoCloseable {
             if (cfg.protobuf) {
                 client.send(Message.server(announcement(version)));
             }
-            readLoop(s, client, cfg.maxMessageBytes);
+            readLoop(s, client, peer, cfg.maxMessageBytes);
         } catch (SocketException e) {
             LOG.log(Level.FINE, "connection ended: " + describe(client, remote), e);
         } catch (IOException e) {
@@ -191,22 +197,13 @@ public final class StreamServer implements AutoCloseable {
             if (client != null) {
                 client.close();
             } else {
-                try {
-                    s.close();
-                } catch (IOException e) {
-                    LOG.log(Level.FINE, "socket close failed", e);
-                }
+                Closing.quietly(s);
             }
         }
     }
 
-    private static X509Certificate peerCert(SSLSocket ssl) {
-        try {
-            Certificate[] chain = ssl.getSession().getPeerCertificates();
-            return chain.length > 0 && chain[0] instanceof X509Certificate x ? x : null;
-        } catch (SSLPeerUnverifiedException e) {
-            return null;
-        }
+    private static String serialOf(X509Certificate cert) {
+        return cert == null ? "" : cert.getSerialNumber().toString(16);
     }
 
     // Describes the connection by its client once one exists, otherwise by its address.
@@ -217,13 +214,28 @@ public final class StreamServer implements AutoCloseable {
         return client.describe();
     }
 
-    private void readLoop(Socket s, Client client, int max) throws IOException {
-        StreamReader reader = new StreamReader(s.getInputStream(), max);
+    private void readLoop(Socket s, Client client, X509Certificate cert, int max) throws IOException {
+        Runnable cutOff = () -> cutOff(s, client);
+        try (MemoryBudget.Holding memory = cert == null ? MemoryBudget.SERVER.holdingOfStranger(cutOff) : MemoryBudget.SERVER.holding(cutOff)) {
+            readEvents(s, new StreamReader(s.getInputStream(), max, memory), client, cert);
+        } catch (MemoryBudget.ShortException e) {
+            LOG.warning("closing a connection because " + e.getMessage() + ": " + client.describe());
+        }
+    }
+
+    private static void cutOff(Socket s, Client client) {
+        LOG.warning("closing a connection because it needs too long for a large event while memory is short: " + client.describe());
+        Closing.quietly(s);
+    }
+
+    private void readEvents(Socket s, StreamReader reader, Client client, X509Certificate cert) throws IOException {
         while (!client.isClosed()) {
             StreamReader.Frame f = reader.next();
             if (f == null) {
+                broker.heardFrom(client);
                 return;
             }
+            guard.heardFrom(s);
             CotEvent e;
             try {
                 if (f.protobuf()) {
@@ -251,6 +263,11 @@ public final class StreamServer implements AutoCloseable {
                 continue;
             }
             if (input != null && input.feed()) {
+                // The broker does not know feed connections, so nothing else ends one when its sender is shut out.
+                if (cert != null && directory.isShutOut(cert)) {
+                    LOG.info("closing a data feed connection because its certificate was revoked or its account disabled: " + client.describe());
+                    return;
+                }
                 input.ingest(e, f.data().length);
                 continue;
             }

@@ -26,7 +26,6 @@ import static org.jtak.api.Api.USER;
 
 /** Streaming inputs, data feeds, predicate feeds and the messaging settings that go with them. */
 final class InputRoutes {
-    private static final int DEFAULT_HISTORY_DAYS = 7;
     private final Api api;
 
     InputRoutes(Api api) {
@@ -46,7 +45,7 @@ final class InputRoutes {
         r.add("PUT", "/Marti/api/inputs/{name}", ADMIN, q -> saveInput(q, q.param("name")));
         r.add("DELETE", "/Marti/api/inputs/{name}", ADMIN, this::deleteInput);
         r.add("GET", "/Marti/api/database/cotCount", ADMIN, q -> Response.apiResult("java.util.Map",
-                Json.map("cotEvents", api.server.history.latestAll().size(), "cotImages", 0)));
+                Json.map("cotEvents", api.server.history.latestCount(), "cotImages", 0)));
 
         r.add("GET", "/Marti/api/datafeeds", USER, this::feeds);
         r.add("POST", "/Marti/api/datafeeds", ADMIN, q -> saveFeed(q, null));
@@ -110,7 +109,7 @@ final class InputRoutes {
             }
             long[] v = counts.getOrDefault((String) k[3], new long[2]);
             out.add(Json.map("id", k[0], "input", Json.map("name", k[0], "protocol", k[1], "port", k[2], "auth", k[4],
-                    "archive", c.historyDays != 0, "anongroup", c.allowAnonymous, "coreVersion", 2,
+                    "archive", c.saveHistory, "anongroup", c.allowAnonymous, "coreVersion", 2,
                     "filtergroup", List.of(), "builtIn", true), "numClients", v[0], "messagesReceived", v[1],
                     "readsReceived", v[1], "bytesRecieved", 0, "running", true));
         }
@@ -256,14 +255,11 @@ final class InputRoutes {
             }
             api.server.changeConfig(c -> {
                 c.sendLatestSa = Json.bool(b, "latestSA", c.sendLatestSa);
-                if (b.get("archive") instanceof Boolean v) {
-                    int days = c.historyDays == 0 ? DEFAULT_HISTORY_DAYS : c.historyDays;
-                    c.historyDays = v ? days : 0;
-                }
+                c.saveHistory = Json.bool(b, "archive", c.saveHistory);
             });
         }
         Config c = api.config();
-        return Response.json(Json.map("latestSA", c.sendLatestSa, "archive", c.historyDays != 0, "numDbConnections", 0,
+        return Response.json(Json.map("latestSA", c.sendLatestSa, "archive", c.saveHistory, "numDbConnections", 0,
                 "numAutoDbConnections", 0, "connectionPoolAutoSize", true, "dbUsername", "", "dbPassword", "",
                 "dbUrl", "embedded", "sslEnabled", false));
     }
@@ -293,14 +289,14 @@ final class InputRoutes {
         String proto = Json.str(d, "protocol", "");
         String auth = "ANONYMOUS";
         if (predicate) {
-            auth = Json.str(d, "authType", "ANONYMOUS");
+            auth = upper(Json.str(d, "authType", "ANONYMOUS"));
         } else if (proto.equals("tls") || proto.equals("ssl")) {
             auth = "X_509";
         }
         List<String> groups = Json.strings(d, "filterGroups");
         Inputs.Stats st = in().stats(d);
         Map<String, Object> out = Json.map("uuid", Json.str(d, "uuid", ""), "name", Json.str(d, "name", ""),
-                "type", predicate ? "Predicate" : Json.str(d, "type", "Streaming"), "tags", Json.strings(d, "tags"), "auth", upper(auth),
+                "type", predicate ? "Predicate" : Json.str(d, "type", "Streaming"), "tags", Json.strings(d, "tags"), "auth", auth,
                 "authRequired", auth.equals("X_509"), "archive", Json.bool(d, "archive", true),
                 "anongroup", groups.isEmpty(), "archiveOnly", Json.bool(d, "archiveOnly", false),
                 "sync", Json.bool(d, "sync", true), "coreVersion", 2, "filterGroups", groups,
@@ -338,7 +334,7 @@ final class InputRoutes {
     }
 
     private Map<String, Object> visibleFeed(Request q, String key) {
-        Map<String, Object> d = in().find(key == null ? "" : key, true);
+        Map<String, Object> d = in().find(key, true);
         return d != null && feedVisible(Api.who(q), d) ? d : null;
     }
 

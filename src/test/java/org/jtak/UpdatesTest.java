@@ -21,6 +21,9 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -196,6 +199,130 @@ public class UpdatesTest {
         }
     }
 
+    /** Serves these pages, and answers 404 for every other path. */
+    private static HttpServer serve(Map<String, byte[]> pages) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", x -> {
+            byte[] page = pages.get(x.getRequestURI().getPath());
+            if (page == null) {
+                x.sendResponseHeaders(404, -1);
+                x.close();
+            } else {
+                reply(x, page);
+            }
+        });
+        server.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        server.start();
+        return server;
+    }
+
+    private static String refusal(Updates updates) {
+        return assertThrows(java.io.IOException.class, () -> updates.install("tester")).getMessage();
+    }
+
+    private static byte[] text(Object json) {
+        return Json.write(json).getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void aReleaseServerThatAnswersBadlyIsNamedInTheRefusal() throws Exception {
+        byte[] good = jar("0.9.1");
+        KeyPair key = newKey();
+        Map<String, byte[]> pages = new java.util.concurrent.ConcurrentHashMap<>();
+        HttpServer server = serve(pages);
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            Config cfg = new Config();
+            cfg.updates = new java.util.LinkedHashMap<>(Map.of("url", "nowhere"));
+            AgentFiles agent = aliveAgent(Files.createTempDirectory("jtak-bad-release"));
+            Updates updates = new Updates(() -> cfg, agent, "0.9.0", key.getPublic());
+            assertEquals("the release server address nowhere is not a web address", refusal(updates));
+            cfg.updates.put("url", base + "/releases");
+            assertEquals("no published releases were found at " + base + "/releases", refusal(updates));
+            pages.put("/releases", text(Map.of("message", "rate limited")));
+            assertEquals("the release server sent something other than a release list", refusal(updates));
+            server.createContext("/busy", x -> {
+                x.sendResponseHeaders(503, -1);
+                x.close();
+            });
+            cfg.updates.put("url", base + "/busy");
+            assertEquals("the release server answered 503", refusal(updates));
+            cfg.updates.put("url", base + "/releases");
+            Map<String, Object> noSums = release("v0.9.2", false, false, base);
+            noSums.put("assets", Json.objects(noSums, "assets").subList(0, 1));
+            pages.put("/releases", text(List.of(7, Map.of("tag_name", "nightly"), noSums)));
+            assertEquals("no release with a program file was found", refusal(updates));
+            assertEquals("", updates.status().get("latest"));
+
+            pages.put("/releases", text(List.of(release("v0.9.1", false, false, base))));
+            assertEquals("no published releases were found at " + base + "/dl/SHA256SUMS", refusal(updates));
+            pages.put("/dl/SHA256SUMS", ("a line with more words\n" + sha(good) + " *jtak-server-0.9.1.jar\n").getBytes(StandardCharsets.UTF_8));
+            pages.put("/dl/jtak-server-0.9.1.jar.sig", sign(key, "0.9.1", good).getBytes(StandardCharsets.UTF_8));
+            assertEquals("no published releases were found at " + base + "/dl/jtak-server-0.9.1.jar", refusal(updates));
+            pages.put("/dl/jtak-server-0.9.1.jar", jar("0.9.3"));
+            assertEquals("the downloaded program does not match the release checksum", refusal(updates));
+            assertEquals("the downloaded program does not match the release checksum", updates.status().get("error"));
+
+            Map<String, Object> oddAddress = release("v0.9.1", false, false, base);
+            Json.objects(oddAddress, "assets").getFirst().put("browser_download_url", "not an address");
+            pages.put("/releases", text(List.of(oddAddress)));
+            assertEquals("the release server address not an address is not a web address", refusal(updates));
+            assertEquals(false, updates.status().get("busy"), "a failed install still counts as running");
+
+            java.io.ByteArrayOutputStream unnamed = new java.io.ByteArrayOutputStream();
+            try (JarOutputStream j = new JarOutputStream(unnamed)) {
+                j.putNextEntry(new JarEntry("org/jtak/Main.class"));
+            }
+            pages.put("/releases", text(List.of(release("v0.9.1", false, false, base))));
+            pages.put("/dl/SHA256SUMS", (sha(unnamed.toByteArray()) + "  jtak-server-0.9.1.jar\n").getBytes(StandardCharsets.UTF_8));
+            pages.put("/dl/jtak-server-0.9.1.jar", unnamed.toByteArray());
+            pages.put("/dl/jtak-server-0.9.1.jar.sig", sign(key, "0.9.1", unnamed.toByteArray()).getBytes(StandardCharsets.UTF_8));
+            assertEquals("the downloaded program reports version none, not 0.9.1", refusal(updates));
+            pages.put("/dl/SHA256SUMS", (sha(good) + " *jtak-server-0.9.1.jar\n").getBytes(StandardCharsets.UTF_8));
+            pages.put("/dl/jtak-server-0.9.1.jar.sig", sign(key, "0.9.1", good).getBytes(StandardCharsets.UTF_8));
+            Map<String, Object> onlySums = release("v0.9.4", false, false, base);
+            onlySums.put("assets", Json.objects(onlySums, "assets").stream().filter(a -> "SHA256SUMS".equals(a.get("name"))).toList());
+            pages.put("/releases", text(List.of(onlySums, release("v0.9.0", false, false, base), release("v0.9.1", false, false, base))));
+            assertEquals("0.9.1", updates.check().version(), "the newest complete release was not found");
+
+            pages.put("/releases", text(List.of(release("v0.9.1", false, false, base), release("v0.9.0", false, false, base))));
+            pages.put("/dl/jtak-server-0.9.1.jar", good);
+            assertEquals("0.9.1", updates.install("tester"));
+            Updates uncontrolled = new Updates(() -> cfg, new AgentFiles(Files.createTempDirectory("jtak-no-agent")), "0.9.0", key.getPublic());
+            assertTrue(refusal(uncontrolled).contains("server control is not running"));
+            uncontrolled.job();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aSecondInstallIsRefusedWhileOneRuns() throws Exception {
+        CountDownLatch asked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        HttpServer server = serve(Map.of());
+        server.createContext("/releases", x -> {
+            asked.countDown();
+            org.jtak.util.Interruptible.finished(release::await);
+            reply(x, text(List.of()));
+        });
+        try {
+            Config cfg = new Config();
+            cfg.updates = Map.of("url", "http://127.0.0.1:" + server.getAddress().getPort() + "/releases");
+            Updates updates = new Updates(() -> cfg, aliveAgent(Files.createTempDirectory("jtak-two-installs")), "0.9.0");
+            CompletableFuture<String> first = CompletableFuture.supplyAsync(() -> refusal(updates));
+            assertTrue(asked.await(10, TimeUnit.SECONDS), "the first install never asked for the releases");
+            CompletableFuture<String> second = CompletableFuture.supplyAsync(() -> refusal(updates));
+            assertEquals("an update is already being installed", second.get(5, TimeUnit.SECONDS));
+            assertEquals(true, updates.status().get("busy"));
+            release.countDown();
+            assertEquals("no release with a program file was found", first.get(10, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            server.stop(0);
+        }
+    }
+
     private static AgentFiles aliveAgent(Path data) throws Exception {
         AgentFiles agent = new AgentFiles(data);
         Files.createDirectories(agent.results());
@@ -226,5 +353,47 @@ public class UpdatesTest {
         x.sendResponseHeaders(200, b.length);
         x.getResponseBody().write(b);
         x.close();
+    }
+
+    /** Asks inside a container whether the server can update itself. */
+    public static final class InContainer {
+        private InContainer() {
+        }
+
+        public static void main(String[] args) throws Exception {
+            Files.createFile(Path.of("/run/.containerenv"));
+            System.out.println(new Updates(Config::new, new AgentFiles(Path.of(args[0])), "0.9.0").blocked());
+        }
+    }
+
+    @Test
+    void aServerInAContainerIsUpdatedWithItsImage(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        String shown = new ChildJava(dir.resolve("tools")).sandboxed().run(InContainer.class, Map.of(), dir.toString());
+        assertTrue(shown.contains("pull the new image"), shown);
+    }
+
+    @Test
+    void theDashboardInstallsAnUpdate() throws Exception {
+        byte[] program = jar("9.9.9");
+        KeyPair key = newKey();
+        Map<String, byte[]> pages = new java.util.concurrent.ConcurrentHashMap<>();
+        HttpServer server = serve(pages);
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        pages.put("/releases", text(List.of(release("v9.9.9", false, false, base))));
+        pages.put("/dl/SHA256SUMS", (sha(program) + "  jtak-server-9.9.9.jar\n").getBytes(StandardCharsets.UTF_8));
+        pages.put("/dl/jtak-server-9.9.9.jar.sig", sign(key, "9.9.9", program).getBytes(StandardCharsets.UTF_8));
+        pages.put("/dl/jtak-server-9.9.9.jar", program);
+        Config cfg = new Config();
+        cfg.updates = Map.of("url", base + "/releases");
+        try (LiveServer live = new LiveServer(c -> { })) {
+            live.expect(409, LiveServer.ADMIN, "POST", "/api/update/install", "{}", "error");
+            java.lang.reflect.Field field = Server.class.getField("updates");
+            field.setAccessible(true);
+            field.set(live.server, new Updates(() -> cfg, aliveAgent(Files.createTempDirectory("jtak-dashboard-update")), "0.9.0", key.getPublic()));
+            live.expect(200, LiveServer.ADMIN, "POST", "/api/update/install", "{}", "\"version\":\"9.9.9\"");
+            live.expect(403, LiveServer.BLUE, "POST", "/api/update/install", "{}");
+        } finally {
+            server.stop(0);
+        }
     }
 }

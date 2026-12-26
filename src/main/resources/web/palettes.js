@@ -75,7 +75,7 @@
   }
 
   function swatchCanvas(h, sizePx, className, paint) {
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = window.devicePixelRatio;
     const size = Math.round(sizePx * ratio);
     const c = h("canvas", { width: size, height: size, class: className, "aria-hidden": "true" });
     const ctx = c.getContext("2d");
@@ -238,7 +238,6 @@
       const box = { background: MapTools.argbOf(backgroundHex), text: MapTools.argbOf(textHex) };
       place({
         request: { type: SPOT_TYPE, color: String(box.background), box: box },
-        name: () => "",
         picture: () => labelSwatch(h, "A1", backgroundHex, textHex),
       });
     };
@@ -318,8 +317,8 @@
 
   // Builds the point dropper, which opens in the map's tool panel.
   function create(ui, tools, drawings) {
-    const { h, api, stored, store, field, flash } = ui;
-    const button = tools.panelButton("Add marker", "pin", showDropper);
+    const { h, api, requireAccepted, stored, store, field, flash } = ui;
+    const button = tools.panelButton("Add marker", "pin", openDropper);
     let iconSets = null;
     let iconSetError = "";
 
@@ -357,7 +356,7 @@
       tools.showForm("New marker", [...rows, ...closing.rows], {
         label: "Place marker",
         run: run,
-        back: showDropper,
+        back: openDropper,
       });
     }
 
@@ -373,11 +372,10 @@
             headers: { "Content-Type": "application/zip" },
             body: file.files[0],
           });
-          const answer = await r.text();
-          if (!r.ok) throw new Error(answer || "The icon set could not be uploaded.");
-          store("jtak-palette", ICONSET_PREFIX + answer.trim());
+          await requireAccepted(r);
+          store("jtak-palette", ICONSET_PREFIX + (await r.text()).trim());
           await loadIconSets();
-          showDropper();
+          openDropper();
         } catch (ex) {
           flash(note, "error", ex.message);
         }
@@ -421,9 +419,12 @@
       return PALETTES.concat(sets, upload);
     }
 
-    function showDropper() {
+    function openDropper() {
+      showDropper(stored("jtak-palette", DEFAULT_PALETTE));
+    }
+
+    function showDropper(wanted) {
       const choices = paletteChoices();
-      const wanted = stored("jtak-palette", DEFAULT_PALETTE);
       const isKnown = choices.some(([key]) => key === wanted);
       const palette = h(
         "select",
@@ -440,6 +441,7 @@
         slot.replaceChildren(naming.row, paletteBody(palette.value, naming));
       };
       palette.addEventListener("change", () => {
+        wanted = palette.value;
         if (palette.value !== UPLOAD_PALETTE) store("jtak-palette", palette.value);
         render();
       });
@@ -448,7 +450,7 @@
       tools.show("Add marker", problem, palette, slot);
       if (iconSets === null && !iconSetError)
         loadIconSets().then(() => {
-          if (document.body.contains(palette) && !tools.panel.hidden) showDropper();
+          if (document.body.contains(palette) && !tools.panel.hidden) showDropper(wanted);
         });
     }
 

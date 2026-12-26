@@ -9,7 +9,6 @@ import org.jtak.util.Xml;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -52,7 +51,7 @@ final class IconRoutes {
     private final Path iconDir;
 
     /** Where one icon is kept, an icon set uid, a group and a file name. */
-    private record IconPath(String uid, String group, String name) {
+    record IconPath(String uid, String group, String name) {
         boolean isSafe() {
             return SAFE_UID.matcher(uid).matches()
                     && SAFE_NAME.matcher(group).matches()
@@ -61,11 +60,7 @@ final class IconRoutes {
     }
 
     IconRoutes(Api api) {
-        try {
-            iconsets = api.server.store("iconsets.jsonl");
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        iconsets = api.server.store("iconsets.jsonl");
         iconDir = api.server.dataDir.resolve("iconsets").toAbsolutePath().normalize();
     }
 
@@ -84,7 +79,12 @@ final class IconRoutes {
 
     private Response upload(Request q) throws IOException {
         byte[] body = q.body(MAX_UPLOAD_BYTES);
-        Map<String, byte[]> files = unzip(body);
+        Map<String, byte[]> files;
+        try {
+            files = unzip(body);
+        } catch (IOException e) {
+            return Response.text(400, "the zip is damaged; make it again and upload it once more");
+        }
         if (files == null) {
             return Response.text(413, "the iconset is too large");
         }
@@ -121,7 +121,7 @@ final class IconRoutes {
         Path fresh = Files.createTempDirectory(iconDir, ".upload-");
         try {
             for (Map.Entry<IconPath, byte[]> icon : icons.entrySet()) {
-                Path f = fresh.resolve(set.relativize(fileOf(icon.getKey())));
+                Path f = fresh.resolve(set.relativize(fileOf(iconDir, icon.getKey())));
                 Files.createDirectories(f.getParent());
                 Files.write(f, icon.getValue());
             }
@@ -193,7 +193,7 @@ final class IconRoutes {
     }
 
     // The names are checked first, and the finished path must still be inside the icon folder.
-    private Path fileOf(IconPath icon) {
+    static Path fileOf(Path iconDir, IconPath icon) {
         Path f = iconDir.resolve(icon.uid()).resolve(icon.group()).resolve(icon.name()).normalize();
         if (!f.startsWith(iconDir)) {
             throw new IllegalArgumentException("bad icon path");
@@ -206,8 +206,7 @@ final class IconRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> set : iconsets.values()) {
             String uid = Json.str(set, "uid", "");
-            String name = Json.str(set, "name", "");
-            out.add(Json.map("uid", uid, "name", name.isBlank() ? uid : name, "icons", iconsIn(uid, Json.obj(set, "types"))));
+            out.add(Json.map("uid", uid, "name", Json.str(set, "name", uid), "icons", iconsIn(uid, Json.obj(set, "types"))));
         }
         out.sort(Comparator.comparing(set -> Json.str(set, "name", "").toLowerCase(Locale.ROOT)));
         return out;
@@ -254,7 +253,7 @@ final class IconRoutes {
 
     // A path without a group matches the icon in whichever group has it, as ATAK resolves such paths.
     private Path find(IconPath icon) throws IOException {
-        Path exact = fileOf(icon);
+        Path exact = fileOf(iconDir, icon);
         if (Files.isRegularFile(exact)) {
             return exact;
         }

@@ -63,8 +63,18 @@ class MissionInvitesTest {
         live.expect(400, BLUE, "POST", invite, "nonsense", "expected a JSON list of invitations");
         live.expect(400, BLUE, "POST", invite, "[{\"type\":\"pigeon\",\"invitee\":\"x\"}]", "invalid invitation type pigeon");
         live.expect(200, BLUE, "POST", invite, "[1,{\"type\":\"userName\",\"invitee\":\"bea\",\"role\":{\"type\":\"MISSION_OWNER\"}},{\"type\":\"group\",\"invitee\":\"White\",\"role\":\"x\"}]");
-        live.get(BLUE, ALPHA + "/invitations" + MINE, "\"bea\"", "MISSION_OWNER", "\"White\"");
-        live.get(BLUE, "/Marti/api/missions/guid/" + Json.str(live.server.missions.get("alpha"), "guid", "") + "/invitations", "\"bea\"");
+        for (String list : List.of(ALPHA + "/invitations" + MINE, INVITATIONS)) {
+            String seen = live.get(BLUE, list, "\"bea\"", "MISSION_OWNER", "\"White\"");
+            assertFalse(java.util.regex.Pattern.compile("\"token\":\"[^\"]").matcher(seen).find(), "the key of someone else's invitation is shown in " + seen);
+        }
+        String guid = Json.str(live.server.missions.get("alpha"), "guid", "");
+        live.expect(201, BLUE, "PUT", "/Marti/api/missions/second" + MINE, "");
+        for (String address : List.of("/Marti/api/missions/guid/" + guid, "/Marti/api/missions/" + guid)) {
+            live.get(BLUE, address + "/invitations", "\"bea\"");
+        }
+        for (String other : List.of("second", "nothing", "guid/nothing")) {
+            live.get(BLUE, "/Marti/api/missions/" + other + "/invitations", "!\"bea\"");
+        }
         live.expect(201, "bea", "PUT", ALPHA + "/subscription?uid=D-1", "");
         live.get("bea", ALPHA + "/role?clientUid=D-1", "MISSION_OWNER");
         live.get(BLUE, ALPHA + "/invitations" + MINE, "!\"bea\"", "\"White\"");
@@ -103,7 +113,9 @@ class MissionInvitesTest {
         assertEquals(1, Json.objects(live.server.missions.get("alpha"), "contents").size(), "a file was added twice");
         live.get(BLUE, contents, "map.txt");
         live.get(BLUE, ALPHA + "/cot" + MINE, "uid=\"MARK\"", "!UNSEEN");
-        assertTrue(live.unzip(BLUE, ALPHA + "/archive" + MINE).containsValue("a map"));
+        Map<String, String> archive = live.unzip(BLUE, ALPHA + "/archive" + MINE);
+        assertTrue(archive.containsValue("a map"), archive.toString());
+        assertTrue(archive.getOrDefault("cot/MARK.cot", "").contains("uid=\"MARK\""), archive.toString());
         live.expect(400, BLUE, "PUT", ALPHA + "/content/" + hash + "/keywords" + MINE, "[]", "empty keywords array");
         live.expect(404, BLUE, "PUT", ALPHA + "/uid/GONE/keywords" + MINE, "[\"x\"]", "not in this mission");
         live.expect(200, BLUE, "PUT", ALPHA + "/content/" + hash + "/keywords" + MINE, "[\"roads\"]");
@@ -118,5 +130,82 @@ class MissionInvitesTest {
         live.get(BLUE, contents, "!map.txt");
         live.expect(200, BLUE, "PUT", ALPHA + "/contents/missionpackage" + MINE, "zip data", "alpha.zip");
         live.expect(403, "bea", "PUT", contents, LiveServer.json("hashes", List.of(hash)));
+    }
+
+    @Test
+    void aMissionNamedByItsIdListsOnlyItsOwnInvitations() throws Exception {
+        live.expect(201, BLUE, "PUT", "/Marti/api/missions/bravo" + MINE, "");
+        for (String mission : List.of(ALPHA, "/Marti/api/missions/bravo")) {
+            live.expect(200, BLUE, "PUT", mission + "/invite/userName/bea" + MINE, "");
+        }
+        String guid = Json.str(live.server.missions.get("alpha"), "guid", "");
+        live.get(BLUE, "/Marti/api/missions/guid/" + guid + "/invitations", "alpha", "!bravo");
+    }
+
+    @Test
+    void anInvitationIsOnlyForTheOneItNames() throws Exception {
+        live.addUser("ann", false, "Blue");
+        Json.parse(live.expect(201, BLUE, "PUT", "/Marti/api/missions/bravo" + MINE, ""));
+        live.expect(200, BLUE, "PUT", "/Marti/api/missions/bravo/invite/userName/ann" + MINE, "");
+        for (String to : List.of("clientUid/D-9", "userName/bea", "group/Red", "team/Cyan", "callsign/BEA")) {
+            live.expect(200, BLUE, "PUT", ALPHA + "/invite/" + to + MINE, "");
+        }
+        live.get("ann", INVITATIONS + "?clientUid=D-7", "bravo", "!alpha");
+        live.get(LiveServer.NOBODY, INVITATIONS + "?clientUid=D-7", "!bravo", "!alpha");
+        live.get(LiveServer.NOBODY, INVITATIONS + "?clientUid=D-9", "alpha");
+        live.get(LiveServer.RED, INVITATIONS + "?clientUid=D-7", "alpha", "\"group\"", "!\"userName\"");
+        try (ServerTest.TakClient ann = live.device("ann", "D-9", "ANN")) {
+            ann.send(ServerTest.sa("D-9", "ANN").replace("\"Cyan\"", "\"Red\""));
+            live.until(BLUE, "/api/map", "D-9");
+            live.get("bea", INVITATIONS + "?clientUid=D-9", "[]");
+            live.get("ann", INVITATIONS + "?clientUid=D-9", "\"clientUid\"", "!\"team\"", "!\"callsign\"");
+        }
+        live.get(BLUE, "/Marti/api/missions/bravo/invitations" + MINE, "bravo", "!alpha");
+        live.get(BLUE, "/Marti/api/missions/BRAVO/invitations" + MINE, "bravo", "!alpha");
+        String guid = Json.str(live.server.missions.get("bravo"), "guid", "");
+        live.get(BLUE, "/Marti/api/missions/guid/" + guid + "/invitations", "bravo", "!alpha");
+        live.expect(200, BLUE, "DELETE", ALPHA + "/invite/userName/none" + MINE, null);
+        live.expect(200, BLUE, "DELETE", ALPHA + "/invite/group/bea" + MINE, null);
+        assertEquals(5, org.jtak.core.Missions.list(live.server.missions.get("alpha"), "invites").size());
+        live.expect(200, BLUE, "POST", ALPHA + "/invite" + MINE, "[{\"type\":\"userName\",\"invitee\":\"ann\",\"role\":{}}]");
+        live.get("ann", INVITATIONS + "?clientUid=D-7", "alpha", "bravo");
+    }
+
+    @Test
+    void someoneWithoutGroupsIsInvitedThroughTheOpenOne() throws Exception {
+        live.addUser("solo", false);
+        live.expect(200, BLUE, "PUT", ALPHA + "/invite/group/" + live.config.anonymousGroup + MINE, "");
+        live.get("solo", INVITATIONS + "?clientUid=S-1", "alpha");
+        live.get("bea", INVITATIONS + "?clientUid=D-1", "!alpha");
+    }
+
+    @Test
+    void anInvitationMadeForOneUserIsForNobodyElse() throws Exception {
+        live.addUser("ann", false, "Blue");
+        live.addUser("bea", false, "Blue");
+        live.server.missions.update("alpha", m -> {
+            List<Map<String, Object>> invites = org.jtak.core.Missions.list(m, "invites");
+            invites.clear();
+            invites.add(Json.map("type", "clientUid", "invitee", "GHOST", "username", "ann"));
+            invites.add(Json.map("type", "clientUid", "invitee", "FREE"));
+        });
+        live.get("ann", INVITATIONS + "?clientUid=GHOST", "GHOST");
+        live.get("ann", INVITATIONS + "?clientUid=OTHER", "!GHOST");
+        for (String other : List.of("bea", LiveServer.RED, LiveServer.NOBODY)) {
+            live.get(other, INVITATIONS + "?clientUid=GHOST", "!GHOST");
+            live.get(other, INVITATIONS + "?clientUid=FREE", "FREE");
+        }
+    }
+
+    /** Someone without a group shares what the server keeps for people who are not signed in. */
+    @Test
+    void peopleWithoutAGroupMakeMissionsAndAreInvited() throws Exception {
+        live.addUser("loner", false);
+        String shared = live.config.anonymousGroup;
+        live.expect(200, BLUE, "PUT", ALPHA + "/invite/group/" + shared + MINE, "");
+        live.get("loner", INVITATIONS + "?clientUid=L-1", "\"alpha\"");
+        live.get("bea", INVITATIONS + "?clientUid=D-1", "!\"alpha\"");
+        live.expect(201, "loner", "PUT", "/Marti/api/missions/own?creatorUid=L-1", "");
+        assertEquals(List.of(shared), Json.strings(live.server.missions.get("own"), "groups"));
     }
 }

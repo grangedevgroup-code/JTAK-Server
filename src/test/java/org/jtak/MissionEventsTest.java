@@ -66,13 +66,18 @@ class MissionEventsTest {
             bea.send(chat.toXmlString());
             assertNotNull(mat.next("b-t-f", WAIT_MS), "a subscriber did not get the mission's chat");
 
+            bea.send(to("NOTE-1", "t-x-q", "mission", "open").toXmlString());
+            assertNotNull(mat.next("t-x-q", WAIT_MS), "a subscriber did not get a message for the mission");
+            live.get(MATE, "/Marti/api/missions/open", "!NOTE-1");
+            live.get(MATE, "/api/missions/open", "\"callsign\":\"MAT\"");
+
             CotEvent gone = to("DEL-1", "t-x-d-d", "mission-guid", guid);
             gone.detail.add("link").attr("uid", "ITEM-1");
             gone.detail.add("link").attr("uid", "NEVER-THERE");
             bea.send(gone.toXmlString());
             assertNotNull(mat.next("t-x-d-d", WAIT_MS), "a subscriber was not told about the removed item");
             live.get(MATE, "/Marti/api/missions/open", "!ITEM-1");
-            live.get(MATE, "/Marti/api/missions/open/changes", "REMOVE_CONTENT", "ADD_CONTENT");
+            live.get(MATE, "/Marti/api/missions/open/changes?squashed=false", "REMOVE_CONTENT", "ADD_CONTENT");
             bea.send(to("ITEM-2", "a-f-G", "mission-guid", "no-such-guid").toXmlString());
             bea.send(to("ITEM-3", "a-f-G", "mission", "no-such-mission").toXmlString());
             live.until(BLUE, "/api/cot/search?uid=ITEM-3", "ITEM-3");
@@ -102,5 +107,39 @@ class MissionEventsTest {
                 live.get(ADMIN, "/Marti/api/missions/" + name, "!BAD-");
             }
         }
+    }
+
+    @Test
+    void membershipRulesHoldForEverySender() throws Exception {
+        mission("strict", "&defaultRole=MISSION_SUBSCRIBER");
+        live.expect(201, MATE, "PUT", "/Marti/api/missions/strict/subscription?uid=S-1", "");
+        live.server.config().missionStrictUidMembership = true;
+        try (ServerTest.TakClient mat = live.device(MATE, "S-1", "MAT"); ServerTest.TakClient bea = live.device(BLUE, "S-2", "BEA")) {
+            bea.send(to("S-foreign", "a-f-G", "mission", "strict").toXmlString());
+            live.until(BLUE, "/api/cot/search?uid=S-foreign", "S-foreign");
+            mat.send(to("S-member", "a-f-G", "mission", "strict").toXmlString());
+            live.until(MATE, "/Marti/api/missions/strict", "S-member");
+            live.expect(200, MATE, "POST", "/Marti/api/cot", to("S-web", "a-f-G", "mission", "strict").toXmlString());
+            live.expect(200, LiveServer.NOBODY, "POST", "/Marti/api/cot", to("S-nobody", "a-f-G", "mission", "strict").toXmlString());
+            org.jtak.core.Message unsigned = new org.jtak.core.Message(to("S-unsigned", "a-f-G", "mission", "strict"), null, java.util.Set.of("Blue"));
+            live.server.broker.publish(unsigned);
+            live.get(MATE, "/Marti/api/missions/strict", "S-member", "S-web", "!S-foreign", "!S-nobody", "!S-unsigned");
+            bea.send(to("S-note", "t-x-note", "mission", "strict").toXmlString());
+            live.expect(200, BLUE, "POST", "/Marti/api/cot", to("S-owner", "a-f-G", "mission", "strict").toXmlString());
+            live.get(MATE, "/Marti/api/missions/strict", "S-owner", "!S-note");
+        } finally {
+            live.server.config().missionStrictUidMembership = false;
+        }
+    }
+
+    @Test
+    void anotherPersonsDeviceIdGivesNoRights() throws Exception {
+        mission("borrowed", "&password=Mission-pass-1");
+        live.expect(201, BLUE, "PUT", "/Marti/api/missions/borrowed/subscription?uid=LENT-1&password=Mission-pass-1", "");
+        try (ServerTest.TakClient mat = live.device(MATE, "LENT-1", "MAT")) {
+            mat.send(to("LENT-point", "a-f-G", "mission", "borrowed").toXmlString());
+            live.until(MATE, "/api/cot/search?uid=LENT-point", "LENT-point");
+        }
+        live.get(BLUE, "/Marti/api/missions/borrowed", "!LENT-point");
     }
 }

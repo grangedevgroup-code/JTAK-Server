@@ -1,7 +1,7 @@
 import { btn, field, h, panel, table } from "../dom.js";
 import { commaList, fmtAgo } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api } from "../session.js";
+import { api, changesSaver } from "../session.js";
 import { MAX_PORT } from "../units.js";
 
 const INPUT_PROTOCOLS = [
@@ -193,6 +193,14 @@ function messagingPanel(act, msg, storeForward) {
   const latest = h("input", { type: "checkbox", checked: msg.latestSA });
   const archive = h("input", { type: "checkbox", checked: msg.archive });
   const store = h("input", { type: "checkbox", checked: storeForward });
+  const save = changesSaver(
+    () => [{ latestSA: latest.checked }, { archive: archive.checked }, { storeForwardChat: store.checked }],
+    async ({ storeForwardChat, ...messaging }) => {
+      await api("PUT", "/Marti/api/inputs/config", messaging);
+      if (storeForwardChat === undefined) return;
+      await api("PUT", "/Marti/api/inputs/storeForwardChat/" + (storeForwardChat ? "enable" : "disable"));
+    },
+  );
   return panel(
     "Messaging",
     h(
@@ -204,10 +212,7 @@ function messagingPanel(act, msg, storeForward) {
           class: "fields",
           onsubmit: (e) => {
             e.preventDefault();
-            act(async () => {
-              await api("PUT", "/Marti/api/inputs/config", { latestSA: latest.checked, archive: archive.checked });
-              await api("PUT", "/Marti/api/inputs/storeForwardChat/" + (store.checked ? "enable" : "disable"));
-            }, "Messaging settings saved.");
+            act(save, "Messaging settings saved.");
           },
         },
         field("Send latest positions", latest, "New devices get everyone's last position when they connect."),

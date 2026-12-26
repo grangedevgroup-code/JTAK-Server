@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.BeforeEach;
@@ -71,7 +72,7 @@ class AgentFilesTest {
         String name = files.stage(new ByteArrayInputStream(program), UPLOAD_LIMIT);
         assertEquals(name, files.stage(new ByteArrayInputStream(program), UPLOAD_LIMIT));
         IOException refused = assertThrows(IOException.class, () -> files.stage(new ByteArrayInputStream(new byte[(int) UPLOAD_LIMIT + 1]), UPLOAD_LIMIT));
-        assertEquals("the upload is larger than the limit", refused.getMessage());
+        assertEquals("the file is larger than the limit", refused.getMessage());
         assertEquals(List.of(name), names(files.staged()));
     }
 
@@ -93,5 +94,22 @@ class AgentFilesTest {
         }
         IOException refused = assertThrows(IOException.class, () -> files.prepare(true));
         assertEquals(files.staged() + " must not be a link", refused.getMessage());
+    }
+
+    @Test
+    void theSameUploadTwiceIsKeptOnce() throws Exception {
+        byte[] jar = {1, 2, 3};
+        String first = files.stage(new ByteArrayInputStream(jar), UPLOAD_LIMIT);
+        assertEquals(first, files.stage(new ByteArrayInputStream(jar), UPLOAD_LIMIT));
+        assertEquals(List.of(first), names(files.staged()));
+    }
+
+    @Test
+    void aFolderWithoutPosixPermissionsIsLeftAsItIs() throws Exception {
+        try (java.nio.file.FileSystem zip = java.nio.file.FileSystems.newFileSystem(dir.resolve("plain.zip"), Map.of("create", "true"))) {
+            Path file = Files.writeString(zip.getPath("/file"), "text");
+            AgentFiles.perms(file, "rw-------", null);
+            assertEquals("text", Files.readString(file));
+        }
     }
 }

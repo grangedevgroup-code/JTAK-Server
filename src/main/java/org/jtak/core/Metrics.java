@@ -2,8 +2,7 @@ package org.jtak.core;
 
 import org.jtak.util.Json;
 
-import java.io.IOException;
-import java.nio.file.Files;
+import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -66,16 +65,8 @@ public final class Metrics {
                         + System.getProperty("os.version") + " " + System.getProperty("os.arch"));
     }
 
+    // The load of the last minute, or a negative number where the system does not tell it.
     private static double loadAverage() {
-        try {
-            Path p = Path.of("/proc/loadavg");
-            if (Files.isReadable(p)) {
-                return Double.parseDouble(Files.readString(p).split("\\s+")[0]);
-            }
-        } catch (IOException | RuntimeException e) {
-            // A value the system does not expose is reported as unavailable.
-            return -1;
-        }
-        return -1;
+        return ManagementFactory.getOperatingSystemMXBean().getSystemLoadAverage();
     }
 }

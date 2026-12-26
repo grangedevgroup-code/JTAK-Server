@@ -1,5 +1,11 @@
 package org.jtak.media;
 
+import java.time.Duration;
+import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import org.jtak.auth.SignIn;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -17,16 +23,22 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jtak.util.HeldMemory;
 
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class RtspServerTest {
     private static final int TIMEOUT_MS = 10_000;
+    private static final int LARGE_BODY_BYTES = 200 << 10;
     private static final Pattern SESSION = Pattern.compile("Session: ([0-9a-f]+)");
     private static final Pattern LENGTH = Pattern.compile("Content-Length: ([0-9]+)");
     private static final String CAMERA = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=cam\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n"
@@ -157,6 +169,122 @@ class RtspServerTest {
     }
 
     @Test
+    void theFirstOfTwoCamerasKeepsThePath() throws Exception {
+        try (Client first = new Client(); Client second = new Client()) {
+            for (Client camera : List.of(first, second)) {
+                camera.expect(200, "ANNOUNCE", "/live/cam", "Content-Type: application/sdp", CAMERA);
+                camera.expect(200, "SETUP", "/live/cam/trackID=0", TCP + "0-1", "");
+            }
+            first.expect(200, "RECORD", "/live/cam", "", "");
+            second.expect(453, "RECORD", "/live/cam", "", "");
+        }
+        assertGone("live/cam");
+    }
+
+    @Test
+    void aStreamThatEndsWhileAViewerStartsIsNotFound() throws Exception {
+        try (Client camera = new Client(); Client viewer = new Client()) {
+            camera.publish("/live/cam");
+            viewer.expect(200, "SETUP", "/live/cam/trackID=0", TCP + "0-1", "");
+            camera.socket.close();
+            assertGone("live/cam");
+            viewer.expect(404, "PLAY", "/live/cam", "", "");
+        }
+    }
+
+    @Test
+    void aViewerGetsOnlyTheTracksItAskedForAndMayLeaveAtAnyTime() throws Exception {
+        try (Client camera = new Client(); Client viewer = new Client()) {
+            camera.publish("/live/cam");
+            viewer.expect(200, "SETUP", "/live/cam/trackID=0", TCP + "0-1", "");
+            viewer.expect(200, "PLAY", "/live/cam", "", "");
+            camera.raw(RtspServer.interleaved(2, PACKET));
+            camera.raw(RtspServer.interleaved(0, PACKET));
+            byte[] framed = RtspServer.interleaved(0, PACKET);
+            assertArrayEquals(framed, viewer.in.readNBytes(framed.length), "a track nobody asked for was sent");
+            viewer.socket.setSoLinger(true, 0);
+            viewer.socket.close();
+            Registry.Stream stream = registry.get("live/cam");
+            Instant end = Instant.now().plusMillis(TIMEOUT_MS);
+            while (stream.readers() > 0 && Instant.now().isBefore(end)) {
+                camera.raw(framed);
+                Thread.sleep(5);
+            }
+            assertEquals(0, stream.readers(), "a viewer that left is still sent video");
+        }
+    }
+
+    /** Sessions that a client opens and never uses must not fill the memory. */
+    @Test
+    void aConnectionHasALimitedNumberOfSessions() throws Exception {
+        try (Client camera = new Client(); Client viewer = new Client()) {
+            camera.publish("/live/cam");
+            for (int i = 0; i < 100; i++) {
+                viewer.session = "";
+                viewer.expect(404, "SETUP", "/live/cam/trackID=9/trackID=9", TCP + "0-1", "");
+            }
+            int opened = 0;
+            viewer.session = "";
+            while (viewer.ask("SETUP", "/live/cam/trackID=0", TCP + "0-1", "").startsWith("RTSP/1.0 200 ")) {
+                opened++;
+                viewer.session = "";
+                assertTrue(opened < 1000, "one connection may open any number of sessions");
+            }
+            assertEquals(32, opened);
+        }
+    }
+
+    /** A camera or player that signed in before its account was shut out must not start afterwards. */
+    @Test
+    void nobodyStartsAfterLosingAccess() throws Exception {
+        AtomicBoolean allowed = new AtomicBoolean(true);
+        server.auth = (user, password, publish, path, remote) -> new SignIn(user, allowed::get);
+        String anyone = "Authorization: Basic " + Base64.getEncoder().encodeToString("cam:secret".getBytes(StandardCharsets.UTF_8));
+        try (Client camera = new Client(); Client late = new Client(); Client viewer = new Client()) {
+            camera.expect(200, "ANNOUNCE", "/live/cam", anyone, CAMERA);
+            camera.record("/live/cam");
+            late.expect(200, "ANNOUNCE", "/live/late", anyone, CAMERA);
+            late.expect(200, "SETUP", "/live/late/trackID=0", TCP + "0-1", "");
+            allowed.set(false);
+            assertEquals("closed", late.ask("RECORD", "/live/late", "", ""));
+            assertEquals("closed", viewer.ask("SETUP", "/live/cam/trackID=0", anyone + "\r\n" + TCP + "0-1", ""));
+            assertGone("live/late");
+            assertEquals(0, registry.get("live/cam").readers());
+        }
+    }
+
+    @Test
+    void closingTheServerEndsItsConnections() throws Exception {
+        try (Client viewer = new Client()) {
+            viewer.expect(200, "OPTIONS", "*", "", "");
+            server.close();
+            assertEquals(-1, viewer.in.read());
+        }
+    }
+
+    @Test
+    void aPortForReportsThatIsTakenFreesTheOtherOne() throws Exception {
+        int rtp = evenPorts();
+        InetSocketAddress first = new InetSocketAddress(InetAddress.getLoopbackAddress(), rtp);
+        try (DatagramSocket taken = new DatagramSocket(new InetSocketAddress(InetAddress.getLoopbackAddress(), rtp + 1))) {
+            assertThrows(IOException.class, () -> server.listenUdp("127.0.0.1", rtp), taken + " was free");
+        }
+        new DatagramSocket(first).close();
+        try (Client camera = new Client()) {
+            camera.publish("/live/cam");
+            camera.expect(461, "SETUP", "/live/cam/trackID=0", "Transport: RTP/AVP;unicast;client_port=5000-5001", "");
+        }
+    }
+
+    @Test
+    void addressesNameAStream() {
+        assertEquals("live/cam", RtspServer.urlPath("rtsp://host:8554/live/cam/"));
+        assertEquals("live/cam", RtspServer.urlPath("rtsp:live/cam"));
+        assertEquals("", RtspServer.urlPath("rtsp://host:8554"));
+        assertNull(RtspServer.urlPath("rtsp://[bad"));
+    }
+
+    @Test
     void viewersGetWhatTheCameraSendsUntilTheyPause() throws Exception {
         try (Client camera = new Client(); Client viewer = new Client()) {
             camera.publish("/live/cam");
@@ -240,7 +368,7 @@ class RtspServerTest {
             if (publish && !password.equals("secret")) {
                 throw new RtspServer.Forbidden();
             }
-            return user;
+            return new SignIn(user, () -> true);
         };
         String good = "Authorization: Basic " + Base64.getEncoder().encodeToString("cam:secret".getBytes(StandardCharsets.UTF_8));
         String wrong = "Authorization: Basic " + Base64.getEncoder().encodeToString("cam:other".getBytes(StandardCharsets.UTF_8));
@@ -255,13 +383,47 @@ class RtspServerTest {
             camera.record("/live/cam");
             assertEquals("cam", registry.get("live/cam").publisher);
         }
+        byte[] unfinished = ("ANNOUNCE /live/x RTSP/1.0\r\nContent-Length: " + (LARGE_BODY_BYTES + 1) + "\r\n\r\n" + "x".repeat(LARGE_BODY_BYTES))
+                .getBytes(StandardCharsets.US_ASCII);
+        try (Client stranger = new Client()) {
+            stranger.raw(unfinished);
+            HeldMemory.assertHeldByStrangers(LARGE_BODY_BYTES);
+        }
+        try (Client camera = new Client()) {
+            camera.expect(200, "ANNOUNCE", "/live/other", good, CAMERA);
+            camera.raw(unfinished);
+            HeldMemory.assertHeldBySignedIn(LARGE_BODY_BYTES);
+        }
+    }
+
+    @Test
+    void anUnfinishedRequestHoldsMemoryUntilItsConnectionEnds() throws Exception {
+        long before = MemoryBudget.SERVER.used();
+        BooleanSupplier isBack = () -> MemoryBudget.SERVER.used() == before;
+        try (Client c = new Client()) {
+            c.raw(("ANNOUNCE /live/x RTSP/1.0\r\nContent-Length: " + LARGE_BODY_BYTES + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            c.raw(new byte[LARGE_BODY_BYTES - 1]);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() - before >= LARGE_BODY_BYTES);
+            assertTrue(MemoryBudget.SERVER.used() - before >= LARGE_BODY_BYTES, "holds only " + (MemoryBudget.SERVER.used() - before));
+            c.raw(new byte[1]);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), isBack);
+            assertEquals(before, MemoryBudget.SERVER.used(), "a request that was answered still holds memory");
+        }
+        try (Client c = new Client()) {
+            c.raw(("ANNOUNCE /live/x RTSP/1.0\r\nContent-Length: " + LARGE_BODY_BYTES + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            c.raw(new byte[LARGE_BODY_BYTES - 1]);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() - before >= LARGE_BODY_BYTES);
+        }
+        Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), isBack);
+        assertEquals(before, MemoryBudget.SERVER.used(), "a connection that ended still holds memory");
     }
 
     @Test
     void brokenRequestsCloseTheConnection() throws Exception {
+        String tooManyHeaders = IntStream.rangeClosed(0, 100).mapToObj(number -> "X" + number + ": 1\r\n").collect(Collectors.joining());
         for (String broken : List.of("HELLO\r\n\r\n", "OPTIONS * HTTP/1.1\r\n\r\n", "OPTIONS * RTSP/1.0\r\nContent-Length: x\r\n\r\n", "OPTIONS * RTSP/1.0\r\nContent-Length: -1\r\n\r\n",
-                "OPTIONS * RTSP/1.0\r\nContent-Length: 9999999\r\n\r\n", "OPTIONS * RTSP/1.0\r\nX: " + "x".repeat(70_000) + "\r\n\r\n")) {
-            assertThrows(IOException.class, () -> RtspServer.readRequest(new ByteArrayInputStream(broken.getBytes(StandardCharsets.US_ASCII))), broken);
+                "OPTIONS * RTSP/1.0\r\nContent-Length: 9999999\r\n\r\n", "OPTIONS * RTSP/1.0\r\nX: " + "x".repeat(70_000) + "\r\n\r\n", "OPTIONS * RTSP/1.0\r\n" + tooManyHeaders + "\r\n")) {
+            assertThrows(IOException.class, () -> RtspServer.readRequest(new ByteArrayInputStream(broken.getBytes(StandardCharsets.US_ASCII)), MemoryBudget.UNLIMITED), broken);
         }
         for (String cut : List.of("OPTIONS", "OPTIONS * RTSP/1.0\r\nContent-Length: 9\r\n\r\nabc", "$", "HELLO\r\n\r\n")) {
             try (Client c = new Client()) {
@@ -281,8 +443,183 @@ class RtspServerTest {
         assertArrayEquals(new int[] {5000, 5001}, RtspServer.parseRange("5000-5001"));
         assertArrayEquals(new int[] {5000, 5001}, RtspServer.parseRange("5000"));
         assertArrayEquals(new int[] {5000, 5001}, RtspServer.parseRange("5000-x"));
-        for (String bad : List.of("", "x", "70000", "1-70000", "-1")) {
+        for (String bad : List.of("", "x", "70000", "1-70000", "-1", "5000--3")) {
             assertArrayEquals(new int[] {-1, -1}, RtspServer.parseRange(bad), bad);
+        }
+    }
+
+    @Test
+    void aViewerCutOffInTheMiddleOfAPictureIsLetGo() throws Exception {
+        FakeCamera camera = new FakeCamera(registry, "live/big");
+        try (Client viewer = new Client()) {
+            viewer.expect(200, "SETUP", "/live/big/trackID=0", TCP + "0-1", "");
+            viewer.expect(200, "PLAY", "/live/big", "", "");
+            for (int i = 0; i < 200; i++) {
+                camera.bigFrame(FakeCamera.KEY_FRAME);
+                Thread.sleep(1);
+            }
+            assertEquals(1, camera.stream.readers(), "a slow viewer was cut off");
+            viewer.socket.setSoLinger(true, 0);
+        }
+        long until = System.currentTimeMillis() + TIMEOUT_MS;
+        while (camera.stream.readers() > 0 && System.currentTimeMillis() < until) {
+            Thread.sleep(10);
+        }
+        assertEquals(0, camera.stream.readers(), "the viewer that left is still counted");
+    }
+
+    @Test
+    void noConnectionOutlivesAServerThatStops() throws Exception {
+        for (int round = 0; round < 20; round++) {
+            RtspServer stopping = new RtspServer(new Registry());
+            int its = stopping.listen("127.0.0.1", 0);
+            List<Socket> sockets = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+            List<Thread> callers = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                callers.add(Thread.ofPlatform().start(() -> {
+                    try {
+                        while (true) {
+                            sockets.add(new Socket(InetAddress.getLoopbackAddress(), its));
+                        }
+                    } catch (IOException e) {
+                        assertNotNull(e, "the port is closed");
+                    }
+                }));
+            }
+            while (sockets.size() < 20) {
+                Thread.onSpinWait();
+            }
+            stopping.close();
+            for (Thread caller : callers) {
+                caller.join();
+            }
+            for (Socket socket : sockets) {
+                try (socket) {
+                    socket.setSoTimeout(TIMEOUT_MS);
+                    // A caller the system never handed to the server only hears that it is gone after sending something.
+                    socket.getOutputStream().write('O');
+                    assertEquals(-1, socket.getInputStream().read());
+                } catch (java.net.SocketTimeoutException e) {
+                    throw new AssertionError("a connection stayed open after the server stopped", e);
+                } catch (IOException e) {
+                    assertNotNull(e, "the server reset the connection");
+                }
+            }
+        }
+    }
+
+    @Test
+    void onlyViewersWhoLostAccessAreCutOff() throws Exception {
+        server.auth = (user, password, publish, path, remote) -> new SignIn(user, () -> true);
+        String user = "Authorization: Basic %s\r\n" + TCP + "0-1";
+        try (Client camera = new Client(); Client visitor = new Client(); Client allowed = new Client(); Client refused = new Client()) {
+            camera.expect(200, "ANNOUNCE", "/live/cam", "Authorization: Basic " + encoded("refused"), CAMERA);
+            camera.record("/live/cam");
+            visitor.expect(200, "SETUP", "/live/cam/trackID=0", TCP + "0-1", "");
+            allowed.expect(200, "SETUP", "/live/cam/trackID=0", user.formatted(encoded("allowed")), "");
+            refused.expect(200, "SETUP", "/live/cam/trackID=0", user.formatted(encoded("refused")), "");
+            server.dropViewers((name, path) -> name.equals("allowed") && path.equals("live/cam"));
+            assertEquals(-1, refused.in.read());
+            for (Client left : List.of(camera, visitor, allowed)) {
+                left.expect(200, "OPTIONS", "*", "", "");
+            }
+        }
+    }
+
+    private static String encoded(String user) {
+        return Base64.getEncoder().encodeToString((user + ":secret").getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void tracksAreFoundByTheNameEachProgramGivesThem() throws Exception {
+        for (String track : List.of("trackID=1", "track1", "streamid=1", "stream=1")) {
+            assertArrayEquals(new String[] {"live/cam", track}, RtspServer.splitControl("live/cam/" + track));
+        }
+        assertArrayEquals(new String[] {"live/cam", ""}, RtspServer.splitControl("live/cam"));
+        assertArrayEquals(new String[] {"cam", ""}, RtspServer.splitControl("cam"));
+        String named = CAMERA.replace("a=control:trackID=0", "a=control:rtsp://127.0.0.1/live/named/video").replace("a=control:trackID=1", "a=control:audio");
+        try (Client camera = new Client(); Client viewer = new Client()) {
+            camera.expect(200, "ANNOUNCE", "/live/named", "", named);
+            camera.expect(200, "SETUP", "/live/named/audio", TCP + "2-3", "");
+            camera.expect(200, "SETUP", "/live/named/video", TCP + "0-1", "");
+            camera.expect(200, "RECORD", "/live/named", "", "");
+            viewer.expect(200, "SETUP", "/live/named/trackID=1", TCP + "4-5", "");
+            viewer.expect(200, "PLAY", "/live/named", "", "");
+            camera.raw(RtspServer.interleaved(0, PACKET));
+            camera.raw(RtspServer.interleaved(2, PACKET));
+            byte[] audio = RtspServer.interleaved(4, PACKET);
+            assertArrayEquals(audio, viewer.in.readNBytes(audio.length), "the tracks were mixed up");
+        }
+    }
+
+    @Test
+    void aViewerMayWaitAndUseTheChannelsItAskedFor() throws Exception {
+        try (Client camera = new Client(); Client viewer = new Client()) {
+            camera.publish("/live/cam");
+            viewer.expect(200, "GET_PARAMETER", "/live/cam", "", "");
+            assertEquals("", viewer.session, "a session was made up");
+            viewer.expect(200, "SETUP", "/live/cam/trackID=0", TCP + "8-9", "");
+            viewer.expect(200, "PAUSE", "/live/cam", "", "");
+            viewer.expect(454, "RECORD", "/live/cam", "", "");
+            for (String channels : List.of("300-301", "4-400")) {
+                assertTrue(viewer.ask("SETUP", "/live/cam/trackID=1", TCP + channels, "").contains("interleaved=2-3"), channels);
+            }
+            viewer.expect(404, "SETUP", "/live/cam/trackID=-1", TCP + "0-1", "");
+            viewer.expect(404, "SETUP", "/live/other/trackID=1", TCP + "0-1", "");
+            viewer.expect(200, "PLAY", "/live/cam", "", "");
+            Thread.sleep(1200);
+            byte[] report = {(byte) 0x80, (byte) 200, 0, 1};
+            camera.raw(RtspServer.interleaved(1, report));
+            byte[] framed = RtspServer.interleaved(9, report);
+            assertArrayEquals(framed, viewer.in.readNBytes(framed.length));
+        }
+    }
+
+    @Test
+    void aCameraMayWatchAnotherOne() throws Exception {
+        try (Client first = new Client(); Client second = new Client()) {
+            first.publish("/live/one");
+            second.expect(200, "ANNOUNCE", "/live/two", "", CAMERA);
+            second.expect(200, "SETUP", "/live/one/trackID=0", TCP + "0-1", "");
+            second.expect(200, "PLAY", "/live/one", "", "");
+            assertEquals(1, registry.get("live/one").readers());
+            assertNull(registry.get("live/two"));
+        }
+    }
+
+    @Test
+    void aCameraThatStopsLeavesOtherUdpCamerasAlone() throws Exception {
+        int rtp = evenPorts();
+        server.listenUdp("127.0.0.1", rtp);
+        try (Client first = new Client(); Client second = new Client(); Client viewer = new Client(); DatagramSocket firstSender = local(); DatagramSocket secondSender = local()) {
+            String transport = "Transport: RTP/AVP;unicast;client_port=";
+            for (Object[] each : new Object[][] {{first, "/live/one", firstSender}, {second, "/live/two", secondSender}}) {
+                Client camera = (Client) each[0];
+                camera.expect(200, "ANNOUNCE", (String) each[1], "", CAMERA);
+                camera.expect(200, "SETUP", each[1] + "", transport + ((DatagramSocket) each[2]).getLocalPort(), "");
+                camera.expect(200, "RECORD", (String) each[1], "", "");
+            }
+            first.expect(200, "TEARDOWN", "/live/one", "", "");
+            assertGone("live/one");
+            viewer.expect(200, "SETUP", "/live/two/trackID=0", TCP + "0-1", "");
+            viewer.expect(200, "PLAY", "/live/two", "", "");
+            firstSender.send(new DatagramPacket(new byte[] {1}, 1, InetAddress.getLoopbackAddress(), rtp));
+            secondSender.send(new DatagramPacket(PACKET, PACKET.length, InetAddress.getLoopbackAddress(), rtp));
+            byte[] framed = RtspServer.interleaved(0, PACKET);
+            assertArrayEquals(framed, viewer.in.readNBytes(framed.length));
+        }
+    }
+
+    @Test
+    void theUdpPortsAreFreeAtOnceAfterClosing() throws Exception {
+        int rtp = evenPorts();
+        // The first rounds are slow enough to hide a port that is released late.
+        for (int i = 0; i < 300; i++) {
+            try (RtspServer again = new RtspServer(registry)) {
+                again.listenUdp("127.0.0.1", rtp);
+                // The readers have to be waiting for a packet when their ports close.
+                org.jtak.util.Interruptible.pause(1);
+            }
         }
     }
 }

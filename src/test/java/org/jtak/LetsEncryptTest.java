@@ -3,6 +3,7 @@ package org.jtak;
 import org.jtak.core.LetsEncrypt;
 import org.jtak.net.ConnectionGuard;
 import org.jtak.net.Tls;
+import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterEach;
@@ -64,6 +65,7 @@ class LetsEncryptTest {
     void aCertificateIsRequestedKeptAndRenewedInTime() throws Exception {
         authority.noncesToRefuse = 1;
         LetsEncrypt client = open();
+        assertFalse(client.covers(NAME));
         assertEquals("", client.renew(false));
         assertEquals(List.of("mailto:ops@example.org"), authority.contacts);
         assertEquals(List.of(NAME), client.status().get("names"));
@@ -74,6 +76,11 @@ class LetsEncryptTest {
         assertFalse(Files.exists(certs.resolve("acme-key-next.pem")));
         org.jtak.util.PrivateFilesTest.assertPrivate(certs.resolve("acme-key.pem"));
         org.jtak.util.PrivateFilesTest.assertPrivate(certs.resolve("acme-account.key"));
+
+        assertTrue(client.covers(NAME));
+        for (String host : List.of("other.example.org", "192.0.2.7", "2001:db8::1", "")) {
+            assertFalse(client.covers(host), host + " counts as a name in the certificate");
+        }
 
         assertEquals("", client.renew(false));
         assertEquals(1, authority.issued.get(), "a fresh certificate was renewed");
@@ -108,6 +115,12 @@ class LetsEncryptTest {
         assertEquals("", mismatched.renew(false));
         assertEquals(2, authority.issued.get());
 
+        CertAuthority other = CertAuthority.loadOrCreate(Files.createDirectories(dir.resolve("other")), "Other", "Kind", 2048);
+        Files.writeString(certs.resolve("acme-key.pem"), org.jtak.pki.Pem.privateKey(other.issueServer(NAME, List.of(NAME), java.time.Duration.ofDays(1)).key()));
+        keys.setPublic(null, null);
+        open();
+        assertNull(shown(), "a certificate was used with a key of another kind");
+
         Files.writeString(certs.resolve("acme.pem"), "damaged");
         keys.setPublic(null, null);
         LetsEncrypt damaged = open();
@@ -119,7 +132,7 @@ class LetsEncryptTest {
     @Test
     void settingsAreCheckedBeforeAnythingIsRequested() throws Exception {
         LetsEncrypt client = open();
-        config.acme = authority.settings("192.0.2.1", "localhost", "bad name.org", " TAK.Example.org ", NAME);
+        config.acme = authority.settings("192.0.2.1", "localhost", "bad name.org", "tak.example.a-", " TAK.Example.org ", NAME);
         assertEquals(List.of(NAME), client.domains());
         config.acme = authority.settings("192.0.2.1");
         assertTrue(client.renew(true).contains("at least one DNS name"));
@@ -160,6 +173,8 @@ class LetsEncryptTest {
             new Broken(authorization, Json.write(Json.map("status", "invalid", "identifier", Json.map("value", NAME), "challenges",
                 List.of(Json.map("type", "http-01", "url", authority.url("/challenge/" + NAME), "token", "t", "error", Json.map("detail", "wrong answer"))))),
                 200, NAME + " failed validation: wrong answer"),
+            new Broken(authorization, Json.write(Json.map("status", "invalid", "identifier", Json.map("value", NAME), "challenges",
+                List.of(Json.map("type", "http-01", "url", authority.url("/challenge/" + NAME), "token", "t")))), 200, NAME + " failed validation"),
             new Broken("/order/1", "{\"status\":\"invalid\"}", 200, "order became invalid"),
             new Broken("/certificate", "not a certificate", 200, "not PEM"));
         for (Broken b : broken) {
@@ -176,5 +191,80 @@ class LetsEncryptTest {
         authority.noncesToRefuse = 0;
         assertEquals(kept, shown());
         assertEquals("", client.renew(true), "a later request did not recover");
+    }
+
+    @Test
+    void anAuthorityThatTakesItsTimeIsWaitedFor() throws Exception {
+        authority.isSlow = true;
+        assertEquals("", open().renew(false));
+        assertNotNull(shown(), "no certificate arrived");
+        assertEquals(1, authority.issued.get());
+    }
+
+    /** When the dashboard already has the port the authority looks at, it answers for the certificate request too. */
+    @Test
+    void theDashboardAnswersTheAuthorityOnItsOwnPort() throws Exception {
+        try (LiveServer live = new LiveServer(c -> c.bind = "127.0.0.1");
+                FakeCertificateAuthority near = new FakeCertificateAuthority(dir.resolve("near"), live.config.httpPort)) {
+            live.server.changeConfig(c -> c.acme = near.settings(NAME));
+            assertEquals("", live.server.letsEncrypt.renew(true));
+            assertEquals(List.of(1, true), List.of(near.issued.get(), live.server.letsEncrypt.covers(NAME)));
+        }
+    }
+
+    @Test
+    void whileARequestRunsAnotherIsNotStarted() throws Exception {
+        LetsEncrypt client = open();
+        List<Object> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        authority.whenAsked = () -> {
+            seen.add(client.renew(true));
+            seen.add(client.status().get("running"));
+            seen.add(answer("/"));
+            seen.add(answer("/.well-known/acme-challenge/nobody-asked"));
+        };
+        assertEquals("", client.renew(false));
+        assertEquals(List.of("", true, 404, 404), seen);
+        assertEquals(1, authority.issued.get());
+        assertEquals(false, client.status().get("running"));
+    }
+
+    private int answer(String path) {
+        try (java.net.http.HttpClient web = java.net.http.HttpClient.newHttpClient()) {
+            java.net.URI address = java.net.URI.create("http://127.0.0.1:" + authority.challengePort + path);
+            return web.send(java.net.http.HttpRequest.newBuilder(address).build(), java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode();
+        } catch (IOException | InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
+    void halfOfAStoredPairIsNotUsed() throws Exception {
+        assertEquals("", open().renew(true));
+        Path strange = Files.copy(certs.resolve("acme-account.key"), certs.resolve("acme-key-next.pem"));
+        keys.setPublic(null, null);
+        open();
+        assertNotNull(shown());
+        assertTrue(Files.exists(strange), "a key of another certificate was put in place");
+
+        Path key = certs.resolve("acme-key.pem");
+        byte[] kept = Files.readAllBytes(key);
+        Files.delete(key);
+        keys.setPublic(null, null);
+        open();
+        assertNull(shown(), "a certificate was used without its key");
+        Files.write(key, kept);
+        Files.delete(certs.resolve("acme.pem"));
+        LetsEncrypt again = open();
+        assertNull(shown());
+        String account = Files.readString(certs.resolve("acme-account.key"));
+        Files.delete(certs.resolve("acme-account.pub"));
+        assertEquals("", again.renew(false));
+        assertFalse(account.equals(Files.readString(certs.resolve("acme-account.key"))), "an account key was used without its public half");
+    }
+
+    @Test
+    void theAuthorityIsLetsEncryptUnlessAnotherIsNamed() {
+        assertEquals("https://acme-v02.api.letsencrypt.org/directory", LetsEncrypt.directory(Map.of("directory", " ")));
+        assertEquals("https://ca.example/dir", LetsEncrypt.directory(Map.of("directory", " https://ca.example/dir ")));
     }
 }

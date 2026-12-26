@@ -8,16 +8,19 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.jtak.auth.SignIn;
+import org.jtak.util.Closing;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Outbox;
 
 import static org.jtak.mqtt.Packets.encode;
 import static org.jtak.mqtt.Packets.u16;
@@ -27,15 +30,17 @@ public final class Broker implements AutoCloseable {
     private static final int CONNECT_WAIT_MS = 20_000;
 
     private static final int OUTBOX_PACKETS = 512;
+    private static final Duration ROOM_WAIT = Duration.ofSeconds(5);
+    private static final Duration LONGEST_QUIET = Duration.ofSeconds(1);
     static final int MAX_SUBSCRIPTIONS = 256;
     // MQTT lets a client go silent for one and a half keep-alive periods, or 30 minutes when it sets none.
     private static final double KEEP_ALIVE_GRACE = 1.5;
     private static final int NO_KEEP_ALIVE_TIMEOUT_MS = 30 * 60_000;
     private static final Logger LOG = Logger.getLogger(Broker.class.getName());
 
-    /** Decides whether a client may connect. */
+    /** Signs a client in, or gives null to refuse it. */
     public interface Auth {
-        boolean allow(String clientId, String user, String pass, String remote);
+        SignIn signIn(String clientId, String user, String pass, String remote);
     }
 
     public volatile Auth auth;
@@ -51,11 +56,15 @@ public final class Broker implements AutoCloseable {
         final Socket socket;
         final String id;
         final String user;
+        final SignIn signIn;
         final List<String> subs = new CopyOnWriteArrayList<>();
-        final BlockingQueue<byte[]> out = new ArrayBlockingQueue<>(OUTBOX_PACKETS);
+        final Outbox<Outbox.Sized<byte[]>> out = new Outbox<>(OUTBOX_PACKETS);
         volatile boolean done;
+        // Set when a message was dropped, until the client has read another one.
+        private volatile boolean isBehind;
 
-        Session(Socket socket, String id, String user) {
+        Session(Socket socket, String id, String user, SignIn signIn) {
+            this.signIn = signIn;
             this.socket = socket;
             this.id = id;
             this.user = user;
@@ -70,32 +79,40 @@ public final class Broker implements AutoCloseable {
             return false;
         }
 
+        /** Sends an answer, or lets go of a client that does not read. */
         void send(byte[] p) {
-            try {
-                if (!done && !out.offer(p, 5, TimeUnit.SECONDS)) {
-                    close();
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (!done && !Interruptible.succeeded(() -> isReading() && out.offer(sized(p), ROOM_WAIT))) {
+                close();
+            }
+        }
+
+        private boolean isReading() throws InterruptedException {
+            Interruptible.pauseUntil(ROOM_WAIT, () -> done || !isBehind);
+            return !isBehind;
+        }
+
+        /** Sends a message, or drops it when the client is too slow. */
+        void pass(Outbox.Sized<byte[]> packet) {
+            if (!out.offer(packet)) {
+                isBehind = true;
+                LOG.fine("mqtt client " + id + " is too slow; dropped a message");
             }
         }
 
         void close() {
             done = true;
-            try {
-                socket.close();
-            } catch (IOException e) {
-                LOG.finest("mqtt close failed");
-            }
+            Closing.quietly(socket);
+            out.close();
         }
 
         void writer() {
             try (OutputStream os = socket.getOutputStream()) {
                 while (!done) {
-                    byte[] p = out.poll(1, TimeUnit.SECONDS);
+                    Outbox.Sized<byte[]> p = out.poll(LONGEST_QUIET);
                     if (p != null) {
-                        os.write(p);
+                        os.write(p.value);
                         os.flush();
+                        isBehind = false;
                     }
                 }
             } catch (IOException | InterruptedException e) {
@@ -124,59 +141,71 @@ public final class Broker implements AutoCloseable {
         deliver(new Packets.Message(topic, payload, ""), null);
     }
 
+    private static Outbox.Sized<byte[]> sized(byte[] packet) {
+        return new Outbox.Sized<>(packet, packet.length);
+    }
+
     private void deliver(Packets.Message m, Session from) {
-        byte[] pkt = Packets.publish(m.topic(), m.payload());
+        Outbox.Sized<byte[]> pkt = sized(Packets.publish(m.topic(), m.payload()));
         for (Session s : sessions) {
-            if (s != from && s.subscribed(m.topic()) && !s.out.offer(pkt)) {
-                LOG.fine("mqtt client " + s.id + " is too slow; dropped a message");
+            if (s != from && s.subscribed(m.topic())) {
+                s.pass(pkt);
             }
         }
     }
 
     private void handle(Socket c) {
-        Session s = null;
         org.jtak.core.Audit.context("", c.getInetAddress().getHostAddress());
-        try (c; InputStream in = new BufferedInputStream(c.getInputStream())) {
+        try (c; MemoryBudget.Holding memory = MemoryBudget.SERVER.holdingOfStranger(() -> Closing.quietly(c));
+                InputStream in = new BufferedInputStream(c.getInputStream())) {
             c.setSoTimeout(CONNECT_WAIT_MS);
-            Connect connect = connect(c, in);
-            if (connect == null) {
+            Connect connect = connect(c, in, memory);
+            if (connect != null) {
+                serve(c, in, connect, memory);
+            }
+        } catch (IOException e) {
+            LOG.log(Level.FINEST, "mqtt client dropped", e);
+        }
+    }
+
+    /** Answers an accepted client until its connection ends. */
+    private void serve(Socket c, InputStream in, Connect connect, MemoryBudget.Holding memory) throws IOException {
+        String clientId = connect.clientId();
+        int keepAlive = connect.keepAliveSeconds();
+        Session s = new Session(c, clientId, connect.user(), connect.signIn());
+        sessions.add(s);
+        try {
+            // The account may have changed after the password was checked and before the broker knew the client.
+            if (!connect.signIn().isCurrent()) {
                 return;
             }
-            String clientId = connect.clientId();
-            int keepAlive = connect.keepAliveSeconds();
-            s = new Session(c, clientId, connect.user());
-            sessions.add(s);
-            Session ses = s;
-            Thread.ofPlatform().daemon().name("mqtt-out").start(ses::writer);
+            Thread.ofPlatform().daemon().name("mqtt-out").start(s::writer);
             s.send(encode(Packets.CONNACK, 0, new byte[] {0, 0}));
             LOG.info("mqtt client connected client=" + clientId + " remote=" + org.jtak.util.Hosts.remoteOf(c));
-            guard.ready(c);
+            guard.signedIn(c);
+            memory.signedIn();
             c.setSoTimeout(
                     keepAlive == 0
                             ? NO_KEEP_ALIVE_TIMEOUT_MS
                             : (int) (keepAlive * KEEP_ALIVE_GRACE * 1000));
             while (!s.done && !closed) {
-                if (!answer(s, Packets.read(in, maxPacket))) {
+                if (!answer(s, Packets.read(in, maxPacket, memory))) {
                     return;
                 }
             }
-        } catch (IOException e) {
-            LOG.log(Level.FINEST, "mqtt client dropped", e);
         } finally {
-            if (s != null) {
-                sessions.remove(s);
-                s.close();
-            }
+            sessions.remove(s);
+            s.close();
         }
     }
 
     /** What an accepted client asked for when it connected. */
-    private record Connect(String clientId, String user, int keepAliveSeconds) {
+    private record Connect(String clientId, String user, int keepAliveSeconds, SignIn signIn) {
     }
 
     /** Reads the first packet, and gives null for a client that is refused. */
-    private Connect connect(Socket c, InputStream in) throws IOException {
-        Packets.Packet p = Packets.read(in, maxPacket);
+    private Connect connect(Socket c, InputStream in, MemoryBudget.Room memory) throws IOException {
+        Packets.Packet p = Packets.read(in, maxPacket, memory);
         if (p.kind() != Packets.CONNECT) {
             return null;
         }
@@ -201,12 +230,13 @@ public final class Broker implements AutoCloseable {
             return null;
         }
         Auth a = auth;
-        if (a != null && !a.allow(clientId, user, pass, org.jtak.util.Hosts.remoteOf(c))) {
+        SignIn who = a == null ? SignIn.NOBODY : a.signIn(clientId, user, pass, org.jtak.util.Hosts.remoteOf(c));
+        if (who == null) {
             raw.write(encode(Packets.CONNACK, 0, new byte[] {0, 5}));
             LOG.warning("mqtt client refused client=" + clientId + " user=" + user + " remote=" + org.jtak.util.Hosts.remoteOf(c));
             return null;
         }
-        return new Connect(clientId, user, keepAlive);
+        return new Connect(clientId, user, keepAlive, who);
     }
 
     /** Handles one packet, and gives false when the connection should end. */
@@ -295,15 +325,17 @@ public final class Broker implements AutoCloseable {
         }
     }
 
+    /** Drops the clients of a user who signed in before the last change to the account. */
+    public void dropOutdated(String user) {
+        sessions.stream().filter(s -> s.signIn.isOutdated(user)).forEach(Session::close);
+    }
+
     @Override
     public void close() {
         closed = true;
-        try {
-            if (server != null) {
-                guard.stop(server);
-            }
-        } catch (IOException e) {
-            LOG.finest("mqtt listener close failed");
+        ServerSocket listener = server;
+        if (listener != null) {
+            Closing.quietly(() -> guard.stop(listener));
         }
         for (Session s : sessions) {
             s.close();

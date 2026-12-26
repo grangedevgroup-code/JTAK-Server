@@ -123,4 +123,66 @@ class HardenedProfileTest {
         }
         assertTrue(Files.exists(dir.resolve("config.json")));
     }
+
+    @Test
+    void everyUnencryptedWayInIsNamed() throws IOException {
+        Config c = hardened();
+        assertEquals(List.of(), c.hardeningProblems());
+        c.multicastEnabled = true;
+        c.meshtastic.put("enabled", true);
+        assertEquals(List.of("multicast.enabled", "meshtastic.brokerPort"), c.hardeningProblems().stream().map(p -> p.substring(0, p.indexOf(' '))).toList());
+        c.multicastEnabled = false;
+        c.meshtastic.put("brokerPort", 0);
+        assertEquals(List.of(), c.hardeningProblems());
+    }
+
+    @Test
+    void everyUnencryptedWayOutIsNamed() throws IOException {
+        Config c = hardened();
+        c.ldapUrls = List.of("ldaps://a.example", "LDAP://b.example");
+        c.emailEnabled = true;
+        c.emailSecurity = "none";
+        c.oauth.putAll(Json.map("enabled", true, "issuer", "http://sso.example", "discoveryUrl", "http://sso.example/d", "jwksUrl", "http://sso.example/k",
+                "authEndpoint", "http://sso.example/a", "tokenEndpoint", " http://sso.example/t"));
+        c.telegram.putAll(Json.map("enabled", true, "apiUrl", "http://bots.example"));
+        c.cloudwatch.putAll(Json.map("enabled", true, "endpoint", "http://metrics.example"));
+        c.meshtastic.putAll(Json.map("enabled", true, "brokerPort", 0, "upstream", "mqtt://mesh.example"));
+        assertEquals(List.of("auth.ldap.urls", "email.security", "oauth.issuer", "oauth.discoveryUrl", "oauth.jwksUrl", "oauth.authEndpoint", "oauth.tokenEndpoint",
+                "telegram.apiUrl", "cloudwatch.endpoint", "meshtastic.upstream"), c.hardeningProblems().stream().map(p -> p.substring(0, p.indexOf(' '))).toList());
+        c.hardened = false;
+        assertEquals(List.of(), c.hardeningProblems(), "an ordinary server was held to the hardened profile");
+        c.hardened = true;
+
+        c.ldapUrls = List.of("ldaps://a.example");
+        c.emailSecurity = "starttls";
+        c.oauth.putAll(Json.map("issuer", "https://sso.example", "discoveryUrl", "", "jwksUrl", "https://sso.example/k", "authEndpoint", "", "tokenEndpoint", ""));
+        c.telegram.put("apiUrl", "");
+        c.cloudwatch.put("enabled", false);
+        c.meshtastic.put("upstream", "mqtts://mesh.example");
+        assertEquals(List.of(), c.hardeningProblems());
+        c.emailEnabled = false;
+        c.emailSecurity = "none";
+        assertEquals(List.of(), c.hardeningProblems(), "a mail server that is not used was complained about");
+    }
+
+    @Test
+    void plainConnectionsToOtherServersStayClosed(@TempDir Path dir) throws Exception {
+        System.setProperty("jtak.localAgent", "false");
+        hardened().save(dir.resolve("config.json"));
+        try (java.net.ServerSocket far = new java.net.ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress())) {
+            far.setSoTimeout(1500);
+            String url = "tcp://127.0.0.1:" + far.getLocalPort();
+            new Server(dir, "test").close();
+            Files.writeString(dir.resolve("db/links.jsonl"), Json.write(Json.map("k", "far", "v", Json.map("name", "far", "enabled", true, "url", url, "direction", "both"))) + "\n");
+            try (Server s = new Server(dir, "test")) {
+                s.start();
+                assertEquals(null, s.subscriptions.add("SUB-TCP", "tcp", "127.0.0.1", far.getLocalPort(), List.of("Blue")));
+                assertEquals(null, s.subscriptions.add("SUB-UDP", "udp", "127.0.0.1", far.getLocalPort(), List.of("Blue")));
+                assertThrows(java.net.SocketTimeoutException.class, far::accept, "a plain connection left a hardened server");
+                List<String> errors = new java.util.ArrayList<>(List.of(Json.str(s.links.status().getFirst(), "error", "")));
+                s.subscriptions.list().forEach(m -> errors.add(Json.str(m, "error", "")));
+                assertEquals(3, errors.stream().filter(e -> e.startsWith("the hardened profile allows only TLS connections, so the ")).count(), errors.toString());
+            }
+        }
+    }
 }

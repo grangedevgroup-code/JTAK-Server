@@ -67,6 +67,24 @@ class SettingsTest {
     }
 
     @Test
+    void onlyTheSentSettingsAreChanged() throws Exception {
+        Map<String, Object> before = saved();
+        live.expect(200, ADMIN, "PATCH", "/api/config", "{}", "\"saved\":true", "\"config\":{", "!saved-secret");
+        assertEquals(before, saved());
+        live.expect(200, ADMIN, "PATCH", "/api/config", "{\"telegram\":{\"chatId\":\"7\",\"note\":null},\"retention\":{\"fileDays\":9}}", "!saved-secret");
+        Json.obj(before, "telegram").remove("note");
+        Json.obj(before, "telegram").put("chatId", "7");
+        Json.obj(before, "retention").put("fileDays", 9L);
+        assertEquals(before, saved());
+        live.expect(403, BLUE, "PATCH", "/api/config", "{\"name\":\"Taken over\"}");
+        live.expect(401, LiveServer.NOBODY, "PATCH", "/api/config", "{\"name\":\"Taken over\"}");
+        live.expect(400, ADMIN, "PATCH", "/api/config", "[]");
+        live.expect(400, ADMIN, "PATCH", "/api/config", "not json");
+        live.expect(400, ADMIN, "PATCH", "/api/config", "{\"hardened\":true}", "auth.allowAnonymous must be false");
+        assertEquals(before, saved());
+    }
+
+    @Test
     void secretsInsideListsAndAddressesAreHiddenToo() throws Exception {
         List<Map<String, Object>> rules = List.of(Json.map("domain", "a.example", "token", "saved-secret-1"), Json.map("domain", "a.example", "token", "saved-secret-2"),
                 Json.map("domain", "b.example"));
@@ -95,6 +113,7 @@ class SettingsTest {
                 "{\"cloudwatch\":{\"endpoint\":\"https://other.example\"}}", "enter its secret access key again");
         for (Map.Entry<String, String> change : moved.entrySet()) {
             live.expect(400, ADMIN, "PUT", "/api/config", change.getKey(), change.getValue());
+            live.expect(400, ADMIN, "PATCH", "/api/config", change.getKey(), change.getValue());
         }
         assertEquals("", live.server.config().emailHost);
         live.expect(200, ADMIN, "PUT", "/api/config", "{\"email\":{\"host\":\"mail.other.example\",\"password\":\"entered\"}}", "saved");
@@ -106,6 +125,7 @@ class SettingsTest {
     void aNewLdapAddressNeedsItsPassword() throws Exception {
         String moved = "{\"auth\":{\"ldap\":{\"urls\":[\"ldaps://other.example\"]}}}";
         live.expect(400, ADMIN, "PUT", "/api/config", moved, "enter the bind password again");
+        live.expect(400, ADMIN, "PATCH", "/api/config", moved, "enter the bind password again");
         live.expect(400, ADMIN, "PUT", "/Marti/api/authentication/config", "{\"url\":\"ldaps://other.example\",\"serviceAccountCredential\":\"********\"}",
                 "enter the bind password again");
         assertEquals(List.of(), live.server.config().ldapUrls);

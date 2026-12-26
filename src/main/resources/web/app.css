@@ -2,7 +2,13 @@
   --header-bar-height: 50px;
   --header-border: 2px;
   --header-height: calc(var(--header-bar-height) + var(--header-border));
+  --window-height: 100vh;
+  --smallest-window-height: 100vh;
   --float-gap: 16px;
+}
+/* These units leave room for the address bar of phone and tablet browsers, which 100vh ignores. */
+@supports (height: 100dvh) {
+  :root { --window-height: 100dvh; --smallest-window-height: 100svh; }
 }
 :root, [data-theme="dark"] {
   color-scheme: dark;
@@ -61,12 +67,12 @@ html { background: var(--bg); min-height: 100%; }
 body {
   margin: 0;
   padding: 0;
-  min-height: 100vh;
+  min-height: var(--window-height);
   background: var(--bg);
   color: var(--text-2);
   font: 14px/1.4 "Helvetica Neue", Helvetica, Arial, sans-serif;
 }
-#app { min-height: 100vh; display: flex; flex-direction: column; }
+#app { min-height: var(--window-height); display: flex; flex-direction: column; }
 
 a { color: var(--tan-hi); text-decoration: underline; }
 a:hover { color: var(--text); text-decoration: underline; }
@@ -173,7 +179,11 @@ table.data th { color: var(--text); }
 table.data thead th { border-top: 0; border-bottom: 1px solid var(--rule); vertical-align: bottom; font-weight: bold; color: var(--tan-hi); background: var(--surface-2); }
 table.data tbody tr:hover td, table.data tbody tr:hover th { background: var(--surface-2); }
 table.data td.num { text-align: right; }
-table.data td.mono, .mono { font-family: Menlo, Monaco, Consolas, "Courier New", monospace; font-size: 12px; word-break: break-all; }
+table.data td.mono, .mono { font-family: Menlo, Monaco, Consolas, "Courier New", monospace; font-size: 12px; overflow-wrap: anywhere; }
+table.data td.mono { max-width: 24ch; overflow-wrap: break-word; }
+@media (min-width: 1100px) {
+  table.data td.mono { max-width: 44ch; }
+}
 table.kv tbody tr:first-child th, table.kv tbody tr:first-child td { border-top: 0; }
 table.kv th { width: 160px; }
 table.kv td { overflow-wrap: anywhere; }
@@ -270,7 +280,7 @@ pre.logbox { margin-top: 12px; max-height: 360px; }
 dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 12px; }
 dl.facts dt { color: var(--muted); }
 dl.facts dd { margin: 0; overflow-wrap: anywhere; }
-.pluginframe { --page-around-frame: 220px; width: 100%; height: calc(100vh - var(--page-around-frame)); min-height: 420px; border: 1px solid var(--line); background: var(--surface); }
+.pluginframe { --page-around-frame: 220px; width: 100%; height: calc(var(--window-height) - var(--page-around-frame)); min-height: 420px; border: 1px solid var(--line); background: var(--surface); }
 
 @media (max-width: 760px) {
   .main { padding: 4px 10px 20px; }
@@ -321,7 +331,7 @@ form.inline textarea { flex: 1; min-width: 220px; }
 .loginbar { background: #222; border-bottom: var(--header-border) solid #333; height: var(--header-bar-height); display: flex; justify-content: flex-end; align-items: center; padding: 0 8px; }
 
 .page-full .main { padding: 0; }
-.map-layout { display: grid; grid-template-columns: minmax(0, 1fr) 310px; height: calc(100vh - var(--header-height)); }
+.map-layout { display: grid; grid-template-columns: minmax(0, 1fr) 310px; height: calc(var(--window-height) - var(--header-height)); }
 .map-stage {
   --map-gap: 8px;
   --map-credit-height: 20px;
@@ -401,14 +411,13 @@ form.inline textarea { flex: 1; min-width: 220px; }
 .map-details table.kv { table-layout: fixed; }
 .map-details table.kv th { width: 104px; }
 .map-details table.kv td { overflow-wrap: break-word; }
-.map-details .mono { word-break: normal; }
 .map-image { display: block; max-width: 100%; max-height: 240px; margin-top: 8px; }
 .map-choices { display: grid; gap: 8px; }
 .map-choices .check input, .drop-form .check input { margin: 0; }
 .map-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .map-legend span { display: inline-flex; align-items: center; gap: 6px; }
 @media (max-width: 760px) {
-  .map-layout { --list-peek-height: 58px; grid-template-columns: 1fr; grid-template-rows: calc(100vh - var(--header-height) - var(--list-peek-height)) auto; height: auto; }
+  .map-layout { --list-peek-height: 58px; grid-template-columns: 1fr; grid-template-rows: calc(var(--smallest-window-height) - var(--header-height) - var(--list-peek-height)) auto; height: auto; }
   .map-side { border-left: 0; border-top: 1px solid var(--line); }
 }
 

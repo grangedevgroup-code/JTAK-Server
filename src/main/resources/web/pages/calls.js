@@ -61,7 +61,7 @@ export async function pageCalls() {
           ],
           [
             "Relay addresses",
-            info.ice.length
+            (info.ice || []).length
               ? h("span", { class: "mono" }, info.ice[1].urls.join(", "))
               : "None for this address. Open the dashboard by its network address or set the relay address.",
           ],

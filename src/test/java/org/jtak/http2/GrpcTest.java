@@ -13,8 +13,13 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import java.util.zip.GZIPOutputStream;
+import org.jtak.util.MemoryBudget;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -79,7 +84,7 @@ class GrpcTest {
     }
 
     private static byte[] read(byte[] sent, int max, String encoding) throws IOException {
-        return Grpc.read(new ByteArrayInputStream(sent), max, encoding);
+        return Grpc.read(new ByteArrayInputStream(sent), max, encoding, MemoryBudget.UNLIMITED);
     }
 
     @Test
@@ -94,6 +99,11 @@ class GrpcTest {
         }
         assertEquals(Grpc.UNIMPLEMENTED, assertThrows(Grpc.Status.class, () -> read(compressed(text), text.length, "br")).code);
         assertThrows(EOFException.class, () -> read(new byte[3], 1, null));
+        byte[] large = Grpc.frame(new byte[(int) (2 * MemoryBudget.SMALL_BYTES)]);
+        try (MemoryBudget.Holding none = MemoryBudget.of(1).holding(() -> { })) {
+            Grpc.Status refused = assertThrows(Grpc.Status.class, () -> Grpc.read(new ByteArrayInputStream(large), large.length, null, none));
+            assertEquals(Grpc.RESOURCE_EXHAUSTED, refused.code);
+        }
         assertThrows(EOFException.class, () -> read(java.util.Arrays.copyOf(Grpc.frame(text), 100), text.length, null));
     }
 
@@ -141,10 +151,43 @@ class GrpcTest {
         call(st -> new Grpc.ServerCall(st, MAX_MESSAGE_BYTES).finish(Grpc.OK, ""), c -> assertEquals("the call ended without a response", failure(c).getMessage()));
         call(st -> st.sendHeaders(Http2.fields(":status", "503"), true), c -> assertEquals("the server answered with HTTP 503", failure(c).getMessage()));
         call(st -> st.sendHeaders(Http2.fields(":status", "200"), true), c -> assertEquals("the call ended without a status", failure(c).getMessage()));
+        call(st -> st.sendHeaders(Http2.fields(":status", "200", "grpc-status", "5"), true), c -> assertEquals("gRPC status 5", failure(c).getMessage()));
+        call(st -> new Grpc.ServerCall(st, MAX_MESSAGE_BYTES).finish(5, ""), c -> assertEquals("gRPC status 5", failure(c).getMessage()));
+        call(st -> st.sendHeaders(Http2.fields("grpc-status", "5", "grpc-message", "gone"), true), c -> assertEquals("gone", failure(c).getMessage()));
         call(st -> st.sendHeaders(Http2.fields(":status", "200", "grpc-status", "seven", "grpc-message", "50%"), true), c -> {
             Grpc.Status e = failure(c);
             assertEquals(Grpc.UNKNOWN, e.code);
             assertEquals("50%", e.getMessage(), "a message that is not encoded is kept as sent");
         });
+    }
+
+    @Test
+    @Timeout(30)
+    void callsOfSeveralThreadsShareAConnection() throws Exception {
+        int callers = 8;
+        call(st -> {
+            Grpc.ServerCall server = new Grpc.ServerCall(st, MAX_MESSAGE_BYTES);
+            server.send(server.recv());
+            server.finish(Grpc.OK, "");
+        }, c -> {
+            try (ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor()) {
+                List<Future<byte[]>> answers = IntStream.range(0, callers).mapToObj(caller -> threads.submit(() ->
+                        Grpc.unary(c, "x", "/svc/Call", List.of(), new byte[] {(byte) caller}, MAX_MESSAGE_BYTES, WAIT_SECONDS))).toList();
+                for (int caller = 0; caller < callers; caller++) {
+                    assertArrayEquals(new byte[] {(byte) caller}, answers.get(caller).get());
+                }
+            }
+        });
+    }
+
+    @Test
+    @Timeout(30)
+    void theFirstOfSeveralAnswersCountsWhenTheCallEndsWell() throws Exception {
+        call(st -> {
+            Grpc.ServerCall server = new Grpc.ServerCall(st, MAX_MESSAGE_BYTES);
+            server.send(new byte[] {7});
+            server.send(new byte[] {8});
+            server.finish(Grpc.OK, "");
+        }, c -> assertArrayEquals(new byte[] {7}, Grpc.unary(c, "x", "/svc/Call", List.of(), new byte[] {1}, MAX_MESSAGE_BYTES, WAIT_SECONDS)));
     }
 }

@@ -15,7 +15,7 @@ function chart(series, key, label, unit) {
   const vals = series.map((s) => Number(s[key]) || 0);
   const draw = () => {
     if (!document.body.contains(c)) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = window.devicePixelRatio;
     const w = c.clientWidth,
       ht = c.clientHeight;
     c.width = Math.round(w * dpr);

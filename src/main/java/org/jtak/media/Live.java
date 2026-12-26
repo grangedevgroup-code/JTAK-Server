@@ -1,6 +1,6 @@
 package org.jtak.media;
 
-import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -9,11 +9,12 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.Outbox;
 
 /** Turns a stream's H.264 track into fragmented MP4 for browsers, as a live HLS playlist and as one endless MP4. */
 public final class Live {
@@ -25,39 +26,54 @@ public final class Live {
     static final long HLS_TARGET = 2L * TIMESCALE;
     static final int HLS_KEEP = 7;
     static final int GOP_LIMIT = 600;
+    // The most video kept for one group of pictures, which a camera without further key frames would never end.
+    static final int MAX_GROUP_BYTES = 32 << 20;
     static final Duration IDLE = Duration.ofMinutes(1);
+    private static final Duration LONGEST_QUIET = Duration.ofSeconds(1);
+    // A picture is in memory as collected, as a sample and as a fragment.
+    private static final int PICTURE_COPIES = 3;
     public static final String NO_VIDEO = "the stream has no H.264 video";
 
     private final Registry.Stream stream;
     private final int track;
+    private final MemoryBudget.Holding memory;
     private Registry.Subscriber sub;
     private H264.Depacketizer dep;
     private final CountDownLatch ready = new CountDownLatch(1);
     private final Object lock = new Object();
     private byte[] init;
     private String codec = "";
-    private byte[] spsUsed;
-    private byte[] ppsUsed;
-    private H264.SpsInfo info;
+    private Picture picture;
     private final Set<Viewer> viewers = ConcurrentHashMap.newKeySet();
     private long seq;
     private long base;
     private H264.AccessUnit pending;
-    private boolean started;
-    private final List<byte[]> gop = new ArrayList<>();
+    // What large pictures need until they are fragments.
+    private long inMakingBytes;
+    private final List<Outbox.Sized<byte[]>> gop = new ArrayList<>();
+    private long gopBytes;
+    private boolean isGroupFull;
     private final Deque<Segment> segs = new ArrayDeque<>();
-    private ByteArrayOutputStream cur = new ByteArrayOutputStream();
+    private long segmentBytes;
+    // The fragments of the next segment, which are those of the group of pictures and maybe earlier ones.
+    private List<Outbox.Sized<byte[]>> cur = new ArrayList<>();
+    private long curBytes;
     private long curDur;
     private int nextSeg;
-    private volatile Instant lastUsed = Instant.now();
-    private volatile boolean stopped;
+    volatile Instant lastUsed = Instant.now();
+    volatile boolean stopped;
 
-    record Segment(int n, byte[] data, double dur) {
+    record Segment(int n, List<Outbox.Sized<byte[]>> fragments, long bytes, double dur) {
+        byte[] data() {
+            ByteBuffer joined = ByteBuffer.allocate((int) bytes);
+            fragments.forEach(fragment -> joined.put(fragment.value));
+            return joined.array();
+        }
     }
 
     /** A browser watching the endless MP4, with its queue of fragments. */
     public static final class Viewer {
-        public final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(GOP_LIMIT + QUEUE_SLACK);
+        public final Outbox<Outbox.Sized<byte[]>> queue = new Outbox<>(GOP_LIMIT + QUEUE_SLACK);
         volatile boolean waitKey;
         volatile boolean done;
 
@@ -66,9 +82,10 @@ public final class Live {
         }
     }
 
-    private Live(Registry.Stream stream, int track) {
+    private Live(Registry.Stream stream, int track, MemoryBudget budget) {
         this.stream = stream;
         this.track = track;
+        this.memory = budget.holding(() -> { });
     }
 
     static int h264Track(Sdp.Description d) {
@@ -83,12 +100,16 @@ public final class Live {
 
     /** The shared live view of a stream, started on first use, or throws when the stream has no H.264 video. */
     public static Live of(Registry.Stream st) {
+        return of(st, MemoryBudget.LIVE_VIDEO);
+    }
+
+    static Live of(Registry.Stream st, MemoryBudget budget) {
         int track = h264Track(st.desc);
         if (track < 0) {
             throw new IllegalArgumentException(NO_VIDEO);
         }
         while (true) {
-            Live fresh = new Live(st, track);
+            Live fresh = new Live(st, track, budget);
             Object cur = st.metaIfAbsent("live", fresh);
             if (cur != fresh) {
                 Live l = (Live) cur;
@@ -116,15 +137,15 @@ public final class Live {
         byte[][] ps = stream.desc.tracks.get(track).h264Params();
         dep.sps = ps[0];
         dep.pps = ps[1];
-        Thread.ofVirtual().name("live-" + stream.name).start(this::run);
+        Thread.ofVirtual().name("live-" + stream.name).start(Interruptible.loop(this::run));
         return true;
     }
 
-    private void run() {
+    private void run() throws InterruptedException {
         long nextCheck = System.currentTimeMillis() + CHECK_EVERY_MS;
         try {
             while (!sub.isDone()) {
-                Packet p = sub.queue.poll(1, TimeUnit.SECONDS);
+                Packet p = sub.next(LONGEST_QUIET);
                 if (System.currentTimeMillis() > nextCheck) {
                     nextCheck = System.currentTimeMillis() + CHECK_EVERY_MS;
                     if (viewers.isEmpty() && lastUsed.plus(IDLE).isBefore(Instant.now())) {
@@ -137,23 +158,36 @@ public final class Live {
                 Rtp.Parsed r = Rtp.parse(p.data());
                 if (r != null) {
                     dep.push(r.header(), r.payload());
+                    askForPicture();
                 }
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } finally {
             stop();
         }
     }
 
-    private void stop() {
+    // Lets go of the camera, which ends this view.
+    void leave() {
         stream.unsubscribe(sub);
+    }
+
+    private void stop() {
+        leave();
         stopped = true;
         for (Viewer v : viewers) {
             v.done = true;
-            v.queue.offer(new byte[0]);
+            // Wakes up whoever waits for the next picture.
+            v.queue.offer(new Outbox.Sized<>(new byte[0], 0));
         }
         viewers.clear();
+        synchronized (lock) {
+            segs.clear();
+            segmentBytes = 0;
+            dropSegmentInMaking();
+            gop.clear();
+            gopBytes = 0;
+        }
+        memory.close();
         ready.countDown();
         stream.removeMeta("live", this);
     }
@@ -181,16 +215,8 @@ public final class Live {
                 }
                 init = Fmp4.init(dep.sps, dep.pps, info, TIMESCALE);
                 codec = info.codec();
-                this.info = info;
-                spsUsed = dep.sps;
-                ppsUsed = dep.pps;
+                picture = new Picture(dep.sps, dep.pps, info);
                 ready.countDown();
-            }
-            if (!started) {
-                if (!au.key()) {
-                    return;
-                }
-                started = true;
             }
             if (pending != null) {
                 long dur = (au.timestamp() - pending.timestamp()) & 0xffffffffL;
@@ -199,7 +225,7 @@ public final class Live {
                 }
                 emit(pending, (int) dur);
             }
-            if (au.key() && dep.sps != null && dep.pps != null && !hasType(au.nalus(), H264.SPS)) {
+            if (au.key() && !hasType(au.nalus(), H264.SPS)) {
                 List<byte[]> withParams = new ArrayList<>(List.of(dep.sps, dep.pps));
                 withParams.addAll(au.nalus());
                 au = new H264.AccessUnit(au.timestamp(), withParams, true);
@@ -208,30 +234,98 @@ public final class Live {
         }
     }
 
-    private void emit(H264.AccessUnit au, int dur) {
-        byte[] frag = Fmp4.fragment(seq++, base, List.of(new Fmp4.Sample(Fmp4.avcc(au.nalus()), dur, au.key())));
-        base += dur;
-        if (au.key()) {
-            gop.clear();
-            if (curDur >= HLS_TARGET && cur.size() > 0) {
-                segs.addLast(new Segment(nextSeg++, cur.toByteArray(), (double) curDur / TIMESCALE));
-                while (segs.size() > HLS_KEEP) {
-                    segs.removeFirst();
-                }
-                cur = new ByteArrayOutputStream();
-                curDur = 0;
+    // Asks for memory in steps, and leaves out a picture that there is no memory for.
+    private void askForPicture() {
+        synchronized (lock) {
+            long bytes = dep.waitingBytes() + (pending == null ? 0 : pending.nalus().stream().mapToLong(unit -> unit.length).sum());
+            long wanted = bytes / MemoryBudget.SMALL_BYTES * MemoryBudget.SMALL_BYTES * PICTURE_COPIES;
+            if (wanted == inMakingBytes) {
+                return;
+            }
+            inMakingBytes = wanted;
+            if (!hasRoomFor(0)) {
+                dep.clear();
+                pending = null;
+                inMakingBytes = 0;
+                viewers.forEach(viewer -> viewer.waitKey = true);
             }
         }
-        if (cur.size() > 0 || au.key()) {
-            cur.writeBytes(frag);
+    }
+
+    // Lets go of the oldest video until this many bytes fit as well, and returns whether they do.
+    private boolean hasRoomFor(long more) {
+        while (!memory.resizeWithinHalf(keptBytes() + more)) {
+            if (!segs.isEmpty()) {
+                dropOldestSegment();
+            } else if (!cur.isEmpty() || !gop.isEmpty()) {
+                dropSegmentInMaking();
+                gop.clear();
+                gopBytes = 0;
+                isGroupFull = true;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private long keptBytes() {
+        return segmentBytes + Math.max(curBytes, gopBytes) + inMakingBytes;
+    }
+
+    private void dropOldestSegment() {
+        segmentBytes -= segs.removeFirst().bytes();
+    }
+
+    // The next segment starts at the next key frame.
+    private void dropSegmentInMaking() {
+        cur = new ArrayList<>();
+        curBytes = 0;
+        curDur = 0;
+    }
+
+    private void emit(H264.AccessUnit au, int dur) {
+        byte[] data = Fmp4.fragment(seq++, base, List.of(new Fmp4.Sample(Fmp4.avcc(au.nalus()), dur, au.key())));
+        Outbox.Sized<byte[]> frag = new Outbox.Sized<>(data, data.length);
+        base += dur;
+        if (au.key()) {
+            startGroup();
+        }
+        boolean hasRoom = hasRoomFor(data.length);
+        if (!hasRoom || curBytes + data.length > MAX_GROUP_BYTES) {
+            dropSegmentInMaking();
+        } else if (!cur.isEmpty() || au.key()) {
+            cur.add(frag);
+            curBytes += data.length;
             curDur += dur;
         }
-        if (gop.size() < GOP_LIMIT) {
+        // Once a frame was left out, later ones would play with a gap, so none is kept until the next key frame.
+        isGroupFull |= !hasRoom || gop.size() == GOP_LIMIT || gopBytes + data.length > MAX_GROUP_BYTES;
+        if (!isGroupFull) {
             gop.add(frag);
+            gopBytes += data.length;
         }
+        send(frag, au.key());
+    }
+
+    private void startGroup() {
+        gop.clear();
+        gopBytes = 0;
+        isGroupFull = false;
+        if (curDur >= HLS_TARGET) {
+            segs.addLast(new Segment(nextSeg++, cur, curBytes, (double) curDur / TIMESCALE));
+            segmentBytes += curBytes;
+            while (segs.size() > HLS_KEEP) {
+                dropOldestSegment();
+            }
+            dropSegmentInMaking();
+        }
+    }
+
+    private void send(Outbox.Sized<byte[]> frag, boolean isKey) {
         for (Viewer v : viewers) {
             if (v.waitKey) {
-                if (!au.key()) {
+                if (!isKey) {
                     continue;
                 }
                 v.waitKey = false;
@@ -243,9 +337,16 @@ public final class Live {
         }
     }
 
+    /** The bytes kept for new viewers and for the playlist. */
+    long heldBytes() {
+        synchronized (lock) {
+            return keptBytes();
+        }
+    }
+
     /** Waits for the first key frame, returning an error message or empty when the view is ready. */
-    public String await(Duration timeout) throws InterruptedException {
-        if (!ready.await(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+    public String await(Duration timeout) {
+        if (!Interruptible.succeeded(() -> ready.await(timeout.toMillis(), TimeUnit.MILLISECONDS))) {
             return "no video arrived from the stream yet";
         }
         synchronized (lock) {
@@ -259,10 +360,14 @@ public final class Live {
         }
     }
 
-    /** The parameter sets and picture size the init segment was built from, or null before the first key frame. */
-    public Object[] params() {
+    /** The parameter sets and picture size that every frame uses. */
+    public record Picture(byte[] sps, byte[] pps, H264.SpsInfo info) {
+    }
+
+    /** What the init segment was built from, or null before the first key frame. */
+    public Picture picture() {
         synchronized (lock) {
-            return init == null ? null : new Object[] {spsUsed, ppsUsed, info};
+            return picture;
         }
     }
 
@@ -280,20 +385,35 @@ public final class Live {
                 v.done = true;
                 return v;
             }
-            if (gop.isEmpty()) {
-                v.waitKey = true;
-            } else {
-                for (byte[] f : gop) {
-                    v.queue.offer(f);
-                }
+            if (!gop.stream().allMatch(v.queue::offer)) {
+                v.queue.close();
+                v = new Viewer();
             }
+            v.waitKey = v.queue.size() == 0;
             viewers.add(v);
         }
         lastUsed = Instant.now();
         return v;
     }
 
+    /** How many browsers and recordings use this view. */
+    public int viewers() {
+        return viewers.size();
+    }
+
+    /** Whether this view has ended, after which it gives viewers nothing. */
+    public boolean isStopped() {
+        return stopped;
+    }
+
+    /** Ends a viewer and lets go of what waits for it. */
     public void unwatch(Viewer v) {
+        stopSending(v);
+        v.queue.close();
+    }
+
+    /** Gives a viewer nothing more, while it may still take what waits for it. */
+    public void stopSending(Viewer v) {
         viewers.remove(v);
         v.done = true;
         lastUsed = Instant.now();
@@ -322,13 +442,10 @@ public final class Live {
 
     public byte[] segment(int n) {
         lastUsed = Instant.now();
+        Segment wanted;
         synchronized (lock) {
-            for (Segment s : segs) {
-                if (s.n() == n) {
-                    return s.data();
-                }
-            }
-            return null;
+            wanted = segs.stream().filter(segment -> segment.n() == n).findFirst().orElse(null);
         }
+        return wanted == null ? null : wanted.data();
     }
 }

@@ -69,10 +69,13 @@ final class MissionLayers {
         if (!raw.isEmpty()) {
             List<String> types = new ArrayList<>();
             try {
-                if (Json.parse(raw) instanceof List<?> l) {
+                Object listed = Json.parse(raw);
+                if (listed instanceof List<?> l) {
                     for (Object o : l) {
                         types.add(String.valueOf(o));
                     }
+                } else if (listed != null) {
+                    return MissionRoutes.error(400, "filterCotTypes must be a list of event types");
                 }
             } catch (Json.ParseException e) {
                 types = MissionRoutes.splitList(raw);
@@ -80,7 +83,7 @@ final class MissionLayers {
             mf.put("filterCotTypes", MissionRoutes.uniqueSorted(types));
         }
         List<String> pts = q.query.get("filterPolygon");
-        if (pts != null && !pts.isEmpty()) {
+        if (pts != null) {
             String polygon = polygonParam(pts);
             if (polygon.isEmpty()) {
                 return MissionRoutes.error(400, "filterPolygon needs at least three points written as longitude,latitude");
@@ -176,7 +179,7 @@ final class MissionLayers {
         }
         Map<String, Object> l = new LinkedHashMap<>();
         for (String f : LAYER_FIELDS) {
-            if (raw.containsKey(f) && raw.get(f) != null) {
+            if (raw.get(f) != null) {
                 l.put(f, raw.get(f));
             }
         }
@@ -275,11 +278,9 @@ final class MissionLayers {
         String uid = Json.str(l, "uid", "");
         list.removeIf(x -> uid.equals(Json.str(x, "uid", "")));
         int pos = -1;
-        if (after != null && !after.isEmpty()) {
-            for (int k = 0; k < list.size(); k++) {
-                if (after.equals(Json.str(list.get(k), "uid", ""))) {
-                    pos = k;
-                }
+        for (int k = 0; k < list.size(); k++) {
+            if (Json.str(list.get(k), "uid", "").equals(after)) {
+                pos = k;
             }
         }
         if (pos >= 0) {
@@ -396,7 +397,7 @@ final class MissionLayers {
         } catch (MissionException e) {
             return MissionRoutes.error(e.status, e.getMessage());
         }
-        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c", "CHANGE", creator), null);
+        missions.notices.sendToSubscribers(m, missions.notices.missionEvent(m, "t-x-m-c", "CHANGE", creator));
         if (made[0] != null) {
             return Response.apiResult("MissionLayer", layerJson(made[0], Missions.list(m, "layers")));
         }

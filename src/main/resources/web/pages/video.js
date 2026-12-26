@@ -1,7 +1,7 @@
 import { btn, flash, h, kv, panel, table } from "../dom.js";
 import { fmtBytes, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api, session } from "../session.js";
+import { api, requireAccepted, session } from "../session.js";
 
 // Live video keeps this many seconds buffered, and jumps ahead when it falls too far behind.
 const VIDEO_BUFFER_SECONDS = 30;
@@ -24,6 +24,7 @@ function livePlayer(path, codec, note) {
   const ms = new MediaSource();
   video.src = URL.createObjectURL(ms);
   ms.addEventListener("sourceopen", async () => {
+    URL.revokeObjectURL(video.src);
     const sb = ms.addSourceBuffer(mime);
     const queue = [];
     const pump = () => {
@@ -50,14 +51,16 @@ function livePlayer(path, codec, note) {
         credentials: "same-origin",
         signal: ctl.signal,
       });
-      if (!r.ok)
-        throw new Error(
-          (await r.json().catch(() => ({}))).error || "the stream could not be opened (" + r.status + ")",
-        );
+      await requireAccepted(r);
       const reader = r.body.getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (!video.isConnected) {
+          // A video that is no longer on the page must not hold one of the browser's few connections.
+          ctl.abort();
+          break;
+        }
         queue.push(value);
         pump();
       }
@@ -233,7 +236,7 @@ function liveStreamsPanel(v, note, watch) {
               ),
           ],
         ],
-        v.streams,
+        v.streams || [],
         "No stream is live. Send one from a camera, drone or ffmpeg to the address below.",
       ),
     ),

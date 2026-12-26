@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.io.TempDir;
 /** Installs and removes the service for every service manager, in a sandbox with made-up system tools. */
 class InstallCommandTest {
     private static final String NEXT = "--then--";
+    private static final String WRITE = "write";
     private static final long WAIT_MILLIS = 20_000;
 
     @TempDir
@@ -57,7 +59,15 @@ class InstallCommandTest {
                     line.add(arg);
                     continue;
                 }
-                System.out.println("exit " + Main.execute(line.toArray(String[]::new)));
+                if (line.getFirst().equals(WRITE)) {
+                    Path file = Files.write(Path.of(line.get(1)), line.get(2).getBytes(StandardCharsets.ISO_8859_1));
+                    if (line.get(2).startsWith("#!")) {
+                        Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"));
+                    }
+                    line.clear();
+                    continue;
+                }
+                System.out.println("exit " + Main.execute(line.toArray(String[]::new)) + " data in " + Main.defaultData());
                 line.clear();
                 listFiles();
             }
@@ -69,7 +79,7 @@ class InstallCommandTest {
                     for (Path f : files.filter(Files::isRegularFile).sorted().toList()) {
                         System.out.println("file " + f + " " + PosixFilePermissions.toString(Files.getPosixFilePermissions(f)));
                         if (f.endsWith("passwd") || f.endsWith("rc.conf")) {
-                            System.out.println(Files.readString(f));
+                            System.out.println(Files.readString(f, StandardCharsets.ISO_8859_1));
                         }
                     }
                 }
@@ -149,6 +159,20 @@ class InstallCommandTest {
     }
 
     @Test
+    void anAccountMadeByHandLeavesTheOtherAccountsAsTheyWere() throws Exception {
+        child.tool("cat", "echo runit").tool("sv", "");
+        child.remove("useradd");
+        String others = "root:x:0:0::/root:/bin/sh\nren\u00e9:x:999:998:Ren\u00e9:/home/rene:/bin/sh\nodd\nlast:x:none:1::/:/bin/sh";
+        String printed = program("", "/etc/sv", WRITE, "/etc/passwd", others, NEXT, WRITE, "/etc/shadow", "root:!:1::::::", NEXT, "install", "--data", data().toString(), NEXT);
+        contains(printed, "exit 0", "last:x:none:1::/:/bin/sh\njtak:x:998:998:JTAK Server:" + data() + ":", "file /etc/shadow");
+        StringBuilder full = new StringBuilder();
+        for (int id = 0; id < 1000; id++) {
+            full.append("user").append(id).append(":x:").append(id).append(":\n");
+        }
+        contains(program("", "/etc/sv", WRITE, "/etc/group", full.toString(), NEXT, "install", "--data", data().toString(), NEXT), "no free system user id for the jtak user", "exit 1");
+    }
+
+    @Test
     void sysvinitServices() throws Exception {
         child.tool("cat", "echo init");
         String[] steps = installAndRemove("", "/etc/init.d,/etc/rc3.d");
@@ -158,6 +182,10 @@ class InstallCommandTest {
         assertTrue(child.calls().contains("ln -sf /etc/init.d/jtak /etc/rc3.d/S90jtak"));
         installAndRemove("", "/etc/init.d,/etc/rc.d/rc3.d");
         assertTrue(child.calls().contains("ln -sf /etc/init.d/jtak /etc/rc.d/rc3.d/S90jtak"));
+        String old = "#!/bin/sh\nPIDFILE=" + data().resolve("jtak.pid") + "\nchild=\"$1\"\necho \"old script $1\" >> '" + dir + "/old'\n";
+        String replaced = program("", "/etc/init.d,/etc/rc3.d", WRITE, "/etc/init.d/jtak", old, NEXT, "install", "--data", data().toString(), NEXT);
+        assertTrue(Files.exists(dir.resolve("old")), "a server started by an older script was not stopped in " + replaced);
+        child.calls();
         child.tool("chkconfig", "");
         installAndRemove("", "/etc/init.d");
         inOrder(child.calls(), "chkconfig --add jtak", "chkconfig jtak on", "chkconfig --del jtak");
@@ -180,6 +208,9 @@ class InstallCommandTest {
         contains(steps[0], "is installed (rcd)");
         contains(steps[1], "file /usr/local/etc/rc.d/jtak rwxr-xr-x", "jtak_enable=\"YES\"\njtak_agent_enable=\"YES\"");
         assertFalse(steps[2].contains("jtak_enable") || steps[2].contains("rc.d/jtak"), steps[2]);
+        String comment = "# caf\u00e9";
+        String printed = program("FreeBSD", "/etc", WRITE, "/etc/rc.conf", comment, NEXT, "install", "--data", data().toString(), NEXT, "uninstall", "--data", data().toString(), NEXT);
+        assertEquals(2, printed.split("exit 0", -1).length - 1, printed);
         child.tool("sysrc", "");
         installAndRemove("DragonFly", "/etc");
         inOrder(child.calls(), "sysrc jtak_enable=YES", "sysrc -x jtak_enable");
@@ -213,7 +244,20 @@ class InstallCommandTest {
     @Test
     void aDryRunOnlyTellsWhatItWouldDo() throws Exception {
         contains(installAndRemove("Mac", "/etc", "--dry-run")[0], "would run: write /Library/LaunchDaemons/org.jtak.server.plist", "would run: launchctl bootstrap system /Library/LaunchDaemons/org.jtak.agent.plist");
+        contains(installAndRemove("FreeBSD", "/etc", "--dry-run")[0], "would run: add jtak_enable=\"YES\" to /etc/rc.conf");
+        child.tool("cat", "echo runit").tool("sv", "");
+        child.remove("useradd");
+        String[] steps = installAndRemove("", "/etc/sv", "--dry-run");
+        contains(steps[0], "would run: add the jtak user to /etc/passwd and /etc/group");
+        assertFalse(steps[1].contains("jtak:x:"), steps[1]);
         assertEquals(List.of(), child.calls().stream().filter(c -> c.startsWith("chown")).toList());
+    }
+
+    @Test
+    void theServicesOfAMacAreRemoved() throws Exception {
+        child.tool("launchctl", "");
+        contains(program("Mac", "/etc", "uninstall", "--data", data().toString(), NEXT), "exit 0");
+        inOrder(child.calls(), "launchctl bootout system/org.jtak.server", "launchctl bootout system/org.jtak.agent");
     }
 
     @Test
@@ -225,6 +269,48 @@ class InstallCommandTest {
         contains(printed, "connected to Tailscale as tak.example.ts.net", "zerotier-cli join failed", "https://tak.example.ts.net:", "VPN names");
         assertFalse(printed.contains("tskey-auth-test"), printed);
         assertTrue(child.calls().contains("tailscale up --timeout=90s --authkey=tskey-auth-test --hostname=tak"));
+    }
+
+    @Test
+    void aVpnNameThatCannotBeSavedDoesNotStopTheInstall() throws Exception {
+        String config = data().resolve("config.json").toString();
+        child.tool("cat", "echo systemd").tool("systemctl", "").tool("id", "echo uid=999");
+        // A file that something is mounted on can be read and not replaced.
+        child.tool("tailscale", "[ \"$1\" = status ] && { /usr/bin/mount --bind " + config + " " + config + "; echo '{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.64.0.1\"]}}'; }; exit 0");
+        String printed = program("", "/etc/systemd/system", "install", "--data", data().toString(), "--tailscale", "tskey-auth-test", NEXT);
+        contains(printed, "connected to Tailscale as 100.64.0.1", "add-host-names failed", "exit 0");
+        assertFalse(printed.contains("VPN names"), printed);
+    }
+
+    @Test
+    void aFirewallThatHasToBeChangedByHandIsNamedLast() throws Exception {
+        child.tool("npfctl", "echo 'filtering: active'");
+        contains(program("NetBSD", "/etc", "install", "--data", data().toString(), NEXT), "One step is left: NPF is active");
+    }
+
+    @Test
+    void installingStopsWhenItCannotGoOn() throws Exception {
+        child.tool("cat", "echo systemd").tool("systemctl", "").tool("id", "echo uid=999");
+        contains(program("", "/etc/systemd/system", "install", "--data", data().toString(), "--address", "not an address", NEXT), "install-prepare failed", "exit 1");
+        Files.delete(dir.resolve("home/bin/jtak"));
+        contains(program("", "/etc/systemd/system", "install", "--data", data().toString(), NEXT), "install from a release archive", "exit 1");
+    }
+
+    @Test
+    void anInstalledCopyUsesItsOwnDataFolder() throws Exception {
+        contains(program("", "/var/lib/jtak", "version", NEXT), "exit 0 data in /var/lib/jtak");
+        contains(program("", "/etc", "version", NEXT), "exit 0 data in data");
+    }
+
+    @Test
+    void aVpnWithoutAUsableNameChangesNothing() throws Exception {
+        child.tool("cat", "echo systemd").tool("systemctl", "").tool("id", "echo uid=999").tool("tailscale", "echo '{}'").tool("zerotier-cli", "exit 1");
+        String[] install = {"/etc/systemd/system", "install", "--data", data().toString(), "--address", "tak.example.org", "--tailscale", "tskey-auth-test", NEXT};
+        String printed = program("", install);
+        contains(printed, "https://tak.example.org:");
+        assertFalse(printed.contains("VPN names"), printed);
+        child.tool("tailscale", "[ \"$1\" = status ] && echo '{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.64.0.1\"]}}'; exit 0");
+        contains(program("", install), "https://100.64.0.1:", "VPN names", "100.64.0.1");
     }
 
     /** Runs the control service in the sandbox, asks it for one thing and stops it. */
@@ -249,6 +335,10 @@ class InstallCommandTest {
             ServerTest.waitFor(() -> String.valueOf(files.agentStatus() != null), "true", WAIT_MILLIS);
             String id = files.request("restart", Map.of(), "test");
             System.out.println(ServerTest.waitFor(() -> String.valueOf(files.readResult(id)), "restarted", WAIT_MILLIS));
+            if (args.length > 1) {
+                Files.setLastModifiedTime(Path.of(args[1]), java.nio.file.attribute.FileTime.from(java.time.Instant.now().plusSeconds(60)));
+                service.join(WAIT_MILLIS);
+            }
             service.interrupt();
             service.join(WAIT_MILLIS);
         }
@@ -266,7 +356,8 @@ class InstallCommandTest {
     void controlCommandsCheckWhatTheyAreGiven() throws Exception {
         child.tool("cat", "echo systemd").tool("systemctl", "").tool("tailscale", "echo '{}'").tool("zerotier-cli", "echo '{}'").tool("nft", "");
         String[][] lines = {{"restart"}, {"update"}, {"tailscale"}, {"tailscale", "up", "login", "--hostname", "tak"}, {"tailscale", "down"}, {"tailscale", "sideways"}, {"zerotier"},
-            {"zerotier", "join"}, {"zerotier", "leave", "8056c2e21c000001"}, {"zerotier", "join", "short"}, {"zerotier", "sideways"}, {"tailscale", "up", "not-a-key"}, {"firewall"}};
+            {"zerotier", "join"}, {"zerotier", "leave", "8056c2e21c000001"}, {"zerotier", "join", "short"}, {"zerotier", "sideways"}, {"tailscale", "up", "not-a-key"}, {"tailscale", "up", "--auth-key", "not-a-key"}, {"tailscale", "up"}, {"firewall"},
+            {"update", Files.writeString(dir.resolve("not-a-program.jar"), "text").toString()}};
         List<String> args = new ArrayList<>(List.of("/etc"));
         for (String[] line : lines) {
             args.addAll(List.of(line));
@@ -274,9 +365,29 @@ class InstallCommandTest {
         }
         Files.createDirectories(data());
         String printed = program("", args.toArray(String[]::new));
-        List<String> codes = printed.lines().filter(l -> l.startsWith("exit ")).map(l -> l.substring("exit ".length())).toList();
-        assertEquals(List.of("0", "2", "0", "1", "0", "2", "0", "2", "0", "2", "2", "2", "0"), codes, printed);
+        List<String> codes = printed.lines().filter(l -> l.startsWith("exit ")).map(l -> l.split(" ")[1]).toList();
+        assertEquals(List.of("0", "2", "0", "1", "0", "2", "0", "2", "0", "2", "2", "2", "2", "1", "0", "1"), codes, printed);
+        assertFalse(printed.contains("update installed"), printed);
         contains(printed, "restarted", "usage: update FILE.jar", "Tailscale needs a sign-in", "usage: tailscale status", "usage: zerotier join NETWORK_ID", "16 hexadecimal characters", "starts with tskey-");
         assertTrue(child.calls().contains("systemctl restart jtak"));
+    }
+
+    @Test
+    void theControlServiceStartsAgainFromANewProgram() throws Exception {
+        child.tool("cat", "echo systemd").tool("systemctl", "").tool("nft", "");
+        Path program = Files.write(Files.createDirectories(dir.resolve("home/lib")).resolve("jtak-server.jar"), UpdatesTest.jar("9.9.9"));
+        String printed = child.run(ControlServiceProgram.class, Map.of("JAVA_TOOL_OPTIONS", "-Djtak.home=" + dir.resolve("home")), data().toString(), program.toString());
+        contains(printed, "ended with " + org.jtak.agent.Agent.RELAUNCH_EXIT_CODE);
+    }
+
+    @Test
+    void addressesOfVpnsAreShownSoThatTheyCanBeOpened() throws Exception {
+        child.tool("cat", "echo systemd").tool("systemctl", "").tool("id", "echo uid=999").tool("zerotier-cli", "exit 1");
+        child.tool("tailscale", "[ \"$1\" = status ] && echo '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"tak.\",\"TailscaleIPs\":[\"fd7a:115c:a1e0::1\"]}}'; exit 0");
+        String printed = program("", "/etc/systemd/system", "install", "--zerotier", "8056c2e21c000001", NEXT, "install", "--tailscale", "login", NEXT, "install", "--tailscale=", NEXT);
+        contains(printed, "data folder:     /var/lib/jtak", "Joining ZeroTier network", "zerotier-cli join failed", "https://[fd7a:115c:a1e0::1]:", "fd7a:115c:a1e0::1, tak",
+                "sign in with the link below", "Connecting to Tailscale\n", "added to the server certificate");
+        assertFalse(printed.contains("https://fd7a"), printed);
+        assertFalse(printed.contains("certificate update pending"), printed);
     }
 }

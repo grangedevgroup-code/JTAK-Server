@@ -1,6 +1,8 @@
 package org.jtak.agent;
 
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.WebCalls;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
@@ -25,10 +27,10 @@ final class Vpn {
     private static final Duration DOWNLOAD_TIMEOUT = Duration.ofMinutes(5);
     // A fresh install gets this many checks, this far apart, for its command to appear.
     private static final int INSTALL_CHECKS = 30;
-    private static final int INSTALL_CHECK_MS = 2000;
+    private static final Duration INSTALL_CHECK_PAUSE = Duration.ofSeconds(2);
     // Joining a ZeroTier network gets this many checks, this far apart, for an address to be assigned.
     private static final int JOIN_CHECKS = 20;
-    private static final int JOIN_CHECK_MS = 3000;
+    private static final Duration JOIN_CHECK_PAUSE = Duration.ofSeconds(3);
     // The status of a private network whose owner has not let this node in yet.
     private static final String NOT_AUTHORIZED = "ACCESS_DENIED";
 
@@ -66,11 +68,15 @@ final class Vpn {
 
     private static String[] zt(String cli, String... args) {
         List<String> cmd = new ArrayList<>(List.of(cli));
-        if (cli.endsWith(".exe") && cli.contains("zerotier-one")) {
+        if (cli.contains("zerotier-one_")) {
             cmd.add("-q");
         }
         cmd.addAll(List.of(args));
         return cmd.toArray(String[]::new);
+    }
+
+    private static Agent.Run ask(String... cmd) throws IOException {
+        return Interruptible.call(() -> Agent.exec(STATUS_TIMEOUT_SECONDS, cmd));
     }
 
     static Map<String, Object> tailscaleStatus() {
@@ -79,7 +85,7 @@ final class Vpn {
             return Json.map("installed", false);
         }
         try {
-            Agent.Run r = Agent.exec(STATUS_TIMEOUT_SECONDS, cli, "status", "--json");
+            Agent.Run r = ask(cli, "status", "--json");
             Map<String, Object> st = Json.parseObject(r.output());
             Map<String, Object> self = Json.obj(st, "Self");
             String dns = Json.str(self, "DNSName", "");
@@ -91,9 +97,6 @@ final class Vpn {
                     "hostName", Json.str(self, "HostName", ""), "tailnet", Json.str(Json.obj(st, "CurrentTailnet"), "Name", ""));
         } catch (IOException | Json.ParseException | ClassCastException e) {
             return Json.map("installed", true, "state", "unknown");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return Json.map("installed", true, "state", "unknown");
         }
     }
 
@@ -103,8 +106,8 @@ final class Vpn {
             return Json.map("installed", false);
         }
         try {
-            Map<String, Object> info = Json.parseObject(Agent.exec(STATUS_TIMEOUT_SECONDS, zt(cli, "-j", "info")).output());
-            Object nets = Json.parse(Agent.exec(STATUS_TIMEOUT_SECONDS, zt(cli, "-j", "listnetworks")).output());
+            Map<String, Object> info = Json.parseObject(ask(zt(cli, "-j", "info")).output());
+            Object nets = Json.parse(ask(zt(cli, "-j", "listnetworks")).output());
             List<Map<String, Object>> out = new ArrayList<>();
             if (nets instanceof List<?> l) {
                 for (Object o : l) {
@@ -124,20 +127,16 @@ final class Vpn {
                     "networks", out);
         } catch (IOException | Json.ParseException | ClassCastException e) {
             return Json.map("installed", true, "online", false, "networks", List.of());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return Json.map("installed", true, "online", false, "networks", List.of());
         }
     }
 
-    private static Path download(String url, String name) throws IOException, InterruptedException {
+    private static Path download(String url, String name) throws IOException {
         HttpClient c = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
                 .connectTimeout(Duration.ofSeconds(STATUS_TIMEOUT_SECONDS)).build();
         Path f = Files.createTempDirectory("jtak-vpn-").resolve(name);
         boolean complete = false;
         try {
-            HttpResponse<Path> r = c.send(HttpRequest.newBuilder(URI.create(url)).timeout(DOWNLOAD_TIMEOUT).build(),
-                    HttpResponse.BodyHandlers.ofFile(f));
+            HttpResponse<Path> r = WebCalls.file(c, HttpRequest.newBuilder(URI.create(url)).timeout(DOWNLOAD_TIMEOUT).build(), f);
             if (r.statusCode() != HttpURLConnection.HTTP_OK) {
                 throw new IOException("download of " + url + " failed with status " + r.statusCode());
             }
@@ -150,7 +149,7 @@ final class Vpn {
         }
     }
 
-    private static void cleanup(Path f) {
+    static void cleanup(Path f) {
         try {
             Files.deleteIfExists(f);
             Files.deleteIfExists(f.getParent());
@@ -190,8 +189,9 @@ final class Vpn {
                 return Agent.exec(SCRIPT_TIMEOUT_SECONDS, "sh", "-c", script);
             }
             case "windows" -> {
-                if (Agent.which("winget") != null) {
-                    Agent.Run r = Agent.exec(PACKAGE_TIMEOUT_SECONDS, "winget", "install", "--id", winget, "-e", "--silent",
+                String packages = Agent.which("winget");
+                if (packages != null) {
+                    Agent.Run r = Agent.exec(PACKAGE_TIMEOUT_SECONDS, packages, "install", "--id", winget, "-e", "--silent",
                             "--accept-package-agreements", "--accept-source-agreements");
                     if (r.ok()) {
                         return r;
@@ -217,13 +217,10 @@ final class Vpn {
             }
             default -> {
                 Path script = download(linux[0], linux[1]);
+                // The ZeroTier script is written for bash, and the Tailscale one for any shell.
+                String bash = linux[1].contains("zerotier") ? Agent.which("bash") : null;
                 try {
-                    return Agent.exec(
-                            SCRIPT_TIMEOUT_SECONDS,
-                            Agent.which("bash") != null && linux[1].contains("zerotier")
-                                    ? "bash"
-                                    : "sh",
-                            script.toString());
+                    return Agent.exec(SCRIPT_TIMEOUT_SECONDS, bash == null ? "sh" : bash, script.toString());
                 } finally {
                     cleanup(script);
                 }
@@ -232,7 +229,7 @@ final class Vpn {
     }
 
     // The new command, which a finished installer may still be putting in place.
-    private static String waitFor(Agent.Run installed, java.util.function.Supplier<String> find) throws InterruptedException {
+    static String waitFor(Agent.Run installed, java.util.function.Supplier<String> find, Duration pause) throws InterruptedException {
         if (!installed.ok()) {
             return find.get();
         }
@@ -241,7 +238,7 @@ final class Vpn {
             if (p != null) {
                 return p;
             }
-            Thread.sleep(INSTALL_CHECK_MS);
+            Thread.sleep(pause.toMillis());
         }
         return null;
     }
@@ -257,7 +254,7 @@ final class Vpn {
                             + (System.getProperty("os.arch").contains("aarch64") ? "arm64" : "amd64") + ".msi",
                     null);
             log.append(r.output());
-            cli = waitFor(r, Vpn::tailscaleCli);
+            cli = waitFor(r, Vpn::tailscaleCli, INSTALL_CHECK_PAUSE);
             if (cli == null) {
                 return new Agent.Outcome(false, "Tailscale could not be installed", log.toString());
             }
@@ -277,8 +274,9 @@ final class Vpn {
             return new Agent.Outcome(false, "Tailscale needs a sign-in; open the link in the output or use an auth key",
                     log.toString());
         }
-        return new Agent.Outcome(up, up ? "connected to Tailscale as " + Json.str(st, "dnsName", "")
-                : "Tailscale did not connect", log.toString());
+        String name = Json.str(st, "dnsName", "");
+        String shown = name.isEmpty() ? String.join(", ", Json.strings(st, "addresses")) : name;
+        return new Agent.Outcome(up, up ? "connected to Tailscale as " + shown : "Tailscale did not connect", log.toString());
     }
 
     static Agent.Outcome tailscaleDown() throws IOException, InterruptedException {
@@ -303,7 +301,7 @@ final class Vpn {
                     "ZeroTier.ZeroTierOne", "https://download.zerotier.com/dist/ZeroTier%20One.msi",
                     "https://download.zerotier.com/dist/ZeroTier%20One.pkg");
             log.append(r.output());
-            cli = waitFor(r, Vpn::zerotierCli);
+            cli = waitFor(r, Vpn::zerotierCli, INSTALL_CHECK_PAUSE);
             if (cli == null) {
                 return new Agent.Outcome(false, "ZeroTier could not be installed", log.toString());
             }
@@ -317,24 +315,33 @@ final class Vpn {
             return new Agent.Outcome(true, "left ZeroTier network " + network, log.toString());
         }
         String node = Json.str(zerotierStatus(), "node", "");
-        boolean denied = false;
-        for (int i = 0; i < JOIN_CHECKS && !denied; i++) {
+        List<String> addresses = addressesOn(network, JOIN_CHECK_PAUSE);
+        if (!addresses.isEmpty()) {
+            return new Agent.Outcome(true, "joined ZeroTier network " + network + " as " + String.join(", ", addresses), log.toString());
+        }
+        return new Agent.Outcome(true, "joined ZeroTier network " + network + "; authorize node " + node
+                + " at https://my.zerotier.com/network/" + network + " if the network is private", log.toString());
+    }
+
+    // The addresses a network gives this node, or none when its owner has to let the node in first.
+    static List<String> addressesOn(String network, Duration pause) throws InterruptedException {
+        for (int i = 0; i < JOIN_CHECKS; i++) {
             for (Map<String, Object> n : Json.objects(zerotierStatus(), "networks")) {
                 if (!network.equalsIgnoreCase(Json.str(n, "id", ""))) {
                     continue;
                 }
-                if ("OK".equals(Json.str(n, "status", "")) && !Json.strings(n, "addresses").isEmpty()) {
-                    return new Agent.Outcome(true, "joined ZeroTier network " + network + " as "
-                            + String.join(", ", Json.strings(n, "addresses")), log.toString());
+                String status = Json.str(n, "status", "");
+                List<String> addresses = Json.strings(n, "addresses");
+                if (status.equals("OK") && !addresses.isEmpty()) {
+                    return addresses;
                 }
-                denied = NOT_AUTHORIZED.equals(Json.str(n, "status", ""));
+                if (status.equals(NOT_AUTHORIZED)) {
+                    return List.of();
+                }
             }
-            if (!denied) {
-                Thread.sleep(JOIN_CHECK_MS);
-            }
+            Thread.sleep(pause.toMillis());
         }
-        return new Agent.Outcome(true, "joined ZeroTier network " + network + "; authorize node " + node
-                + " at https://my.zerotier.com/network/" + network + " if the network is private", log.toString());
+        return List.of();
     }
 
     /** Addresses and names this host has on Tailscale and ZeroTier, from an agent status report. */

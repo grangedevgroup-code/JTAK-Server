@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /** The federation settings, federates, trusted CAs and outgoing links, kept in federation.json. */
 public final class FedConfig {
@@ -120,6 +121,11 @@ public final class FedConfig {
         List<Object> l = new ArrayList<>();
         cfg.put(key, l);
         return l;
+    }
+
+    /** Removes the entries of a list that fit. */
+    public static void remove(Map<String, Object> cfg, String key, Predicate<Map<String, Object>> fits) {
+        list(cfg, key).removeAll(Json.objects(cfg, key).stream().filter(fits).toList());
     }
 
     public static Map<String, Object> outgoing(Map<String, Object> cfg, String name) {

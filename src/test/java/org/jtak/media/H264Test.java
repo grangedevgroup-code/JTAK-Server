@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Picture sizes from parameter sets, and pictures joined from packets that were lost or damaged. */
 class H264Test {
@@ -154,6 +155,36 @@ class H264Test {
         j.push(2, true, FRAGMENT, FRAGMENT_END | 5, 2);
         assertEquals(1, j.pictures.size());
         assertArrayEquals(new byte[] {5, 1, 2}, j.pictures.getFirst().nalus().getFirst());
+    }
+
+    @Test
+    void piecesPackedTogetherAreReadUntilOneIsCut() {
+        Joined j = new Joined();
+        int packed = 24;
+        j.push(1, true, packed, 0, 2, 5, 1, 0, 0, 0, 1, 1, 0, 9, 1);
+        assertEquals(1, j.pictures.size());
+        assertEquals(List.of("[5, 1]", "[1]"), j.pictures.getFirst().nalus().stream().map(java.util.Arrays::toString).toList());
+        assertTrue(j.pictures.getFirst().key());
+    }
+
+    @Test
+    void aPictureKeepsOnlyWhatFits() {
+        Joined j = new Joined();
+        byte[] large = new byte[H264.MAX_AU_BYTES];
+        large[0] = 1;
+        j.push(1, false, large);
+        j.push(1, true, 1, 2);
+        assertEquals(1, j.pictures.getFirst().nalus().size());
+    }
+
+    @Test
+    void packetsOfNoUseAreSkipped() {
+        Joined j = new Joined();
+        j.push(1, false, 0, 1);
+        j.push(1, false, 30, 1);
+        j.push(1, false, FRAGMENT);
+        j.push(1, true, 5, 1);
+        assertEquals(List.of("[5, 1]"), j.pictures.getFirst().nalus().stream().map(java.util.Arrays::toString).toList());
     }
 
     @Test

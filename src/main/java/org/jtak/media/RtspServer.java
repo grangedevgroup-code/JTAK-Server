@@ -21,6 +21,7 @@ import java.security.SecureRandom;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -30,16 +31,21 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.jtak.auth.SignIn;
+import org.jtak.net.ConnectionGuard;
+import org.jtak.util.Closing;
+import org.jtak.util.Interruptible;
+import org.jtak.util.MemoryBudget;
 
 /** An RTSP (RFC 2326) server that takes published streams with ANNOUNCE and RECORD and plays them to readers. */
 public final class RtspServer implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(RtspServer.class.getName());
     private static final int MAX_HEADER_BYTES = 64 << 10;
     private static final int MAX_BODY_BYTES = 256 << 10;
+    private static final int MAX_HEADERS = 100;
     private static final String METHODS = "OPTIONS, DESCRIBE, ANNOUNCE, SETUP, PLAY, RECORD, PAUSE, GET_PARAMETER, SET_PARAMETER, TEARDOWN";
     private static final SecureRandom RANDOM = new SecureRandom();
     // RTSP status codes, which follow HTTP's and add a few for sessions and transports.
@@ -71,6 +77,9 @@ public final class RtspServer implements AutoCloseable {
     private static final int UDP_PACKET_BYTES = 65536;
     // An interleaved packet names its channel in one byte.
     private static final int MAX_CHANNEL = 255;
+    private static final Duration LONGEST_QUIET = Duration.ofSeconds(1);
+    // A player needs one session for each stream it shows.
+    private static final int MAX_SESSIONS_PER_CONNECTION = 32;
     private static final int LINE_START_BYTES = 128;
 
     /** Thrown by an authorizer when the client must sign in. */
@@ -87,9 +96,9 @@ public final class RtspServer implements AutoCloseable {
         }
     }
 
-    /** Decides who may publish or read a path and returns the user's name. */
+    /** Decides who may publish or read a path. */
     public interface Auth {
-        String check(String user, String pass, boolean publish, String path, String remote)
+        SignIn check(String user, String pass, boolean publish, String path, String remote)
                 throws Unauthorized, Forbidden;
     }
 
@@ -98,7 +107,7 @@ public final class RtspServer implements AutoCloseable {
     public volatile int idleSeconds = 120;
     public volatile int maxConns = 500;
     // Caps connections and closes those that stall before they are ready.
-    public volatile org.jtak.net.ConnectionGuard guard = org.jtak.net.ConnectionGuard.uncapped();
+    public volatile ConnectionGuard guard = ConnectionGuard.uncapped();
 
     private final Set<Conn> conns = ConcurrentHashMap.newKeySet();
     private final Map<SocketAddress, Route> udpPubs = new ConcurrentHashMap<>();
@@ -106,6 +115,8 @@ public final class RtspServer implements AutoCloseable {
     private final List<ServerSocket> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private DatagramSocket udpRtp;
     private DatagramSocket udpRtcp;
+    private Thread rtpReader;
+    private Thread rtcpReader;
     private int rtpPort;
     private volatile boolean closed;
 
@@ -155,37 +166,27 @@ public final class RtspServer implements AutoCloseable {
         if (port % 2 != 0) {
             throw new IOException("the RTP port must be even, not " + port);
         }
-        InetAddress addr = host == null || host.isEmpty() ? null : InetAddress.getByName(host);
-        udpRtp = new DatagramSocket(new InetSocketAddress(addr, port));
+        DatagramSocket rtp = new DatagramSocket(org.jtak.net.Ports.address(host, port));
         try {
-            udpRtcp = new DatagramSocket(new InetSocketAddress(addr, port + 1));
+            rtp.setReceiveBufferSize(4 << 20);
+            udpRtcp = new DatagramSocket(org.jtak.net.Ports.address(host, port + 1));
         } catch (IOException e) {
-            udpRtp.close();
+            rtp.close();
             throw e;
         }
-        udpRtp.setReceiveBufferSize(4 << 20);
+        udpRtp = rtp;
         rtpPort = port;
-        Thread.ofPlatform().daemon().name("rtsp-udp-rtp").start(() -> readUdp(udpRtp, false));
-        Thread.ofPlatform().daemon().name("rtsp-udp-rtcp").start(() -> readUdp(udpRtcp, true));
+        rtpReader = Thread.ofPlatform().daemon().name("rtsp-udp-rtp").start(() -> readUdp(udpRtp, false));
+        rtcpReader = Thread.ofPlatform().daemon().name("rtsp-udp-rtcp").start(() -> readUdp(udpRtcp, true));
     }
 
     private void readUdp(DatagramSocket s, boolean rtcp) {
-        byte[] buf = new byte[UDP_PACKET_BYTES];
-        while (!s.isClosed()) {
-            DatagramPacket p = new DatagramPacket(buf, buf.length);
-            try {
-                s.receive(p);
-            } catch (IOException e) {
-                if (s.isClosed()) {
-                    return;
-                }
-                continue;
-            }
+        org.jtak.net.Datagrams.serve(s, UDP_PACKET_BYTES, "the video port", p -> {
             Route r = udpPubs.get(p.getSocketAddress());
-            if (r != null && r.sess.stream != null) {
-                r.sess.stream.write(new Packet(r.track, rtcp, java.util.Arrays.copyOfRange(buf, 0, p.getLength())));
+            if (r != null) {
+                r.sess.stream.write(new Packet(r.track, rtcp, java.util.Arrays.copyOf(p.getData(), p.getLength())));
             }
-        }
+        });
     }
 
     /** Accepts RTSP connections on this address until closed. */
@@ -200,39 +201,48 @@ public final class RtspServer implements AutoCloseable {
 
     private void accept(ServerSocket ss) {
         guard.accept(ss, "RTSP port " + ss.getLocalPort(), Thread.ofPlatform().daemon().name("rtsp-conn"), s -> {
+            Conn c = new Conn(s);
+            // Listed before the check, so that a server that closes meanwhile still finds it.
+            conns.add(c);
             if (active.incrementAndGet() > maxConns || closed) {
+                conns.remove(c);
                 active.decrementAndGet();
-                closeQuietly(s);
+                Closing.quietly(s);
                 return;
             }
-            Conn c = new Conn(s);
-            conns.add(c);
             c.serve();
         });
+    }
+
+    /** Ends the connections of signed-in viewers whom the test, given a user name and a stream path, no longer lets watch. */
+    public void dropViewers(java.util.function.BiPredicate<String, String> mayWatch) {
+        for (Conn c : conns) {
+            for (Session s : c.sessions.values()) {
+                if (!s.publish && !s.user.isEmpty() && !mayWatch.test(s.user, s.path)) {
+                    Closing.quietly(c.socket);
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Ends the connections of a user who signed in before the last change to the account. */
+    public void dropOutdated(String user) {
+        conns.stream().filter(c -> c.signIn.isOutdated(user)).forEach(c -> Closing.quietly(c.socket));
     }
 
     @Override
     public void close() {
         closed = true;
         for (ServerSocket l : listeners) {
-            closeQuietly(() -> guard.stop(l));
+            Closing.quietly(() -> guard.stop(l));
         }
         for (Conn c : conns) {
-            closeQuietly(c.socket);
+            Closing.quietly(c.socket);
         }
         if (udpRtp != null) {
-            udpRtp.close();
-            udpRtcp.close();
-        }
-    }
-
-    static void closeQuietly(AutoCloseable c) {
-        try {
-            if (c != null) {
-                c.close();
-            }
-        } catch (Exception e) {
-            LOG.log(Level.FINEST, "close failed", e);
+            org.jtak.net.Datagrams.stop(udpRtp, rtpReader);
+            org.jtak.net.Datagrams.stop(udpRtcp, rtcpReader);
         }
     }
 
@@ -260,7 +270,7 @@ public final class RtspServer implements AutoCloseable {
         }
     }
 
-    static Request readRequest(InputStream in) throws IOException {
+    static Request readRequest(InputStream in, MemoryBudget.Room memory) throws IOException {
         int[] total = {0};
         String first = "";
         while (first.isEmpty()) {
@@ -268,6 +278,9 @@ public final class RtspServer implements AutoCloseable {
         }
         Map<String, String> h = new HashMap<>();
         for (String line; !(line = readLine(in, total)).isEmpty(); ) {
+            if (h.size() == MAX_HEADERS) {
+                throw new IOException("too many rtsp headers");
+            }
             int colon = line.indexOf(':');
             if (colon > 0) {
                 h.put(line.substring(0, colon).strip().toLowerCase(Locale.ROOT), line.substring(colon + 1).strip());
@@ -289,7 +302,7 @@ public final class RtspServer implements AutoCloseable {
             if (n < 0 || n > MAX_BODY_BYTES) {
                 throw new IOException("bad rtsp content length");
             }
-            body = in.readNBytes(n);
+            body = memory.read(in, n);
             if (body.length != n) {
                 throw new EOFException();
             }
@@ -310,8 +323,7 @@ public final class RtspServer implements AutoCloseable {
                     b = a + 1;
                 }
             }
-            return a < 0
-                            || a > org.jtak.net.Ports.MAX_PORT
+            return a > org.jtak.net.Ports.MAX_PORT
                             || b < 0
                             || b > org.jtak.net.Ports.MAX_PORT
                     ? new int[] {-1, -1}
@@ -324,7 +336,7 @@ public final class RtspServer implements AutoCloseable {
     /** The first unicast RTP transport a client offers, as tcp flag, channels, client ports and record mode. */
     static Object[] parseTransport(String v) {
         for (String opt : v.split(",")) {
-            String[] parts = opt.strip().split(";");
+            String[] parts = opt.strip().split(";", -1);
             String proto = parts[0].toUpperCase(Locale.ROOT);
             if (!proto.startsWith("RTP/AVP")) {
                 continue;
@@ -354,11 +366,7 @@ public final class RtspServer implements AutoCloseable {
     static String urlPath(String raw) {
         try {
             URI u = URI.create(raw);
-            String p =
-                    u.getRawPath() == null || u.getRawPath().isEmpty()
-                            ? u.getRawSchemeSpecificPart()
-                            : u.getRawPath();
-            return p == null ? "" : Registry.trimSlashes(p);
+            return Registry.trimSlashes(u.isOpaque() ? u.getRawSchemeSpecificPart() : u.getRawPath());
         } catch (IllegalArgumentException e) {
             return null;
         }
@@ -368,7 +376,7 @@ public final class RtspServer implements AutoCloseable {
         int i = p.lastIndexOf('/');
         if (i >= 0) {
             String last = p.substring(i + 1);
-            if (last.startsWith("trackID=") || last.startsWith("streamid=") || last.startsWith("track") || last.startsWith("stream=")) {
+            if (last.startsWith("track") || last.startsWith("streamid=") || last.startsWith("stream=")) {
                 return new String[] {p.substring(0, i), last};
             }
         }
@@ -390,28 +398,32 @@ public final class RtspServer implements AutoCloseable {
         final Socket socket;
         final Object writeLock = new Object();
         OutputStream out;
-        String user = "";
+        volatile SignIn signIn = SignIn.NOBODY;
         Sdp.Description announce;
         String annPath = "";
-        final Map<String, Session> sessions = new HashMap<>();
+        final Map<String, Session> sessions = new ConcurrentHashMap<>();
         final Map<Integer, Route> channels = new ConcurrentHashMap<>();
+
+        private final MemoryBudget.Holding memory;
 
         Conn(Socket socket) {
             this.socket = socket;
+            this.memory = MemoryBudget.SERVER.holdingOfStranger(() -> Closing.quietly(socket));
         }
 
         void serve() {
-            try {
+            try (memory) {
                 socket.setSoTimeout(idleSeconds * 1000);
                 socket.setTcpNoDelay(true);
-                BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 64 << 10);
-                out = new BufferedOutputStream(socket.getOutputStream(), 64 << 10);
+                BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), ConnectionGuard.BUFFER_BYTES);
+                out = new BufferedOutputStream(socket.getOutputStream(), ConnectionGuard.BUFFER_BYTES);
                 while (!socket.isClosed()) {
                     in.mark(1);
                     int b = in.read();
                     if (b < 0) {
                         return;
                     }
+                    guard.heardFrom(socket);
                     if (b == '$') {
                         int ch = in.read();
                         int hi = in.read();
@@ -421,15 +433,16 @@ public final class RtspServer implements AutoCloseable {
                         }
                         byte[] data = in.readNBytes(hi << 8 | lo);
                         Route r = channels.get(ch);
-                        if (r != null && r.sess.stream != null) {
+                        if (r != null) {
                             r.sess.stream.write(new Packet(r.track, r.rtcp, data));
                         }
                         continue;
                     }
                     in.reset();
-                    Request req = readRequest(in);
+                    Request req = readRequest(in, memory);
                     guard.ready(socket);
                     handle(req);
+                    memory.holdOne(0);
                 }
             } catch (SocketException | EOFException e) {
                 LOG.finest("rtsp connection ended");
@@ -439,7 +452,7 @@ public final class RtspServer implements AutoCloseable {
                 for (Session s : sessions.values()) {
                     closeSession(s);
                 }
-                closeQuietly(socket);
+                Closing.quietly(socket);
                 conns.remove(this);
                 active.decrementAndGet();
             }
@@ -464,7 +477,7 @@ public final class RtspServer implements AutoCloseable {
                     b.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
                 }
             }
-            if (body != null && body.length > 0) {
+            if (body != null) {
                 b.append("Content-Length: ").append(body.length).append("\r\n");
             }
             b.append("\r\n");
@@ -499,9 +512,11 @@ public final class RtspServer implements AutoCloseable {
                 }
             }
             try {
-                String name = a.check(user, pass, publish, path, org.jtak.util.Hosts.remoteOf(socket));
-                if (name != null && !name.isEmpty()) {
-                    this.user = name;
+                SignIn who = a.check(user, pass, publish, path, org.jtak.util.Hosts.remoteOf(socket));
+                if (!who.user().isEmpty()) {
+                    signIn = who;
+                    guard.signedIn(socket);
+                    memory.signedIn();
                 }
                 return true;
             } catch (Unauthorized e) {
@@ -541,7 +556,7 @@ public final class RtspServer implements AutoCloseable {
                         respond(req, SESSION_NOT_FOUND, null, null);
                         return;
                     }
-                    if (s.sub != null && s.stream != null) {
+                    if (s.sub != null) {
                         s.stream.unsubscribe(s.sub);
                         s.sub = null;
                         s.playing = false;
@@ -649,6 +664,10 @@ public final class RtspServer implements AutoCloseable {
                     respond(req, SESSION_NOT_FOUND, null, null);
                     return;
                 }
+                if (sessions.size() >= MAX_SESSIONS_PER_CONNECTION) {
+                    respond(req, NOT_ENOUGH_BANDWIDTH, null, null);
+                    return;
+                }
                 s = new Session(newId(), this);
                 if (announce != null && (full.startsWith(annPath + "/") || full.equals(annPath))) {
                     s.publish = true;
@@ -668,8 +687,7 @@ public final class RtspServer implements AutoCloseable {
                     s.desc = st.desc;
                     s.stream = st;
                 }
-                s.user = user;
-                sessions.put(s.id, s);
+                s.user = signIn.user();
             }
             if (s.playing || s.publish && s.stream != null) {
                 respond(req, NOT_VALID_IN_STATE, null, null);
@@ -703,6 +721,11 @@ public final class RtspServer implements AutoCloseable {
                 reply = "RTP/AVP;unicast;client_port=" + ports[0] + "-" + ports[1] + ";server_port=" + rtpPort + "-" + (rtpPort + 1);
             }
             s.tracks.put(idx, t);
+            sessions.put(s.id, s);
+            if (!signIn.isCurrent()) {
+                Closing.quietly(socket);
+                return;
+            }
             Map<String, String> h = sessionHeader(s);
             h.put("Transport", reply);
             respond(req, OK, h, null);
@@ -714,10 +737,6 @@ public final class RtspServer implements AutoCloseable {
                 respond(req, SESSION_NOT_FOUND, null, null);
                 return;
             }
-            if (s.tracks.isEmpty()) {
-                respond(req, NOT_VALID_IN_STATE, null, null);
-                return;
-            }
             Registry.Stream st;
             try {
                 st = registry.publish(s.path, s.desc, s.user.isEmpty() ? "anonymous" : s.user,
@@ -727,7 +746,12 @@ public final class RtspServer implements AutoCloseable {
                 return;
             }
             s.stream = st;
-            st.setMeta("kick", (Runnable) () -> closeQuietly(socket));
+            st.setMeta("kick", (Runnable) () -> Closing.quietly(socket));
+            // The account may have been shut out while the camera waited to start.
+            if (!signIn.isCurrent()) {
+                Closing.quietly(socket);
+                return;
+            }
             for (Map.Entry<Integer, SessTrack> e : s.tracks.entrySet()) {
                 SessTrack t = e.getValue();
                 if (t.tcp) {
@@ -748,10 +772,6 @@ public final class RtspServer implements AutoCloseable {
                 respond(req, SESSION_NOT_FOUND, null, null);
                 return;
             }
-            if (s.tracks.isEmpty()) {
-                respond(req, NOT_VALID_IN_STATE, null, null);
-                return;
-            }
             if (s.playing) {
                 respond(req, OK, sessionHeader(s), null);
                 return;
@@ -767,14 +787,14 @@ public final class RtspServer implements AutoCloseable {
             h.put("Range", "npt=0.000-");
             respond(req, OK, h, null);
             Session play = s;
-            Thread.ofVirtual().name("rtsp-play").start(() -> forward(play, sub));
+            Thread.ofVirtual().name("rtsp-play").start(Interruptible.loop(() -> forward(play, sub)));
         }
 
-        void forward(Session s, Registry.Subscriber sub) {
+        void forward(Session s, Registry.Subscriber sub) throws InterruptedException {
             try {
                 while (!sub.isDone()) {
-                    Packet p = sub.queue.poll(1, TimeUnit.SECONDS);
-                    if (p == null || p.track() < 0) {
+                    Packet p = sub.next(LONGEST_QUIET);
+                    if (p == null) {
                         continue;
                     }
                     SessTrack t = s.tracks.get(p.track());
@@ -782,19 +802,17 @@ public final class RtspServer implements AutoCloseable {
                         continue;
                     }
                     if (t.tcp) {
-                        write(interleaved(p.rtcp() ? t.channels[1] : t.channels[0], p.data()), sub.queue.isEmpty());
+                        write(interleaved(p.rtcp() ? t.channels[1] : t.channels[0], p.data()), sub.waiting() == 0);
                     } else {
                         DatagramSocket ds = p.rtcp() ? udpRtcp : udpRtp;
                         ds.send(new DatagramPacket(p.data(), p.data().length, p.rtcp() ? t.clientRtcp : t.clientRtp));
                     }
                 }
-                if (s.stream != null && s.stream.isClosed()) {
-                    closeQuietly(socket);
+                if (s.stream.isClosed()) {
+                    Closing.quietly(socket);
                 }
             } catch (IOException e) {
-                closeQuietly(socket);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                Closing.quietly(socket);
             }
         }
     }
@@ -808,7 +826,7 @@ public final class RtspServer implements AutoCloseable {
             }
             return;
         }
-        if (s.sub != null && s.stream != null) {
+        if (s.sub != null) {
             s.stream.unsubscribe(s.sub);
         }
     }

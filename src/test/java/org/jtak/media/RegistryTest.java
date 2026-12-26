@@ -41,7 +41,9 @@ class RegistryTest {
         Registry.Stream second = registry.publish("a", description("H264"), "", "test");
         registry.unpublish(first);
         assertEquals(second, registry.get("a"), "ending the old stream removed the new one");
-        assertNull(registry.get("../a"));
+        for (String path : List.of("../a", "b/../a", "./a", "b//a", "a/..")) {
+            assertNull(registry.get(path), path);
+        }
         assertNull(registry.get(null));
         registry.closeAll();
         assertEquals(List.of(), registry.list());
@@ -56,7 +58,7 @@ class RegistryTest {
         for (int i = 0; i < 3; i++) {
             s.write(packet(0, true, (byte) i));
         }
-        assertEquals(List.of(1, 3), List.of(slow.queue.size(), fast.queue.size()));
+        assertEquals(List.of(1, 3), List.of(slow.waiting(), fast.waiting()));
         assertEquals(2, slow.dropped.get());
         s.unsubscribe(slow);
         assertEquals(1, s.readers());

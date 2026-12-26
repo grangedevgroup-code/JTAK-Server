@@ -181,6 +181,15 @@ public final class Der {
             return out;
         }
 
+        /** One of the parts inside this one, which has to be there. */
+        public Node child(int index) {
+            List<Node> parts = children();
+            if (index >= parts.size()) {
+                throw new DerException("a part is missing");
+            }
+            return parts.get(index);
+        }
+
         public String oidString() {
             StringBuilder b = new StringBuilder();
             long acc = 0;

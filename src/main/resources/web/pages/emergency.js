@@ -1,7 +1,7 @@
 import { btn, field, flash, h, panel, table } from "../dom.js";
 import { fmtPos, fmtTime } from "../format.js";
 import { route } from "../router.js";
-import { api, session } from "../session.js";
+import { api, requireAccepted, session } from "../session.js";
 
 export async function pageEmergency() {
   const list = await api("GET", "/api/emergencies");
@@ -55,13 +55,17 @@ export async function pageEmergency() {
                 class: "fields",
                 onsubmit: async (e) => {
                   e.preventDefault();
-                  const r = await fetch("/Marti/api/repeater/period", {
-                    method: "POST",
-                    credentials: "same-origin",
-                    body: secs.value,
-                  });
-                  if (r.ok) flash(note, "ok", "Alerts now repeat every " + secs.value + " seconds.");
-                  else flash(note, "error", await r.text());
+                  try {
+                    const r = await fetch("/Marti/api/repeater/period", {
+                      method: "POST",
+                      credentials: "same-origin",
+                      body: secs.value,
+                    });
+                    await requireAccepted(r);
+                    flash(note, "ok", "Alerts now repeat every " + secs.value + " seconds.");
+                  } catch (ex) {
+                    flash(note, "error", ex.message);
+                  }
                 },
               },
               field(

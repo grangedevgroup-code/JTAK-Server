@@ -22,6 +22,17 @@ class QrTest {
         assertTrue(q.get(8, q.size() - 8));
     }
 
+    /** The marks that keep a large code readable follow one rule in every version but this one. */
+    @Test
+    void versionThirtyTwoHasItsOwnPlacesForTheMarks() {
+        Qr q = java.util.stream.IntStream.iterate(1400, n -> n + 1).mapToObj(n -> Qr.encode("z".repeat(n))).filter(c -> c.version() == 32).findFirst().orElseThrow();
+        for (int x : new int[] {34, 60, 86, 112}) {
+            for (int y : new int[] {34, 60, 86, 112}) {
+                assertTrue(q.get(x, y) && !q.get(x + 1, y) && !q.get(x, y - 1) && q.get(x + 2, y) && q.get(x, y - 2), "no mark at " + x + " " + y);
+            }
+        }
+    }
+
     @Test
     void rendersSvgAndTerminal() {
         Qr q = Qr.encode("hello");
@@ -33,6 +44,10 @@ class QrTest {
 
     @Test
     void refusesTextPastVersionForty() {
-        assertThrows(IllegalArgumentException.class, () -> Qr.encode("z".repeat(3000)));
+        int mostBytes = 2331;
+        assertEquals(40, Qr.encode("z".repeat(mostBytes)).version());
+        for (int tooMany : new int[] {mostBytes + 1, 3000}) {
+            assertThrows(IllegalArgumentException.class, () -> Qr.encode("z".repeat(tooMany)));
+        }
     }
 }

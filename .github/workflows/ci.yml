@@ -266,6 +266,19 @@ jobs:
           Get-Content "$env:ProgramData\JTAK\jtak-task.xml" -ErrorAction SilentlyContinue
           Get-Process java -ErrorAction SilentlyContinue | Format-List
           exit 1
+      - name: Restart the server from the command line
+        shell: pwsh
+        run: |
+          function Get-ServerProcess { (Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess }
+          $before = Get-ServerProcess
+          & "$env:ProgramFiles\JTAK\bin\jtak.cmd" restart
+          if ($LASTEXITCODE -ne 0) { throw 'the restart command failed' }
+          for ($i = 0; $i -lt 60; $i++) {
+            $now = Get-ServerProcess
+            if ($now -and $now -ne $before) { exit 0 }
+            Start-Sleep 1
+          }
+          throw "the server still runs as process $before, or not at all"
       - name: Check the installed runtime is the one for this architecture
         shell: pwsh
         run: |

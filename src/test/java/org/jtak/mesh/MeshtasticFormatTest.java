@@ -128,4 +128,20 @@ class MeshtasticFormatTest {
         }
         assertThrows(IllegalArgumentException.class, () -> Meshtastic.Envelope.parse(new byte[] {0x08, 1}), "an envelope needs a packet");
     }
+
+    @Test
+    void emptyPartsAreLeftOut() {
+        Meshtastic.TakPacket chat = new Meshtastic.TakPacket();
+        chat.hasChat = true;
+        chat.message = "hi";
+        chat.detail = new byte[] {1};
+        Meshtastic.TakPacket back = Meshtastic.TakPacket.parse(chat.marshal());
+        assertTrue(back.hasChat && back.detail.length == 0, "a chat carried details");
+        int detailField = 7;
+        byte[] numberInPlaceOfDetail = new Meshtastic.Out().varint(detailField, 5).done();
+        assertEquals(0, Meshtastic.TakPacket.parse(numberInPlaceOfDetail).detail.length);
+        byte[] metrics = new Meshtastic.Out().varint(UNKNOWN_FIELD, 1).varint(1, 77).done();
+        assertEquals(77, Meshtastic.battery(new Meshtastic.Out().bytes(2, metrics).done()));
+        assertEquals(-1, Meshtastic.battery(new Meshtastic.Out().varint(2, 77).done()));
+    }
 }

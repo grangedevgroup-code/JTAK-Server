@@ -168,9 +168,9 @@ public final class Wire {
         }
 
         public Writer dbl(int field, double v) {
-            if (v != 0 || Double.doubleToRawLongBits(v) != 0) {
+            long bits = Double.doubleToRawLongBits(v);
+            if (bits != 0) {
                 key(field, FIXED64);
-                long bits = Double.doubleToRawLongBits(v);
                 for (int k = 0; k < 8; k++) {
                     o.write((int) (bits >>> (8 * k)) & 0xff);
                 }
@@ -194,7 +194,7 @@ public final class Wire {
 
         /** Writes a sub-message unless it is empty. */
         public Writer msg(int field, Writer sub) {
-            if (sub != null && sub.size() > 0) {
+            if (sub.size() > 0) {
                 bytes(field, sub.toByteArray());
             }
             return this;

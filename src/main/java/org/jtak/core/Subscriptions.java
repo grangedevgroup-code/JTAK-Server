@@ -2,9 +2,14 @@ package org.jtak.core;
 
 import org.jtak.Server;
 import org.jtak.auth.Identity;
+import org.jtak.net.ConnectionThreads;
 import org.jtak.store.Collection;
+import org.jtak.util.Closing;
+import org.jtak.util.Failures;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
 
+import java.time.Duration;
 import javax.net.ssl.SSLSocket;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -18,6 +23,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -91,11 +97,10 @@ public final class Subscriptions {
     /** Stops and forgets a subscription, returning false when there is none with that uid. */
     public boolean remove(String uid) {
         Link l = links.remove(uid);
-        boolean had = store.delete(uid);
         if (l != null) {
-            stop(l);
+            l.stop();
         }
-        return had || l != null;
+        return store.delete(uid);
     }
 
     public boolean has(String uid) {
@@ -118,9 +123,7 @@ public final class Subscriptions {
 
     public void close() {
         closed.set(true);
-        for (Link l : links.values()) {
-            stop(l);
-        }
+        links.values().forEach(Link::stop);
         links.clear();
     }
 
@@ -128,17 +131,12 @@ public final class Subscriptions {
         Link l = new Link(m);
         Link old = links.put(Json.str(m, "uid", ""), l);
         if (old != null) {
-            stop(old);
+            old.stop();
         }
-        Thread.ofVirtual().name("subscription-" + Json.str(m, "uid", "")).start(() -> run(l));
-    }
-
-    private static void stop(Link l) {
-        l.stop();
-        Client c = l.client;
-        if (c != null) {
-            c.close();
+        if (closed.get()) {
+            l.stop();
         }
+        Thread.ofVirtual().name("subscription-" + Json.str(m, "uid", "")).start(Interruptible.loop(() -> run(l)));
     }
 
     private Identity identity(Map<String, Object> m) {
@@ -149,70 +147,58 @@ public final class Subscriptions {
         return new Identity("subscription:" + Json.str(m, "uid", ""), false, g, g, "subscription");
     }
 
-    private void run(Link l) {
+    private void run(Link l) throws InterruptedException {
         long backoff = 0;
         String uid = Json.str(l.cfg, "uid", "");
-        while (!l.isStopped() && !closed.get()) {
+        while (!l.isStopped()) {
             String proto = Json.str(l.cfg, "protocol", "tcp");
             String host = Json.str(l.cfg, "host", "");
             int port = (int) Json.num(l.cfg, "port", 0);
-            AtomicBoolean done = new AtomicBoolean();
+            CountDownLatch over = new CountDownLatch(1);
             try {
-                Client.Sink sink = proto.equals("udp") ? udpSink(l, host, port) : streamSink(l, proto, host, port);
+                if (!List.of("tls", "ssl").contains(proto)) {
+                    server.config().checkPlain("the subscription to " + proto + "://" + host + ":" + port);
+                }
+                Socket stream = proto.equals("udp") ? null : connect(l, proto, host, port);
+                Client.Sink sink = stream == null ? udpSink(l, host, port) : streamSink(stream);
                 Client c = new Client("subscription", proto + "://" + host + ":" + port, identity(l.cfg), sink,
                         server.config().queueLength);
                 c.uid = uid;
                 c.callsign = uid;
-                c.onClose(() -> {
-                    synchronized (done) {
-                        done.set(true);
-                        done.notifyAll();
-                    }
-                });
+                c.onClose(over::countDown);
                 l.client = c;
+                l.use(c::close);
                 if (!server.broker.register(c)) {
-                    throw new IOException("the server is at its client limit");
+                    throw new IOException("the connection ended at once, or the server is at its client limit");
                 }
                 l.state = "CONNECTED";
                 l.error = "";
                 backoff = 0;
-                synchronized (done) {
-                    while (!done.get() && !l.isStopped()) {
-                        done.wait(1000);
-                    }
+                if (stream != null) {
+                    ConnectionThreads.named("subscription-reader-" + uid).start(() -> {
+                        drain(stream);
+                        c.close();
+                    });
                 }
+                over.await();
                 if (!l.isStopped()) {
                     l.state = "RETRY_SCHEDULED";
                     l.error = "the connection closed";
                 }
             } catch (IOException | RuntimeException e) {
                 l.state = "RETRY_SCHEDULED";
-                l.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                l.error = Failures.reason(e);
                 LOG.log(Level.FINE, "subscription " + uid + " failed", e);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
             } finally {
-                Client c = l.client;
-                if (c != null) {
-                    c.close();
-                }
                 l.closeSocket();
             }
             backoff = Math.min(Math.max(MIN_BACKOFF_SECONDS, backoff * 2), MAX_BACKOFF_SECONDS);
-            try {
-                for (long waited = 0; waited < backoff * 10 && !l.isStopped(); waited++) {
-                    Thread.sleep(100);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+            Interruptible.pauseUntil(Duration.ofSeconds(backoff), l::isStopped);
         }
         l.state = "STOPPED";
     }
 
-    private Client.Sink streamSink(Link l, String proto, String host, int port) throws IOException {
+    private Socket connect(Link l, String proto, String host, int port) throws IOException {
         Socket s;
         if (proto.equals("tls") || proto.equals("ssl")) {
             SSLSocket ss = (SSLSocket) server.sslContext().getSocketFactory().createSocket();
@@ -229,14 +215,11 @@ public final class Subscriptions {
             s.connect(new InetSocketAddress(host, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         }
         s.setTcpNoDelay(true);
+        return s;
+    }
+
+    private static Client.Sink streamSink(Socket s) throws IOException {
         OutputStream out = s.getOutputStream();
-        Thread.ofVirtual().start(() -> {
-            drain(s);
-            Client c = l.client;
-            if (c != null) {
-                c.close();
-            }
-        });
         return new Client.Sink() {
             @Override
             public void write(byte[] data, boolean protobuf) throws IOException {
@@ -250,7 +233,7 @@ public final class Subscriptions {
 
             @Override
             public void close() {
-                closeQuietly(s);
+                Closing.quietly(s);
             }
         };
     }
@@ -266,9 +249,11 @@ public final class Subscriptions {
         return new Client.Sink() {
             @Override
             public void write(byte[] data, boolean protobuf) throws IOException {
-                if (data.length <= MAX_UDP_PAYLOAD_BYTES) {
-                    ds.send(new DatagramPacket(data, data.length, to));
+                if (data.length > MAX_UDP_PAYLOAD_BYTES) {
+                    l.error = "an event was too large to send over UDP and was left out";
+                    return;
                 }
+                ds.send(new DatagramPacket(data, data.length, to));
             }
 
             @Override
@@ -293,14 +278,6 @@ public final class Subscriptions {
         } catch (IOException e) {
             LOG.log(Level.FINEST, "subscription read ended", e);
         }
-        closeQuietly(s);
-    }
-
-    private static void closeQuietly(Socket s) {
-        try {
-            s.close();
-        } catch (IOException e) {
-            LOG.log(Level.FINEST, "close failed", e);
-        }
+        Closing.quietly(s);
     }
 }

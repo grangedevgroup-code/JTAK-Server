@@ -76,7 +76,7 @@ public final class Mail {
             try {
                 send(c, to, subject, body);
             } catch (IOException e) {
-                LOG.log(Level.WARNING, "email to " + to + " failed: " + e.getMessage());
+                LOG.log(Level.WARNING, "email to " + to + " failed: " + Failures.reason(e));
             }
         });
     }
@@ -93,10 +93,7 @@ public final class Mail {
             throw new MailException("bad sender address: " + c.emailFrom);
         }
         boolean implicitTls = c.emailSecurity.equals("tls");
-        int port = c.emailPort;
-        if (port <= 0) {
-            port = implicitTls ? SMTPS_PORT : SUBMISSION_PORT;
-        }
+        int port = port(c);
         Socket raw = new Socket();
         raw.connect(new InetSocketAddress(c.emailHost, port), org.jtak.net.Ports.CONNECT_TIMEOUT_MS);
         raw.setSoTimeout(READ_TIMEOUT_MS);
@@ -137,6 +134,14 @@ public final class Mail {
         } finally {
             s.socket.close();
         }
+    }
+
+    // The configured port, or the standard one for the kind of encryption.
+    static int port(Config c) {
+        if (c.emailPort > 0) {
+            return c.emailPort;
+        }
+        return c.emailSecurity.equals("tls") ? SMTPS_PORT : SUBMISSION_PORT;
     }
 
     private static String message(Config c, String from, String to, String subject, String body) {
@@ -207,6 +212,12 @@ public final class Mail {
         return t;
     }
 
+    /** The name this computer greets a mail server with, which may only hold plain letters, digits, dots and dashes. */
+    static String greetingName(String hostName) {
+        String name = hostName.replaceAll("[^A-Za-z0-9.\\-]", "");
+        return name.isEmpty() ? "localhost" : name;
+    }
+
     /** One SMTP conversation over a socket. */
     private static final class Session {
         final Socket socket;
@@ -250,20 +261,11 @@ public final class Mail {
         }
 
         List<String> ehlo() throws IOException {
-            String me = "localhost";
-            try {
-                me = InetAddress.getLocalHost().getHostName().replaceAll("[^A-Za-z0-9.\\-]", "");
-            } catch (IOException e) {
-                LOG.log(Level.FINE, "local host name unknown", e);
-            }
-            List<String> lines = command("EHLO " + (me.isEmpty() ? "localhost" : me), SMTP_OK);
+            List<String> lines = command("EHLO " + greetingName(Hosts.ownName()), SMTP_OK);
             return lines.subList(Math.min(1, lines.size()), lines.size());
         }
 
         void write(String s) throws IOException {
-            if (s.startsWith(".") && !s.equals(".\r\n")) {
-                s = "." + s;
-            }
             out.write(s.replace("\r\n.", "\r\n..").getBytes(StandardCharsets.UTF_8));
             out.flush();
         }

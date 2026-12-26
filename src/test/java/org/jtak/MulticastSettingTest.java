@@ -1,11 +1,14 @@
 package org.jtak;
 
 import java.io.IOException;
-import java.net.DatagramPacket;
 import java.net.InetAddress;
-import java.net.MulticastSocket;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
+import java.net.StandardProtocolFamily;
+import java.net.StandardSocketOptions;
+import java.nio.ByteBuffer;
+import java.nio.channels.DatagramChannel;
 import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.Test;
 
@@ -24,15 +27,13 @@ class MulticastSettingTest {
             c.multicastEnabled = true;
             c.multicastGroup = group.getHostAddress();
             c.multicastPort = port;
-        }); MulticastSocket sender = new MulticastSocket()) {
-            sender.setTimeToLive(0);
-            byte[] direct = LiveServer.event("DIRECT-1", "a-f-G", 10, 20).getBytes(StandardCharsets.UTF_8);
-            sender.send(new DatagramPacket(direct, direct.length, InetAddress.getLoopbackAddress(), port));
+        }); DatagramChannel sender = DatagramChannel.open(StandardProtocolFamily.INET)) {
+            sender.setOption(StandardSocketOptions.IP_MULTICAST_TTL, 0);
+            sender.send(datagram("DIRECT-1"), new InetSocketAddress("127.0.0.1", port));
             assertEquals("yes", ServerTest.waitFor(() -> live.server.history.latest("DIRECT-1") == null ? "no" : "yes", "yes", WAIT_MS));
-            byte[] position = LiveServer.event("GROUP-1", "a-f-G", 10, 20).getBytes(StandardCharsets.UTF_8);
             String seen = ServerTest.waitFor(() -> {
                 for (NetworkInterface joined : NetworkInterface.networkInterfaces().filter(MulticastSettingTest::isJoined).toList()) {
-                    sendThrough(sender, joined, new DatagramPacket(position, position.length, group, port));
+                    sendThrough(sender, joined, new InetSocketAddress(group, port));
                 }
                 return live.server.history.latest("GROUP-1") == null ? "no" : "yes";
             }, "yes", WAIT_MS);
@@ -40,10 +41,15 @@ class MulticastSettingTest {
         }
     }
 
-    private static void sendThrough(MulticastSocket sender, NetworkInterface network, DatagramPacket packet) throws SocketException {
-        sender.setNetworkInterface(network);
+    private static ByteBuffer datagram(String uid) {
+        return ByteBuffer.wrap(LiveServer.event(uid, "a-f-G", 10, 20).getBytes(StandardCharsets.UTF_8));
+    }
+
+    // Some adapters have no IPv4 address, so the group cannot be reached through them.
+    private static void sendThrough(DatagramChannel sender, NetworkInterface network, InetSocketAddress group) {
         try {
-            sender.send(packet);
+            sender.setOption(StandardSocketOptions.IP_MULTICAST_IF, network);
+            sender.send(datagram("GROUP-1"), group);
         } catch (IOException e) {
             System.err.println(network.getName() + " has no way to a group, " + e.getMessage());
         }

@@ -50,6 +50,7 @@ export async function pageRemote() {
 
 function tailscalePanel(go, c) {
   const tailscale = c.agent.vpn.tailscale || {};
+  const addresses = (tailscale.addresses || []).join(", ");
   const key = h("input", { type: "password", autocomplete: "off", placeholder: "tskey-auth-..." });
   const host = h("input", { type: "text", maxlength: 63, placeholder: "jtak" });
   return panel(
@@ -68,7 +69,7 @@ function tailscalePanel(go, c) {
             ]
           : null,
         tailscale.dnsName ? ["Name", h("span", { class: "mono" }, tailscale.dnsName)] : null,
-        (tailscale.addresses || []).length ? ["Addresses", (tailscale.addresses || []).join(", ")] : null,
+        addresses ? ["Addresses", addresses] : null,
         tailscale.tailnet ? ["Tailnet", tailscale.tailnet] : null,
       ]),
       h(

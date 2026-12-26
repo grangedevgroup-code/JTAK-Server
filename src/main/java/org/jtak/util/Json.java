@@ -261,8 +261,8 @@ public final class Json {
             case null -> b.append("null");
             case String str -> quote(b, str);
             case Boolean bool -> b.append(bool);
-            case Double d -> b.append(d.isNaN() || d.isInfinite() ? "null" : fmt(d));
-            case Float f -> b.append(f.isNaN() || f.isInfinite() ? "null" : fmt(f.doubleValue()));
+            case Double d -> b.append(number(d));
+            case Float f -> b.append(number(f));
             case Number n -> b.append(n);
             case Map<?, ?> m -> {
                 b.append('{');
@@ -304,11 +304,9 @@ public final class Json {
         }
     }
 
-    private static String fmt(double d) {
-        if (d == Math.rint(d) && Math.abs(d) < 1e15) {
-            return Long.toString((long) d);
-        }
-        return Double.toString(d);
+    // JSON has no way to write a number that is not finite.
+    private static String number(double value) {
+        return Double.isFinite(value) ? Numbers.text(value) : "null";
     }
 
     public static void quote(StringBuilder b, String s) {
@@ -427,6 +425,19 @@ public final class Json {
             }
         }
         return out;
+    }
+
+    /** A copy of an object with changes made to it as a JSON Merge Patch (RFC 7396) describes them, where null takes a name out. */
+    public static Map<String, Object> merged(Map<String, Object> object, Map<String, Object> changes) {
+        Map<String, Object> result = new LinkedHashMap<>(object);
+        changes.forEach((name, value) -> {
+            if (value == null) {
+                result.remove(name);
+            } else {
+                result.put(name, value instanceof Map<?, ?> ? merged(obj(object, name), obj(changes, name)) : value);
+            }
+        });
+        return result;
     }
 
     /** Builds an insertion-ordered map from alternating keys and values. */

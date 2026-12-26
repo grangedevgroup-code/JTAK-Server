@@ -1,12 +1,5 @@
 package org.jtak.fed;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
@@ -21,13 +14,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
-
+import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
-
 import org.jtak.Config;
 import org.jtak.Server;
 import org.jtak.TestPorts;
@@ -45,6 +38,13 @@ import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** One server against a federate that says whatever a test wants, on incoming and outgoing links. */
 class FederatePeerTest {
@@ -64,12 +64,12 @@ class FederatePeerTest {
     private static int v2;
     private static int tokens;
 
-    @BeforeAll
-    static void start() throws Exception {
+    /** A started server that only listens where a test tells it to. */
+    static Server quiet(String name) throws Exception {
         System.setProperty("jtak.localAgent", "false");
         Path dir = Files.createTempDirectory("jtak-peer");
         Config c = new Config();
-        c.name = "Hotel";
+        c.name = name;
         c.bind = "127.0.0.1";
         c.address = "127.0.0.1";
         c.tcpPort = 0;
@@ -80,8 +80,14 @@ class FederatePeerTest {
         c.enrollPort = 0;
         c.multicastEnabled = false;
         c.save(dir.resolve("config.json"));
-        server = new Server(dir, "test");
-        server.start();
+        Server made = new Server(dir, "test");
+        made.start();
+        return made;
+    }
+
+    @BeforeAll
+    static void start() throws Exception {
+        server = quiet("Hotel");
         ca = CertAuthority.loadOrCreate(Files.createTempDirectory("jtak-peer-ca"), "Peer CA", "Peers", 2048);
         cert = ca.issueServer("peer", List.of("127.0.0.1"), Duration.ofDays(1));
         peer = Tls.context(cert.key(), new X509Certificate[] {cert.cert()}, List.of(server.ca.cert()));
@@ -109,6 +115,10 @@ class FederatePeerTest {
     }
 
     private static void await(BooleanSupplier ok, String what) throws InterruptedException {
+        await(ok, () -> what);
+    }
+
+    private static void await(BooleanSupplier ok, Supplier<String> what) throws InterruptedException {
         long until = System.currentTimeMillis() + TIMEOUT_MS;
         while (!ok.getAsBoolean()) {
             assertTrue(System.currentTimeMillis() < until, what);
@@ -212,7 +222,7 @@ class FederatePeerTest {
                 "groups", new ArrayList<>(List.of("__ANON__")), "keywords", new ArrayList<>(), "expiration", -1L));
     }
 
-    private static Client.Sink recorder(List<String> shown) {
+    static Client.Sink recorder(List<String> shown) {
         return new Client.Sink() {
             @Override
             public void write(byte[] data, boolean protobuf) {
@@ -317,6 +327,11 @@ class FederatePeerTest {
         assertEquals(Set.of("In"), policies.inboundGroups(policy(config, "known", ""), List.of("Unknown")));
         partner.put("automaticGroupMapping", true);
         assertEquals(Set.of("Unknown"), policies.inboundGroups(policy(config, "known", ""), List.of("Unknown")));
+        partner.put("groupMap", Json.map("Theirs", List.of()));
+        partner.put("fallbackWhenNoGroupMappings", false);
+        assertEquals(Set.of("In"), policies.inboundGroups(policy(config, "known", ""), List.of("Theirs")));
+        partner.put("name", "Chosen");
+        assertEquals(List.of("Chosen", "known"), List.of(policy(config, "known", "").name(), policy(config, "known", "", "Link").name()));
     }
 
     // What a partner that takes Blue for one hop, Red for three and no alerts gets of an event.
@@ -326,7 +341,7 @@ class FederatePeerTest {
         Message m = new Message(e, from, Set.of(groups));
         m.hops = hops;
         m.feed = feed;
-        return server.federation.outEvent(new Federation.Session(link, "incoming", "v2", policy, null), m);
+        return server.federation.outEvent(new Federation.Session(link, "incoming", "v2", policy, new Federation.Access("", () -> true), null), m);
     }
 
     private static CotEvent of(String type) {
@@ -359,6 +374,155 @@ class FederatePeerTest {
         }
     }
 
+    @Test
+    void contactsAreAnnouncedAndRemovedByTheirId() {
+        assertEquals("OUT-1", sent(of(Federation.CONTACT), null, 0, "", "Blue").contact.uid());
+        CotEvent nameless = of("t-x-d-d");
+        nameless.detail.add("link").attr("type", "a-f-G");
+        assertNull(sent(nameless, null, 0, "", "Blue"), "a contact without an id was removed");
+        CotEvent gone = of("t-x-d-d");
+        gone.detail.add("link").attr("uid", "GONE-2").attr("type", "a-f-G");
+        Client device = new Client("tcp", "test", Identity.anonymous("Blue"), recorder(new ArrayList<>()), QUEUE);
+        assertEquals("GONE-2", sent(gone, device, 0, "", "Blue").contact.uid());
+    }
+
+    @Test
+    void onlyRecentEventsAndDevicesConnectedHereAreEchoes() {
+        CotEvent e = CotEvent.create("ECHO-1", "a-f-G", 60);
+        Map<String, Long> remembered = server.federation.sent;
+        assertFalse(server.federation.isEcho(e));
+        remembered.put(Federation.echoKey(e), System.currentTimeMillis());
+        assertTrue(server.federation.isEcho(e));
+        remembered.put(Federation.echoKey(e), System.currentTimeMillis() - Duration.ofMinutes(11).toMillis());
+        assertFalse(server.federation.isEcho(e), "an event counted as an echo after ten minutes");
+        for (String kind : List.of("federate", "link", "tcp")) {
+            Client c = new Client(kind, "test", Identity.anonymous("Blue"), recorder(new ArrayList<>()), QUEUE);
+            c.uid = kind + "-1";
+            server.broker.register(c);
+            server.broker.addRemote(c, c.uid, "own");
+            server.broker.addRemote(c, "ECHO-1", "relayed");
+            assertFalse(server.federation.isEcho(e), "a contact behind a " + kind + " connection counted as this server's own");
+            assertEquals(kind.equals("tcp"), server.federation.isEcho(CotEvent.create(c.uid, "a-f-G", 60)), kind);
+            c.close();
+        }
+        for (int i = 0; i < 20_010; i++) {
+            remembered.put("filler-" + i, 0L);
+        }
+        assertEquals(20_000, remembered.size(), "the list of sent events keeps growing");
+        remembered.clear();
+    }
+
+    // Ends a call without sending a message and returns what it answers.
+    private static byte[] silent(Http2 h, String method) throws IOException {
+        try (Grpc.ClientCall call = Grpc.ClientCall.open(h, "x", SERVICE + method, List.of(), MAX_MESSAGE)) {
+            call.closeSend();
+            return call.recv();
+        }
+    }
+
+    @Test
+    void callsWithoutTheirMessageAreAnswered() throws Exception {
+        try (Http2 h = calls(v2)) {
+            assertEquals(0, silent(h, "SendOneEvent").length);
+            assertEquals(Grpc.INVALID_ARGUMENT, assertThrows(Grpc.Status.class, () -> silent(h, "GetAuthTokenByX509")).code);
+            Http2.Stream nowhere = h.open(Http2.fields(":method", "POST", ":scheme", "https", ":authority", "x"), true);
+            assertEquals(String.valueOf(Grpc.UNIMPLEMENTED), Http2.header(nowhere.responseHeaders(), "grpc-status"));
+        }
+    }
+
+    private static void authority(Map<String, Object> settings) throws IOException {
+        server.federation.config.update(x -> {
+            FedConfig.list(x, "federateCAs").clear();
+            settings.put("fingerprint", CertAuthority.fingerprint(ca.cert()));
+            FedConfig.list(x, "federateCAs").add(settings);
+        });
+    }
+
+    @Test
+    void tokensAreOnlyIssuedForTheCertificateOfTheConnection() throws Exception {
+        byte[] own = FigProto.encodeBlob(new FigProto.Blob(1, cert.cert().getEncoded(), ""));
+        byte[] other = FigProto.encodeBlob(new FigProto.Blob(1, ca.cert().getEncoded(), ""));
+        SSLSocket nobody = (SSLSocket) Tls.withoutCertificate(List.of(server.ca.cert())).getSocketFactory().createSocket(InetAddress.getLoopbackAddress(), tokens);
+        SSLParameters p = nobody.getSSLParameters();
+        p.setApplicationProtocols(new String[] {"h2"});
+        nobody.setSSLParameters(p);
+        try (Http2 h = calls(v2); Http2 without = Http2.client(nobody)) {
+            refused(Grpc.INVALID_ARGUMENT, h, "GetAuthTokenByX509", FigProto.encodeBlob(new FigProto.Blob(1, EMPTY, "")));
+            refused(Grpc.UNAUTHENTICATED, h, "GetAuthTokenByX509", other);
+            refused(Grpc.UNAUTHENTICATED, without, "GetAuthTokenByX509", own);
+            for (String header : List.of("Bearer", "Bearer  ", "Basic Zm9vOmJhcg==")) {
+                refused(Grpc.UNAUTHENTICATED, without, "HealthCheck", EMPTY, "authorization", header);
+            }
+            refused(Grpc.PERMISSION_DENIED, h, "GetAuthTokenByX509", own);
+            authority(Json.map("allowTokenAuth", false));
+            refused(Grpc.PERMISSION_DENIED, h, "GetAuthTokenByX509", own);
+            for (long days : new long[] {0, 3}) {
+                authority(Json.map("allowTokenAuth", true, "tokenAuthDays", days));
+                Map<String, Object> claims = server.federation.tokens().verify(FigProto.decodeToken(call(h, "GetAuthTokenByX509", own)));
+                assertEquals("peer (" + CertAuthority.commonName(ca.cert()) + ")", claims.get("name"));
+                assertEquals(days > 0, claims.containsKey("exp"), claims.toString());
+            }
+        } finally {
+            server.federation.config.update(x -> FedConfig.list(x, "federateCAs").clear());
+        }
+    }
+
+    // Ends every connection that an earlier test left behind.
+    private static void letGo() throws InterruptedException {
+        server.federation.sessionsList().forEach(s -> s.client.close());
+        await(() -> server.federation.sessionsList().isEmpty(), "a partner stayed connected");
+    }
+
+    @Test
+    void federationThatWasTurnedOffTakesNoNewPartners() throws Exception {
+        letGo();
+        try (Http2 h = calls(v2)) {
+            server.federation.config.update(x -> x.put("enabled", false));
+            refused(Grpc.PERMISSION_DENIED, h, "HealthCheck", FigProto.encodeHealth(FigProto.SERVING));
+            server.federation.config.update(x -> x.put("enabled", true));
+            server.federation.hub().setPolicy(Json.map("enabled", true, "denyUnlisted", true, "nodes", List.of(Json.map("id", "n1", "type", "federate", "federate", "0".repeat(40))), "edges", List.of()));
+            refused(Grpc.PERMISSION_DENIED, h, "HealthCheck", FigProto.encodeHealth(FigProto.SERVING));
+        } finally {
+            server.federation.config.update(x -> x.put("enabled", true));
+            server.federation.hub().setPolicy(Json.map("enabled", false));
+        }
+    }
+
+    @Test
+    void aPartnerThatKeepsCallingStaysConnected() throws Exception {
+        letGo();
+        server.federation.v2.lingerMillis = 1000;
+        try (Http2 h = calls(v2)) {
+            call(h, "HealthCheck", FigProto.encodeHealth(FigProto.SERVING));
+            Federation.Session session = server.federation.sessionsList().getFirst();
+            Thread.sleep(600);
+            call(h, "HealthCheck", FigProto.encodeHealth(FigProto.SERVING));
+            Thread.sleep(600);
+            assertFalse(session.client.isClosed(), "the partner was let go although it called again");
+            await(session.client::isClosed, "a partner that calls no more is still connected");
+        }
+    }
+
+    @Test
+    void theServerIdOfAPartnerIsNoted() throws Exception {
+        byte[] withoutIdentity = {0x12, 1, 'x'};
+        byte[] withoutServer = FigProto.encodeSubscription(new FigProto.Identity("peer", "u", "", 1, ""), "");
+        byte[] complete = FigProto.encodeSubscription(new FigProto.Identity("peer", "u", "", 1, "peer-node"), "");
+        for (byte[] subscription : java.util.Arrays.asList(null, EMPTY, withoutIdentity, withoutServer, complete)) {
+            letGo();
+            try (Http2 h = calls(v2); Grpc.ClientCall events = Grpc.ClientCall.open(h, "x", SERVICE + "ClientEventStream", List.of(), MAX_MESSAGE)) {
+                if (subscription != null) {
+                    events.send(subscription);
+                }
+                events.closeSend();
+                await(() -> !server.federation.sessionsList().isEmpty(), "the partner is not connected");
+                Federation.Session session = server.federation.sessionsList().getFirst();
+                String expected = subscription == complete ? "peer-node" : "";
+                await(() -> expected.equals(java.util.Objects.toString(session.node, "")), "the server id became " + session.node);
+            }
+        }
+    }
+
     private static String token(String name, String fingerprint) {
         return "Bearer " + server.federation.tokens().sign(name, fingerprint, "", 0);
     }
@@ -372,6 +536,12 @@ class FederatePeerTest {
                     .add(Json.map("id", "token:Known", "name", "Known", "tokenFederate", true)));
             assertEquals(FigProto.SERVING, FigProto.decodeHealth(call(h, "HealthCheck", health, "authorization", token("Known", ""))));
             call(h, "HealthCheck", health, "authorization", "Basic abc");
+            Federation.Session known = server.federation.sessionsList().stream().filter(s -> s.policy.name().equals("Known")).findFirst().orElseThrow();
+            known.client.relayed.put("FAR-9", "FarNine");
+            for (String shownAs : List.of("Known", "known", "token:Known", "link:Known")) {
+                assertTrue(server.federation.contacts(shownAs).toString().contains("FarNine"), "no contacts of the partner shown as " + shownAs);
+            }
+            assertEquals(List.of(), server.federation.contacts("Stranger"));
         } finally {
             server.federation.config.update(x -> FedConfig.list(x, "federates").clear());
             server.federation.apply();
@@ -476,7 +646,7 @@ class FederatePeerTest {
         try {
             link(p.socket.getLocalPort(), more);
             await(() -> String.valueOf(server.federation.linkStatus("Partner").get("lastError")).contains(reason),
-                    "the link never said " + reason + " but " + server.federation.linkStatus("Partner"));
+                    () -> "the link never said " + reason + " but " + server.federation.linkStatus("Partner"));
         } finally {
             link(0, Map.of());
         }
@@ -505,6 +675,28 @@ class FederatePeerTest {
         }
         try (Partner refuses = new Partner(st -> new Grpc.ServerCall(st, MAX_MESSAGE).finish(Grpc.PERMISSION_DENIED, "go away"), "h2")) {
             linkFails(refuses, Map.of(), "go away");
+        }
+    }
+
+    private static Partner answeringHealthChecksWith(byte[] answer) throws Exception {
+        return new Partner(st -> {
+            Grpc.ServerCall c = new Grpc.ServerCall(st, MAX_MESSAGE);
+            if (c.path().endsWith("HealthCheck")) {
+                c.send(answer);
+                c.finish(Grpc.OK, null);
+                return;
+            }
+            c.canceled().join();
+        }, "h2");
+    }
+
+    @Test
+    void aLinkEndsWhenThePartnerIsNotWell() throws Exception {
+        try (Partner busy = answeringHealthChecksWith(FigProto.encodeHealth(FigProto.SERVING + 1))) {
+            linkFails(busy, Map.of(), "the federate reports it is not serving");
+        }
+        try (Partner broken = answeringHealthChecksWith(new byte[] {(byte) 0xff})) {
+            linkFails(broken, Map.of(), "health check failed: truncated varint");
         }
     }
 
@@ -547,5 +739,95 @@ class FederatePeerTest {
         }
         assertEquals(v1, server.federation.port());
         assertEquals(v2, server.federation.v2Port());
+    }
+
+    @Test
+    void aFullServerTakesNoFederates() throws Exception {
+        int before = server.config().maxClients;
+        try (Partner partner = new Partner(null)) {
+            server.config().maxClients = 0;
+            linkFails(partner, Map.of("protocolVersion", 1), "this federate is not allowed in, or the server is full");
+            assertEquals(List.of(), server.federation.sessionsList().stream().filter(s -> s.direction.equals("OUTBOUND")).toList(), "a refused federate is still listed");
+        } finally {
+            server.config().maxClients = before;
+        }
+    }
+
+    @Test
+    void aFederateThatLeftIsNotHeardAnymore() throws Exception {
+        try (Http2 h = calls(v2)) {
+            call(h, "HealthCheck", FigProto.encodeHealth(FigProto.SERVING));
+            await(() -> !server.federation.sessionsList().isEmpty(), "the partner is not connected");
+            assertEquals(List.of(), server.federation.contacts("somebody else"));
+            Federation.Session session = server.federation.sessionsList().getFirst();
+            session.client.close();
+            server.federation.receive(session, event("TOO-LATE"));
+            assertFalse(isStored("TOO-LATE"), "an event of a closed connection was taken");
+        }
+    }
+
+    @Test
+    void portsAreOpenedByHandWhenTheControlServiceCannotBeAsked() throws Exception {
+        Path status = Files.createDirectories(server.agentFiles.results()).resolve("agent.json");
+        Path requests = server.agentFiles.requests();
+        Files.writeString(status, Json.write(Json.map("alive", Instant.now().toString())));
+        Files.deleteIfExists(requests);
+        Files.createDirectories(requests.getParent());
+        Files.writeString(requests, "in the way");
+        int other = freePort();
+        try {
+            server.federation.config.update(x -> x.put("v1Port", other));
+            server.federation.apply();
+            await(() -> isOpen(other), "the new port did not open");
+        } finally {
+            Files.delete(status);
+            Files.delete(requests);
+            server.federation.config.update(x -> x.put("v1Port", v1));
+            server.federation.apply();
+        }
+    }
+
+    private static boolean isOpen(int port) {
+        try (java.net.Socket s = new java.net.Socket(InetAddress.getLoopbackAddress(), port)) {
+            return s.isConnected();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    @Test
+    void aMessageInAnUnknownCompressionIsRefused() throws Exception {
+        try (Http2 h = calls(v2)) {
+            Http2.Stream call = h.open(Http2.fields(":method", "POST", ":scheme", "https", ":authority", "x", ":path", "/" + SERVICE.replaceFirst("^/", "") + "SendOneEvent",
+                    "content-type", "application/grpc+proto", "te", "trailers", "grpc-encoding", "br"), false);
+            byte[] squeezed = {1, 0, 0, 0, 1, 7};
+            call.sendData(squeezed, 0, squeezed.length, true);
+            assertEquals(0, call.input().readAllBytes().length);
+            List<org.jtak.http2.Hpack.Field> end = call.trailers() == null || call.trailers().isEmpty() ? call.responseHeaders() : call.trailers();
+            assertEquals(String.valueOf(Grpc.UNIMPLEMENTED), Http2.header(end, "grpc-status"));
+        }
+    }
+
+    /** The settings change between the check of the certificate and the first message. */
+    @Test
+    void aPartnerDisabledWhileItConnectsIsLetGo() throws Exception {
+        AtomicBoolean isWatched = new AtomicBoolean(true);
+        server.broker.onConnect(client -> {
+            if (client.kind.equals("federate") && isWatched.getAndSet(false)) {
+                String id = FedConfig.norm(CertAuthority.fingerprint(cert.cert()));
+                try {
+                    server.federation.config.update(x -> FedConfig.list(x, "federates").add(Json.map("id", id, "name", "peer", "disabled", true, "enabled", false)));
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+        });
+        try (SSLSocket old = connect(v1)) {
+            assertEquals(-1, old.getInputStream().read(), "a disabled partner stayed connected");
+            assertFalse(isWatched.get(), "the partner never got in");
+        } finally {
+            isWatched.set(false);
+            disabled(false);
+        }
     }
 }

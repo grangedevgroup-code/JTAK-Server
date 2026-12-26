@@ -32,6 +32,8 @@ public final class DirectoryServer implements AutoCloseable {
     volatile boolean twins;
     volatile boolean referral;
     volatile boolean anonymousBinds;
+    /** What happens while the server under test waits for the answer to a search. */
+    public volatile Runnable duringSearch = () -> { };
     private final Map<String, List<String>> people = new ConcurrentHashMap<>();
     private final List<Socket> open = java.util.Collections.synchronizedList(new ArrayList<>());
     private final ServerSocket listener = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
@@ -122,6 +124,7 @@ public final class DirectoryServer implements AutoCloseable {
 
     private List<byte[]> search(Der.Node request) {
         searches.incrementAndGet();
+        duringSearch.run();
         String wanted = text(request.children().get(6).children().get(1));
         List<byte[]> out = new ArrayList<>();
         List<String> groups = people.get(wanted);

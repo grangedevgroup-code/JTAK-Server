@@ -18,7 +18,7 @@ public final class LogBuffer extends Handler {
     private final int max;
     private long seq;
 
-    private LogBuffer(int max) {
+    LogBuffer(int max) {
         this.max = max;
         setLevel(Level.INFO);
     }
@@ -60,6 +60,11 @@ public final class LogBuffer extends Handler {
         }
         int dot = n.lastIndexOf('.');
         return dot < 0 ? n : n.substring(dot + 1);
+    }
+
+    /** The sequence number of the newest line, or 0 before the first one. */
+    public synchronized long last() {
+        return seq;
     }
 
     /** Lines after the given sequence number, oldest first. */

@@ -1,5 +1,6 @@
 import { field, flash, h, panel } from "../dom.js";
 import { commaList } from "../format.js";
+import { announce, route } from "../router.js";
 import { api, changeConfig } from "../session.js";
 import { MAX_PORT } from "../units.js";
 
@@ -11,8 +12,9 @@ export async function pageSettings() {
   raw.value = JSON.stringify(cfg, null, 2);
   const submit = async (change) => {
     try {
-      await changeConfig(change);
-      flash(note, "ok", "Settings saved. Restart the service for port changes to take effect.");
+      await changeConfig(cfg, change);
+      await route();
+      announce("ok", "Settings saved. Restart the service for port changes to take effect.");
     } catch (ex) {
       flash(note, "error", ex.message);
     }
@@ -43,6 +45,7 @@ function generalSettingsPanel(cfg, submit) {
     groups: Object.assign(text.cloneNode(), { value: cfg.auth.defaultGroups.join(", ") }),
     protobuf: h("input", { type: "checkbox", checked: cfg.protobuf }),
     latest: h("input", { type: "checkbox", checked: cfg.sendLatestSa }),
+    saveHistory: h("input", { type: "checkbox", checked: cfg.retention.saveHistory }),
     historyDays: num(cfg.retention.historyDays),
     fileDays: num(cfg.retention.fileDays),
   };
@@ -65,6 +68,7 @@ function generalSettingsPanel(cfg, submit) {
               c.auth.defaultGroups = commaList(fields.groups.value);
               c.protobuf = fields.protobuf.checked;
               c.sendLatestSa = fields.latest.checked;
+              c.retention.saveHistory = fields.saveHistory.checked;
               c.retention.historyDays = Number(fields.historyDays.value);
               c.retention.fileDays = Number(fields.fileDays.value);
             });
@@ -86,7 +90,8 @@ function generalSettingsPanel(cfg, submit) {
         field("Anonymous access", fields.anon, "Lets unsigned clients on plain TCP and HTTP in."),
         field("TAK protocol (protobuf)", fields.protobuf),
         field("Send latest positions", fields.latest, "New clients receive the last known position of everyone."),
-        field("Keep history (days)", fields.historyDays),
+        field("Save message history", fields.saveHistory),
+        field("Keep history (days)", fields.historyDays, "0 keeps history forever."),
         field("Keep files (days)", fields.fileDays, "0 keeps files until deleted."),
         h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Save settings")),
       ),

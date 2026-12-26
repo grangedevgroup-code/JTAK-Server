@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.PUBLIC;
@@ -66,7 +67,7 @@ final class MartiRoutes {
         r.add("GET", "/Marti/api/uidsearch", USER, this::uidSearch);
         r.add("POST", "/Marti/api/cot", USER, this::postCot);
         r.add("GET", "/Marti/api/repeater/list", USER, this::repeaterList);
-        r.add("DELETE", "/Marti/api/repeater/remove/{uid}", ADMIN, q -> api.server.broker.cancelRepeat(q.param("uid"))
+        r.add("DELETE", "/Marti/api/repeater/remove/{uid}", ADMIN, q -> api.endAlert(q)
                 ? Response.empty(200) : Response.text(404, "not repeating"));
         r.add("GET", "/Marti/api/repeater/period", USER,
                 q -> Response.apiResult("java.lang.Integer", api.server.broker.repeaterSeconds()));
@@ -121,7 +122,7 @@ final class MartiRoutes {
         long secAgo = parseLong(q.query("secAgo"), 0);
         boolean connectedOnly = Boolean.parseBoolean(q.query("showCurrentlyConnectedClients", "false"));
         Map<String, Map<String, Object>> out = new LinkedHashMap<>();
-        Instant cut = secAgo > 0 ? Instant.now().minusSeconds(secAgo) : Instant.EPOCH;
+        Instant cut = secAgo > 0 ? org.jtak.util.Times.secondsBefore(Instant.now(), secAgo) : Instant.EPOCH;
         for (Client c : api.server.broker.clients()) {
             if (c.uid.isEmpty() || !visible(id, c)) {
                 continue;
@@ -132,7 +133,7 @@ final class MartiRoutes {
             out.put(c.uid, entry);
         }
         if (!connectedOnly) {
-            for (History.Entry e : api.server.history.latestAll()) {
+            for (History.Entry e : api.server.history.latestAll(q.memory())) {
                 CotEvent ev = e.event();
                 if (out.containsKey(ev.uid) || !org.jtak.core.Broker.isSa(ev) || e.received().isBefore(cut)
                         || !(id.admin() || e.readers() == null && receives(id, e.groups()))) {
@@ -149,10 +150,10 @@ final class MartiRoutes {
 
     // Adds the team color and role from the contact's position report, leaving out the ones it never sent.
     private static void putTeamAndRole(Map<String, Object> entry, String team, String role) {
-        if (team != null && !team.isEmpty()) {
+        if (!team.isEmpty()) {
             entry.put("team", team);
         }
-        if (role != null && !role.isEmpty()) {
+        if (!role.isEmpty()) {
             entry.put("role", role);
         }
     }
@@ -164,7 +165,7 @@ final class MartiRoutes {
 
     // True when a report sent to these groups reaches the viewer.
     private static boolean receives(Identity id, java.util.Set<String> groups) {
-        return id.admin() || groups.isEmpty() || groups.stream().anyMatch(id.outGroups()::contains);
+        return groups.isEmpty() || groups.stream().anyMatch(id.outGroups()::contains);
     }
 
     private Response contacts(Request q) {
@@ -272,22 +273,18 @@ final class MartiRoutes {
     private Response cotXmlAll(Request q) throws Exception {
         String uid = q.param("uid");
         Identity id = Api.who(q);
-        Instant end = parseTime(q.query("end"), Instant.now());
+        Instant end = Api.requestTime(q.query("end"), Instant.now());
         Instant start;
         long secago = parseLong(q.query("secago"), 0);
         if (secago > 0) {
-            start = end.minusSeconds(secago);
+            start = org.jtak.util.Times.secondsBefore(end, secago);
         } else {
-            start = parseTime(q.query("start"), end.minus(Duration.ofDays(1)));
+            start = Api.requestTime(q.query("start"), end.minus(Duration.ofDays(1)));
         }
         List<History.Entry> list = api.server.history.search(start, end,
                 rec -> uid.equals(Json.str(rec, "uid", "")) && Api.mayReadRecord(id, rec),
-                MAX_EVENTS_PER_UID);
-        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
-        for (History.Entry e : list) {
-            e.event().toXml().write(b);
-        }
-        return Response.xml(b.append("</events>").toString());
+                MAX_EVENTS_PER_UID, q.memory());
+        return Response.xmlItems("events", () -> list.stream().map(e -> e.event().toXml()).iterator());
     }
 
     private Response cotSa(Request q) {
@@ -296,22 +293,15 @@ final class MartiRoutes {
         double right = parseDouble(q.query("right"), 180);
         double bottom = parseDouble(q.query("bottom"), -org.jtak.util.Geo.MAX_LATITUDE_DEGREES);
         double top = parseDouble(q.query("top"), org.jtak.util.Geo.MAX_LATITUDE_DEGREES);
-        StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><events>");
-        for (Message m : api.server.broker.latest()) {
-            CotEvent e = m.event;
-            if (e.lat >= bottom && e.lat <= top && e.lon >= left && e.lon <= right
-                    && (m.visibleTo(id))) {
-                e.toXml().write(b);
-            }
-        }
-        return Response.xml(b.append("</events>").toString());
+        Predicate<Message> isInside = m -> m.event.lat >= bottom && m.event.lat <= top && m.event.lon >= left && m.event.lon <= right;
+        return Response.xmlItems("events", () -> api.server.broker.latest().stream().filter(isInside).filter(m -> m.visibleTo(id)).map(m -> m.event.toXml()).iterator());
     }
 
     private Response matchUid(Request q) {
         String s = q.query("search", "").toLowerCase(java.util.Locale.ROOT);
         Identity id = Api.who(q);
         List<String> out = new ArrayList<>();
-        for (History.Entry e : api.server.history.latestAll()) {
+        for (History.Entry e : api.server.history.latestAll(q.memory())) {
             if (e.event().uid.toLowerCase(java.util.Locale.ROOT).contains(s)
                     && Api.mayRead(id, e)) {
                 out.add(e.event().uid);
@@ -322,10 +312,10 @@ final class MartiRoutes {
 
     private Response uidSearch(Request q) {
         Identity id = Api.who(q);
-        Instant start = parseTime(q.query("startDate"), Instant.EPOCH);
-        Instant end = parseTime(q.query("endDate"), Instant.now());
+        Instant start = Api.requestTime(q.query("startDate"), Instant.EPOCH);
+        Instant end = Api.requestTime(q.query("endDate"), Instant.now());
         List<Map<String, Object>> out = new ArrayList<>();
-        for (History.Entry e : api.server.history.latestAll()) {
+        for (History.Entry e : api.server.history.latestAll(q.memory())) {
             if (e.received().isBefore(start) || e.received().isAfter(end)
                     || !Api.mayRead(id, e)) {
                 continue;
@@ -339,8 +329,7 @@ final class MartiRoutes {
     private Response postCot(Request q) throws Exception {
         Identity id = Api.who(q);
         CotEvent e = CotEvent.parse(q.body(api.config().maxMessageBytes));
-        Message m = new Message(e, null, api.sendGroups(id));
-        api.server.broker.publish(m);
+        api.server.broker.publish(api.messageFrom(id, e));
         return Response.empty(200);
     }
 
@@ -379,14 +368,4 @@ final class MartiRoutes {
         }
     }
 
-    static Instant parseTime(String s, Instant def) {
-        if (s == null || s.isBlank()) {
-            return def;
-        }
-        Instant t = CotEvent.time(s.trim());
-        if (t.equals(Instant.EPOCH)) {
-            throw new HttpException(400, "bad time " + s);
-        }
-        return t;
-    }
 }

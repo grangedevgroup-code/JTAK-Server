@@ -43,7 +43,7 @@ public final class Csv {
                 any = true;
             }
         }
-        if (any || !f.isEmpty()) {
+        if (any) {
             row.add(f.toString());
             rows.add(row);
         }

@@ -3,6 +3,7 @@ package org.jtak;
 import org.jtak.api.Packages;
 import org.jtak.auth.Directory;
 import org.jtak.pki.CertAuthority;
+import org.jtak.util.Hosts;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -45,11 +46,11 @@ final class AdminCommands {
                 case "users" -> importUsers(s, rest, opts, out, err);
                 case "package" -> pkg(s, rest, opts, files, err);
                 case "qr" -> {
-                    values.put("host", opts.getOrDefault("host", s.publicHost()));
+                    values.put("host", host(s, opts));
                     yield 0;
                 }
                 case INSTALL_PREPARE -> installPrepare(s, opts, values);
-                case ADD_HOST_NAMES -> addHostNames(s, opts, values);
+                case ADD_HOST_NAMES -> addHostNames(s, opts);
                 default -> {
                     err.println("unknown command " + cmd);
                     yield 2;
@@ -93,7 +94,7 @@ final class AdminCommands {
                     err.println("user passwd needs a new password");
                     return 2;
                 }
-                d.putUser(u.name(), opts.get("password"), u.admin(), u.inGroups(), u.outGroups());
+                d.setPassword(u.name(), opts.get("password"));
                 out.println("password changed for " + u.name());
             }
             case "list" -> {
@@ -131,7 +132,7 @@ final class AdminCommands {
     private static int pkg(Server s, List<String> rest, Map<String, String> opts, Map<String, byte[]> files,
                            PrintStream err) throws Exception {
         Config c = s.config();
-        String host = opts.getOrDefault("host", s.publicHost());
+        String host = host(s, opts);
         String user = opts.getOrDefault("user", "");
         byte[] trust = CertAuthority.trustStore(c.certPassword.toCharArray(), s.ca.cert());
         byte[] zip;
@@ -171,8 +172,16 @@ final class AdminCommands {
         return 0;
     }
 
-    private static int addHostNames(Server s, Map<String, String> opts, Map<String, String> values)
-            throws Exception {
+    // The address devices should connect to, which is refused here because a phone could only say that it failed.
+    private static String host(Server s, Map<String, String> opts) {
+        String host = opts.getOrDefault("host", s.publicHost());
+        if (!Hosts.isNameOrAddress(host)) {
+            throw new IllegalArgumentException("the server address \"" + host + "\" cannot be used; " + Hosts.INVALID);
+        }
+        return host;
+    }
+
+    private static int addHostNames(Server s, Map<String, String> opts) throws Exception {
         s.changeConfig(c -> {
             for (String n : opts.getOrDefault("names", "").split(",")) {
                 if (!n.isBlank() && !c.extraHostNames.contains(n.strip())) {
@@ -183,7 +192,6 @@ final class AdminCommands {
         if (s.certNeedsRestart()) {
             s.renewServerCert();
         }
-        values.put("restartPending", Boolean.toString(s.certNeedsRestart()));
         return 0;
     }
 

@@ -151,11 +151,11 @@ public final class Apk {
     }
 
     private static int u16(byte[] b, int off) {
-        return off < 0 || off + 2 > b.length ? 0 : (b[off] & 0xff) | (b[off + 1] & 0xff) << 8;
+        return off + 2 > b.length ? 0 : (b[off] & 0xff) | (b[off + 1] & 0xff) << 8;
     }
 
     private static long u32(byte[] b, int off) {
-        return off < 0 || off + 4 > b.length
+        return off + 4 > b.length
                 ? 0
                 : (b[off] & 0xffL)
                         | (b[off + 1] & 0xffL) << 8
@@ -163,7 +163,7 @@ public final class Apk {
                         | (b[off + 3] & 0xffL) << 24;
     }
 
-    private static String string(byte[] b, int off, boolean utf8) {
+    static String string(byte[] b, int off, boolean utf8) {
         if (off < 0 || off >= b.length) {
             return "";
         }
@@ -203,7 +203,7 @@ public final class Apk {
         }
 
         String get(long i) {
-            if (i < 0 || i >= count) {
+            if (i >= count) {
                 return "";
             }
             long start = texts + u32(file, (int) (entries + i * 4));
@@ -213,6 +213,8 @@ public final class Apk {
 
     /** Values from an APK's compiled resource table, enough to resolve a label and an icon. */
     static final class Resources {
+        // A type chunk starts with this many fixed bytes before its entry offsets.
+        private static final int TYPE_HEADER_BYTES = 20;
         private Strings pool = Strings.NONE;
         final java.util.Map<Long, List<long[]>> values = new java.util.HashMap<>();
 
@@ -251,11 +253,11 @@ public final class Apk {
                 if (csize < 8 || off + csize > end) {
                     break;
                 }
-                if (type == 0x0201) {
+                if (type == 0x0201 && csize >= TYPE_HEADER_BYTES) {
                     int typeId = b[off + 8] & 0xff;
                     int flags = b[off + 9] & 0xff;
                     long count = u32(b, off + 12);
-                    int entries = off + (int) u32(b, off + 16);
+                    long entries = off + u32(b, off + 16);
                     int density = u16(b, off + 20 + 14);
                     boolean sparse = (flags & 0x01) != 0;
                     boolean off16 = (flags & 0x02) != 0;
@@ -278,10 +280,10 @@ public final class Apk {
                         if (eo < 0) {
                             continue;
                         }
-                        int e = entries + (int) eo;
-                        if (e + 8 > b.length) {
+                        if (entries + eo + 8 > b.length) {
                             continue;
                         }
+                        int e = (int) (entries + eo);
                         int eflags = u16(b, e + 2);
                         int dataType;
                         long data;
@@ -307,7 +309,7 @@ public final class Apk {
         String string(long id) {
             for (int depth = 0; depth < 8; depth++) {
                 List<long[]> vs = values.get(id);
-                if (vs == null || vs.isEmpty()) {
+                if (vs == null) {
                     return "";
                 }
                 long[] v = vs.getFirst();

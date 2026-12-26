@@ -94,7 +94,7 @@ final class Pb {
     static long varint(byte[] b, int[] pos) {
         long v = 0;
         for (int shift = 0; shift < 64; shift += 7) {
-            if (pos[0] < 0 || pos[0] >= b.length) {
+            if (pos[0] >= b.length) {
                 pos[0] = -1;
                 return -1;
             }

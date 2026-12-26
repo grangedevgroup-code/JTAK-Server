@@ -20,7 +20,7 @@ public final class Geo {
     }
 
     /** Whether a latitude is a real one. */
-    public static boolean isLatitude(double lat) {
+    private static boolean isLatitude(double lat) {
         return Math.abs(lat) <= MAX_LATITUDE_DEGREES;
     }
 

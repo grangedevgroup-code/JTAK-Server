@@ -56,6 +56,11 @@ final class FakeCertificateAuthority implements AutoCloseable {
     volatile int brokenStatus = OK;
     volatile int noncesToRefuse;
     volatile Duration validity = Duration.ofDays(90);
+    // Runs while an order is made.
+    volatile Runnable whenAsked = () -> { };
+    // Whether every result is first shown as unfinished.
+    volatile boolean isSlow;
+    private final Set<String> shown = ConcurrentHashMap.newKeySet();
     private final HttpsServer server;
     private final Set<String> nonces = ConcurrentHashMap.newKeySet();
     private final Map<String, String> status = new ConcurrentHashMap<>();
@@ -142,20 +147,21 @@ final class FakeCertificateAuthority implements AutoCloseable {
                 answer(x, CREATED, "{}");
             }
             case "/order" -> {
+                whenAsked.run();
                 names = Json.objects(body, "identifiers").stream().map(i -> Json.str(i, "value", "")).toList();
                 certificate = "";
                 failure = "";
                 x.getResponseHeaders().set("Location", url("/order/1"));
-                answer(x, CREATED, order());
+                answer(x, CREATED, order(path));
             }
-            case "/order/1" -> answer(x, OK, order());
+            case "/order/1" -> answer(x, OK, order(path));
             case "/finalize" -> {
                 CertAuthority.Csr csr = CertAuthority.parseCsr(Base64.getUrlDecoder().decode(Json.str(body, "csr", "")));
                 if (names.stream().allMatch(n -> "valid".equals(status.get(n)))) {
                     certificate = Pem.certificate(sign(csr.publicKey())) + Pem.certificate(authority.cert());
                     issued.incrementAndGet();
                 }
-                answer(x, OK, order());
+                answer(x, OK, order(path));
             }
             case "/certificate" -> answer(x, OK, certificate);
             default -> authorization(x, path);
@@ -178,15 +184,20 @@ final class FakeCertificateAuthority implements AutoCloseable {
                 failure = right ? "" : "the challenge answered " + seen.statusCode() + " " + seen.body();
             }
         }
-        answer(x, OK, Json.write(Json.map("status", status.getOrDefault(name, "pending"), "identifier", Json.map("type", "dns", "value", name),
+        answer(x, OK, Json.write(Json.map("status", stateAt(path, status.getOrDefault(name, "pending")), "identifier", Json.map("type", "dns", "value", name),
                 "challenges", List.of(Json.map("type", "dns-01", "url", url("/dns"), "token", "unused"),
                         Json.map("type", "http-01", "url", url("/challenge/" + name), "token", token,
                                 "error", Json.map("detail", failure))))));
     }
 
-    private String order() {
+    // The state to show at this address, which a slow authority calls unfinished the first time.
+    private String stateAt(String path, String state) {
+        return isSlow && !state.equals("pending") && shown.add(path) ? "processing" : state;
+    }
+
+    private String order(String path) {
         List<String> waiting = names.stream().map(n -> url("/authorization/" + n)).toList();
-        return Json.write(Json.map("status", certificate.isEmpty() ? "pending" : "valid", "authorizations", waiting,
+        return Json.write(Json.map("status", stateAt(path, certificate.isEmpty() ? "pending" : "valid"), "authorizations", waiting,
                 "finalize", url("/finalize"), "certificate", url("/certificate")));
     }
 

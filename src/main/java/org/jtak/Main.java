@@ -3,11 +3,17 @@ package org.jtak;
 import org.jtak.api.Packages;
 import org.jtak.auth.Bcrypt;
 import org.jtak.auth.Directory;
+import org.jtak.store.DataFolderLock;
+import org.jtak.store.Restore;
+import org.jtak.util.Folders;
+import org.jtak.util.Proc;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
@@ -37,7 +43,11 @@ public final class Main {
     }
 
     public static String version() {
-        try (InputStream in = Main.class.getResourceAsStream("/jtak-version.properties")) {
+        return version(Main.class.getResourceAsStream("/jtak-version.properties"));
+    }
+
+    static String version(InputStream details) {
+        try (InputStream in = details) {
             Properties p = new Properties();
             if (in != null) {
                 p.load(in);
@@ -68,6 +78,7 @@ public final class Main {
                                            install as a service that restarts after crashes and reboots,
                                            open the firewall and optionally join a VPN (run as root)
               uninstall                    remove the service, keeping the data folder
+              restore BACKUP.zip           go back to a backup from the dashboard and restart (run as root)
               restart                      restart the JTAK service (run as root)
               reboot                       reboot this computer (run as root)
               update FILE.jar              install a new lib/jtak-server.jar and restart (run as root)
@@ -126,11 +137,35 @@ public final class Main {
                 .toAbsolutePath();
         String cmd = rest.isEmpty() ? "run" : rest.getFirst();
         setupLogging(opts.get("log"));
+        Logger.getLogger(Main.class.getName()).fine("running " + cmd + " with the data folder " + data);
         try {
             return command(cmd, data, rest, opts, flags);
         } catch (Exception | Error e) {
             Logger.getLogger(Main.class.getName()).log(Level.SEVERE, "JTAK Server stopped: " + e, e);
+            if (e instanceof AccessDeniedException || e instanceof FileNotFoundException) {
+                explainClosedData(data);
+            }
             return 1;
+        }
+    }
+
+    // Names the first file this account may not change, which happens when an administrator copied the data folder by hand.
+    private static void explainClosedData(Path data) throws IOException {
+        List<Path> all = new ArrayList<>();
+        if (Files.isDirectory(data)) {
+            all.add(data);
+        }
+        if (Files.isReadable(data) && Files.isExecutable(data)) {
+            Folders.Found found = Folders.below(data);
+            all.addAll(found.folders());
+            all.addAll(found.files());
+        }
+        for (Path path : all) {
+            if (Files.exists(path) && !Files.isWritable(path)) {
+                Logger.getLogger(Main.class.getName()).severe("the account " + System.getProperty("user.name") + " may not change " + path + ", which belongs to "
+                        + Files.getOwner(path) + ". Make it the owner of everything in " + data + " and start JTAK Server again.");
+                return;
+            }
         }
     }
 
@@ -149,6 +184,8 @@ public final class Main {
             case "firewall" -> firewall(data);
             case "plugin" -> plugin(data, rest, opts, flags);
             case "agent" -> agent(data);
+            case "restore" -> restore(data, rest, opts);
+            case OwnerAccount.ANSWER -> OwnerAccount.answer(data);
             case "restart", "reboot", "update", "tailscale", "zerotier" -> control(data, rest, opts);
             case "version" -> {
                 System.out.println("JTAK Server " + version());
@@ -215,10 +252,14 @@ public final class Main {
     }
 
     static int run(Path data) throws Exception {
+        try (DataFolderLock lock = DataFolderLock.acquire(data, RUN_LOCK_WAIT)) {
+            Logger.getLogger(Main.class.getName()).log(Level.FINE, "looking for a backup to restore while holding {0}", lock);
+            Restore.finish(data);
+        }
         boolean fresh = !Files.exists(data.resolve("db").resolve("users.jsonl"));
         Server s = new Server(data, version(), RUN_LOCK_WAIT);
-        if (fresh && s.directory.userCount() == 0) {
-            createAdmin(s.directory, data);
+        if (fresh) {
+            createFirstAdmin(s.directory, data);
         }
         s.start();
         CountDownLatch done = new CountDownLatch(1);
@@ -230,11 +271,19 @@ public final class Main {
         return 0;
     }
 
+    /** Creates the administrator of a new data folder, unless a command made an account while the server waited for the folder. */
+    static void createFirstAdmin(Directory dir, Path data) throws IOException {
+        if (dir.userCount() == 0) {
+            createAdmin(dir, data);
+        }
+    }
+
     static String createAdmin(Directory dir, Path data) throws IOException {
         String pw = randomPassword();
-        dir.putUser("admin", pw, true, List.of(), List.of());
         Path f = data.resolve("admin-password.txt");
+        // The password is saved before the account exists, so a failure never leaves an account nobody can sign in to.
         org.jtak.util.PrivateFiles.write(f, "admin\n" + pw + "\n");
+        dir.putUser("admin", pw, true, List.of(), List.of());
         Logger.getLogger(Main.class.getName()).info("created user admin, password saved in " + f);
         return pw;
     }
@@ -265,28 +314,47 @@ public final class Main {
     // Runs a data folder command in this process, or hands it to the server process that holds the folder.
     static AdminCommands.Result adminResult(Path data, String cmd, List<String> rest, Map<String, String> opts,
                                             List<String> flags) throws Exception {
+        return adminResult(data, cmd, rest, opts, flags, ADMIN_ATTEMPTS);
+    }
+
+    // Tries again when a server lets go of the folder meanwhile, because a restarting server soon takes it back.
+    static AdminCommands.Result adminResult(Path data, String cmd, List<String> rest, Map<String, String> opts,
+                                            List<String> flags, int attempts) throws Exception {
+        java.util.Optional<String> owner = OwnerAccount.of(data);
+        if (owner.isPresent()) {
+            return OwnerAccount.run(owner.get(), data, new OwnerAccount.Request(cmd, rest, opts, flags));
+        }
         for (int attempt = 1; ; attempt++) {
             try (Server s = new Server(data, version())) {
                 return AdminCommands.run(s, cmd, rest, opts, flags);
             } catch (org.jtak.store.DataFolderLock.InUseException e) {
-                java.util.Optional<AdminCommands.Result> answer = AdminRequests.send(data, cmd, rest, opts, flags);
+                java.util.Optional<AdminCommands.Result> answer = AdminRequests.send(data, cmd, rest, opts, flags, AdminRequests.ANSWER_TIMEOUT);
                 if (answer.isPresent()) {
                     return answer.get();
                 }
-                if (attempt == ADMIN_ATTEMPTS) {
+                if (attempt == attempts) {
                     throw e;
                 }
             }
         }
     }
 
-    // Prints what a command said, writes the files it made and returns its exit code.
+    // Prints what a command that makes no file said and returns its exit code.
     private static int report(AdminCommands.Result r) throws IOException {
+        return report(r, null);
+    }
+
+    // Saves only the wanted file, because the answer may come from an account with fewer rights than this one.
+    private static int report(AdminCommands.Result r, String wanted) throws IOException {
         System.out.print(r.out());
         System.err.print(r.err());
         for (Map.Entry<String, byte[]> f : r.files().entrySet()) {
-            org.jtak.util.PrivateFiles.write(Path.of(f.getKey()), f.getValue());
-            System.out.println("wrote " + f.getKey());
+            if (!f.getKey().equals(wanted)) {
+                System.err.println("The server's answer holds the file " + f.getKey() + ", which this command did not ask for. It was not saved. Check the server's account for intruders.");
+                return 1;
+            }
+            org.jtak.util.PrivateFiles.write(Path.of(wanted), f.getValue());
+            System.out.println("wrote " + wanted);
         }
         return r.code();
     }
@@ -358,6 +426,7 @@ public final class Main {
                         flags.contains("admin"), groups, !flags.contains("disabled"));
                 defs.removeIf(x -> x.name().equalsIgnoreCase(name));
                 defs.add(d);
+                OwnerAccount.shareFolder(data, data.resolve("plugins"));
                 org.jtak.core.ServerPlugins.writeDefs(file, defs);
                 System.out.println("Saved plugin " + name + ". A running server starts it within a few seconds; "
                         + "its output is on the dashboard under Server plugins.");
@@ -422,7 +491,7 @@ public final class Main {
     }
 
     static int agent(Path data) throws InterruptedException {
-        if (!isAdmin()) {
+        if (!Proc.isAdministrator()) {
             System.err.println("the agent needs root or administrator rights");
             return 1;
         }
@@ -433,8 +502,28 @@ public final class Main {
         return a.programReplaced() ? org.jtak.agent.Agent.RELAUNCH_EXIT_CODE : 0;
     }
 
+    /** Hands a backup to the next start of the server and restarts the service when this account may do that. */
+    static int restore(Path data, List<String> rest, Map<String, String> opts) throws Exception {
+        if (rest.size() != 2) {
+            System.err.println("usage: restore BACKUP.zip");
+            return 2;
+        }
+        try {
+            Restore.prepare(Path.of(rest.get(1)), data);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            return 1;
+        }
+        System.out.println("The backup is complete and takes effect when JTAK Server starts. The data it replaces is kept in a folder replaced-DATE in " + data + ".");
+        if (!Proc.isAdministrator()) {
+            System.out.println("Restart JTAK Server or its container now.");
+            return 0;
+        }
+        return control(data, List.of("restart"), opts);
+    }
+
     static int control(Path data, List<String> rest, Map<String, String> opts) throws Exception {
-        if (!isAdmin()) {
+        if (!Proc.isAdministrator()) {
             System.err.println(rest.getFirst() + " needs root or administrator rights; run it with sudo");
             return 1;
         }
@@ -518,37 +607,12 @@ public final class Main {
         if (h != null && !h.isBlank()) {
             return Path.of(h).toAbsolutePath();
         }
-        try {
-            Path jar = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            return jar.getParent().getParent();
-        } catch (java.net.URISyntaxException | SecurityException e) {
-            return Path.of(".").toAbsolutePath();
-        }
-    }
-
-    static boolean isAdmin() {
-        if (org.jtak.install.Installer.os().equals("windows")) {
-            try {
-                Process p =
-                        new ProcessBuilder(org.jtak.util.Proc.windowsTool("net"), "session")
-                                .redirectErrorStream(true)
-                                .start();
-                p.getInputStream().readAllBytes();
-                return p.waitFor() == 0;
-            } catch (IOException e) {
-                // When the check cannot run, the process is treated as not elevated.
-                return false;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-        }
-        return "root".equals(System.getProperty("user.name"));
+        return Proc.programFile().getParent().getParent();
     }
 
     static int install(Map<String, String> opts, List<String> flags) throws Exception {
         boolean dry = flags.contains("dry-run");
-        if (!dry && !isAdmin()) {
+        if (!dry && !Proc.isAdministrator()) {
             System.err.println("install needs root or administrator rights");
             return 1;
         }
@@ -590,10 +654,11 @@ public final class Main {
         System.out.println("JTAK Server " + version() + " is installed (" + m.name().toLowerCase(java.util.Locale.ROOT)
                 + ").");
         System.out.println("  data folder:     " + l.data());
-        System.out.println("  web dashboard:   https://" + host + ":" + c.httpsPort + "/  and  http://" + host + ":"
+        String shown = org.jtak.util.Hosts.forUrl(host);
+        System.out.println("  web dashboard:   https://" + shown + ":" + c.httpsPort + "/  and  http://" + shown + ":"
                 + c.httpPort + "/");
-        System.out.println("  TAK clients:     " + host + ":" + c.tlsPort + " (TLS), " + host + ":" + c.tcpPort + " (TCP)");
-        System.out.println("  enrollment:      " + host + ":" + c.enrollPort);
+        System.out.println("  TAK clients:     " + shown + ":" + c.tlsPort + " (TLS), " + shown + ":" + c.tcpPort + " (TCP)");
+        System.out.println("  enrollment:      " + shown + ":" + c.enrollPort);
         System.out.println("  CA fingerprint:  " + fingerprint);
         System.out.println("  admin user:      admin");
         System.out.println("  admin password:  " + (password != null ? password + "   (also in " : "unchanged (see ")
@@ -665,9 +730,7 @@ public final class Main {
         if (added.code() != 0) {
             System.err.print(added.err());
         } else {
-            boolean pending = Boolean.parseBoolean(added.values().get("restartPending"));
-            System.out.println("  VPN names " + (pending ? "saved, certificate update pending: "
-                    : "added to the server certificate: ") + String.join(", ", names));
+            System.out.println("  VPN names added to the server certificate: " + String.join(", ", names));
         }
         for (String n : names) {
             if (n.contains(".") && !n.matches("[0-9.]+")) {
@@ -679,7 +742,7 @@ public final class Main {
 
     static int uninstall(List<String> flags) throws Exception {
         boolean dry = flags.contains("dry-run");
-        if (!dry && !isAdmin()) {
+        if (!dry && !Proc.isAdministrator()) {
             System.err.println("uninstall needs root or administrator rights");
             return 1;
         }
@@ -699,6 +762,6 @@ public final class Main {
             System.err.print(USAGE);
             return 2;
         }
-        return report(adminResult(data, "package", rest, opts, List.of()));
+        return report(adminResult(data, "package", rest, opts, List.of()), opts.get("out"));
     }
 }

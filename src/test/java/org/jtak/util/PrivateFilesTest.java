@@ -3,23 +3,32 @@ package org.jtak.util;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 public class PrivateFilesTest {
+    // How long two programs work on the same folder at once.
+    private static final Duration RACE = Duration.ofSeconds(3);
+
     // Accounts that a private file must never let in on an English Windows runner.
     private static final List<String> BROAD = List.of("\\users", "everyone", "authenticated users", "\\interactive");
 
@@ -92,7 +101,7 @@ public class PrivateFilesTest {
         Path real = Files.writeString(Files.createDirectory(dir.resolve("real")).resolve("pf.conf"), "pass all\n");
         Files.setPosixFilePermissions(real, PosixFilePermissions.fromString("rw-r-----"));
         Path link = Files.createSymbolicLink(dir.resolve("pf.conf"), real);
-        PrivateFiles.update(link, "block all\n");
+        PrivateFiles.update(link, "block all\n".getBytes(StandardCharsets.UTF_8));
         assertTrue(Files.isSymbolicLink(link), "the link was replaced by a file");
         assertEquals("block all\n", Files.readString(real));
         assertEquals("rw-r-----", PosixFilePermissions.toString(Files.getPosixFilePermissions(real)));
@@ -103,5 +112,56 @@ public class PrivateFilesTest {
 
     private static PrivateFiles.Content content(Path file, String text, boolean isPrivate) {
         return new PrivateFiles.Content(file, text.getBytes(StandardCharsets.UTF_8), isPrivate);
+    }
+
+    @Test
+    void aLinkNeverPassesItsPermissionsOn(@TempDir Path dir) throws Exception {
+        assumeTrue(Files.getFileStore(dir).supportsFileAttributeView("posix"), "Windows has no such permissions");
+        Path outside = Files.createDirectory(dir.resolve("outside"));
+        Files.setPosixFilePermissions(outside, PosixFilePermissions.fromString("rwxr-xr-x"));
+        Path link = Files.createSymbolicLink(dir.resolve("admin"), outside);
+        try (KeptLog log = new KeptLog(PrivateFiles.class)) {
+            PrivateFiles.shareWithOwner(dir, link, "rwx------");
+            assertTrue(log.has("is a link"), log.lines.toString());
+        }
+        assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(outside)));
+        PrivateFiles.shareWithOwner(dir, outside, "rwx------");
+        assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(outside)));
+    }
+
+    // Puts a link in the place of every unfinished file, as a program with the rights of the folder's owner could.
+    private static void replaceUnfinished(Path folder, Path target, AtomicBoolean done) {
+        while (!done.get()) {
+            try (DirectoryStream<Path> files = Files.newDirectoryStream(folder)) {
+                for (Path file : files) {
+                    Files.delete(file);
+                    Files.createSymbolicLink(file, target);
+                }
+            } catch (IOException e) {
+                Thread.onSpinWait();
+            }
+        }
+    }
+
+    /** Root restores backups into a folder that belongs to the server's account. */
+    @Test
+    void aLinkInPlaceOfAnUnfinishedFileIsNotFollowed(@TempDir Path dir) throws Exception {
+        assumeTrue(Files.getFileAttributeView(dir, PosixFileAttributeView.class) != null, "needs links that every account may make");
+        Path folder = Files.createDirectory(dir.resolve("data"));
+        Path target = Files.writeString(dir.resolve("target"), "untouched");
+        AtomicBoolean done = new AtomicBoolean();
+        Thread other = Thread.ofPlatform().start(() -> replaceUnfinished(folder, target, done));
+        long end = System.nanoTime() + RACE.toNanos();
+        while (System.nanoTime() < end && Files.readString(target).equals("untouched")) {
+            try {
+                PrivateFiles.write(folder.resolve("restore.zip"), new ByteArrayInputStream("from the backup".getBytes(StandardCharsets.UTF_8)));
+                PrivateFiles.write(folder.resolve("settings"), "new settings");
+            } catch (IOException e) {
+                assertNotNull(e.getMessage());
+            }
+        }
+        done.set(true);
+        other.join();
+        assertEquals("untouched", Files.readString(target));
     }
 }

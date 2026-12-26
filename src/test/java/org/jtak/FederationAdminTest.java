@@ -84,7 +84,7 @@ class FederationAdminTest {
     @Test
     void federatesSavedByNameStaySeparate() throws Exception {
         server.federation.config.update(c -> List.of("North", "South", "West")
-                .forEach(name -> FedConfig.list(c, "federates").add(Json.map("id", "", "name", name))));
+                .forEach(name -> FedConfig.list(c, "federates").add(name.equals("West") ? Json.map("name", name) : Json.map("id", "", "name", name))));
         expect(200, "PUT", "federatedetails", "{\"id\":\"South\",\"notes\":\"second\"}");
         expect(200, "DELETE", "federatedetails/West", "");
         List<Map<String, Object>> left = Json.objects(server.federation.config.snapshot(), "federates");
@@ -166,6 +166,10 @@ class FederationAdminTest {
         long tomorrow = Instant.now().plusSeconds(86_400).toEpochMilli();
         expect(200, "POST", "generateAndSaveFederationJwtToken", "{\"attributes\":{\"name\":\"far\"},\"expiration\":" + tomorrow + "}");
         assertHas(expect(200, "GET", "federatedetails/far", ""), "\"tokenFederate\":true");
+        expect(200, "POST", "generateAndSaveFederationJwtToken", "{\"attributes\":{\"name\":\"far\"}}");
+        List<Map<String, Object>> saved = Json.objects(server.federation.config.snapshot(), "federates");
+        assertEquals(1, saved.size(), "a second token made a second federate");
+        assertEquals(0, Json.num(saved.getFirst(), "tokenExpiration", -1));
     }
 
     @Test
@@ -182,7 +186,7 @@ class FederationAdminTest {
                 "\"port\":" + FedConfig.DEFAULT_V2_PORT, "\"connectionStatusValue\":\"DISABLED\"", "\"useToken\":true");
         expect(409, "POST", path, east + "\"address\":\"192.0.2.9\"}");
         assertHas(expect(200, "PUT", path, east + "\"port\":9111,\"useToken\":false,\"reconnectInterval\":0,\"maxRetries\":5,\"groups\":[\"Blue\"]}"),
-                "\"port\":9111", "\"useToken\":false", "\"reconnectInterval\":1", "\"maxRetries\":5", "\"address\":\"192.0.2.9\"");
+                "\"port\":9111", "\"useToken\":false", "\"reconnectInterval\":1", "\"maxRetries\":5", "\"address\":\"192.0.2.9\"", "\"protocolVersion\":2");
         assertHas(expect(200, "GET", path, ""), "\"displayName\":\"East\"");
         assertHas(expect(200, "GET", path + "/East", ""), "\"enabled\":false");
         expect(404, "GET", path + "/West", "");
@@ -192,7 +196,12 @@ class FederationAdminTest {
         assertHas(expect(200, "GET", path + "/East", ""), "\"enabled\":true");
         expect(200, "POST", "outgoingconnectionstatus/East?newStatus=false", "");
         expect(404, "DELETE", path + "/West", "");
+        expect(200, "POST", path, "{\"displayName\":\"North\",\"address\":\"192.0.2.10\",\"enabled\":false}");
         expect(200, "DELETE", path + "/East", "");
+        String left = expect(200, "GET", path, "");
+        assertHas(left, "\"displayName\":\"North\"");
+        assertTrue(!left.contains("East"), left);
+        expect(200, "DELETE", path + "/North", "");
         assertHas(expect(200, "GET", path, ""), "\"data\":[]");
     }
 
@@ -219,6 +228,11 @@ class FederationAdminTest {
         expect(200, "DELETE", "federatecertificates/" + fingerprint, "");
         assertEquals(List.of("not a certificate"), Json.strings(server.federation.config.snapshot(), "trustedCAs"));
         expect(404, "DELETE", "federatecertificates/" + fingerprint, "");
+        String other = Pem.certificate(CertAuthority.loadOrCreate(java.nio.file.Files.createTempDirectory("jtak-other-ca"), "Other", "Other", 2048).cert());
+        server.federation.config.update(c -> c.put("trustedCAs", List.of(other, Pem.certificate(server.ca.cert()))));
+        expect(200, "DELETE", "federatecertificates/" + fingerprint, "");
+        assertEquals(List.of(other), Json.strings(server.federation.config.snapshot(), "trustedCAs"), "another authority was removed too");
+        server.federation.config.update(c -> c.put("trustedCAs", List.of()));
         for (String bad : List.of("{\"serverPortv1\":0}", "{\"serverPortv2\":70000}", "{\"maxHops\":0}", "{\"federationTokenAuthentication\":{\"port\":0}}",
                 "{\"federationTokenAuthentication\":[{\"port\":70000}]}", "{\"groups\":[\"bad\\ngroup\"]}")) {
             expect(400, "PUT", "federationconfig", bad);
@@ -243,5 +257,79 @@ class FederationAdminTest {
         String settings = Json.write(Json.obj(Json.parseObject(page), "data"));
         expect(200, "PUT", "federationconfig", settings);
         assertEquals(settings, Json.write(Json.obj(Json.parseObject(expect(200, "GET", "federationconfig", "")), "data")));
+    }
+
+    private void seen(String id, Object... fields) {
+        Map<String, Object> record = Json.map(fields);
+        record.put("id", id);
+        server.store("federates-seen.jsonl").put(id, record);
+    }
+
+    @Test
+    void aFederateIsListedOnceAndConnectedOnesStay() throws Exception {
+        seen("aa:bb", "name", "Known by id");
+        seen("cc:dd", "name", "north");
+        seen("link:North", "name", "North", "remoteGroups", List.of("Rescue"));
+        seen("ee:ff", "name", "Here now");
+        expect(200, "PUT", "federatedetails", "{\"id\":\"AABB\",\"name\":\"Own name\"}");
+        expect(200, "PUT", "federatedetails", "{\"id\":\"1234\",\"name\":\"North\",\"shareAlerts\":true,\"archive\":true,\"federatedGroupMapping\":true}");
+        assertHas(expect(200, "GET", "federatedetails/1234", ""), "\"shareAlerts\":true", "\"archive\":true");
+        List<String> names = Json.objects(Json.parseObject(expect(200, "GET", "federates", "")), "data").stream().map(f -> Json.str(f, "name", "")).toList();
+        assertEquals(List.of("Here now", "North", "Own name"), names);
+        assertHas(expect(200, "GET", "federateremotegroups/1234", ""), "Rescue");
+        expect(200, "GET", "clearFederationEvents", "");
+        assertHas(expect(200, "GET", "federates", ""), "Here now");
+    }
+
+    @Test
+    void groupsAreAddedOnceAndPerDirection() throws Exception {
+        for (int i = 0; i < 2; i++) {
+            expect(200, "POST", "federategroups", "{\"federateId\":\"ab12\",\"group\":\"Out\",\"direction\":\"outbound\"}");
+            expect(200, "POST", "federategroupsmap/ab12?remoteGroup=Far&localGroup=Near", "");
+        }
+        assertHas(expect(200, "GET", "federatedetails/ab12", ""), "\"inboundGroup\":[]", "\"outboundGroup\":[\"Out\"]", "\"inboundGroupMapping\":[\"Far:Near\"]");
+        expect(400, "DELETE", "federategroupsmap/ab12?localGroup=Near", "");
+        expect(400, "POST", "federategroupsmap/ab12?remoteGroup=Far&localGroup=a%01b", "");
+        String ca = "0123456789abcdef";
+        for (String direction : List.of("IN", "OUT")) {
+            expect(200, "POST", "federatecagroups", Json.write(Json.map("caId", ca, "group", "Only " + direction, "direction", direction)));
+        }
+        List<Map<String, Object>> groups = Json.objects(Json.parseObject(expect(200, "GET", "federatecagroups/" + ca, "")), "data");
+        assertEquals(List.of("Only IN INBOUND", "Only OUT OUTBOUND"), groups.stream().map(g -> g.get("group") + " " + g.get("direction")).toList());
+        expect(200, "DELETE", "federatecagroups/" + ca + "?group=Only%20IN&direction=OUTBOUND", "");
+        expect(200, "DELETE", "federatecagroups/" + ca + "?group=Only%20OUT&direction=INBOUND", "");
+        assertEquals(groups, Json.objects(Json.parseObject(expect(200, "GET", "federatecagroups/" + ca, "")), "data"), "a group was removed from the other direction");
+    }
+
+    @Test
+    void settingsWrittenByHandDoNotStopThePages() throws Exception {
+        for (String list : List.of("federates", "outgoing", "federateCAs")) {
+            server.federation.config.update(c -> FedConfig.list(c, list).add("a stray word"));
+        }
+        java.security.cert.X509Certificate own = server.ca.cert();
+        java.security.cert.X509Certificate other = CertAuthority.loadOrCreate(java.nio.file.Files.createTempDirectory("jtak-other-ca"), "Other", "Other", 2048).cert();
+        server.federation.config.update(c -> c.put("trustedCAs", List.of("not a certificate", Pem.certificate(own) + Pem.certificate(other))));
+        expect(200, "PUT", "federatedetails", "{\"id\":\"ab12\"}");
+        expect(200, "DELETE", "federatedetails/ab12", "");
+        expect(200, "POST", "outgoingconnections", "{\"displayName\":\"East\",\"address\":\"192.0.2.9\",\"enabled\":false,\"connectionToken\":\" abc \"}");
+        assertEquals("abc", FedConfig.outgoing(server.federation.config.snapshot(), "East").get("token"));
+        expect(200, "DELETE", "outgoingconnections/East", "");
+        expect(200, "DELETE", "federatecertificates/" + CertAuthority.fingerprint(own), "");
+        Map<String, Object> left = server.federation.config.snapshot();
+        assertEquals(List.of("not a certificate", Pem.certificate(other)), Json.strings(left, "trustedCAs"), "an authority kept together with another could not be removed");
+        assertHas(expect(200, "GET", "federationconfig/verify", ""), "\"data\":false");
+        assertEquals(List.of(List.of("a stray word"), List.of("a stray word"), List.of("a stray word")), List.of(left.get("federates"), left.get("outgoing"), left.get("federateCAs")));
+    }
+
+    @Test
+    void namesPortsAndBinaryCertificates() throws Exception {
+        for (String bad : List.of("a/b", "x".repeat(101))) {
+            expect(400, "POST", "generateFederationJwtToken", Json.write(Json.map("name", bad)));
+            expect(400, "POST", "outgoingconnections", Json.write(Json.map("displayName", bad, "address", "192.0.2.9")));
+        }
+        expect(400, "POST", "outgoingconnections", "{\"displayName\":\"East\",\"address\":\"192.0.2.9\",\"port\":-1}");
+        HttpRequest upload = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http + API + "federatecertificates"))
+                .header("Authorization", ServerTest.basic("chief", "chief-password")).POST(HttpRequest.BodyPublishers.ofByteArray(server.ca.cert().getEncoded())).build();
+        assertHas(HttpClient.newHttpClient().send(upload, HttpResponse.BodyHandlers.ofString()).body(), FedConfig.colon(CertAuthority.fingerprint(server.ca.cert())));
     }
 }

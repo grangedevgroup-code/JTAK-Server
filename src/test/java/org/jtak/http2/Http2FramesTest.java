@@ -1,11 +1,5 @@
 package org.jtak.http2;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
@@ -15,13 +9,25 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-
+import org.jtak.util.HeldMemory;
+import org.jtak.util.Interruptible;
+import org.jtak.util.KeptLog;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.TlsPair;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Talks to one side of an HTTP/2 connection in raw frames, the way a broken or hostile peer would. */
 @Timeout(60)
@@ -29,7 +35,15 @@ class Http2FramesTest {
     private static final int TIMEOUT_MS = 10_000;
     private static final int MANY_STREAMS = 256;
     private static final byte[] NOTHING = new byte[0];
-    private static final byte[] REQUEST = Hpack.encode(List.of(new Hpack.Field(":method", "POST"), new Hpack.Field(":path", "/x")));
+    private static final List<Hpack.Field> REQUEST_FIELDS = List.of(new Hpack.Field(":method", "POST"), new Hpack.Field(":path", "/x"));
+    private static final byte[] REQUEST = Hpack.encode(REQUEST_FIELDS);
+    private static final int MIB = 1 << 20;
+    private static final int WINDOW_MIB = 16;
+    // Credit goes back once a quarter of the window is used up.
+    private static final int GIVEN_BACK_MIB = 5;
+    private static final int HALF_A_MIB = 512 << 10;
+    // The token of a partner with a long name and many groups.
+    private static final int LONG_TOKEN_CHARS = 8000;
 
     private record Frame(int type, int flags, int stream, byte[] data) {
         int number(int at) {
@@ -132,6 +146,8 @@ class Http2FramesTest {
         int endHeaders = Http2.END_HEADERS;
         for (Broken b : List.of(
                 new Broken("a short ping", Http2.FRAME_SIZE_ERROR, Http2.PING, 0, 0, NOTHING),
+                new Broken("a cut reset", Http2.FRAME_SIZE_ERROR, Http2.RST_STREAM, 0, 1, bytes(1)),
+                new Broken("a frame size past the limit", Http2.PROTOCOL_ERROR, Http2.SETTINGS, 0, 0, setting(5, 1 << 24)),
                 new Broken("a pushed stream", Http2.PROTOCOL_ERROR, Http2.PUSH_PROMISE, 0, 1, NOTHING),
                 new Broken("a lone continuation", Http2.PROTOCOL_ERROR, Http2.CONTINUATION, 0, 1, NOTHING),
                 new Broken("settings for a stream", Http2.PROTOCOL_ERROR, Http2.SETTINGS, 0, 1, NOTHING),
@@ -296,6 +312,21 @@ class Http2FramesTest {
     }
 
     @Test
+    void aStreamCountsUntilItsHandlerEnds() throws Exception {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try (Peer p = clientOf(s -> release.get(TIMEOUT_MS, TimeUnit.MILLISECONDS))) {
+            for (int i = 0; i < MANY_STREAMS; i++) {
+                p.send(Http2.HEADERS, Http2.END_HEADERS, 2 * i + 1, REQUEST);
+                p.send(Http2.RST_STREAM, 0, 2 * i + 1, number(8));
+            }
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 2 * MANY_STREAMS + 1, REQUEST);
+            Frame refused = p.next(Http2.RST_STREAM);
+            assertEquals(List.of(2 * MANY_STREAMS + 1, Http2.REFUSED_STREAM), List.of(refused.stream, refused.number(0)));
+            release.complete(null);
+        }
+    }
+
+    @Test
     void clientsLearnWhyTheirRequestsWereDropped() throws Exception {
         Socket[] ends = pair();
         try (Peer server = new Peer(ends[1]); Http2 client = Http2.client(ends[0])) {
@@ -328,6 +359,287 @@ class Http2FramesTest {
             assertNull(client.closedFuture().get(TIMEOUT_MS, TimeUnit.MILLISECONDS), "the drained connection stayed open");
             answered.reset(Http2.CANCEL);
             assertThrows(IOException.class, () -> answered.sendData(bytes(1), 0, 1, true));
+        }
+    }
+
+    @Test
+    void aReadEndsWhenThePeerResetsItsStream() throws Exception {
+        CompletableFuture<String> ended = new CompletableFuture<>();
+        try (Peer p = clientOf(s -> ended.complete(assertThrows(IOException.class, () -> s.input().readAllBytes()).getMessage()))) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            p.send(Http2.DATA, 0, 1, bytes(1, 2));
+            p.send(Http2.RST_STREAM, 0, 1, number(Http2.CANCEL));
+            assertEquals("the peer reset the stream (code 8)", ended.get(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test
+    void aWholeBodyThatWasThrownAwayIsNotReadAsAnEmptyOne() throws Exception {
+        CompletableFuture<String> ended = new CompletableFuture<>();
+        CountDownLatch isReset = new CountDownLatch(1);
+        try (Peer p = clientOf(s -> {
+            isReset.await();
+            ended.complete(assertThrows(IOException.class, () -> s.input().readAllBytes()).getMessage());
+        })) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            p.send(Http2.DATA, Http2.END_STREAM, 1, bytes(1, 2));
+            p.send(Http2.RST_STREAM, 0, 1, number(Http2.CANCEL));
+            p.send(Http2.PING, 0, 0, new byte[8]);
+            p.next(Http2.PING);
+            isReset.countDown();
+            assertEquals("the peer reset the stream (code 8)", ended.get(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test
+    void aPeerCannotSendPastTheWindowOrTheFrameLimit() throws Exception {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try (Peer p = clientOf(s -> release.get(TIMEOUT_MS, TimeUnit.MILLISECONDS))) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            for (int i = 0; i < WINDOW_MIB; i++) {
+                p.send(Http2.DATA, 0, 1, new byte[MIB]);
+            }
+            p.send(Http2.DATA, 0, 1, bytes(1));
+            assertEquals(Http2.FLOW_CONTROL_ERROR, p.next(Http2.GOAWAY).number(4));
+        } finally {
+            release.complete(null);
+        }
+        try (Peer p = clientOf(Http2FramesTest::echo)) {
+            p.send(Http2.HEADERS, 0, 1, REQUEST);
+            p.socket.getOutputStream().write(ByteBuffer.allocate(9).putInt(MIB + 1 << 8 | Http2.CONTINUATION).put((byte) 0).putInt(1).array());
+            assertEquals(Http2.PROTOCOL_ERROR, p.next(Http2.GOAWAY).number(4));
+        }
+    }
+
+    // The connections of earlier tests may still be ending.
+    private static long usedByNobodyElse() throws InterruptedException {
+        Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() == 0);
+        assertEquals(0, MemoryBudget.SERVER.used(), "an earlier connection did not give its memory back");
+        return 0;
+    }
+
+    /** A partner may stay connected for days and must not count as somebody who holds memory for long. */
+    @Test
+    void theHeadersOfOrdinaryRequestsHoldNothing() throws Exception {
+        usedByNobodyElse();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> isOpen = new CompletableFuture<>();
+        try (Peer p = clientOf(s -> {
+            isOpen.complete(null);
+            release.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        })) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            isOpen.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            assertEquals(0, MemoryBudget.SERVER.used());
+            byte[] withToken = join(REQUEST, Hpack.encode(List.of(new Hpack.Field("authorization", "x".repeat(LONG_TOKEN_CHARS)))));
+            for (int stream = 3; stream <= 9; stream += 2) {
+                p.send(Http2.HEADERS, Http2.END_HEADERS, stream, withToken);
+            }
+            p.send(Http2.PING, 0, 0, new byte[8]);
+            p.next(Http2.PING);
+            assertEquals(0, MemoryBudget.SERVER.used(), "the headers of a few open calls count as memory that is held for long");
+        } finally {
+            release.complete(null);
+        }
+    }
+
+    @Test
+    void headersHoldMemoryUntilTheirRequestIsAnswered() throws Exception {
+        long before = usedByNobodyElse();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        byte[] value = new byte[HALF_A_MIB];
+        java.util.Arrays.fill(value, (byte) 'x');
+        byte[] large = join(REQUEST, bytes(0, 1, 'a', 0x7f), bytes(0x81, 0xff, 0x1f), value);
+        try (Peer p = clientOf(s -> release.get(TIMEOUT_MS, TimeUnit.MILLISECONDS))) {
+            p.send(Http2.HEADERS, 0, 1, REQUEST);
+            p.send(Http2.CONTINUATION, 0, 1, new byte[HALF_A_MIB]);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() - before >= HALF_A_MIB);
+            assertTrue(MemoryBudget.SERVER.used() - before >= HALF_A_MIB, "unfinished headers hold only " + (MemoryBudget.SERVER.used() - before));
+        }
+        Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() == before);
+        assertEquals(before, MemoryBudget.SERVER.used(), "a connection that ended still holds memory");
+        try (Peer p = clientOf(s -> release.get(TIMEOUT_MS, TimeUnit.MILLISECONDS))) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, large);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() - before >= HALF_A_MIB);
+            assertTrue(MemoryBudget.SERVER.used() - before >= HALF_A_MIB, "an open request holds only " + (MemoryBudget.SERVER.used() - before));
+            release.complete(null);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() == before);
+            assertEquals(before, MemoryBudget.SERVER.used(), "a request that was answered still holds memory");
+        } finally {
+            release.complete(null);
+        }
+    }
+
+    @Test
+    void dataThatNobodyHasReadYetHoldsMemory() throws Exception {
+        long before = usedByNobodyElse();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Long> held = new CompletableFuture<>();
+        CompletableFuture<Void> signedIn = new CompletableFuture<>();
+        try (Peer p = clientOf(s -> {
+            signedIn.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            s.signedIn();
+            release.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            s.input().readNBytes(3 * MIB);
+            held.complete(MemoryBudget.SERVER.used() - before);
+            s.input().read();
+        })) {
+            p.send(Http2.HEADERS, Http2.END_HEADERS, 1, REQUEST);
+            for (int i = 0; i < 3; i++) {
+                p.send(Http2.DATA, 0, 1, new byte[MIB]);
+            }
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() - before == 3 * MIB);
+            assertEquals(3 * MIB, MemoryBudget.SERVER.used() - before);
+            HeldMemory.assertHeldByStrangers(3 * MIB);
+            signedIn.complete(null);
+            HeldMemory.assertHeldBySignedIn(3 * MIB);
+            release.complete(null);
+            assertEquals(0, held.get(TIMEOUT_MS, TimeUnit.MILLISECONDS), "data that was read still holds memory");
+            p.send(Http2.DATA, 0, 1, new byte[MIB]);
+        } finally {
+            release.complete(null);
+        }
+        Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> MemoryBudget.SERVER.used() == before);
+        assertEquals(before, MemoryBudget.SERVER.used(), "a connection that ended still holds memory");
+    }
+
+    /** Otherwise a connection whose requests are often cut short would stop receiving anything. */
+    @Test
+    void theWindowOfAnAnswerNobodyReadsIsGivenBack() throws Exception {
+        Socket[] ends = pair();
+        try (Peer server = new Peer(ends[1]); Http2 client = Http2.client(ends[0])) {
+            server.in.readNBytes(Http2.PREFACE.length);
+            assertEquals(0, server.next(Http2.WINDOW_UPDATE).stream);
+            Http2.Stream cut = client.open(REQUEST_FIELDS, true);
+            for (int i = 0; i < GIVEN_BACK_MIB; i++) {
+                server.send(Http2.DATA, 0, cut.id, new byte[MIB]);
+            }
+            server.send(Http2.RST_STREAM, 0, cut.id, number(Http2.INTERNAL_ERROR));
+            Frame credit = server.next(Http2.WINDOW_UPDATE);
+            assertEquals(List.of(0, GIVEN_BACK_MIB * MIB), List.of(credit.stream, credit.number(0)));
+            Http2.Stream late = client.open(REQUEST_FIELDS, true);
+            late.fail(new IOException("given up"));
+            late.push(new byte[GIVEN_BACK_MIB * MIB], GIVEN_BACK_MIB * MIB);
+            assertEquals(GIVEN_BACK_MIB * MIB, server.next(Http2.WINDOW_UPDATE).number(0), "data for a failed request was not given back");
+        }
+    }
+
+    @Test
+    void aServedConnectionEndsWithItsReason() throws Exception {
+        Socket[] cut = pair();
+        CompletableFuture<Throwable> why = new CompletableFuture<>();
+        served(cut[1], why);
+        cut[0].getOutputStream().write(Http2.PREFACE);
+        cut[0].getInputStream().readNBytes(1);
+        cut[0].setSoLinger(true, 0);
+        cut[0].close();
+        assertTrue(why.get(TIMEOUT_MS, TimeUnit.MILLISECONDS) instanceof java.net.SocketException, "a cut connection ended without its reason");
+
+        Socket[] stopped = pair();
+        try (Socket far = stopped[0]) {
+            CompletableFuture<Throwable> interrupted = new CompletableFuture<>();
+            Thread server = served(stopped[1], interrupted);
+            far.getOutputStream().write(Http2.PREFACE);
+            far.getInputStream().readNBytes(1);
+            server.interrupt();
+            assertEquals("interrupted", interrupted.get(TIMEOUT_MS, TimeUnit.MILLISECONDS).getMessage());
+            assertTrue(stopped[1].isClosed(), "the connection of a stopped server stayed open");
+        }
+    }
+
+    private static Thread served(Socket socket, CompletableFuture<Throwable> ended) {
+        return Thread.ofVirtual().start(() -> ended.complete(assertThrows(IOException.class, () -> Http2.serve(socket, Http2FramesTest::echo))));
+    }
+
+    /** Closing must not wait for the lock that a write holds while the peer reads nothing. */
+    @Test
+    void aPeerThatStoppedReadingCannotHoldUpTheClose() throws Exception {
+        try (TlsPair pair = new TlsPair(); Http2 h = Http2.client(pair.near)) {
+            Hpack.Field large = new Hpack.Field("x-large", "a".repeat(8000));
+            Thread opener = Thread.ofVirtual().start(() -> {
+                try {
+                    while (true) {
+                        h.open(List.of(large), false);
+                    }
+                } catch (IOException e) {
+                    assertTrue(h.isClosed(), "a request failed on an open connection");
+                }
+            });
+            assertTrue(!opener.join(Duration.ofSeconds(1)), "the test did not fill the connection");
+            assertTimeoutPreemptively(Duration.ofSeconds(3), h::close);
+            assertTrue(opener.join(Duration.ofSeconds(3)), "a request still waits on the closed connection");
+            assertTrue(pair.near.isClosed());
+        }
+    }
+
+    @Test
+    void creditThatCannotBeSentEndsNothingElse() throws Exception {
+        Socket[] ends = pair();
+        try (KeptLog log = new KeptLog(Http2.class); Peer server = new Peer(ends[1]); Http2 client = Http2.client(ends[0])) {
+            server.in.readNBytes(Http2.PREFACE.length);
+            Http2.Stream done = client.open(REQUEST_FIELDS, true);
+            server.send(Http2.HEADERS, Http2.END_HEADERS | Http2.END_STREAM, done.id, Hpack.encode(List.of(new Hpack.Field(":status", "200"))));
+            assertEquals(1, done.responseHeaders().size());
+            Http2.Stream unread = client.open(REQUEST_FIELDS, true);
+            Http2.Stream late = client.open(REQUEST_FIELDS, true);
+            for (int i = 0; i < GIVEN_BACK_MIB; i++) {
+                server.send(Http2.DATA, 0, unread.id, new byte[MIB]);
+            }
+            server.send(Http2.PING, 0, 0, new byte[8]);
+            server.next(Http2.PING);
+            ends[0].shutdownOutput();
+            unread.reset(Http2.CANCEL);
+            assertEquals(1, log.count("window update not sent"));
+            late.fail(new IOException("given up"));
+            late.push(new byte[GIVEN_BACK_MIB * MIB], GIVEN_BACK_MIB * MIB);
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> log.count("window update not sent") > 1);
+            assertEquals(2, log.count("window update not sent"));
+            assertTrue(!client.isClosed(), "the connection ended because of a window update");
+            assertTimeoutPreemptively(Duration.ofSeconds(10), client::close);
+            String reason = assertThrows(IOException.class, () -> done.sendData(NOTHING, 0, 0, true)).getMessage();
+            assertTrue(reason.endsWith("closed"), reason);
+        }
+    }
+
+    /** Without this, a request made in the instant the connection closes would wait forever. */
+    @Test
+    void aStreamAddedToAClosedConnectionEndsAtOnce() throws Exception {
+        Socket[] ends = pair();
+        try (Socket far = ends[1]) {
+            assertTrue(far.isConnected());
+            Http2 client = Http2.client(ends[0]);
+            Thread reader = Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    client.readLoop();
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            });
+            Interruptible.pauseUntil(Duration.ofMillis(TIMEOUT_MS), () -> java.util.Arrays.stream(reader.getStackTrace()).anyMatch(call -> call.getMethodName().equals("readFully")));
+            client.close();
+            // The reader fails because of the closing, which must not count as its reason.
+            assertTrue(reader.join(Duration.ofMillis(TIMEOUT_MS)), "the reader goes on after the connection closed");
+            Http2.Stream late = client.new Stream(9);
+            assertTrue(!late.isClosed());
+            client.add(late);
+            assertTrue(late.isClosed());
+            assertEquals("closed", assertTimeoutPreemptively(Duration.ofSeconds(3), () -> assertThrows(IOException.class, late::responseHeaders)).getMessage());
+        }
+    }
+
+    @Test
+    void onlyRequestsThePeerWillNotAnswerAreDropped() throws Exception {
+        Socket[] ends = pair();
+        try (Peer server = new Peer(ends[1]); Http2 client = Http2.client(ends[0])) {
+            server.in.readNBytes(Http2.PREFACE.length);
+            Http2.Stream first = client.open(REQUEST_FIELDS, false);
+            Http2.Stream second = client.open(REQUEST_FIELDS, false);
+            server.send(Http2.GOAWAY, 0, 0, join(number(first.id), number(Http2.NO_ERROR)));
+            assertEquals("the peer ended the connection (code 0)", assertThrows(IOException.class, second::responseHeaders).getMessage());
+            assertTrue(second.isClosed() && !first.isClosed());
+            first.sendData(NOTHING, 0, 0, false);
+            Frame empty = server.next(Http2.DATA);
+            assertEquals(List.of(first.id, 0, 0), List.of(empty.stream, empty.flags, empty.data.length));
         }
     }
 }

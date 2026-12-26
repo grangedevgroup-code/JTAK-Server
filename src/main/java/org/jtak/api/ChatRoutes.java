@@ -4,6 +4,7 @@ import org.jtak.auth.Identity;
 import org.jtak.core.Client;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
+import org.jtak.cot.GeoChat;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
@@ -12,15 +13,13 @@ import org.jtak.util.Json;
 import org.jtak.util.Xml;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
+import java.util.function.Predicate;
 
 import static org.jtak.api.Api.SIGNED_IN;
 
@@ -32,6 +31,7 @@ final class ChatRoutes {
     private static final int MAX_HISTORY_MESSAGES = 5000;
     private static final int MAX_MESSAGE_CHARS = 4000;
     static final String ALL = "All Chat Rooms";
+    private static final int MAX_SHOWN_MESSAGES = 500;
     private final Api api;
 
     ChatRoutes(Api api) {
@@ -56,22 +56,16 @@ final class ChatRoutes {
                                                 q.query("hours"), DEFAULT_HISTORY_HOURS)));
         Instant to = Instant.now();
         List<History.Entry> hits = api.server.history.search(to.minus(Duration.ofHours(hours)), to,
-                rec -> Json.str(rec, "type", "").startsWith("b-t-f"), MAX_HISTORY_MESSAGES);
-        List<Map<String, Object>> out = new ArrayList<>();
+                rec -> Json.str(rec, "type", "").startsWith("b-t-f"), MAX_HISTORY_MESSAGES, q.memory());
+        Predicate<History.Entry> isShown = e -> isShownTo(id, e);
+        long older = Math.max(0, hits.stream().filter(isShown).count() - MAX_SHOWN_MESSAGES);
+        return Response.jsonItems(() -> hits.stream().filter(isShown).skip(older).map(e -> view(e.event())).iterator());
+    }
+
+    private static boolean isShownTo(Identity id, History.Entry entry) {
+        Map<String, Object> message = view(entry.event());
         String mine = id.webUid();
-        for (History.Entry e : hits) {
-            CotEvent ev = e.event();
-            Map<String, Object> m = view(ev);
-            if (m == null) {
-                continue;
-            }
-            boolean involved = mine.equals(m.get("senderUid")) || mine.equals(m.get("toUid"));
-            if (!involved && !Api.mayRead(id, e)) {
-                continue;
-            }
-            out.add(m);
-        }
-        return Response.json(out.size() > 500 ? out.subList(out.size() - 500, out.size()) : out);
+        return message != null && (mine.equals(message.get("senderUid")) || mine.equals(message.get("toUid")) || Api.mayRead(id, entry));
     }
 
     static Map<String, Object> view(CotEvent ev) {
@@ -89,10 +83,9 @@ final class ChatRoutes {
             senderUid = grp.attr("uid0");
         }
         String room = chat.attr("chatroom");
-        String toUid = chat.attr("id");
         return Json.map("uid", ev.uid, "time", ev.time.toString(),
-                "from", chat.attr("senderCallsign"), "senderUid", senderUid == null ? "" : senderUid,
-                "to", room == null || room.isEmpty() ? ALL : room, "toUid", toUid == null ? "" : toUid,
+                "from", chat.attr("senderCallsign"), "senderUid", senderUid,
+                "to", room.isEmpty() ? ALL : room, "toUid", chat.attr("id"),
                 "text", remarks.text.strip());
     }
 
@@ -127,18 +120,22 @@ final class ChatRoutes {
         if (target != null && !id.admin() && !id.canReach(target.identity())) {
             return Response.text(403, "that contact is outside your groups");
         }
-        CotEvent ev = geoChat(id.name(), id.webUid(), target == null ? ALL : target.callsign,
-                target == null ? ALL : target.uid, text);
-        Message m = new Message(ev, null, new LinkedHashSet<>(id.inGroups()));
-        m.author = id;
-        if (id.admin() && target == null) {
-            m.everyone = true;
-        }
-        api.server.broker.publish(m);
+        String room = target == null ? ALL : target.callsign;
+        Message sender = message(id, GeoChat.contact(id.name(), id.webUid(), room), target);
+        sender.noHistory = true;
+        sender.noCache = target != null;
+        api.server.broker.publish(sender);
+        CotEvent ev = GeoChat.message(id.name(), id.webUid(), room, target == null ? ALL : target.uid, text);
+        api.server.broker.publish(message(id, ev, target));
         return Response.json(view(ev));
     }
 
-    static CotEvent geoChat(String callsign, String senderUid, String room, String roomId, String text) {
-        return org.jtak.cot.GeoChat.message(callsign, senderUid, room, roomId, text);
+    private static Message message(Identity from, CotEvent ev, Client target) {
+        // An administrator can write to anyone, and a message only arrives when it is sent to a group its reader is in.
+        boolean isAdminToOnePerson = target != null && from.admin();
+        Message m = new Message(ev, null, new LinkedHashSet<>(isAdminToOnePerson ? target.identity().outGroups() : from.inGroups()));
+        m.author = from;
+        m.everyone = from.admin() && target == null;
+        return m;
     }
 }

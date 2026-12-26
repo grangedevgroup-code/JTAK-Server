@@ -2,11 +2,11 @@ package org.jtak.voice;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jtak.util.Failures;
 
 /** Mumble's AES-128 OCB2 voice packet encryption with its rolling nonces, replay check and loss counters. */
 final class OcbCrypt {
@@ -38,14 +38,16 @@ final class OcbCrypt {
     /** A state with the given key and zero nonces. */
     OcbCrypt(byte[] k) {
         System.arraycopy(k, 0, key, 0, BLOCK);
-        try {
-            enc = Cipher.getInstance("AES/ECB/NoPadding");
-            enc.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"));
-            dec = Cipher.getInstance("AES/ECB/NoPadding");
-            dec.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        enc = blockCipher(Cipher.ENCRYPT_MODE);
+        dec = blockCipher(Cipher.DECRYPT_MODE);
+    }
+
+    private Cipher blockCipher(int mode) {
+        return Failures.builtIn(() -> {
+            Cipher c = Cipher.getInstance("AES/ECB/NoPadding");
+            c.init(mode, new SecretKeySpec(key, "AES"));
+            return c;
+        });
     }
 
     private static byte[] randomKey() {
@@ -55,23 +57,15 @@ final class OcbCrypt {
     }
 
     private void aesEncrypt(byte[] in, byte[] out) {
-        try {
-            enc.doFinal(in, 0, BLOCK, out, 0);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        Failures.builtIn(() -> enc.doFinal(in, 0, BLOCK, out, 0));
     }
 
     private void aesDecrypt(byte[] in, byte[] out) {
-        try {
-            dec.doFinal(in, 0, BLOCK, out, 0);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        Failures.builtIn(() -> dec.doFinal(in, 0, BLOCK, out, 0));
     }
 
     // Doubles a block in the OCB field, where a carry out of the top bit folds back in as 0x87.
-    private static void s2(byte[] b) {
+    static void s2(byte[] b) {
         int carry = (b[0] & 0xff) >>> 7;
         for (int i = 0; i < BLOCK - 1; i++) {
             b[i] = (byte) ((b[i] & 0xff) << 1 | (b[i + 1] & 0xff) >>> 7);
@@ -174,22 +168,37 @@ final class OcbCrypt {
         xor(tmp, 0, tmp, 0, pad, 0);
         xor(checksum, 0, checksum, 0, tmp, 0);
         System.arraycopy(tmp, 0, plain, off, n);
-        boolean ok = !MessageDigest.isEqual(Arrays.copyOf(tmp, BLOCK - 1), Arrays.copyOf(delta, BLOCK - 1));
+        boolean isForged = MessageDigest.isEqual(Arrays.copyOf(tmp, BLOCK - 1), Arrays.copyOf(delta, BLOCK - 1));
         s3(delta);
         byte[] tag = new byte[BLOCK];
         xor(tmp, 0, delta, 0, checksum, 0);
         aesEncrypt(tmp, tag);
-        return ok ? tag : null;
+        return isForged ? null : tag;
+    }
+
+    // Adds one to the nonce from this byte on, carrying into the next byte when one wraps around.
+    private static void countUp(byte[] iv, int first) {
+        for (int i = first; i < BLOCK; i++) {
+            iv[i]++;
+            if (iv[i] != 0) {
+                return;
+            }
+        }
+    }
+
+    // Takes one from the nonce from this byte on, borrowing from the next byte when one wraps around.
+    private static void countDown(byte[] iv, int first) {
+        for (int i = first; i < BLOCK; i++) {
+            iv[i]--;
+            if (iv[i] != (byte) 0xff) {
+                return;
+            }
+        }
     }
 
     /** Encrypts one voice packet with the next nonce. */
     synchronized byte[] encrypt(byte[] plain) {
-        for (int i = 0; i < BLOCK; i++) {
-            encryptIv[i]++;
-            if (encryptIv[i] != 0) {
-                break;
-            }
-        }
+        countUp(encryptIv, 0);
         byte[] out = new byte[plain.length + 4];
         byte[] tag = ocbEncrypt(plain, out, 4, encryptIv);
         out[0] = encryptIv[0];
@@ -209,17 +218,7 @@ final class OcbCrypt {
         int lateN = 0;
         int lostN = 0;
         if (((cur + 1) & 0xff) == ivbyte) {
-            if (ivbyte > cur) {
-                decryptIv[0] = (byte) ivbyte;
-            } else {
-                decryptIv[0] = (byte) ivbyte;
-                for (int i = 1; i < BLOCK; i++) {
-                    decryptIv[i]++;
-                    if (decryptIv[i] != 0) {
-                        break;
-                    }
-                }
-            }
+            countUp(decryptIv, 0);
         } else {
             int diff = ivbyte - cur;
             if (diff > IV_BYTE_VALUES / 2) {
@@ -236,12 +235,7 @@ final class OcbCrypt {
                 lateN = 1;
                 lostN = -1;
                 decryptIv[0] = (byte) ivbyte;
-                for (int i = 1; i < BLOCK; i++) {
-                    decryptIv[i]--;
-                    if (decryptIv[i] != (byte) 0xff) {
-                        break;
-                    }
-                }
+                countDown(decryptIv, 1);
                 restore = true;
             } else if (ivbyte > cur && diff > 0) {
                 lostN = ivbyte - cur - 1;
@@ -249,12 +243,7 @@ final class OcbCrypt {
             } else if (ivbyte < cur && diff > 0) {
                 lostN = IV_BYTE_VALUES - cur + ivbyte - 1;
                 decryptIv[0] = (byte) ivbyte;
-                for (int i = 1; i < BLOCK; i++) {
-                    decryptIv[i]++;
-                    if (decryptIv[i] != 0) {
-                        break;
-                    }
-                }
+                countUp(decryptIv, 1);
             } else {
                 return null;
             }

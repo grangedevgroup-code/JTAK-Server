@@ -2,9 +2,13 @@ package org.jtak.http;
 
 import org.jtak.util.Json;
 
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +19,8 @@ import java.util.Map;
 
 /** An HTTP response with a byte body, a file body or a streaming writer. */
 public final class Response {
+    private static final int WRITTEN_AT_ONCE_CHARS = 8192;
+
     /** Writes a streamed body. */
     public interface BodyWriter {
         void write(OutputStream out) throws IOException;
@@ -30,12 +36,14 @@ public final class Response {
     /** How many bytes of the file to send, or -1 for the rest of it. */
     public long fileLength = -1;
     public BodyWriter writer;
-    /** Called after the response is written, with the raw socket streams, for protocol upgrades. */
+    /** How many bytes the writer writes, or -1 when that is not known. */
+    public long writtenLength = -1;
+    /** Called after the response is written, with the connection and its streams, for protocol upgrades. */
     public Upgrade upgrade;
 
     /** Takes over a connection after a 101 response. */
     public interface Upgrade {
-        void run(InputStream in, OutputStream out) throws IOException;
+        void run(Socket socket, InputStream in, OutputStream out) throws IOException;
     }
 
     public Response(int status) {
@@ -83,6 +91,76 @@ public final class Response {
         return bytes(200, "application/xml", xml.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Writes the body while it is sent, so that it is never in memory as a whole. */
+    public static Response written(String type, BodyWriter writer) {
+        Response r = new Response(200).type(type);
+        r.writer = writer;
+        return r;
+    }
+
+    /** Like a written response, but runs the writer once before to tell the client the length. */
+    public static Response measured(String type, BodyWriter writer) throws IOException {
+        CountingStream counted = new CountingStream(OutputStream.nullOutputStream());
+        writer.write(counted);
+        Response r = written(type, writer);
+        r.writtenLength = counted.bytes;
+        return r;
+    }
+
+    /** Passes everything on and counts it. */
+    static final class CountingStream extends FilterOutputStream {
+        long bytes;
+
+        CountingStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            out.write(b);
+            bytes++;
+        }
+
+        @Override
+        public void write(byte[] b, int offset, int length) throws IOException {
+            out.write(b, offset, length);
+            bytes += length;
+        }
+    }
+
+    /** Writes a list one item after another, so that it is never in memory as a whole. */
+    public static <T> Response jsonItems(Iterable<T> items) {
+        return written("application/json", out -> {
+            Writer text = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+            String separator = "[";
+            for (T item : items) {
+                text.append(separator);
+                write(text, Json.write(item));
+                separator = ",";
+            }
+            text.append(separator.equals("[") ? "[]" : "]").flush();
+        });
+    }
+
+    // Piece by piece, because the writer copies whatever it gets at once.
+    private static void write(Writer to, String text) throws IOException {
+        for (int start = 0; start < text.length(); start += WRITTEN_AT_ONCE_CHARS) {
+            to.write(text, start, Math.min(WRITTEN_AT_ONCE_CHARS, text.length() - start));
+        }
+    }
+
+    /** Writes a document with these elements, each as its text, so that it is never in memory as a whole. */
+    public static <T> Response xmlItems(String name, Iterable<T> elements) {
+        return written("application/xml", out -> {
+            Writer text = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+            text.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><").append(name).append('>');
+            for (T element : elements) {
+                write(text, element.toString());
+            }
+            text.append("</").append(name).append('>').flush();
+        });
+    }
+
     public static Response html(String html) {
         return bytes(200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
     }
@@ -119,7 +197,7 @@ public final class Response {
 
     long length() throws IOException {
         if (writer != null) {
-            return -1;
+            return writtenLength;
         }
         if (file != null) {
             return fileLength >= 0 ? fileLength : Files.size(file) - fileOffset;

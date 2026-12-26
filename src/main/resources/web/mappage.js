@@ -289,11 +289,16 @@
       const isSame = current && v && current.uid === v.uid;
       const data = JSON.stringify(v);
       if (isSame && data === shownData) return;
+      const before = current;
       current = v;
       shownData = data;
       if (!v) return;
       rows.replaceChildren(kv(detailRows(ui, v)));
-      if (isSame) return;
+      if (isSame) {
+        if (before.image !== v.image) showPicture();
+        if (before.chat !== v.chat) showButtons();
+        return;
+      }
       note.replaceChildren();
       showPicture();
       showButtons();
@@ -312,7 +317,7 @@
     function choose(id) {
       current = id;
       map.setTileUrl("/api/tiles/" + id + "/{z}/{x}/{y}");
-      map.setStyle("none", !LIGHT_BASE_MAPS.includes(id));
+      map.setDark(!LIGHT_BASE_MAPS.includes(id));
       credit.textContent = basemaps.basemaps.find((layer) => layer.id === id).attribution;
       credit.hidden = !credit.textContent;
     }
@@ -372,6 +377,7 @@
   // The button that fills the screen with the map, hidden where the browser does not allow it.
   function createFullScreenButton(tools, stage, onproblem, signal) {
     const toggle = () => {
+      onproblem("");
       if (document.fullscreenElement) document.exitFullscreen();
       else stage.requestFullscreen().catch((ex) => onproblem("Full screen is not available. " + ex.message));
     };
@@ -430,6 +436,7 @@
       try {
         await tracks.showEveryone(isOn);
         tracksButton.setAttribute("aria-pressed", String(isOn));
+        say("");
       } catch (ex) {
         say("The tracks did not load. " + ex.message);
       }
@@ -575,17 +582,19 @@
       lists.update(items, map.selected);
     }
 
-    async function refresh() {
-      try {
-        await load();
-        say("");
-      } catch (ex) {
-        say("The map is not updating. " + ex.message);
-      }
-    }
-
     const toolbar = createToolbar({ h, map, stage, lifetime, say, tools, drawings, layers, tracks, fitAll, toolUi });
-    const open = h("div", { class: "map-open" }, notice, tools.hint, tools.panel);
+    const leave = () => {
+      lifetime.abort();
+      map.destroy();
+    };
+    const open = h(
+      "div",
+      { class: "map-open" },
+      ui.keepFresh(canvas, REFRESH_MS, load, leave),
+      notice,
+      tools.hint,
+      tools.panel,
+    );
     const controls = h("div", { class: "map-controls" }, toolbar, open);
     const footer = h("div", { class: "map-footer" }, readouts.elements);
     stage.append(canvas, h("div", { class: "map-overlay" }, controls, footer), layers.credit);
@@ -597,16 +606,6 @@
     await load();
     // The page is not on screen yet, and fitting the map needs its size.
     setTimeout(fitOnce, 0);
-    const poll = setInterval(() => {
-      if (document.body.contains(canvas)) {
-        refresh();
-        return;
-      }
-      clearInterval(poll);
-      lifetime.abort();
-      map.destroy();
-    }, REFRESH_MS);
-
     return h("div", { class: "map-layout" }, stage, h("div", { class: "map-side" }, sideDetails, lists.element));
   }
 

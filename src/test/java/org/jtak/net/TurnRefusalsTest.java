@@ -35,7 +35,7 @@ class TurnRefusalsTest {
     private static final Turn.Attr OVER_UDP = new Turn.Attr(Turn.A_TRANSPORT, new byte[] {17, 0, 0, 0});
 
     private static Turn relay(int maxPerUser, Predicate<InetAddress> allowed) throws IOException {
-        return Turn.listen("127.0.0.1", 0, new Turn.Settings("test", SECRET, HERE, 0, 0, maxPerUser, allowed));
+        return Turn.listen("127.0.0.1", 0, new Turn.Settings("test", user -> SECRET, HERE, 0, 0, maxPerUser, allowed));
     }
 
     private static byte[] number(int size, int value) {
@@ -213,14 +213,14 @@ class TurnRefusalsTest {
     void aRelayWithoutFreePortsSaysSo() throws Exception {
         try (DatagramSocket busy = new DatagramSocket()) {
             int port = busy.getLocalPort();
-            try (Turn relay = Turn.listen("", 0, new Turn.Settings(" ", SECRET, HERE, port, port, 0, null))) {
+            try (Turn relay = Turn.listen("", 0, new Turn.Settings(" ", user -> SECRET, HERE, port, port, 0, null))) {
                 assertTrue(relay.port() > 0);
             }
-            try (Turn relay = Turn.listen("127.0.0.1", 0, new Turn.Settings("test", SECRET, HERE, port, port, 0, null)); Client c = new Client(relay)) {
+            try (Turn relay = Turn.listen("127.0.0.1", 0, new Turn.Settings("test", user -> SECRET, HERE, port, port, 0, null)); Client c = new Client(relay)) {
                 assertEquals(508, c.ask(Turn.ALLOCATE, OVER_UDP));
                 assertEquals(508, c.ask(Turn.ALLOCATE, OVER_UDP));
             }
-            assertThrows(IOException.class, () -> Turn.listen("0.0.0.0", port, new Turn.Settings("test", SECRET, HERE, 0, 0, 0, null)).close());
+            assertThrows(IOException.class, () -> Turn.listen("0.0.0.0", port, new Turn.Settings("test", user -> SECRET, HERE, 0, 0, 0, null)).close());
         }
     }
 
@@ -238,5 +238,137 @@ class TurnRefusalsTest {
         Turn.Msg unsigned = Turn.parse(whole);
         assertFalse(Turn.checkIntegrity(unsigned, new byte[1]));
         assertFalse(Turn.checkIntegrity(Turn.parse(new Turn.Builder(Turn.BINDING, Turn.REQUEST, new byte[Turn.TXID_BYTES]).add(Turn.A_INTEGRITY, new byte[4]).bytes()), new byte[1]));
+    }
+
+    /** Someone who may use the relay must not be able to fill the memory of the server. */
+    @Test
+    void aClientLetsOnlySoManyPeersThrough() throws Exception {
+        try (Turn relay = relay(0, ip -> true); Client c = new Client(relay)) {
+            assertEquals(0, c.ask(Turn.ALLOCATE, OVER_UDP));
+            for (int i = 0; i < Turn.MAX_PERMISSIONS; i++) {
+                assertEquals(0, c.ask(Turn.CREATE_PERMISSION, c.peer("10.0." + (i >> 8) + "." + (i & 0xff), 9)), "peer " + i);
+            }
+            assertEquals(508, c.ask(Turn.CREATE_PERMISSION, c.peer("10.9.9.9", 9)));
+            assertEquals(508, c.ask(Turn.CHANNEL_BIND, channel(CHANNEL), c.peer("10.9.9.9", 9)));
+            assertEquals(0, c.ask(Turn.CREATE_PERMISSION, c.peer("10.0.0.1", 9)), "a known peer could not be renewed");
+            Turn.Allocation allocation = relay.allocationOf("alice");
+            synchronized (allocation) {
+                allocation.perms.put(InetAddress.getByName("10.0.0.2"), Instant.now().minusSeconds(1));
+            }
+            assertEquals(0, c.ask(Turn.CREATE_PERMISSION, c.peer("10.9.9.9", 9)), "a permission that ran out still took up room");
+            assertEquals(0, c.ask(Turn.CHANNEL_BIND, channel(CHANNEL), c.peer("10.0.0.1", 9)));
+        }
+    }
+
+    @Test
+    void permissionsAndChannelsRunOut() throws Exception {
+        try (Turn relay = relay(0, ip -> true); Client c = new Client(relay); DatagramSocket peer = new DatagramSocket(0, HERE)) {
+            Turn.Attr to = c.peer("127.0.0.1", peer.getLocalPort());
+            Turn.Msg made = c.send(Turn.ALLOCATE, OVER_UDP);
+            DatagramPacket hello = new DatagramPacket(new byte[] {1}, 1, Turn.parseXorAddr(made.get(Turn.A_RELAYED), made.txid));
+            assertEquals(0, c.ask(Turn.CHANNEL_BIND, channel(CHANNEL), to));
+            byte[] onChannel = {0x40, 0x01, 0, 2, 'h', 'i'};
+            c.raw(onChannel);
+            assertArrayEquals(new byte[] {'h', 'i'}, receive(peer, WAIT_MILLIS));
+            peer.send(hello);
+            assertEquals(5, c.next(WAIT_MILLIS).length, "a message on a channel has a 4 byte header");
+            Turn.Allocation allocation = relay.allocationOf("alice");
+            Instant past = Instant.now().minusSeconds(1);
+            synchronized (allocation) {
+                allocation.channels.computeIfPresent(CHANNEL, (number, open) -> new Turn.Channel(open.peer(), past));
+            }
+            c.raw(onChannel);
+            assertNull(receive(peer, QUIET_MILLIS), "a channel that ran out still sends");
+            c.raw(new byte[] {0x40, 0x02, 0, 2, 'n', 'o'});
+            assertNull(receive(peer, QUIET_MILLIS), "a channel nobody opened sends");
+            synchronized (allocation) {
+                allocation.channels.put(CHANNEL + 1, new Turn.Channel((InetSocketAddress) peer.getLocalSocketAddress(), Instant.now().plusSeconds(9)));
+                allocation.perms.clear();
+            }
+            c.raw(new byte[] {0x40, 0x02, 0, 2, 'n', 'o'});
+            assertNull(receive(peer, QUIET_MILLIS), "a channel sends to a peer that is not let through");
+            assertEquals(0, c.ask(Turn.CREATE_PERMISSION, to));
+            peer.send(hello);
+            assertEquals(Turn.DATA, Turn.parse(c.next(WAIT_MILLIS)).method, "a peer without a channel arrives as a plain message");
+            synchronized (allocation) {
+                allocation.perms.replaceAll((ip, until) -> past);
+            }
+            peer.send(hello);
+            assertNull(c.next(QUIET_MILLIS), "a permission that ran out still lets a peer through");
+        }
+    }
+
+    @Test
+    void unusualRequestsAreAnsweredOrIgnored() throws Exception {
+        try (Turn relay = relay(0, ip -> true); Client c = new Client(relay)) {
+            for (byte[] odd : new byte[][] {{}, {0x40}, {0x40, 1, 0, 0}, {0, 1, 0, 4}}) {
+                c.raw(odd);
+            }
+            byte[] unsigned = new Turn.Builder(Turn.REFRESH, Turn.REQUEST, c.txid).add(Turn.A_USERNAME, c.login[0].getBytes(StandardCharsets.UTF_8)).fingerprint();
+            c.raw(unsigned);
+            assertEquals(4, Turn.parse(c.next(WAIT_MILLIS)).get(Turn.A_ERROR)[2]);
+            byte[] noIntegrity = new Turn.Builder(Turn.REFRESH, Turn.REQUEST, c.txid).add(Turn.A_USERNAME, c.login[0].getBytes(StandardCharsets.UTF_8)).add(Turn.A_NONCE, c.nonce).fingerprint();
+            c.raw(noIntegrity);
+            assertEquals(1, Turn.parse(c.next(WAIT_MILLIS)).get(Turn.A_ERROR)[3]);
+            assertEquals(442, c.ask(Turn.ALLOCATE, new Turn.Attr(Turn.A_TRANSPORT, new byte[0])));
+            assertEquals(0, c.ask(Turn.ALLOCATE, OVER_UDP, new Turn.Attr(Turn.A_LIFETIME, new byte[2])), "a cut lifetime counts as none");
+            assertEquals(400, c.ask(Turn.CHANNEL_BIND, new Turn.Attr(Turn.A_CHANNEL, new byte[1]), c.peer("127.0.0.1", 9)));
+            assertEquals(400, c.ask(Turn.CHANNEL_BIND, channel(CHANNEL)));
+            assertEquals(400, c.ask(Turn.CHANNEL_BIND, channel(0x3fff), c.peer("127.0.0.1", 9)));
+            assertEquals(400, c.ask(Turn.CHANNEL_BIND, channel(0x8000), c.peer("127.0.0.1", 9)));
+        }
+        try (Turn plain = relay(0, null)) {
+            for (String refused : List.of("0.0.0.0", "224.0.0.1", "127.0.0.1", "169.254.1.1", "::", "ff02::1", "::1", "fe80::1")) {
+                assertFalse(plain.peerAllowed(InetAddress.getByName(refused)), refused);
+            }
+            assertTrue(plain.peerAllowed(InetAddress.getByName("192.0.2.7")));
+        }
+    }
+
+    @Test
+    void theRelayGoesOnAfterFaults() throws Exception {
+        Turn.Settings faulty = new Turn.Settings("test", user -> {
+            if (user.equals("broken")) {
+                throw new IllegalStateException("the accounts cannot be read");
+            }
+            return SECRET;
+        }, HERE, 0, 0, 1, address -> true);
+        try (Turn relay = Turn.listen("127.0.0.1", 0, faulty); Client alice = new Client(relay)) {
+            alice.login = Turn.credentials(SECRET, "broken", Duration.ofHours(1));
+            Turn.Builder b = new Turn.Builder(Turn.ALLOCATE, Turn.REQUEST, alice.txid).add(Turn.A_USERNAME, alice.login[0].getBytes(StandardCharsets.UTF_8)).add(Turn.A_NONCE, alice.nonce);
+            alice.raw(b.integrity(Turn.longTermKey(alice.login[0], "test", alice.login[1])).fingerprint());
+            assertEquals(null, alice.next(QUIET_MILLIS));
+            relay.socket.setSoTimeout(1);
+            alice.login = Turn.credentials(SECRET, "alice", Duration.ofHours(1));
+            assertEquals(0, alice.ask(Turn.ALLOCATE, OVER_UDP));
+            assertEquals(null, alice.next(QUIET_MILLIS));
+            relay.socket.setSoTimeout(0);
+            assertEquals(0, alice.ask(Turn.CREATE_PERMISSION, alice.peer("127.0.0.1", 9)));
+            alice.indicate(alice.peer("127.0.0.1", 0), new Turn.Attr(Turn.A_DATA, new byte[] {1}));
+            assertEquals(0, alice.ask(Turn.REFRESH, lifetime(60)), "a peer nobody can reach ended the relay");
+            relay.socket.close();
+            relay.send(alice.server, new byte[] {1});
+        }
+    }
+
+    @Test
+    void settingsThatCannotWorkAreReplaced() throws Exception {
+        for (int[] ports : new int[][] {{0, 0}, {50_000, 40_000}}) {
+            try (Turn relay = Turn.listen("127.0.0.1", 0, new Turn.Settings("test", user -> SECRET, null, ports[0], ports[1], 0, null)); Client c = new Client(relay)) {
+                Turn.Msg made = c.send(Turn.ALLOCATE, OVER_UDP);
+                InetSocketAddress relayed = Turn.parseXorAddr(made.get(Turn.A_RELAYED), made.txid);
+                assertEquals(HERE, relayed.getAddress(), "without an address of its own the relay gives the one it listens on");
+                assertTrue(relayed.getPort() >= Turn.DEFAULT_RELAY_PORT_MIN && relayed.getPort() <= Turn.DEFAULT_RELAY_PORT_MAX, relayed.toString());
+            }
+        }
+    }
+
+    @Test
+    void aSignatureThatIsCutOffIsWrong() {
+        byte[] whole = new Turn.Builder(Turn.BINDING, Turn.REQUEST, new byte[Turn.TXID_BYTES]).integrity(new byte[1]).bytes();
+        Turn.Msg cut = Turn.parse(whole);
+        assertTrue(Turn.checkIntegrity(cut, new byte[1]));
+        cut.raw = Arrays.copyOf(whole, whole.length - 1);
+        assertFalse(Turn.checkIntegrity(cut, new byte[1]));
     }
 }

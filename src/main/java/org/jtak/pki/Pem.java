@@ -2,6 +2,7 @@ package org.jtak.pki;
 
 import java.security.GeneralSecurityException;
 import java.security.PrivateKey;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -25,20 +26,21 @@ public final class Pem {
     }
 
     public static String certificate(X509Certificate c) {
+        return encode("CERTIFICATE", der(c));
+    }
+
+    /** The bytes of a certificate, which one that was read or issued always has. */
+    public static byte[] der(Certificate c) {
         try {
-            return encode("CERTIFICATE", c.getEncoded());
+            return c.getEncoded();
         } catch (CertificateEncodingException e) {
-            throw new IllegalStateException(e);
+            throw new IllegalStateException("the certificate cannot be written", e);
         }
     }
 
     /** The base64 body of a certificate without PEM armor, as TAK enrollment returns it. */
     public static String body(X509Certificate c) {
-        try {
-            return Base64.getEncoder().encodeToString(c.getEncoded());
-        } catch (CertificateEncodingException e) {
-            throw new IllegalStateException(e);
-        }
+        return Base64.getEncoder().encodeToString(der(c));
     }
 
     public static String privateKey(PrivateKey k) {

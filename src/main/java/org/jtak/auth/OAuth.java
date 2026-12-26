@@ -1,20 +1,19 @@
 package org.jtak.auth;
 
 import org.jtak.store.Collection;
+import org.jtak.util.Digests;
 import org.jtak.util.Json;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -22,6 +21,7 @@ import java.util.Map;
 public final class OAuth implements java.io.Closeable {
     private static final int TOKEN_ID_BYTES = 12;
     private static final int MAX_TRACKED_TOKENS = 5000;
+    private static final int MAX_TOKENS_PER_USER_WHEN_FULL = 200;
     public static final Duration ACCESS_LIFE = Duration.ofHours(12);
     public static final Duration REFRESH_LIFE = Duration.ofDays(30);
     private static final String HEADER = Base64.getUrlEncoder().withoutPadding()
@@ -58,8 +58,26 @@ public final class OAuth implements java.io.Closeable {
                                         Json.write(claims).getBytes(StandardCharsets.UTF_8));
         String token = body + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(body));
         issued.put(jti, Json.map("jti", jti, "user", user, "use", use, "issued", now.toString(), "expires", exp.toString()));
-        prune(now);
+        prune(now, user);
         return new Issued(token, jti, exp);
+    }
+
+    /** An access token and the refresh token that replaces it later. */
+    public record Pair(Issued access, Issued refresh) {
+    }
+
+    public Pair issuePair(String user) {
+        return new Pair(issue(user, "access", ACCESS_LIFE), issue(user, "refresh", REFRESH_LIFE));
+    }
+
+    /** Trades a refresh token for new tokens once, or returns null when it is no longer valid. */
+    public synchronized Pair refresh(String token) {
+        Map<String, Object> claims = check(token, "refresh");
+        if (claims == null) {
+            return null;
+        }
+        revoke(Json.str(claims, "jti", ""));
+        return issuePair(Json.str(claims, "sub", ""));
     }
 
     /** Returns the claims of a valid, unexpired and unrevoked token of this use, or null. */
@@ -95,7 +113,7 @@ public final class OAuth implements java.io.Closeable {
     }
 
     /** Revokes every token a user holds, as when the account is deleted or its password changes. */
-    public void revokeUser(String user) {
+    public synchronized void revokeUser(String user) {
         for (Map<String, Object> t : issued.values()) {
             if (user.equalsIgnoreCase(Json.str(t, "user", ""))) {
                 issued.delete(Json.str(t, "jti", ""));
@@ -107,7 +125,8 @@ public final class OAuth implements java.io.Closeable {
         return new ArrayList<>(issued.values());
     }
 
-    private void prune(Instant now) {
+    // Forgets expired tokens once many are stored, and then the oldest ones of a user who holds too many.
+    private void prune(Instant now, String user) {
         if (issued.size() < MAX_TRACKED_TOKENS) {
             return;
         }
@@ -116,16 +135,18 @@ public final class OAuth implements java.io.Closeable {
                 issued.delete(Json.str(t, "jti", ""));
             }
         }
+        if (issued.size() < MAX_TRACKED_TOKENS) {
+            return;
+        }
+        List<Map<String, Object>> held = issued.values().stream().filter(t -> user.equalsIgnoreCase(Json.str(t, "user", "")))
+                .sorted(Comparator.comparing(t -> Instant.parse(Json.str(t, "issued", now.toString())))).toList();
+        for (Map<String, Object> oldest : held.subList(0, Math.max(0, held.size() - MAX_TOKENS_PER_USER_WHEN_FULL))) {
+            issued.delete(Json.str(oldest, "jti", ""));
+        }
     }
 
     private byte[] hmac(String body) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(key, "HmacSHA256"));
-            return mac.doFinal(body.getBytes(StandardCharsets.US_ASCII));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.hmacSha256(key, body.getBytes(StandardCharsets.US_ASCII));
     }
 
     @Override

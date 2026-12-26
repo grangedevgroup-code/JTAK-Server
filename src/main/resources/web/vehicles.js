@@ -776,7 +776,7 @@
   // A car body with its windshield, roof and rear window, lit from the left.
   function drawCarBody(ctx, m, paint) {
     const front = -m.length / 2;
-    const r = CAR_ROOFS[m.style] || CAR_ROOFS.sedan;
+    const r = CAR_ROOFS[m.style];
     const half = m.span / 2;
     const color = paint(m.colors.body);
     const body = bodyPath(m);

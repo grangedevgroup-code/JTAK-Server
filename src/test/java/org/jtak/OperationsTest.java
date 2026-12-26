@@ -6,6 +6,7 @@ import static org.jtak.LiveServer.ADMIN;
 import static org.jtak.LiveServer.BLUE;
 import static org.jtak.LiveServer.PASSWORD;
 import static org.jtak.LiveServer.RED;
+import static org.jtak.LiveServer.json;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -13,6 +14,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -56,7 +58,7 @@ class OperationsTest {
         live.get(BLUE, "/api/cot/export", "<kml", "<name>=cmd,", "!Hidden");
         live.expect(400, BLUE, "GET", "/api/cot/export?format=pdf", null, "formats are kml, xml and csv");
         live.get(BLUE, "/api/cot/search?from=2000-01-01T00:00:00Z&limit=0", "EX-1");
-        live.expect(400, BLUE, "GET", "/api/cot/search?from=yesterday", null, "bad time");
+        live.expect(400, BLUE, "GET", "/api/cot/search?from=yesterday", null, "a time must look like");
         live.expect(400, BLUE, "GET", "/api/cot/search?limit=many", null, "expected a number");
     }
 
@@ -104,6 +106,7 @@ class OperationsTest {
             live.expect(404, ADMIN, "GET", "/Marti/api/users/none", null, "no such connection");
             live.expect(204, ADMIN, "DELETE", "/api/emergencies/SOS-1-9-1-1", null);
             live.expect(404, ADMIN, "DELETE", "/api/emergencies/SOS-1-9-1-1", null, "not active");
+            live.get(BLUE, "/api/map", "\"uid\":\"SOS-1\"", "!SOS-1-9-1-1");
         }
     }
 
@@ -114,10 +117,12 @@ class OperationsTest {
             live.expect(400, ADMIN, "PUT", page + "/policy", bad, "error");
         }
         assertEquals(1, live.server.config().historyDays, "a refused policy changed something");
-        live.expect(200, ADMIN, "PUT", page + "/policy", "{\"cot\":48,\"files\":\"72\",\"missionpackages\":25,\"missions\":null,\"geochat\":\"\"}");
+        live.expect(200, ADMIN, "PUT", page + "/policy", "{\"cot\":48,\"files\":\"72\",\"missionpackages\":25,\"missions\":\"null\",\"geochat\":\"\"}");
         assertEquals(List.of(2, 3, 2, 0, 0), List.of(live.server.config().historyDays, live.server.config().fileDays, live.server.config().packageDays,
                 live.server.config().missionDays, live.server.config().geochatDays));
-        live.expect(400, ADMIN, "PUT", page + "/service/schedule", "every day");
+        for (String bad : List.of("every day", "\"", "\"0 30 2 * * *", "0 30 2 * * *\"")) {
+            live.expect(400, ADMIN, "PUT", page + "/service/schedule", bad);
+        }
         live.expect(200, ADMIN, "PUT", page + "/service/schedule", "\"0 30 2 * * *\"", "0 30 2 * * *");
         live.expect(400, ADMIN, "PUT", page + "/missionarchiveconfig", "[]", "expected a mission archive configuration");
         live.expect(400, ADMIN, "PUT", page + "/missionarchiveconfig", "{\"cronExpression\":\"x\"}");
@@ -126,8 +131,12 @@ class OperationsTest {
                 "\"cronExpression\":\"0 0 3 * * *\"", "\"timeToArchiveAfterNoActivityDays\":3");
         live.server.files.record(Json.map("uid", "KEEP-1", "hash", "abc", "name", "keep.txt", "groups", List.of("Blue")));
         live.expect(400, ADMIN, "PUT", page + "/resource/KEEP-1/expiry/soon", null, "seconds since 1970");
-        live.expect(200, ADMIN, "PUT", page + "/resource/keep.txt/expiry/4102444800", null);
-        assertEquals(4102444800L, Json.num(live.server.files.get("KEEP-1", r -> true), "expiration", 0));
+        long end = 4102444800L;
+        for (String name : List.of("keep.txt", "KEEP-1", "abc")) {
+            end++;
+            live.expect(200, ADMIN, "PUT", page + "/resource/" + name + "/expiry/" + end, null);
+            assertEquals(end, Json.num(live.server.files.get("KEEP-1", r -> true), "expiration", 0), name);
+        }
         live.expect(404, ADMIN, "PUT", page + "/resource/none/expiry/1", null, "no such file");
         live.expect(400, ADMIN, "PUT", page + "/mission/none/expiry/soon", null, "seconds since 1970");
         live.expect(404, ADMIN, "PUT", page + "/mission/none/expiry/1", null, "mission not found");
@@ -170,6 +179,19 @@ class OperationsTest {
         live.expect(403, BLUE, "GET", "/api/backup", null);
     }
 
+    /** A disk of its own holds a lost+found folder that only the system may open. */
+    @Test
+    void aFolderThatCannotBeOpenedDoesNotStopTheBackup() throws Exception {
+        Path closed = Files.createDirectories(live.dir.resolve("lost+found"));
+        assertTrue(closed.toFile().setReadable(false) || Files.isReadable(closed));
+        try {
+            Map<String, String> saved = live.unzip(ADMIN, "/api/backup");
+            assertTrue(saved.containsKey("config.json") && saved.containsKey("db/users.jsonl"), saved.keySet().toString());
+        } finally {
+            assertTrue(closed.toFile().setReadable(true));
+        }
+    }
+
     private static HttpResponse<String> form(String path, String body, String cookie) throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             return http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + live.config.httpPort + path)).header("Content-Type", "application/x-www-form-urlencoded")
@@ -200,6 +222,12 @@ class OperationsTest {
         live.expect(404, RED, "DELETE", "/api/tokens/" + token, null, "no such token");
         live.expect(204, BLUE, "DELETE", "/api/tokens/" + token, null);
         live.expect(400, ADMIN, "DELETE", "/api/users/" + ADMIN, null, "you cannot delete your own account");
+        live.expect(400, ADMIN, "DELETE", "/api/users/" + ADMIN + "%20", null, "you cannot delete your own account");
+        live.expect(400, ADMIN, "POST", "/api/users/" + ADMIN + "/disabled", "{}", "you cannot disable your own account");
+        live.expect(400, ADMIN, "POST", "/api/users/" + ADMIN + "/disabled", "{\"disabled\":true}", "you cannot disable your own account");
+        live.expect(204, ADMIN, "POST", "/api/users/" + ADMIN + "/disabled", "{\"disabled\":false}");
+        live.expect(400, ADMIN, "POST", "/api/users", LiveServer.json("name", ADMIN, "admin", false), "you cannot remove your own administrator access");
+        live.expect(200, ADMIN, "POST", "/api/users", LiveServer.json("name", ADMIN, "admin", true), "\"admin\":true");
         live.expect(404, ADMIN, "DELETE", "/api/users/none", null, "no such user");
         live.expect(204, ADMIN, "POST", "/api/users/casey/disabled", "{}");
         live.get(ADMIN, "/api/groups", "\"name\":\"Blue\"", "\"members\":");
@@ -231,5 +259,57 @@ class OperationsTest {
         }
         live.expect(404, ADMIN, "POST", "/api/video-record/none", "", "no live stream at that path");
         live.expect(404, ADMIN, "POST", "/api/jobs/none/run", "", "no such job");
+    }
+
+    @Test
+    void chatIsNotDrawnOnTheMap() throws Exception {
+        post(BLUE, "MAP-MARK", "a-f-G", "mark", 5);
+        post(BLUE, "MAP-CHAT", "b-t-f", "talk", 5);
+        post(BLUE, "MAP-FILE", "b-f-t-r", "file", 5);
+        live.get(BLUE, "/api/map", "MAP-MARK", "!MAP-CHAT", "!MAP-FILE");
+    }
+
+    @Test
+    void heightsAreExportedWhenTheyAreKnown() throws Exception {
+        CotEvent high = CotEvent.create("HIGH-1", "a-f-G", 600);
+        high.lat = 5;
+        high.lon = 7;
+        high.hae = 321.5;
+        high.detail.add("contact").attr("endpoint", "*:-1:stcp");
+        live.expect(200, BLUE, "POST", "/Marti/api/cot", high.toXmlString());
+        live.until(BLUE, "/api/cot/search?uid=HIGH-1", "HIGH-1");
+        live.get(BLUE, "/api/cot/export?format=csv&uid=HIGH-1", "HIGH-1,,a-f-G,5.0,7.0,321.5");
+        live.get(BLUE, "/api/cot/export?format=kml&uid=HIGH-1", "<name>HIGH-1</name>", "7.0 5.0 321.5");
+    }
+
+    @Test
+    void theMeasurementsAreForAdministratorsAndTheToken() throws Exception {
+        live.expect(404, ADMIN, "GET", "/metrics", null, "not found");
+        for (String name : List.of("", "x".repeat(81))) {
+            live.expect(400, BLUE, "POST", "/api/tokens", json("name", name), "up to 80 characters");
+        }
+        live.expect(200, BLUE, "POST", "/api/tokens", json("name", "x".repeat(80)));
+        live.server.config().metricsEnabled = true;
+        try (ServerTest.TakClient a = live.device(BLUE, "KIND-1", "Kind")) {
+            org.jtak.core.Client other = new org.jtak.core.Client("made-up", "test", org.jtak.auth.Identity.anonymous("Blue"), org.jtak.core.Client.NOWHERE, 1);
+            assertTrue(live.server.broker.register(other));
+            String text = live.get(ADMIN, "/metrics", "jtak_clients{kind=\"made-up\"} 1");
+            assertTrue(a.socket.isConnected());
+            assertEquals(text.indexOf("# TYPE jtak_clients "), text.lastIndexOf("# TYPE jtak_clients "), "a measurement was described twice");
+            other.close();
+            live.server.config().metricsToken = "scrape";
+            for (String[] each : new String[][] {{"Bearer scrape", "200"}, {"bearer scrape ", "200"}, {"Bearer no", "401"}, {"Basic scrape", "401"}, {null, "401"}}) {
+                java.net.http.HttpRequest.Builder r = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + live.config.httpPort + "/metrics"));
+                if (each[0] != null) {
+                    r.header("Authorization", each[0]);
+                }
+                try (java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient()) {
+                    assertEquals(each[1], String.valueOf(http.send(r.build(), HttpResponse.BodyHandlers.ofString()).statusCode()), each[0]);
+                }
+            }
+        } finally {
+            live.server.config().metricsEnabled = false;
+            live.server.config().metricsToken = "";
+        }
     }
 }

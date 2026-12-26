@@ -65,4 +65,35 @@ class HubRulesTest {
         assertTrue(refusal(List.of(node), List.of(Json.map("from", "a", "to", "a", "disallowedGroupSets", List.of("staff")))).contains("unknown group set \"staff\""));
         assertFalse(Json.str(Json.objects(FedHub.validate(Json.map("nodes", List.of(Json.map("type", "token")))), "nodes").getFirst(), "id", "").isEmpty());
     }
+
+    @Test
+    void aRuleMayNameSeveralGroupSets() {
+        Map<String, Object> node = Json.map("id", "a", "name", "A", "type", "token");
+        Map<String, Object> rule = Json.map("from", "a", "to", "a", "filter", "both", "allowedGroupSets", List.of("staff", "crew"), "disallowedGroupSets", List.of("staff"));
+        Map<String, Object> policy = FedHub.validate(Json.map("nodes", List.of(node), "edges", List.of(rule), "groupSets", Json.map("staff", List.of("Blue"), "crew", List.of("Red"))));
+        assertEquals(1, Json.objects(policy, "edges").size());
+    }
+
+    @Test
+    void wildcardsMatchNamesWithSymbols() {
+        for (String pattern : List.of("\ud83d\ude92 fire", "\ud83d\ude92*", "? fire", "*fire")) {
+            assertTrue(FedHub.nameMatches(pattern, "\ud83d\ude92 Fire (10.0.0.9)"), pattern);
+        }
+        assertFalse(FedHub.nameMatches("\ud83d\ude92 fire", "\ud83d\ude93 Fire"));
+        assertFalse(FedHub.nameMatches("fire", "link-police"));
+    }
+
+    @Test
+    void serversWithOtherNamesOrTokensAreDifferent() {
+        assertFalse(PARTNER.isSameServer(new FedHub.Peer("Police", "", "", "")));
+        assertFalse(FedHub.nodeMatches(Json.map("type", "token", "id", "others"), PARTNER));
+    }
+
+    @Test
+    void aRuleNamesTwoNodesThatExist() {
+        Map<String, Object> node = Json.map("id", "a", "type", "token");
+        for (Map<String, Object> rule : List.of(Json.map("from", "a", "to", "b"), Json.map("from", "b", "to", "a"))) {
+            assertTrue(refusal(List.of(node), List.of(rule)).contains("names a node that does not exist"));
+        }
+    }
 }

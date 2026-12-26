@@ -1,5 +1,5 @@
 import { btn, flash, h, panel } from "../dom.js";
-import { api, requireUploaded } from "../session.js";
+import { readableFiles, requireAccepted } from "../session.js";
 
 const PEN_COLORS = [
   ["#e0e0e0", "White"],
@@ -10,9 +10,7 @@ const PEN_COLORS = [
 ];
 
 export async function pageAnnotate() {
-  const files = (await api("GET", "/api/files")).filter((f) =>
-    /^image\/(png|jpeg|gif|webp|bmp)$/.test(f.mimeType || ""),
-  );
+  const files = (await readableFiles()).filter((f) => /^image\/(png|jpeg|gif|webp|bmp)$/.test(f.mimeType || ""));
   const note = h("div");
   const pick = h(
     "select",
@@ -38,7 +36,6 @@ export async function pageAnnotate() {
     return [((e.clientX - r.left) * canvas.width) / r.width, ((e.clientY - r.top) * canvas.height) / r.height];
   };
   canvas.addEventListener("pointerdown", (e) => {
-    if (!img) return;
     canvas.setPointerCapture(e.pointerId);
     cur = { color: color.value, width: Number(width.value) * Math.max(1, canvas.width / 1000), points: [at(e)] };
     strokes.push(cur);
@@ -127,7 +124,7 @@ function saveCopy(canvas, fileName, note) {
         headers: { "Content-Type": "image/png" },
         body: blob,
       });
-      await requireUploaded(r);
+      await requireAccepted(r);
       flash(note, "ok", "Saved as " + fileName + " in data packages.");
     } catch (ex) {
       flash(note, "error", ex.message);

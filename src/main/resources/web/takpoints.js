@@ -263,9 +263,8 @@
     const across = Math.abs(Math.cos(a));
     const down = Math.sin(a);
     const upOrDown = down < 0 ? -frame.top : frame.bottom;
-    const toSide = across > 0 ? frame.w / across : Infinity;
     const toTopOrBottom = down !== 0 ? upOrDown / Math.abs(down) : Infinity;
-    return Math.min(toSide, toTopOrBottom);
+    return Math.min(frame.w / across, toTopOrBottom);
   }
 
   function casevac(ctx, x, y) {

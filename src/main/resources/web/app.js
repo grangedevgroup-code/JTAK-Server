@@ -39,10 +39,10 @@ import { pageVbm } from "./pages/vbm.js";
 import { pageVideo } from "./pages/video.js";
 import { pageVideoFeeds } from "./pages/videofeeds.js";
 import { pageVoice } from "./pages/voice.js";
-import { dashboardPages, route } from "./router.js";
+import { dashboardPages, route, showFailure } from "./router.js";
 import { api, session, signInEvents } from "./session.js";
 import { renderShell, updateToolbar } from "./shell.js";
-import { publicScreen, renderLogin } from "./signin.js";
+import { isMailedLink, publicScreen, renderLogin } from "./signin.js";
 
 const PAGE_REFRESH_MS = 5000;
 
@@ -94,7 +94,7 @@ async function start() {
   try {
     session.me = await api("GET", "/api/me");
   } catch (ex) {
-    if (ex.message !== "signed out") renderLogin();
+    renderLogin();
     return;
   }
   try {
@@ -131,8 +131,11 @@ window.addEventListener("hashchange", () => {
     if (!publicScreen()) renderLogin();
     return;
   }
-  route();
+  if (isMailedLink()) location.reload();
+  else route();
 });
+
+window.addEventListener("unhandledrejection", showFailure);
 
 dashboardPages.push(...PAGES);
 

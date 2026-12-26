@@ -2,17 +2,19 @@ package org.jtak.api;
 
 import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
+import org.jtak.auth.VideoPass;
 import org.jtak.auth.OAuth;
 import org.jtak.http.HttpException;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Collection;
+import org.jtak.util.Failures;
+import org.jtak.util.Geo;
 import org.jtak.util.Hosts;
 import org.jtak.util.Json;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -43,6 +45,7 @@ final class AuthVideoRoutes {
     }
 
     private static final String STATE_COOKIE = "jtak_oidc";
+    private static final String NO_FEED = "the video connection has no feed";
 
     /** A path on this server to return to after sign-in, never another site. */
     static String localPath(String next) {
@@ -64,7 +67,7 @@ final class AuthVideoRoutes {
             return Response.redirect(s[1]).cookie(STATE_COOKIE + "=" + s[0] + "; Path=/login; HttpOnly; SameSite=Lax; Max-Age=600"
                     + (q.secure ? "; Secure" : ""));
         } catch (IOException e) {
-            LOG.warning("identity provider unavailable: " + e.getMessage());
+            LOG.warning("identity provider unavailable: " + Failures.reason(e));
             return Response.text(502, "the identity provider is unavailable");
         }
     }
@@ -84,7 +87,7 @@ final class AuthVideoRoutes {
         try {
             id = api.server.oidc.exchange(q.query("code", ""), p.verifier(), redirectUri(q));
         } catch (IOException e) {
-            LOG.warning("identity provider token exchange failed: " + e.getMessage());
+            LOG.warning("identity provider token exchange failed: " + Failures.reason(e));
             return Response.text(502, "the identity provider did not issue a token").cookie(clear);
         } catch (java.security.GeneralSecurityException | IllegalArgumentException e) {
             LOG.warning("identity provider token refused: " + e.getMessage());
@@ -163,33 +166,42 @@ final class AuthVideoRoutes {
         return Response.json(status, Json.map("error", code, "error_description", text)).header("Cache-Control", "no-store");
     }
 
-    private Response tokens(String user) {
-        OAuth.Issued access = api.server.oauth.issue(user, "access", OAuth.ACCESS_LIFE);
-        OAuth.Issued refresh = api.server.oauth.issue(user, "refresh", OAuth.REFRESH_LIFE);
-        return Response.json(Json.map("access_token", access.token(), "token_type", "bearer",
-                "expires_in", OAuth.ACCESS_LIFE.toSeconds(), "refresh_token", refresh.token(), "scope", "read write",
-                "jti", access.jti())).header("Cache-Control", "no-store");
+    private static Response tokens(OAuth.Pair made) {
+        return Response.json(Json.map("access_token", made.access().token(), "token_type", "bearer",
+                "expires_in", OAuth.ACCESS_LIFE.toSeconds(), "refresh_token", made.refresh().token(), "scope", "read write",
+                "jti", made.access().jti())).header("Cache-Control", "no-store");
+    }
+
+    // The tokens for a user name and password, or null when these are wrong or changed meanwhile.
+    private OAuth.Pair passwordGrant(String user, String password) {
+        String passwordMark = api.server.directory.passwordMark(user);
+        Identity id = api.server.directory.authenticate(user, password);
+        if (id == null) {
+            return null;
+        }
+        OAuth.Pair made = api.server.oauth.issuePair(id.name());
+        if (passwordMark.equals(api.server.directory.passwordMark(user))) {
+            LOG.info("issued an OAuth token to " + id.name());
+            return made;
+        }
+        api.server.oauth.revoke(made.access().jti());
+        api.server.oauth.revoke(made.refresh().jti());
+        return null;
     }
 
     private Response token(Request q) throws IOException {
         Map<String, String> p = params(q);
         switch (p.getOrDefault("grant_type", "")) {
             case "password" -> {
-                Identity id = api.server.directory.authenticate(p.getOrDefault("username", ""), p.getOrDefault("password", ""));
-                if (id == null) {
-                    return oauthError(401, "invalid_grant", "wrong user name or password");
-                }
-                LOG.info("issued an OAuth token to " + id.name());
-                return tokens(id.name());
+                OAuth.Pair made = passwordGrant(p.getOrDefault("username", ""), p.getOrDefault("password", ""));
+                return made == null ? oauthError(401, "invalid_grant", "wrong user name or password") : tokens(made);
             }
             case "refresh_token" -> {
-                Map<String, Object> c = api.server.oauth.check(p.getOrDefault("refresh_token", ""), "refresh");
+                String token = p.getOrDefault("refresh_token", "");
+                Map<String, Object> c = api.server.oauth.check(token, "refresh");
                 Identity id = c == null ? null : api.server.directory.signedIn(Json.str(c, "sub", ""), "oauth");
-                if (id == null) {
-                    return oauthError(401, "invalid_grant", "the refresh token is not valid");
-                }
-                api.server.oauth.revoke(Json.str(c, "jti", ""));
-                return tokens(id.name());
+                OAuth.Pair made = id == null ? null : api.server.oauth.refresh(token);
+                return made == null ? oauthError(401, "invalid_grant", "the refresh token is not valid") : tokens(made);
             }
             default -> {
                 return oauthError(400, "unsupported_grant_type", "use grant_type password or refresh_token");
@@ -199,10 +211,14 @@ final class AuthVideoRoutes {
 
     private Response access(Request q) {
         Identity id = Api.who(q);
-        if (id.anonymous()) {
+        OAuth.Issued made = api.server.oauth.issue(id.name(), "access", OAuth.ACCESS_LIFE);
+        Identity now = api.identify(q);
+        // The sign-in may have ended while the token was made, after the user's other tokens were already revoked.
+        if (now == null || now.anonymous()) {
+            api.server.oauth.revoke(made.jti());
             return Response.text(401, "sign in first");
         }
-        return Response.ok(api.server.oauth.issue(id.name(), "access", OAuth.ACCESS_LIFE).token()).header("Cache-Control", "no-store");
+        return Response.ok(made.token()).header("Cache-Control", "no-store");
     }
 
     private boolean canSee(Identity id, Map<String, Object> v) {
@@ -218,10 +234,15 @@ final class AuthVideoRoutes {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> v : videos.values()) {
             if (canSee(id, v)) {
-                out.add(v);
+                out.add(api.server.liveVideo.watchable(v, id, certSerial(q)));
             }
         }
         return Response.json(Json.map("videoConnections", out));
+    }
+
+    /** The serial number of the certificate a request came with, or an empty text. */
+    private static String certSerial(Request q) {
+        return q.clientCert == null ? "" : q.clientCert.getSerialNumber().toString(16);
     }
 
     /** Checks a video connection body and fills in its ids, returning an error text or null. */
@@ -235,7 +256,9 @@ final class AuthVideoRoutes {
             return "at most 100 feeds per connection";
         }
         for (Map<String, Object> f : feeds) {
-            String url = Json.str(f, "url", "");
+            String url = VideoPass.removeFrom(Json.str(f, "url", ""));
+            f.put("url", url);
+            f.computeIfPresent("address", (k, address) -> VideoPass.removeFrom(address.toString()));
             if (!url.matches("(?i)(rtsp|rtsps|rtmp|rtmps|srt|udp|rtp|tcp|raw|http|https)://.{1,2000}")) {
                 return "each feed needs a url such as rtsp://, srt://, udp:// or https://";
             }
@@ -290,7 +313,7 @@ final class AuthVideoRoutes {
         if (v == null || !canSee(Api.who(q), v)) {
             return Response.text(404, "no such video connection");
         }
-        return Response.json(v);
+        return Response.json(api.server.liveVideo.watchable(v, Api.who(q), certSerial(q)));
     }
 
     private Response videoUpdate(Request q) throws IOException {
@@ -339,18 +362,10 @@ final class AuthVideoRoutes {
     static Map<String, String> formParams(Request q) throws IOException {
         Map<String, String> out = new HashMap<>();
         String type = q.contentType();
-        if (type == null || type.isEmpty() || type.startsWith("application/x-www-form-urlencoded")) {
-            for (Map.Entry<String, List<String>> e : q.form().entrySet()) {
-                if (!e.getValue().isEmpty()) {
-                    out.put(e.getKey(), e.getValue().getFirst());
-                }
-            }
+        if (type.isEmpty() || type.startsWith("application/x-www-form-urlencoded")) {
+            q.form().forEach((name, values) -> out.put(name, values.getFirst()));
         }
-        for (Map.Entry<String, List<String>> e : Request.parseQuery(q.rawQuery).entrySet()) {
-            if (!e.getValue().isEmpty()) {
-                out.putIfAbsent(e.getKey(), e.getValue().getFirst());
-            }
-        }
+        Request.parseQuery(q.rawQuery).forEach((name, values) -> out.putIfAbsent(name, values.getFirst()));
         return out;
     }
 
@@ -424,14 +439,18 @@ final class AuthVideoRoutes {
     }
 
     private static String pathOf(java.net.URI u) {
-        if (u == null || u.getRawPath() == null) {
+        if (u == null) {
             return "";
         }
         return u.getRawQuery() == null ? u.getRawPath() : u.getRawPath() + "?" + u.getRawQuery();
     }
 
+    private static String schemeOf(java.net.URI u) {
+        return u == null ? "rtsp" : u.getScheme();
+    }
+
     private static long portOf(java.net.URI u) {
-        if (u == null || u.getScheme() == null) {
+        if (u == null) {
             return 0;
         }
         return u.getPort() > 0 ? u.getPort() : DEFAULT_PORTS.getOrDefault(u.getScheme().toLowerCase(java.util.Locale.ROOT), 0);
@@ -444,13 +463,13 @@ final class AuthVideoRoutes {
             if (!canSee(id, v)) {
                 continue;
             }
-            List<Map<String, Object>> feeds = Json.objects(v, "feeds");
+            List<Map<String, Object>> feeds = Json.objects(api.server.liveVideo.watchable(v, id, certSerial(q)), "feeds");
             for (int i = 0; i < feeds.size(); i++) {
                 Map<String, Object> f = feeds.get(i);
                 Map<String, Object> named = i == 0 ? v : f;
                 java.net.URI u = parseUri(Json.str(f, "url", ""));
                 org.jtak.util.Xml feed = root.add("feed");
-                feed.add("protocol").text = Json.str(f, "protocol", u == null || u.getScheme() == null ? "rtsp" : u.getScheme());
+                feed.add("protocol").text = Json.str(f, "protocol", schemeOf(u));
                 feed.add("alias").text = Json.str(named, "alias", Json.str(v, "alias", ""));
                 feed.add("uid").text = Json.str(named, "uuid", "");
                 feed.add("address").text = Json.str(f, "address", addressOf(u));
@@ -552,9 +571,9 @@ final class AuthVideoRoutes {
         }
         List<Map<String, Object>> feeds = Json.objects(v, "feeds");
         if (feeds.isEmpty()) {
-            return Response.text(400, "the video connection has no feed");
+            return Response.text(400, NO_FEED);
         }
-        org.jtak.cot.CotEvent e = videoEvent(v);
+        org.jtak.cot.CotEvent e = videoEvent(api.server.liveVideo.shared(v, Api.who(q), certSerial(q)));
         org.jtak.util.Xml marti = e.detail.add("marti");
         int n = 0;
         for (String c : p.getOrDefault("contacts", "").split("[|,]")) {
@@ -562,7 +581,7 @@ final class AuthVideoRoutes {
             if (t.isEmpty()) {
                 continue;
             }
-            marti.add("dest").attr(api.server.broker.byUid(t) != null ? "uid" : "callsign", t);
+            marti.add("dest").attr(api.isConnected(t) ? "uid" : "callsign", t);
             n++;
         }
         if (n == 0) {
@@ -574,15 +593,14 @@ final class AuthVideoRoutes {
 
     /** The b-i-v event that puts a video feed on clients' maps and in their video lists. */
     org.jtak.cot.CotEvent videoEvent(Map<String, Object> v) {
-        Map<String, Object> f = Json.objects(v, "feeds").isEmpty() ? Map.of() : Json.objects(v, "feeds").getFirst();
+        Map<String, Object> f = Json.objects(v, "feeds").getFirst();
         org.jtak.cot.CotEvent e = org.jtak.cot.CotEvent.create(Json.str(v, "uuid", ""), "b-i-v", VIDEO_ANNOUNCE_STALE_SECONDS);
         e.how = "m-g";
-        try {
-            e.lat = Double.parseDouble(Json.str(f, "latitude", "0"));
-            e.lon = Double.parseDouble(Json.str(f, "longitude", "0"));
-        } catch (NumberFormatException ex) {
-            e.lat = 0;
-            e.lon = 0;
+        double lat = PointStyle.parse(Json.str(f, "latitude", ""));
+        double lon = PointStyle.parse(Json.str(f, "longitude", ""));
+        if (Geo.isOnGlobe(lat, lon)) {
+            e.lat = lat;
+            e.lon = lon;
         }
         String alias = Json.str(v, "alias", Json.str(v, "uuid", ""));
         java.net.URI u = parseUri(Json.str(f, "url", ""));
@@ -590,7 +608,7 @@ final class AuthVideoRoutes {
         e.detail.add("__video").attr("url", Json.str(f, "url", "")).add("ConnectionEntry")
                 .attr("networkTimeout", Json.str(f, "timeout", "12000")).attr("uid", Json.str(v, "uuid", ""))
                 .attr("path", Json.str(f, "path", pathOf(u)))
-                .attr("protocol", Json.str(f, "protocol", u == null || u.getScheme() == null ? "rtsp" : u.getScheme()))
+                .attr("protocol", Json.str(f, "protocol", schemeOf(u)))
                 .attr("bufferTime", Json.str(f, "buffer", "-1"))
                 .attr("address", Json.str(f, "address", addressOf(u)))
                 .attr("port", Long.toString(Json.num(f, "port", portOf(u))))
@@ -653,8 +671,12 @@ final class AuthVideoRoutes {
         if (v == null || !canSee(Api.who(q), v)) {
             return Response.json(404, Json.map("error", "video not found"));
         }
+        if (Json.objects(v, "feeds").isEmpty()) {
+            return Response.json(400, Json.map("error", NO_FEED));
+        }
         List<String> groups = Json.strings(v, "groups");
-        org.jtak.core.Message m = new org.jtak.core.Message(videoEvent(v), null, new java.util.LinkedHashSet<>(groups));
+        org.jtak.cot.CotEvent e = videoEvent(api.server.liveVideo.shared(v, Api.who(q), certSerial(q)));
+        org.jtak.core.Message m = new org.jtak.core.Message(e, null, new java.util.LinkedHashSet<>(groups));
         m.everyone = groups.isEmpty();
         m.noCache = true;
         api.server.broker.publish(m);

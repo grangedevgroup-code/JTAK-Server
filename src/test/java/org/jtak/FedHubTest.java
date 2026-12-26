@@ -112,6 +112,8 @@ class FedHubTest {
 
         List<Map<String, Object>> conns = hub.federation.hub().connections();
         assertEquals(2, conns.size());
+        List<String> names = conns.stream().map(c -> (String) c.get("name")).toList();
+        assertEquals(names.stream().sorted().toList(), names, "the list is not in the order of the names");
         String aName = "";
         String bName = "";
         for (Map<String, Object> c : conns) {

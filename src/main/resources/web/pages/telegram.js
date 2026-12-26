@@ -22,8 +22,8 @@ function telegramForm(cfg, telegram, note, st) {
       onsubmit: async (e) => {
         e.preventDefault();
         try {
-          await changeConfig((c) => {
-            c.telegram = Object.assign({}, telegram, {
+          await changeConfig(cfg, (c) => {
+            c.telegram = Object.assign({}, c.telegram, {
               enabled: on.checked,
               chatId: chatId.value.trim(),
               group: group.value.trim(),

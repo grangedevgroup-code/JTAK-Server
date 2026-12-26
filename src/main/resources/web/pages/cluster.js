@@ -1,4 +1,4 @@
-import { btn, errorReporter, field, flash, h, kv, message, panel, table } from "../dom.js";
+import { btn, copyButton, errorReporter, field, flash, h, kv, message, panel, table } from "../dom.js";
 import { route } from "../router.js";
 import { api } from "../session.js";
 
@@ -81,19 +81,7 @@ function clusterButtons(out, wrap) {
             "Paste this on the new node. It holds this server's certificate authority key and the cluster secret, so send it privately.",
           ),
           box,
-          h(
-            "div",
-            { class: "actions" },
-            btn("Copy code", {
-              onclick: async () => {
-                try {
-                  await navigator.clipboard.writeText(r.code);
-                } catch (ex) {
-                  box.select();
-                }
-              },
-            }),
-          ),
+          h("div", { class: "actions" }, copyButton("Copy code", box)),
         );
       }),
     }),

@@ -10,12 +10,14 @@ import org.jtak.http.Response;
 import org.jtak.http.Router;
 import org.jtak.store.Files;
 import org.jtak.util.Json;
+import org.jtak.util.MemoryBudget;
+import org.jtak.util.ParsedSize;
 import org.jtak.util.Xml;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -36,6 +38,8 @@ final class ExCheckRoutes {
     private static final String MADE_FOR = "checklist";
     private static final String XML_HEAD = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
     private static final int MAX_BODY_BYTES = 16 << 20;
+    // A stored file is in memory as read and as the text of its elements.
+    private static final int COPIES_OF_A_FILE = 3;
 
     private final Api api;
     private final MissionRoutes missions;
@@ -89,7 +93,7 @@ final class ExCheckRoutes {
             c = n.add(name);
         }
         c.children.clear();
-        c.text = v == null ? "" : v;
+        c.text = v;
     }
 
     private static Xml childOrAdd(Xml n, String name) {
@@ -127,17 +131,13 @@ final class ExCheckRoutes {
         return Response.xml(body);
     }
 
-    private static byte[] readAll(InputStream in, int limit) throws IOException {
-        ByteArrayOutputStream o = new ByteArrayOutputStream();
-        byte[] buf = new byte[16 * 1024];
-        int n;
-        while ((n = in.read(buf)) > 0) {
-            o.write(buf, 0, n);
-            if (o.size() > limit) {
-                throw new HttpException(413, "checklist larger than the server limit");
-            }
+    private static byte[] readAll(InputStream in, int limit, MemoryBudget.Room memory) throws IOException {
+        byte[] body = memory.read(in, limit + 1);
+        if (body.length > limit) {
+            throw new HttpException(413, "checklist larger than the server limit");
         }
-        return o.toByteArray();
+        memory.holdDocument(body);
+        return body;
     }
 
     // Storage helpers.
@@ -153,50 +153,58 @@ final class ExCheckRoutes {
         }
     }
 
-    /** Saves XML as a file record under a fixed uid and drops the old content when nothing uses it. */
+    /** Saves XML as a file record under a fixed uid. */
     private Map<String, Object> storeXml(String uid, String xmlDoc, List<String> keywords, String submitter,
             List<String> groups, String checklist) throws IOException {
-        Map<String, Object> old = files().get(uid);
-        if (old != null && !uid.equals(Json.str(old, "uid", ""))) {
-            old = null;
-        }
         Files.Stored st = files().put(xmlDoc.getBytes(StandardCharsets.UTF_8));
         List<String> kw = new ArrayList<>();
         for (String k : keywords) {
-            if (k != null && !k.isBlank()) {
+            if (!k.isBlank()) {
                 kw.add(k);
             }
         }
-        Map<String, Object> rec = files().record(Json.map("uid", uid, "hash", st.hash(), "name", uid,
+        return files().record(Json.map("uid", uid, "hash", st.hash(), "name", uid,
                 "mimeType", "application/xml", "size", st.size(), "keywords", kw, "tool", TOOL,
-                "submitter", submitter, "groups", groups == null ? new ArrayList<>() : new ArrayList<>(groups),
+                "submitter", submitter, "groups", new ArrayList<>(groups),
                 "expiration", -1L, MADE_FOR, checklist));
-        if (old != null
-                && !st.hash().equals(Json.str(old, "hash", ""))
-                && !missions.missionUsesHash(Json.str(old, "hash", ""))) {
-            files().dropIfUnused(Json.str(old, "hash", ""));
-        }
-        return rec;
     }
 
-    private Xml loadXml(String uid) throws IOException {
-        Map<String, Object> rec = files().get(uid);
-        if (rec == null || !uid.equals(Json.str(rec, "uid", ""))) {
-            return null;
+    private Xml loadXml(String uid, Request q) throws IOException {
+        return new Loader(q.memory()).load(uid);
+    }
+
+    /** Loads stored files one after another and holds memory for all of them together. */
+    private final class Loader {
+        private final MemoryBudget.Room memory;
+        private long held;
+
+        Loader(MemoryBudget.Room memory) {
+            this.memory = memory;
         }
-        String hash = Json.str(rec, "hash", "");
-        if (!Files.validHash(hash) || !files().exists(hash)) {
-            return null;
+
+        Xml load(String uid) throws IOException {
+            Map<String, Object> rec = files().get(uid);
+            if (rec == null || !uid.equals(Json.str(rec, "uid", ""))) {
+                return null;
+            }
+            String hash = Json.str(rec, "hash", "");
+            if (!files().exists(hash)) {
+                return null;
+            }
+            Path file = files().blob(hash);
+            // Everything is asked for at once, because readers that wait for a second part would block each other.
+            held += java.nio.file.Files.size(file) * COPIES_OF_A_FILE + ParsedSize.of(file);
+            memory.resize(held);
+            return parseXml(java.nio.file.Files.readAllBytes(file));
         }
-        return parseXml(java.nio.file.Files.readAllBytes(files().blob(hash)));
     }
 
     private static boolean canEdit(Identity id, Map<String, Object> rec) {
-        return id != null && Api.mayChangeFile(id, rec);
+        return Api.mayChangeFile(id, rec);
     }
 
     private static String submitterName(Identity id) {
-        return id == null || id.anonymous() ? "anonymous" : id.name();
+        return id.anonymous() ? "anonymous" : id.name();
     }
 
     /** True when a checklist may replace or delete the file, which others can only have placed there by reference. */
@@ -234,7 +242,7 @@ final class ExCheckRoutes {
         String ct = q.contentType().toLowerCase(Locale.ROOT);
         if (ct.startsWith("multipart/")) {
             SyncRoutes.Upload up = SyncRoutes.openUpload(q);
-            body = readAll(up.in(), MAX_BODY_BYTES);
+            body = readAll(up.in(), MAX_BODY_BYTES, q.memory());
             String s = new String(body, StandardCharsets.UTF_8).strip();
             isXml = s.startsWith("<");
         } else {
@@ -338,7 +346,7 @@ final class ExCheckRoutes {
         }
         Xml tasks = cl.add("checklistTasks");
         for (List<String> row : rows.subList(2, rows.size())) {
-            if (row.isEmpty() || row.size() == 1 && row.getFirst().isBlank()) {
+            if (row.size() == 1 && row.getFirst().isBlank()) {
                 continue;
             }
             Xml task = new Xml("checklistTask");
@@ -374,7 +382,7 @@ final class ExCheckRoutes {
 
     private Response templateGet(Request q) throws IOException {
         Map<String, Object> rec = files().get(q.param("uid"));
-        Xml n = loadXml(q.param("uid"));
+        Xml n = loadXml(q.param("uid"), q);
         if (n == null || !Api.visible(Api.who(q), Json.strings(rec, "groups"), Json.str(rec, "submitter", ""))) {
             return Response.text(404, "template not found");
         }
@@ -405,7 +413,7 @@ final class ExCheckRoutes {
         String taskUid = q.param("task");
         Identity id = Api.who(q);
         Map<String, Object> rec = files().get(uid);
-        Xml cl = loadXml(uid);
+        Xml cl = loadXml(uid, q);
         if (cl == null || !Api.visible(id, Json.strings(rec, "groups"), Json.str(rec, "submitter", ""))) {
             return Response.text(404, "template not found");
         }
@@ -470,21 +478,17 @@ final class ExCheckRoutes {
         }
         ensureTemplates();
         refuseForeignFiles(id, null, uid, taskNodes);
-        synchronized (ms()) {
-            if (!ms().exists(uid)) {
-                Map<String, Object> m = Json.map("name", uid, "guid", CotEvent.newUid(),
-                        "description", childText(details, "description"), "tool", TOOL,
-                        "created", Instant.now().toString(), "creatorUid", clientUid,
-                        "creatorUser", id.anonymous() ? "" : id.name(), "groups", new ArrayList<>(groups),
-                        "defaultRole", role, "expiration", -1L, "keywords", new ArrayList<>(), "parent", TEMPLATES);
-                if (!clientUid.isEmpty()) {
-                    Missions.list(m, "subs").add(Json.map("clientUid", clientUid, "username", id.name(),
-                            "role", Missions.OWNER, "created", Instant.now().toString()));
-                }
-                Missions.addChange(m, Missions.change("CREATE_MISSION", clientUid, null));
-                ms().put(m);
-            }
+        Map<String, Object> m = Json.map("name", uid, "guid", CotEvent.newUid(),
+                "description", childText(details, "description"), "tool", TOOL,
+                "created", Instant.now().toString(), "creatorUid", clientUid,
+                "creatorUser", id.anonymous() ? "" : id.name(), "groups", new ArrayList<>(groups),
+                "defaultRole", role, "expiration", -1L, "keywords", new ArrayList<>(), "parent", TEMPLATES);
+        if (!clientUid.isEmpty()) {
+            Missions.list(m, "subs").add(Json.map("clientUid", clientUid, "username", id.name(),
+                    "role", Missions.OWNER, "created", Instant.now().toString()));
         }
+        Missions.addChange(m, Missions.change("CREATE_MISSION", clientUid, null));
+        ms().putIfNew(m);
         String who = submitterName(id);
         missions.contents.putContent(uid, storeXml(uid, doc(skeleton), List.of("Template"), who, groups, uid), clientUid);
         for (int i = 0; i < taskNodes.size(); i++) {
@@ -501,11 +505,12 @@ final class ExCheckRoutes {
     }
 
     /** Rebuilds the checklist XML from the mission's skeleton file and its task files. */
-    private Xml assemble(Map<String, Object> m, boolean detailsOnly) throws IOException {
+    private Xml assemble(Map<String, Object> m, boolean detailsOnly, MemoryBudget.Room memory) throws IOException {
+        Loader files = new Loader(memory);
         Xml cl = null;
         List<Xml> tasks = new ArrayList<>();
         for (Map<String, Object> c : Missions.list(m, "contents")) {
-            Xml n = loadXml(Json.str(c, "uid", ""));
+            Xml n = files.load(Json.str(c, "uid", ""));
             if (n == null) {
                 continue;
             }
@@ -531,6 +536,14 @@ final class ExCheckRoutes {
         return cl;
     }
 
+    private Xml wholeChecklist(Map<String, Object> m, Request q) throws IOException {
+        Xml cl = assemble(m, false, q.memory());
+        if (cl == null) {
+            throw new HttpException(404, "checklist content missing");
+        }
+        return cl;
+    }
+
     private static int number(String s) {
         try {
             return Integer.parseInt(s.strip());
@@ -542,7 +555,7 @@ final class ExCheckRoutes {
     private Response start(Request q) throws IOException {
         String tplUid = q.param("uid");
         Map<String, Object> rec = files().get(tplUid);
-        Xml tpl = loadXml(tplUid);
+        Xml tpl = loadXml(tplUid, q);
         if (tpl == null || !Api.visible(Api.who(q), Json.strings(rec, "groups"), Json.str(rec, "submitter", ""))) {
             return Response.text(404, "template not found");
         }
@@ -563,10 +576,7 @@ final class ExCheckRoutes {
             }
         }
         Map<String, Object> m = createChecklistMission(q, tpl, q.query("clientUid", ""), q.query("defaultRole", ""));
-        Xml cl = assemble(m, false);
-        if (cl == null) {
-            return Response.text(500, "checklist content missing");
-        }
+        Xml cl = wholeChecklist(m, q);
         LOG.info("checklist started: " + childText(details, "name") + " (" + uid + ")");
         missions.notices.notifyAll(m, "t-x-m-n", "CREATE", q.query("clientUid", ""));
         return xml(doc(cl));
@@ -617,11 +627,12 @@ final class ExCheckRoutes {
 
     private Response active(Request q) throws IOException {
         StringBuilder b = new StringBuilder(XML_HEAD).append("<checklists>");
+        MemoryBudget.Room memory = q.memory();
         for (Map<String, Object> m : ms().all()) {
             if (!TEMPLATES.equalsIgnoreCase(Json.str(m, "parent", "")) || !mayOpen(q, m)) {
                 continue;
             }
-            Xml cl = assemble(m, true);
+            Xml cl = assemble(m, true, memory);
             Xml d = cl == null ? null : cl.child("checklistDetails");
             if (d == null) {
                 continue;
@@ -649,8 +660,7 @@ final class ExCheckRoutes {
     }
 
     private Response checklistGet(Request q) throws IOException {
-        Xml cl = assemble(checklistMission(q), false);
-        return cl == null ? Response.text(404, "checklist content missing") : xml(doc(cl));
+        return xml(doc(wholeChecklist(checklistMission(q), q)));
     }
 
     private Response stop(Request q) throws IOException {
@@ -676,7 +686,7 @@ final class ExCheckRoutes {
         }
         boolean inMission = Missions.find(Missions.list(m, "contents"), "uid", taskUid) != null;
         if (q.method.equals("GET")) {
-            Xml n = inMission ? loadXml(taskUid) : null;
+            Xml n = inMission ? loadXml(taskUid, q) : null;
             return n == null ? Response.text(404, "task not found") : xml(doc(n));
         }
         missions.require(q, m, "MISSION_WRITE");
@@ -699,7 +709,7 @@ final class ExCheckRoutes {
         if (taken || !mayReplace) {
             return Response.text(409, "that uid belongs to another file");
         }
-        Xml previous = inMission ? loadXml(taskUid) : null;
+        Xml previous = inMission ? loadXml(taskUid, q) : null;
         Map<String, Object> res = storeXml(taskUid, doc(task), List.of("Task"), submitterName(Api.who(q)),
                 Json.strings(m, "groups"), MissionRoutes.name(m));
         m = missions.contents.putContent(MissionRoutes.name(m), res, clientUid);
@@ -712,13 +722,13 @@ final class ExCheckRoutes {
                 op = "completed";
             }
         }
-        notifyReferences(m, task, op, clientUid);
+        notifyReferences(m, task, op, clientUid, q);
         return Response.empty(inMission ? 200 : 201);
     }
 
     /** Updates the note on every mission the checklist is linked to and tells their subscribers. */
-    private void notifyReferences(Map<String, Object> m, Xml task, String op, String clientUid) throws IOException {
-        Xml cl = assemble(m, true);
+    private void notifyReferences(Map<String, Object> m, Xml task, String op, String clientUid, Request q) throws IOException {
+        Xml cl = assemble(m, true, q.memory());
         Xml d = cl == null ? null : cl.child("checklistDetails");
         Xml refs = d == null ? null : d.child("missions");
         if (refs == null) {
@@ -738,27 +748,14 @@ final class ExCheckRoutes {
         for (Xml mn : refs.all("mission")) {
             String target = mn.text.strip();
             Map<String, Object> linked = ms().get(target);
-            if (linked == null || Missions.find(Missions.list(linked, "externalData"), "id", checklist) == null) {
-                continue;
+            if (linked != null && Missions.link(linked, checklist) != null) {
+                missions.settings.noteOnLink(target, checklist, clientUid, notes, "");
             }
-            String text = notes;
-            Map<String, Object> ref = ms().update(target, x -> {
-                for (Map<String, Object> ed : Missions.list(x, "externalData")) {
-                    if (checklist.equals(Json.str(ed, "id", ""))) {
-                        ed.put("notes", text);
-                    }
-                }
-                Missions.addChange(x, Missions.change("CHANGE", clientUid, null));
-            });
-            missions.notices.sendToSubscribers(ref, missions.notices.missionEvent(ref, "t-x-m-c-e", "CHANGE", clientUid), "");
         }
     }
 
     private Response status(Request q) throws IOException {
-        Xml cl = assemble(checklistMission(q), false);
-        if (cl == null) {
-            return Response.text(404, "checklist content missing");
-        }
+        Xml cl = wholeChecklist(checklistMission(q), q);
         int total = 0;
         int done = 0;
         for (Xml t : cl.child("checklistTasks").all("checklistTask")) {
@@ -786,10 +783,7 @@ final class ExCheckRoutes {
         missions.require(q, target, "MISSION_WRITE");
         boolean delete = q.method.equals("DELETE");
         String clientUid = q.query("clientUid", "");
-        Xml cl = assemble(m, false);
-        if (cl == null) {
-            return Response.text(404, "checklist content missing");
-        }
+        Xml cl = wholeChecklist(m, q);
         Xml d = childOrAdd(cl, "checklistDetails");
         Xml refs = childOrAdd(d, "missions");
         String targetName = MissionRoutes.name(target);
@@ -811,16 +805,9 @@ final class ExCheckRoutes {
                 Json.strings(m, "groups"), checklist), clientUid);
         String base = api.baseUrl(q) + "/Marti/api/excheck/checklist/" + checklist;
         String clName = childText(d, "name");
-        Map<String, Object> updated = ms().update(targetName, x -> {
-            List<Map<String, Object>> ext = Missions.list(x, "externalData");
-            ext.removeIf(ed -> checklist.equals(Json.str(ed, "id", "")));
-            if (!delete) {
-                ext.add(Json.map("id", checklist, "name", clName, "tool", TOOL, "urlData", base,
-                        "urlView", base + "/status", "notes", "checklist " + clName));
-            }
-            Missions.addChange(x, Missions.change("CHANGE", clientUid, null));
-        });
-        missions.notices.sendToSubscribers(updated, missions.notices.missionEvent(updated, "t-x-m-c-e", "CHANGE", clientUid), "");
+        Map<String, Object> link = Json.map("uid", checklist, "name", clName, "tool", TOOL, "urlData", base,
+                "urlView", base + "/status", "notes", "checklist " + clName);
+        missions.settings.changeLink(targetName, delete ? "REMOVE_CONTENT" : "ADD_CONTENT", clientUid, link);
         return Response.empty(200);
     }
 }

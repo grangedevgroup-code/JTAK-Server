@@ -1,16 +1,15 @@
 package org.jtak;
 
+import static org.jtak.LiveServer.ADMIN;
+import static org.jtak.LiveServer.BLUE;
+import static org.jtak.LiveServer.RED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.jtak.LiveServer.ADMIN;
-import static org.jtak.LiveServer.BLUE;
-import static org.jtak.LiveServer.RED;
 
 import java.util.List;
 import java.util.Map;
-
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -136,13 +135,14 @@ class MissionPagesTest {
         live.expect(200, BLUE, "POST", MISSIONS + "/alpha/feed?creatorUid=B-1&dataFeedUid=" + feed, "");
         live.expect(200, BLUE, "POST", MISSIONS + "/alpha/maplayers?creatorUid=B-1", "{\"name\":\"streets\",\"type\":\"xyz\",\"url\":\"https://tiles.example/{z}/{x}/{y}.png\"}");
         String changes = MISSIONS + "/alpha/changes";
-        String all = live.get(BLUE, changes, "CREATE_MISSION", "ADD_CONTENT", "REMOVE_CONTENT", "missionFeed", "mapLayer");
+        String all = live.get(BLUE, changes + "?squashed=false", "CREATE_MISSION", "ADD_CONTENT", "REMOVE_CONTENT", "missionFeed", "mapLayer");
         assertEquals(3, all.split("\"ADD_CONTENT\"", -1).length - 1, "the file twice and the map layer once");
         live.get(BLUE, changes + "?end=2020-01-01T00:00:00Z", "!CREATE_MISSION");
         live.get(BLUE, changes + "?start=2020-01-01T00:00:00Z&end=2099-01-01T00:00:00Z", "CREATE_MISSION");
         live.get(BLUE, changes + "?secago=600", "CREATE_MISSION");
         live.get(BLUE, MISSIONS + "/alpha?changes=true&logs=true", "missionChanges", "\"logs\"");
-        live.get(BLUE, changes + "?squashed=true", "CREATE_MISSION", "missionFeed", "mapLayer");
+        String latest = live.get(BLUE, changes + "?squashed=true", "CREATE_MISSION", "missionFeed", "mapLayer");
+        assertEquals(1, latest.split("\"ADD_CONTENT\"", -1).length - 1, "only the map layer, as the file was removed last");
         live.get(BLUE, MISSIONS + "/alpha/feeds", "planes");
         live.get(BLUE, MISSIONS + "/alpha/maplayers", "streets");
     }
@@ -164,5 +164,146 @@ class MissionPagesTest {
         assertNotNull(live.server.files.get(foreign), "someone else's file was deleted");
         live.expect(200, BLUE, "DELETE", MISSIONS + "?guid=beta", null, "\"beta\"");
         assertTrue(live.get(BLUE, MISSIONS).contains("\"data\":[]"));
+    }
+
+    @Test
+    void addressesAreReadInEveryFormThatTakSends() throws Exception {
+        made(BLUE, "alpha?creatorUid=B-1");
+        String guid = Json.str(live.server.missions.get("alpha"), "guid", "");
+        for (String page : List.of("", "/invitations", "/alpha", "/exchecktemplates", "/alpha/subscriptions", "/guid/" + guid)) {
+            assertEquals(200, live.send(BLUE, "HEAD", MISSIONS + page, null).statusCode(), page);
+        }
+        live.get(BLUE, "/Marti/api/%6dissions/alpha", "\"alpha\"");
+        live.get(BLUE, "/Marti/api/%6dissions", "\"alpha\"");
+        live.get(ADMIN, MISSIONS + "/all/subscriptions/guid", "B-1");
+        for (String nowhere : List.of("GET /all/subscriptions/other", "GET /other/subscriptions/guid", "GET /all/other/guid", "PATCH /invitations", "PATCH /exchecktemplates",
+                "GET /logs/other", "GET /logs", "PATCH /logs/entries/one", "GET /logs/entries", "PUT /alpha/content/x/other", "PUT /alpha/content/x", "PATCH /alpha/content/x/keywords",
+                "GET /alpha/externaldata/a/change", "PUT /alpha/externaldata/a/other")) {
+            String[] parts = nowhere.split(" ", 2);
+            live.expect(404, BLUE, parts[0], MISSIONS + parts[1], parts[0].equals("GET") ? null : "");
+        }
+    }
+
+    @Test
+    void aParentIsNamedByNameOrId() throws Exception {
+        for (String name : List.of("alpha", "beta")) {
+            made(BLUE, name + "?creatorUid=B-1");
+        }
+        String beta = Json.str(live.server.missions.get("beta"), "guid", "");
+        String parent = MISSIONS + "/alpha/parent";
+        live.expect(200, BLUE, "PUT", parent + "/guid/" + beta + "?creatorUid=B-1", "");
+        live.get(BLUE, parent, "\"beta\"");
+        live.expect(200, BLUE, "DELETE", parent + "?creatorUid=B-1", null);
+        live.expect(404, BLUE, "PUT", parent + "/guid/none?creatorUid=B-1", "", "mission not found");
+        live.expect(200, BLUE, "PUT", parent + "/beta?creatorUid=B-1", "");
+        live.get(BLUE, parent + "/guid/" + beta, "\"beta\"");
+        live.get(BLUE, parent + "/other/" + beta, "\"beta\"");
+    }
+
+    @Test
+    void namesAreShortTextOnOneLine() throws Exception {
+        for (String bad : List.of("%20", "a%0Ab", "a%0Db", "a%00b", "n".repeat(2000))) {
+            live.expect(400, BLUE, "PUT", MISSIONS + "/" + bad, "", "invalid mission name");
+        }
+        live.expect(201, BLUE, "PUT", MISSIONS + "/%20spaced%20?keywords=,a,,b%20,", "", "\"spaced\"");
+        assertEquals(List.of("a", "b"), live.server.missions.get("spaced").get("keywords"));
+        live.expect(201, BLUE, "PUT", MISSIONS + "/odd-role?defaultRole=captain", "", "\"type\":\"MISSION_SUBSCRIBER\"");
+    }
+
+    @Test
+    void anOwnerByRoleMayChangeTheMissionOfSomeoneElse() throws Exception {
+        made(BLUE, "alpha?creatorUid=B-1");
+        live.addUser("bea", false, "Blue", "White");
+        live.expect(201, "bea", "PUT", MISSIONS + "/alpha/subscription?uid=W-1", "");
+        live.expect(403, "bea", "PUT", MISSIONS + "/alpha?creatorUid=W-1&description=Mine", "", "only the mission owner");
+        live.expect(200, BLUE, "PUT", MISSIONS + "/alpha/role?creatorUid=B-1&clientUid=W-1&username=bea&role=MISSION_OWNER", "");
+        live.expect(200, "bea", "PUT", MISSIONS + "/alpha?creatorUid=W-1&description=Shared&group=White", "", "Shared");
+        assertEquals(List.of("Blue"), live.server.missions.get("alpha").get("groups"), "groups changed although the server does not allow it");
+        policy("allowGroupChange", true);
+        live.expect(200, "bea", "PUT", MISSIONS + "/alpha?creatorUid=W-1&description=Again", "", "\"groups\":[\"Blue\"]");
+        live.expect(200, "bea", "PUT", MISSIONS + "/alpha?creatorUid=W-1&groups=Blue&groups=White", "", "\"groups\":[\"Blue\",\"White\"]");
+    }
+
+    @Test
+    void missionsAreFoundByIdCreatorAndGroup() throws Exception {
+        made(BLUE, "alpha?creatorUid=U-1");
+        made(BLUE, "beta?creatorUid=U-2");
+        assertEquals("beta", names("?uidFilter=" + Json.str(live.server.missions.get("beta"), "guid", "")));
+        assertEquals("alpha", names("?uidFilter=U-1"));
+        assertEquals("alpha beta", names("?groupFilter=Blue"));
+    }
+
+    @Test
+    void changesAreListedAsTheOfficialServerListsThem() throws Exception {
+        made(BLUE, "alpha?creatorUid=B-1");
+        String mission = MISSIONS + "/alpha";
+        live.expect(200, BLUE, "POST", "/Marti/api/cot", LiveServer.event("LISTED-MARK", "a-n-G", 1, 1));
+        live.expect(200, BLUE, "PUT", mission + "/contents?creatorUid=B-1", LiveServer.json("uids", List.of("LISTED-MARK")));
+        String hash = upload(BLUE, "listed.txt");
+        live.expect(200, BLUE, "PUT", mission + "/contents?creatorUid=B-1", LiveServer.json("hashes", List.of(hash)));
+        live.expect(200, BLUE, "DELETE", mission + "/contents?creatorUid=B-1&hash=" + hash, null);
+        live.expect(200, BLUE, "PUT", mission + "/keywords", "[\"one\"]");
+
+        String removedFile = "REMOVE_CONTENT listed.txt";
+        String mark = "ADD_CONTENT LISTED-MARK";
+        List<String> everyStep = List.of(removedFile, "ADD_CONTENT listed.txt", mark, "CREATE_MISSION");
+        assertEquals(List.of(removedFile, mark, "CREATE_MISSION"), listed(live.get(BLUE, mission + "/changes"), "data"));
+        assertEquals(everyStep, listed(live.get(BLUE, mission + "/changes?squashed=false"), "data"));
+        Map<String, Object> whole = Json.objects(Json.parseObject(live.get(BLUE, mission + "?changes=true")), "data").getFirst();
+        assertEquals(everyStep.reversed(), listed(Json.write(whole), "missionChanges"));
+    }
+
+    /** The kind of each change with the map item or file that it names. */
+    private static List<String> listed(String answer, String field) throws Exception {
+        List<String> out = new java.util.ArrayList<>();
+        for (Map<String, Object> change : Json.objects(Json.parseObject(answer), field)) {
+            Object item = change.getOrDefault("contentUid", Json.obj(change, "contentResource").getOrDefault("name", ""));
+            out.add((change.get("type") + " " + item).strip());
+        }
+        return out;
+    }
+
+    @Test
+    void changesOfAnOpenPeriodAreShown() throws Exception {
+        made(BLUE, "alpha?creatorUid=B-1");
+        String changes = MISSIONS + "/alpha/changes";
+        live.get(BLUE, changes + "?end=2099-01-01T00:00:00Z", "CREATE_MISSION");
+        live.get(BLUE, changes + "?start=2099-01-01T00:00:00Z", "!CREATE_MISSION");
+        live.get(BLUE, changes + "?start=2020-01-01T00:00:00Z&end=2021-01-01T00:00:00Z", "!CREATE_MISSION");
+    }
+
+    @Test
+    void aMissionIsDeletedWithFilesThatAreAlreadyGone() throws Exception {
+        made(BLUE, "alpha?creatorUid=B-1");
+        String hash = upload(BLUE, "lost.txt");
+        live.expect(200, BLUE, "PUT", MISSIONS + "/alpha/contents?creatorUid=B-1", LiveServer.json("hashes", List.of(hash)));
+        live.server.files.delete(Json.str(live.server.files.get(hash), "uid", ""));
+        live.expect(200, BLUE, "DELETE", MISSIONS + "/alpha?deepDelete=true", null, "\"alpha\"");
+        assertNull(live.server.missions.get("alpha"));
+    }
+
+    @Test
+    void theReportContainerStaysOpenToEveryGroup() throws Exception {
+        String reports = MISSIONS + "/citrap";
+        live.get(BLUE, reports, "\"citrap\"");
+        live.server.missions.update("citrap", m -> m.put("groups", List.of("Red")));
+        live.get(BLUE, reports, "\"groups\":[]");
+        live.server.missions.update("citrap", m -> m.put("tool", "public"));
+        live.get(BLUE, reports, "\"tool\":\"citrap\"");
+    }
+
+    @Test
+    void itemsAndFilesThatAreNotThereAreLeftOut() throws Exception {
+        made(BLUE, "sparse?creatorUid=B-1&group=Blue");
+        String hash = upload(BLUE, "gone.txt");
+        live.expect(200, BLUE, "PUT", MISSIONS + "/sparse/contents?creatorUid=B-1", LiveServer.json("hashes", List.of(hash), "uids", List.of("LATER-1", "NEVER-1")));
+        live.get(BLUE, MISSIONS + "/sparse/cot", "<events></events>");
+        live.expect(200, BLUE, "POST", "/api/cot", LiveServer.event("LATER-1", "a-n-G", 1, 2));
+        String shown = live.until(BLUE, MISSIONS + "/sparse/cot", "LATER-1");
+        assertEquals(1, shown.split("<\\?xml", -1).length - 1, "an event kept its own first line: " + shown);
+        java.nio.file.Files.delete(live.server.files.blob(hash));
+        java.util.Map<String, String> archive = live.unzip(BLUE, MISSIONS + "/sparse/archive");
+        assertTrue(archive.keySet().stream().noneMatch(name -> name.contains("gone.txt")), archive.keySet().toString());
+        assertTrue(archive.values().stream().anyMatch(text -> text.contains("LATER-1")), archive.keySet().toString());
     }
 }

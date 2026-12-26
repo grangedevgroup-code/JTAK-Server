@@ -65,6 +65,8 @@ class MgrsTest {
     void hasNoReferenceNearThePoles() {
         assertEquals("", Mgrs.format(85, 10));
         assertEquals("", Mgrs.format(-81, 10));
+        assertEquals("", Mgrs.format(10, 200));
+        assertEquals("", Mgrs.format(Double.NaN, 10));
         assertTrue(Mgrs.looksLikeReference("18S UJ 23478 06483"));
         assertFalse(Mgrs.looksLikeReference("38.8895, -77.0353"));
     }

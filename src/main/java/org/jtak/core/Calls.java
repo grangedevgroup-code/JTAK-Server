@@ -3,24 +3,29 @@ package org.jtak.core;
 import org.jtak.Config;
 import org.jtak.auth.Identity;
 import org.jtak.net.Turn;
+import org.jtak.util.Digests;
+import org.jtak.util.Failures;
 import org.jtak.util.Json;
+import org.jtak.util.Outbox;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -37,6 +42,11 @@ public final class Calls implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(Calls.class.getName());
     private static final SecureRandom RANDOM = new SecureRandom();
     static final int MAX_ROOM = 8;
+    // How many calls nobody has joined yet one user may have at a time.
+    static final int MAX_UNANSWERED = 10;
+    // Room for the connection offers and addresses that everyone in a full call sends at the same moment.
+    static final int MAX_WAITING = 256;
+    private static final Duration LONGEST_QUIET = Duration.ofSeconds(1);
     private static final Pattern ROOM_ID = Pattern.compile("[A-Za-z0-9_-]{4,64}");
 
     /** One open signaling socket, with the messages waiting to go out on it. */
@@ -45,8 +55,9 @@ public final class Calls implements AutoCloseable {
         final String user;
         final boolean admin;
         final Set<String> groups;
-        public final BlockingQueue<String> out = new ArrayBlockingQueue<>(64);
+        final Outbox<Outbox.Sized<String>> out = new Outbox<>(MAX_WAITING);
         String room = "";
+        private volatile boolean isBehind;
 
         Conn(String id, String user, boolean admin, Set<String> groups) {
             this.id = id;
@@ -54,19 +65,43 @@ public final class Calls implements AutoCloseable {
             this.admin = admin;
             this.groups = groups;
         }
+
+        /** Whether this socket missed a message, after which only a new one shows its calls right. */
+        public boolean isBehind() {
+            return isBehind;
+        }
+
+        /** The next message for this socket, or null when there is none for a while. */
+        public String next() throws InterruptedException {
+            Outbox.Sized<String> next = out.poll(LONGEST_QUIET);
+            return next == null ? null : next.value;
+        }
     }
 
     private static final Duration UNANSWERED_LIFE = Duration.ofMinutes(5);
 
     static final class Room {
+        final String caller;
         final Set<Conn> members = new LinkedHashSet<>();
         final Set<String> invited = new HashSet<>();
-        final Instant created = Instant.now();
+        // Who declined before anyone was in the call to be told.
+        final Set<String> declined = new LinkedHashSet<>();
+        final Instant created;
+
+        Room(String caller, Instant created) {
+            this.caller = caller;
+            this.created = created;
+            invited.add(caller);
+        }
     }
 
+    // Tests set this ahead to see what happens when time has passed.
+    InstantSource clock = InstantSource.system();
     private final Supplier<Config> config;
     private final Supplier<String> publicHost;
     private final byte[] secret = new byte[32];
+    // How often each account was signed out since the server started.
+    private final Map<String, Integer> signOuts = new ConcurrentHashMap<>();
     private final Set<Conn> conns = new LinkedHashSet<>();
     private final Map<String, Room> rooms = new HashMap<>();
     private Turn turn;
@@ -148,7 +183,7 @@ public final class Calls implements AutoCloseable {
         }
         InetAddress relayIp = null;
         for (String h : new String[] {relayAddress, c.address, publicHost.get()}) {
-            if (h == null || h.isBlank()) {
+            if (h.isBlank()) {
                 continue;
             }
             try {
@@ -164,10 +199,28 @@ public final class Calls implements AutoCloseable {
                             c.bind,
                             turnPort(),
                             new Turn.Settings(
-                                    "jtak", secret, relayIp, range[0], range[1], 10, null));
+                                    "jtak", this::secretOf, relayIp, range[0], range[1], Turn.DEFAULT_MAX_PER_USER, null));
             LOG.info("call relay (STUN/TURN) listening on UDP " + turnPort() + ", relay " + relayIp + " ports " + range[0] + "-" + range[1]);
         } catch (IOException e) {
-            LOG.warning("call relay not started: " + e.getMessage());
+            LOG.warning("call relay not started: " + Failures.reason(e));
+        }
+    }
+
+    // The key behind the relay passwords of an account, which changes when the account is signed out.
+    private byte[] secretOf(String user) {
+        String signOut = Integer.toString(signOuts.getOrDefault(user.toLowerCase(Locale.ROOT), 0));
+        return Digests.hmacSha256(secret, signOut.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Makes the relay passwords an account was given useless and ends its relays. */
+    public void signOut(String user) {
+        signOuts.merge(user.toLowerCase(Locale.ROOT), 1, Integer::sum);
+        Turn relay;
+        synchronized (this) {
+            relay = turn;
+        }
+        if (relay != null) {
+            relay.dropUser(user);
         }
     }
 
@@ -182,6 +235,11 @@ public final class Calls implements AutoCloseable {
     public synchronized void close() {
         stopTurn();
         turnKey = "";
+    }
+
+    /** How many relays are in use. */
+    synchronized int relays() {
+        return turn == null ? 0 : turn.allocations();
     }
 
     synchronized boolean relayRunning() {
@@ -210,7 +268,7 @@ public final class Calls implements AutoCloseable {
         }
         List<String> hosts = new ArrayList<>();
         for (String h : new String[] {hostOnly(requestHost), Json.str(cfg(), "relayAddress", ""), config.get().address}) {
-            h = h == null ? "" : h.trim();
+            h = h.trim();
             if (h.isEmpty() || h.equalsIgnoreCase("localhost") || h.startsWith("127.") || h.equals("::1") || hosts.contains(h)) {
                 continue;
             }
@@ -226,7 +284,7 @@ public final class Calls implements AutoCloseable {
             stun.add("stun:" + hh + ":" + port);
             relay.add("turn:" + hh + ":" + port + "?transport=udp");
         }
-        String[] cred = Turn.credentials(secret, user, RELAY_CREDENTIAL_LIFE);
+        String[] cred = Turn.credentials(secretOf(user), user, RELAY_CREDENTIAL_LIFE);
         return List.of(Json.map("urls", stun), Json.map("urls", relay, "username", cred[0], "credential", cred[1]));
     }
 
@@ -248,8 +306,11 @@ public final class Calls implements AutoCloseable {
     }
 
     private static void send(Conn c, Object v) {
-        if (!c.out.offer(Json.write(v))) {
-            LOG.fine("call socket for " + c.user + " is full, dropped a message");
+        String text = Json.write(v);
+        if (!c.isBehind && !c.out.offer(new Outbox.Sized<>(text, (long) Character.BYTES * text.length()))) {
+            c.isBehind = true;
+            c.out.close();
+            LOG.info("the call connection of " + c.user + " does not keep up, so it is closed to start over");
         }
     }
 
@@ -271,6 +332,7 @@ public final class Calls implements AutoCloseable {
     public synchronized void leave(Conn c) {
         leaveRoom(c);
         conns.remove(c);
+        c.out.close();
         presence();
     }
 
@@ -297,9 +359,14 @@ public final class Calls implements AutoCloseable {
             send(o, Json.map("t", "left", "room", c.room, "peer", c.id, "user", c.user));
         }
         if (room.members.isEmpty()) {
-            rooms.remove(c.room);
+            end(c.room, room);
         }
         c.room = "";
+    }
+
+    // Tells pages that a call which may still ring there is over or was answered.
+    private static void stopRinging(String room, List<Conn> pages) {
+        pages.forEach(o -> send(o, Json.map("t", "ring-end", "room", room)));
     }
 
     /** Handles one signaling message from a socket. */
@@ -315,32 +382,58 @@ public final class Calls implements AutoCloseable {
             case "ring" -> ring(c, roomId, m);
             case "join" -> joinRoom(c, roomId);
             case "signal" -> signal(c, m, raw.length());
-            case "decline" -> {
-                Room room = rooms.get(roomId);
-                if (room != null && room.invited.contains(c.user)) {
-                    for (Conn o : room.members) {
-                        send(o, Json.map("t", "declined", "room", roomId, "user", c.user));
-                    }
-                }
-            }
+            case "decline" -> decline(c, roomId);
             case "leave" -> leaveRoom(c);
             default -> {
             }
         }
     }
 
+    private void decline(Conn c, String roomId) {
+        Room room = rooms.get(roomId);
+        if (room == null || !room.invited.contains(c.user)) {
+            return;
+        }
+        for (Conn o : room.members) {
+            sendDeclined(o, roomId, c.user);
+        }
+        if (!room.members.isEmpty()) {
+            return;
+        }
+        // A caller without a microphone gives up before joining the call.
+        if (room.caller.equals(c.user)) {
+            end(roomId, room);
+        } else {
+            room.declined.add(c.user);
+        }
+    }
+
+    private void sendDeclined(Conn to, String roomId, String user) {
+        send(to, Json.map("t", "declined", "room", roomId, "user", user));
+    }
+
+    private void end(String roomId, Room room) {
+        rooms.remove(roomId);
+        stopRinging(roomId, conns.stream().filter(o -> room.invited.contains(o.user)).toList());
+    }
+
     private void ring(Conn c, String roomId, Map<String, Object> m) {
         if (!ROOM_ID.matcher(roomId).matches()) {
             return;
         }
-        Instant oldest = Instant.now().minus(UNANSWERED_LIFE);
+        Instant now = clock.instant();
+        Instant oldest = now.minus(UNANSWERED_LIFE);
         rooms.values().removeIf(r -> r.members.isEmpty() && r.created.isBefore(oldest));
         Room room = rooms.get(roomId);
         if (room == null) {
-            room = new Room();
-            room.invited.add(c.user);
+            long unanswered = rooms.values().stream().filter(r -> r.members.isEmpty() && r.caller.equals(c.user)).count();
+            if (unanswered >= MAX_UNANSWERED) {
+                send(c, Json.map("t", "error", "room", roomId, "error", "You started too many calls that nobody joined. Wait a few minutes."));
+                return;
+            }
+            room = new Room(c.user, now);
             rooms.put(roomId, room);
-        } else if (!room.members.contains(c) && !room.invited.contains(c.user)) {
+        } else if (!room.invited.contains(c.user)) {
             return;
         }
         boolean video = Json.bool(m, "video", false);
@@ -367,7 +460,7 @@ public final class Calls implements AutoCloseable {
             send(c, Json.map("t", "error", "room", roomId, "error", "The call is full."));
             return;
         }
-        if (!c.room.isEmpty() && !c.room.equals(roomId)) {
+        if (!c.room.isEmpty()) {
             leaveRoom(c);
         }
         List<Map<String, Object>> peers = new ArrayList<>();
@@ -377,7 +470,10 @@ public final class Calls implements AutoCloseable {
         }
         room.members.add(c);
         c.room = roomId;
+        stopRinging(roomId, conns.stream().filter(o -> o != c && o.user.equals(c.user)).toList());
         send(c, Json.map("t", "peers", "room", roomId, "peers", peers));
+        room.declined.forEach(user -> sendDeclined(c, roomId, user));
+        room.declined.clear();
     }
 
     private void signal(Conn c, Map<String, Object> m, int size) {

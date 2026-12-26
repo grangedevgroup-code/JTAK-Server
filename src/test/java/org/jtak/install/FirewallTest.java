@@ -40,6 +40,7 @@ class FirewallTest {
             Installer installer = new Installer(new Installer.Layout(data, data, data, data, os), args[0].startsWith("dry"));
             int[] udp = args[0].contains("tcp-only") ? new int[0] : UDP;
             switch (args[0].replaceAll("^(dry-)?(tcp-only-)?", "")) {
+                case "allow" -> Firewall.allowOnMac(installer, args[3]);
                 case "open" -> System.out.println(Firewall.detect(installer, os) + " " + Firewall.open(installer, os, TCP, udp));
                 case "close" -> Firewall.close(installer, os);
                 default -> throw new IllegalArgumentException(args[0]);
@@ -115,6 +116,9 @@ class FirewallTest {
             run("close", "linux");
             assertEquals(2, changes("iptables -V", "iptables -S INPUT", "ip6tables -S INPUT").size());
         }
+        child.remove("ip6tables");
+        assertEquals("IPTABLES null", run("open", "linux"));
+        assertEquals(3, changes("iptables -V", "iptables -S INPUT").size(), "a system with only one of the tools");
         child.tool("iptables", "echo '-P INPUT ACCEPT'").tool("ip6tables", "");
         assertEquals("NONE null", run("open", "linux"));
         run("close", "linux");
@@ -185,5 +189,15 @@ class FirewallTest {
         String refused = child.run(PacketFilterProgram.class, Map.of(), dir.resolve("data").toString());
         assertTrue(refused.contains("OPEN\nblock all\npass outRULES"), "rules the firewall refuses were kept in " + refused);
         assertEquals(1, child.calls().stream().filter("pfctl -f /etc/pf.conf"::equals).count(), "only removing the rules reloads the firewall");
+    }
+
+    @Test
+    void theMacFirewallLetsTheServersJavaIn() throws Exception {
+        child.tool("socketfilterfw", "");
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        for (String tool : List.of("socketfilterfw", "missing")) {
+            child.run(Program.class, Map.of(), "allow", dir.resolve("data").toString(), "macos", dir.resolve("tools").resolve(tool).toString());
+        }
+        assertEquals(List.of("socketfilterfw --add " + java, "socketfilterfw --unblockapp " + java), child.calls());
     }
 }

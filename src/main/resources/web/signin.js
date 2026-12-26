@@ -240,6 +240,11 @@ async function renderVerify(token) {
   renderLogin(note);
 }
 
+/** Whether the address is a link from an email, which opens the same way for someone who is signed in. */
+export function isMailedLink() {
+  return /^#\/(reset|verify)\/./.test(location.hash);
+}
+
 /** Shows a screen that works without signing in, returning true when the address asked for one. */
 export function publicScreen() {
   const [id, arg] = location.hash.replace(/^#\//, "").split("/");

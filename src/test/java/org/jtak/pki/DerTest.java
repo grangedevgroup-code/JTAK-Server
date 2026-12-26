@@ -23,7 +23,7 @@ class DerTest {
     @Test
     void everyLengthIsWrittenShortAndReadBack() {
         for (Object[] sized : new Object[][] {{0, "0400"}, {0x7f, "047f"}, {0x80, "048180"}, {0xff, "0481ff"}, {0x100, "04820100"},
-                {0xffff, "0482ffff"}, {0x10000, "0483010000"}, {0x1000000, "048401000000"}}) {
+                {0x1234, "04821234"}, {0xffff, "0482ffff"}, {0x10000, "0483010000"}, {0x123456, "0483123456"}, {0x1000000, "048401000000"}}) {
             byte[] value = new byte[(int) sized[0]];
             byte[] der = Der.octets(value);
             String header = (String) sized[1];

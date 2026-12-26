@@ -85,7 +85,8 @@ class RegistrationTest {
             new Refusal(409, form("ann", "Blair@example.org", PASSWORD), "already uses"),
             new Refusal(409, form(BLUE, "ann@example.org", PASSWORD), "taken"),
             new Refusal(400, form("ann", "ann@example.org", "short"), "password"),
-            new Refusal(400, form("a/b", "ann@example.org", PASSWORD), "user names"));
+            new Refusal(400, form("a/b", "ann@example.org", PASSWORD), "user names"),
+            new Refusal(400, form("a".repeat(65), "ann@example.org", PASSWORD), "1 to 64"));
         for (Refusal r : refused) {
             live.expect(r.status(), NOBODY, "POST", path, r.sent(), r.answer());
         }
@@ -100,6 +101,17 @@ class RegistrationTest {
         live.server.config().allowRegistration = false;
         live.expect(404, NOBODY, "POST", path, form("bob", "bob@example.org", PASSWORD), "not open");
         live.expect(403, NOBODY, "POST", "/register/user?emailAddress=bob@example.org", "", "not open");
+    }
+
+    @Test
+    void anOldConfirmationLinkDoesNotUndoAnAdministrator() throws Exception {
+        live.expect(200, NOBODY, "POST", "/api/register", form("ann", "ann@example.org", PASSWORD), "Check your email");
+        String token = AccountsTest.link(mail.next("ann@example.org").body(), "/#/verify/");
+        live.expect(204, ADMIN, "POST", "/api/users/ann/approve", "");
+        assertFalse(live.server.directory.user("ann").disabled());
+        live.server.directory.setDisabled("ann", true);
+        live.expect(400, NOBODY, "POST", "/api/register/verify", LiveServer.json("token", token), "expired or was already used");
+        assertTrue(live.server.directory.user("ann").disabled(), "the link switched on an account an administrator had switched off");
     }
 
     @Test
@@ -203,5 +215,86 @@ class RegistrationTest {
         live.expect(429, NOBODY, "POST", "/api/login/verify", "{}", "too many");
         live.expect(400, NOBODY, "POST", "/api/password/reset", LiveServer.json("token", "x", "password", "short"), "password");
         live.expect(400, NOBODY, "POST", "/api/password/reset", LiveServer.json("token", "x", "password", PASSWORD), "expired");
+    }
+
+    private void account(String user, String field, String value) {
+        live.server.accounts.update(user, a -> {
+            a.put(field, value);
+            return a;
+        });
+    }
+
+    @Test
+    void aSecondStepNeverPassesWithoutACode() throws Exception {
+        String verify = "/api/login/verify";
+        account(BLUE, "twoFactor", "unknown kind");
+        String unknown = challenge(LiveServer.json("username", BLUE, "password", LiveServer.PASSWORD));
+        for (String code : List.of("", "123456", "1234567890")) {
+            live.expect(401, NOBODY, "POST", verify, LiveServer.json("challenge", unknown, "code", code), "that code is not correct");
+        }
+        live.addUser("leaver", false, "Blue");
+        account("leaver", "twoFactor", "totp");
+        String gone = challenge(LiveServer.json("username", "leaver", "password", LiveServer.PASSWORD));
+        live.server.directory.deleteUser("leaver");
+        live.expect(401, NOBODY, "POST", verify, LiveServer.json("challenge", gone, "code", "000000"), "not available");
+        account(LiveServer.RED, "email", "remy@example.org");
+        live.expect(400, LiveServer.RED, "POST", "/api/account/2fa/enable", LiveServer.json("method", "email", "code", "123456"), "not correct");
+    }
+
+    @Test
+    void theSignInPageOffersOnlyWhatWorks() throws Exception {
+        String options = "/api/auth/options";
+        live.get(NOBODY, options, "\"registration\":true", "\"passwordReset\":true");
+        live.server.config().allowRegistration = false;
+        live.get(NOBODY, options, "\"registration\":false", "\"passwordReset\":true");
+        live.server.config().allowRegistration = true;
+        live.server.config().emailEnabled = false;
+        live.get(NOBODY, options, "\"registration\":false", "\"passwordReset\":false");
+        live.expect(403, NOBODY, "POST", "/register/user?emailAddress=bob@example.org", "", "not open");
+        account(BLUE, "email", "blair@example.org");
+        live.expect(200, NOBODY, "POST", "/api/password/forgot", LiveServer.json("login", BLUE), "If an account");
+        live.server.config().emailEnabled = true;
+        live.expect(403, NOBODY, "POST", "/register/user?emailAddress=bob@evil.test", "", "not open");
+        live.expect(200, ADMIN, "POST", "/register/admin/invite?emailAddress=dan@example.org&group=&group=Blue", "", "invitation sent");
+        live.expect(200, NOBODY, "GET", "/register/token/" + AccountsTest.link(mail.next("dan@example.org").body(), "/register/token/"), null, "Account created");
+        assertEquals(List.of("Blue"), live.server.directory.user("dan@example.org").inGroups());
+    }
+
+    @Test
+    void onlyAnAccountThatCanSignInGetsAResetLink() throws Exception {
+        String forgot = "/api/password/forgot";
+        account(BLUE, "email", "blair@example.org");
+        account(LiveServer.RED, "email", "remy@example.org");
+        live.server.directory.setDisabled(LiveServer.RED, true);
+        for (String login : List.of("", "remy@example.org", ADMIN, "nobody", BLUE, "Blair@Example.org")) {
+            live.expect(200, NOBODY, "POST", forgot, LiveServer.json("login", login), "If an account");
+        }
+        String reset = "/api/password/reset";
+        String left = live.server.accounts.issue("reset", "nobody-here", java.time.Duration.ofMinutes(5));
+        live.expect(400, NOBODY, "POST", reset, LiveServer.json("token", left, "password", PASSWORD), "expired");
+        List<String> tokens = List.of(AccountsTest.link(mail.next("blair@example.org").body(), "/#/reset/"), AccountsTest.link(mail.next("blair@example.org").body(), "/#/reset/"));
+        assertNull(mail.inbox.poll(), "someone else got a letter");
+        live.server.directory.deleteUser(BLUE);
+        for (String token : tokens) {
+            live.expect(400, NOBODY, "POST", reset, LiveServer.json("token", token, "password", PASSWORD), "expired");
+        }
+        assertNull(live.server.directory.user(BLUE), "a reset link brought a deleted account back");
+    }
+
+    @Test
+    void aConfirmationNeedsAnAccountThatWaitsForIt() throws Exception {
+        String verify = "/api/register/verify";
+        for (String user : List.of(BLUE, "never-made")) {
+            String token = live.server.accounts.issue("verify", user, Duration.ofHours(1));
+            live.expect(400, NOBODY, "POST", verify, LiveServer.json("token", token), "expired");
+        }
+        live.expect(400, NOBODY, "POST", verify, LiveServer.json("token", "none"), "expired");
+        live.addUser("quiet", false, "Blue");
+        account("quiet", "pending", "approval");
+        live.server.directory.setDisabled("quiet", true);
+        live.expect(204, ADMIN, "POST", "/api/users/quiet/approve", "");
+        assertFalse(live.server.directory.user("quiet").disabled());
+        assertNull(mail.inbox.poll());
+        live.expect(400, NOBODY, "POST", "/api/register", form("eve", "eve@example.org", "Pass@word-2026"), "cannot contain");
     }
 }

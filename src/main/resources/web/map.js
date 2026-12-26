@@ -7,9 +7,7 @@
   const MAX_ZOOM = 19;
   const EARTH_CIRCUMFERENCE_METERS = 40075016.686;
 
-  // Where a new map opens, how far fitting a group of items may zoom, and how much of the view they may fill.
-  const DEFAULT_LAT_DEGREES = 20;
-  const MAX_FIT_ZOOM = 15;
+  // How much of the view a group of items may fill when the map is fitted to them.
   const FIT_VIEW_FRACTION = 0.8;
   const MAX_CACHED_TILES = 600;
 
@@ -88,16 +86,14 @@
   /* eslint-enable no-magic-numbers */
 
   class SlippyMap {
-    constructor(canvas, opts) {
-      opts = opts || {};
+    constructor(canvas, view) {
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d");
-      this.tileUrl = opts.tileUrl || "";
-      this.tileFilter = opts.tileFilter || "none";
-      this.dark = !!opts.dark;
-      this.lat = opts.lat ?? DEFAULT_LAT_DEGREES;
-      this.lon = opts.lon ?? 0;
-      this.zoom = opts.zoom ?? 3;
+      this.tileUrl = "";
+      this.dark = false;
+      this.lat = view.lat;
+      this.lon = view.lon;
+      this.zoom = view.zoom;
       this.markers = [];
       this.tracks = [];
       this.selected = "";
@@ -119,33 +115,30 @@
       this.pending = false;
       this.width = 0;
       this.height = 0;
-      this.dpr = window.devicePixelRatio || 1;
+      this.dpr = window.devicePixelRatio;
       this.bind();
       this.resize();
-      if (window.ResizeObserver) {
-        this.observer = new ResizeObserver(() => this.resize());
-        this.observer.observe(canvas);
-      } else {
-        window.addEventListener("resize", () => this.resize());
-      }
+      this.observer = new ResizeObserver(() => this.resize());
+      this.observer.observe(canvas);
     }
 
     destroy() {
-      if (this.observer) this.observer.disconnect();
+      this.observer.disconnect();
       this.tiles.clear();
       this.destroyed = true;
     }
 
     resize() {
       const r = this.canvas.getBoundingClientRect();
-      this.dpr = window.devicePixelRatio || 1;
+      this.dpr = window.devicePixelRatio;
       this.width = Math.max(1, Math.round(r.width));
       this.height = Math.max(1, Math.round(r.height));
       this.canvas.width = Math.round(this.width * this.dpr);
       this.canvas.height = Math.round(this.height * this.dpr);
       this.zoom = Math.max(this.zoom, this.minZoom());
       this.keepInWorld();
-      this.draw();
+      // A new size empties the canvas, which would show for a moment if drawing waited for the next frame.
+      this.render();
     }
 
     // The lowest zoom at which the world is at least as tall as the view.
@@ -230,7 +223,7 @@
         minLon = Math.min(minLon, p.lon);
         maxLon = Math.max(maxLon, p.lon);
       }
-      let z = maxZoom || MAX_FIT_ZOOM;
+      let z = maxZoom;
       for (; z > this.minZoom(); z--) {
         const [x1, y1] = project(maxLat, minLon, z);
         const [x2, y2] = project(minLat, maxLon, z);
@@ -252,19 +245,13 @@
     }
 
     setTileUrl(url) {
-      this.tileUrl = url || "";
+      this.tileUrl = url;
       this.tiles.clear();
       this.draw();
     }
 
     tileSrc(z, x, y) {
-      const subs = "abc";
-      return this.tileUrl
-        .replace(/\{z\}/g, z)
-        .replace(/\{x\}/g, x)
-        .replace(/\{y\}/g, y)
-        .replace(/\{-y\}/g, Math.pow(2, z) - 1 - y)
-        .replace(/\{s\}/g, subs[(x + y) % subs.length]);
+      return this.tileUrl.replace("{z}", z).replace("{x}", x).replace("{y}", y);
     }
 
     tile(z, x, y) {
@@ -312,7 +299,6 @@
       const pal = this.palette();
       ctx.fillStyle = pal.empty;
       ctx.fillRect(0, 0, w, h);
-      ctx.filter = this.tileFilter;
       const z = this.zoom;
       const n = Math.pow(2, z);
       const [cx, cy] = this.center();
@@ -336,15 +322,6 @@
             this.drawFallback(z, wx, ty, sx, sy);
           }
         }
-      }
-      ctx.filter = "none";
-      if (top < 0) {
-        ctx.fillStyle = pal.empty;
-        ctx.fillRect(0, 0, w, -top);
-      }
-      if (top + h > n * TILE) {
-        ctx.fillStyle = pal.empty;
-        ctx.fillRect(0, n * TILE - top, w, top + h - n * TILE);
       }
       this.drawTracks();
       this.drawShapes();
@@ -529,9 +506,8 @@
           };
     }
 
-    setStyle(tileFilter, dark) {
-      this.tileFilter = tileFilter || "none";
-      this.dark = !!dark;
+    setDark(isDark) {
+      this.dark = isDark;
       this.draw();
     }
 
@@ -643,16 +619,15 @@
           this.symbology !== "simple" &&
           (m.kind === "friend" || m.kind === "hostile" || m.kind === "neutral" || m.kind === "unknown") &&
           typ.startsWith("a-");
-        let r = milsym ? MARKER_RADIUS_PX.symbol : MARKER_RADIUS_PX.dot;
-        if (m.kind === "emergency") r = MARKER_RADIUS_PX.emergency;
         if (milsym) {
           const frame = MilSym.draw(ctx, typ, x, y, MilSym.fitSize(typ, SYMBOL_BOX_PX), pal.ink);
-          if (frame && TakPoints.isMoving(m)) {
+          if (TakPoints.isMoving(m)) {
             TakPoints.courseWedge(ctx, x, y, TakPoints.frameReach(frame, m.course), m.course, SYMBOL_COURSE_COLOR);
           }
-          nameAbove(frame ? -frame.top : r);
+          nameAbove(-frame.top);
           continue;
         }
+        const r = m.kind === "emergency" ? MARKER_RADIUS_PX.emergency : MARKER_RADIUS_PX.dot;
         this.shape(m.kind, x, y, r);
         if (m.kind === "point") {
           ctx.strokeStyle = pal.halo;

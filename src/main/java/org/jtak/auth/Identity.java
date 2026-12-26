@@ -1,8 +1,6 @@
 package org.jtak.auth;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HexFormat;
@@ -10,9 +8,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
+import org.jtak.util.Digests;
+
 /** Who a connection or request belongs to, its active groups and the ones the person turned off as name|IN or name|OUT. */
 public record Identity(String name, boolean admin, Set<String> inGroups, Set<String> outGroups, String via,
         Set<String> switchedOff) {
+    public static final String WEB_UID_PREFIX = "JTAK-WEB-";
     private static final int WEB_UID_BYTES = 8;
 
     public Identity {
@@ -36,12 +37,8 @@ public record Identity(String name, boolean admin, Set<String> inGroups, Set<Str
 
     /** The uid this person's chat messages carry when they are sent from the web. */
     public String webUid() {
-        try {
-            byte[] h = MessageDigest.getInstance("SHA-256").digest(name.getBytes(StandardCharsets.UTF_8));
-            return "JTAK-WEB-" + HexFormat.of().formatHex(h, 0, WEB_UID_BYTES);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        byte[] h = Digests.sha256().digest(name.getBytes(StandardCharsets.UTF_8));
+        return WEB_UID_PREFIX + HexFormat.of().formatHex(h, 0, WEB_UID_BYTES);
     }
 
     public boolean anonymous() {

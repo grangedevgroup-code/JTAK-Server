@@ -1,7 +1,8 @@
 import { btn, flash, h, kv, panel, table } from "../dom.js";
+import { saveFile, saveLargeFile } from "../download.js";
 import { fmtPos, fmtSize, fmtTime } from "../format.js";
 import { actionRunner } from "../router.js";
-import { api } from "../session.js";
+import { api, readableFiles } from "../session.js";
 import { MISSION_ROLES, missionPath, roleName } from "./missionroles.js";
 
 async function missionSharePanel(base, m, note) {
@@ -82,7 +83,7 @@ export async function pageMission(name) {
   const back = h("p", { class: "back" }, h("a", { href: "#/missions" }, "All missions"));
   const act = actionRunner(note);
 
-  const files = canWrite ? await api("GET", "/api/files").catch(() => []) : [];
+  const files = canWrite ? await readableFiles() : [];
 
   return h(
     "div",
@@ -123,15 +124,11 @@ function missionSummaryPanel({ base, mission, mine, isOwner, act }) {
         "p",
         { class: "actions" },
         btn("Download as data package", {
-          onclick: () => {
-            location.href = base + "/archive";
-          },
+          onclick: () => saveLargeFile(base + "/archive"),
         }),
         " ",
         btn("Export KML", {
-          onclick: () => {
-            location.href = base + "/kml";
-          },
+          onclick: () => saveFile(base + "/kml"),
         }),
         " ",
         isOwner

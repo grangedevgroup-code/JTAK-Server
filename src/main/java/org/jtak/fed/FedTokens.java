@@ -1,20 +1,19 @@
 package org.jtak.fed;
 
+import org.jtak.util.Digests;
 import org.jtak.util.Json;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /** Signs and checks the JWTs that let a federate connect with a token instead of a client certificate. */
 public final class FedTokens {
@@ -42,13 +41,7 @@ public final class FedTokens {
     }
 
     private byte[] mac(String body) {
-        try {
-            Mac m = Mac.getInstance("HmacSHA256");
-            m.init(new SecretKeySpec(key, "HmacSHA256"));
-            return m.doFinal(body.getBytes(StandardCharsets.US_ASCII));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);
-        }
+        return Digests.hmacSha256(key, body.getBytes(StandardCharsets.US_ASCII));
     }
 
     /** Signs a token for this federate name, fingerprint and CA, expiring at the given epoch second or never when 0. */
@@ -117,12 +110,15 @@ public final class FedTokens {
 
     /** True when the token belongs to a token federate or to a CA that allows token sign-in. */
     public static boolean allowed(Map<String, Object> cfg, Map<String, Object> claims) {
-        Map<String, Object> f = FedConfig.federate(cfg, Json.str(claims, "fingerprint", ""), Json.str(claims, "name", ""));
-        if (f != null && Json.bool(f, "tokenFederate", false) && !Json.bool(f, "disabled", false)) {
+        Map<String, Object> f = Objects.requireNonNullElse(FedConfig.federate(cfg, Json.str(claims, "fingerprint", ""), Json.str(claims, "name", "")), Map.of());
+        if (Json.bool(f, "disabled", false)) {
+            return false;
+        }
+        if (Json.bool(f, "tokenFederate", false)) {
             long exp = Json.num(f, "tokenExpiration", 0);
             return exp <= 0 || Instant.now().getEpochSecond() < exp;
         }
-        Map<String, Object> ca = FedConfig.federateCa(cfg, Json.str(claims, "caFingerprint", ""));
-        return ca != null && Json.bool(ca, "allowTokenAuth", false);
+        Map<String, Object> ca = Objects.requireNonNullElse(FedConfig.federateCa(cfg, Json.str(claims, "caFingerprint", "")), Map.of());
+        return Json.bool(ca, "allowTokenAuth", false);
     }
 }

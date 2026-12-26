@@ -2,18 +2,24 @@ package org.jtak.api;
 
 import org.jtak.Config;
 import org.jtak.cot.CotEvent;
+import org.jtak.http.Response;
+import org.jtak.store.Files;
 import org.jtak.util.Xml;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -24,8 +30,15 @@ public final class Packages {
     private Packages() {
     }
 
-    /** One file inside a zip. */
-    public record Entry(String name, byte[] data) {
+    /** One file inside a zip, whose content is read when it is written. */
+    public record Entry(String name, Files.Content content) {
+        public Entry(String name, byte[] data) {
+            this(name, out -> out.write(data));
+        }
+
+        public Entry(String name, Path file) {
+            this(name, out -> java.nio.file.Files.copy(file, out));
+        }
     }
 
     /** One preference with its Java class name as ATAK writes it. */
@@ -57,15 +70,25 @@ public final class Packages {
 
     public static byte[] zip(List<Entry> entries) throws IOException {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
-        try (ZipOutputStream z = new ZipOutputStream(o)) {
-            Set<String> used = new HashSet<>();
-            for (Entry e : entries) {
-                z.putNextEntry(new ZipEntry(freeName(e.name, used)));
-                z.write(e.data);
-                z.closeEntry();
-            }
-        }
+        writeZip(entries, o);
         return o.toByteArray();
+    }
+
+    /** Writes a zip without holding the files in memory. */
+    static void writeZip(List<Entry> entries, OutputStream out) throws IOException {
+        ZipOutputStream z = new ZipOutputStream(out);
+        Set<String> used = new HashSet<>();
+        for (Entry e : entries) {
+            z.putNextEntry(new ZipEntry(freeName(e.name, used)));
+            e.content.writeTo(z);
+            z.closeEntry();
+        }
+        z.finish();
+    }
+
+    /** A zip for a TAK client, which is told the length before the download. */
+    static Response download(List<Entry> entries) throws IOException {
+        return Response.measured("application/zip", out -> writeZip(entries, out));
     }
 
     public static String manifest(String uid, String name, boolean onReceiveDelete, List<String> entries) {
@@ -110,44 +133,82 @@ public final class Packages {
         return b.toString().getBytes(StandardCharsets.US_ASCII);
     }
 
-    /** What a connection package should contain. */
-    public enum Kind { TCP, ENROLL, CERT }
+    // ATAK deletes each certificate file as it imports it. The settings for one connection and those for the whole app
+    // therefore name separate copies, or the connection gets no certificate of its own.
+    private static final String APP_WIDE = "default-";
+    private static final int SHORT_ID_CHARS = 6;
+
+    /** The web API and enrollment ports, usual ones too because ATAK keeps the ports of the last server it was given. */
+    private static List<Pref> apiPorts(Config cfg) {
+        List<Pref> out = new ArrayList<>();
+        addPort(out, "apiSecureServerPort", cfg.httpsPort);
+        addPort(out, "apiUnsecureServerPort", cfg.httpPort);
+        addPort(out, "apiCertEnrollmentPort", cfg.enrollPort);
+        return out;
+    }
+
+    private static void addPort(List<Pref> out, String key, int port) {
+        if (port > 0) {
+            out.add(Pref.str(key, Integer.toString(port)));
+        }
+    }
+
+    /** What a connection package signs in with, which is a password, a password that gets a certificate, or a certificate. */
+    public enum Kind {
+        TCP, ENROLL, CERT;
+
+        /** The kind with this name in an address or a setting, or null. */
+        static Kind of(String id) {
+            return Stream.of(values()).filter(kind -> kind.id().equals(id)).findFirst().orElse(null);
+        }
+
+        String id() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    // The start of the server's id, which keeps the files of several servers apart.
+    private static String shortId(Config cfg) {
+        return cfg.nodeId.substring(0, Math.min(SHORT_ID_CHARS, cfg.nodeId.length()));
+    }
 
     /** Builds a connection data package that ATAK and WinTAK import from the data package menu. */
     public static byte[] connection(Config cfg, Kind kind, String host, String user, byte[] trustStore,
                                     byte[] clientP12) throws IOException {
-        String sid = cfg.nodeId.length() > 6 ? cfg.nodeId.substring(0, 6) : cfg.nodeId;
+        String sid = shortId(cfg);
         String trustName = "truststore-" + sid + ".p12";
         List<Pref> streams = new ArrayList<>(List.of(Pref.integer("count", 1), Pref.str("description0", cfg.name),
                 Pref.bool("enabled0", true)));
         List<Pref> app = new ArrayList<>(List.of(Pref.bool("displayServerConnectionWidget", true)));
+        app.addAll(apiPorts(cfg));
         List<Entry> files = new ArrayList<>();
-        switch (kind) {
-            case TCP -> streams.add(Pref.str("connectString0", host + ":" + cfg.tcpPort + ":tcp"));
-            case ENROLL, CERT -> {
-                streams.add(Pref.str("connectString0", host + ":" + cfg.tlsPort + ":ssl"));
-                streams.add(Pref.str("caLocation0", "cert/" + trustName));
-                streams.add(Pref.str("caPassword0", cfg.certPassword));
-                app.add(Pref.str("caLocation", "cert/" + trustName));
-                app.add(Pref.str("caPassword", cfg.certPassword));
-                files.add(new Entry("certs/" + trustName, trustStore));
-                if (kind == Kind.ENROLL) {
-                    streams.add(Pref.bool("enrollForCertificateWithTrust0", true));
-                    streams.add(Pref.bool("useAuth0", true));
-                    streams.add(Pref.str("cacheCreds0", "Cache credentials"));
-                    if (user != null && !user.isEmpty()) {
-                        streams.add(Pref.str("username0", user));
-                    }
-                } else {
-                    String userFile = user.replaceAll("[^A-Za-z0-9._-]", "_") + "-" + sid + ".p12";
-                    streams.add(Pref.str("certificateLocation0", "cert/" + userFile));
-                    streams.add(Pref.str("clientPassword0", cfg.certPassword));
-                    app.add(Pref.str("certificateLocation", "cert/" + userFile));
-                    app.add(Pref.str("clientPassword", cfg.certPassword));
-                    files.add(new Entry("certs/" + userFile, clientP12));
-                }
+        if (kind == Kind.TCP) {
+            streams.add(Pref.str("connectString0", host + ":" + cfg.tcpPort + ":tcp"));
+        } else {
+            streams.add(Pref.str("connectString0", host + ":" + cfg.tlsPort + ":ssl"));
+            streams.add(Pref.str("caLocation0", "cert/" + trustName));
+            streams.add(Pref.str("caPassword0", cfg.certPassword));
+            app.add(Pref.str("caLocation", "cert/" + APP_WIDE + trustName));
+            app.add(Pref.str("caPassword", cfg.certPassword));
+            files.add(new Entry("certs/" + trustName, trustStore));
+            files.add(new Entry("certs/" + APP_WIDE + trustName, trustStore));
+        }
+        if (kind == Kind.ENROLL) {
+            streams.add(Pref.bool("enrollForCertificateWithTrust0", true));
+            streams.add(Pref.bool("useAuth0", true));
+            streams.add(Pref.str("cacheCreds0", "Cache credentials"));
+            if (!user.isEmpty()) {
+                streams.add(Pref.str("username0", user));
             }
-            default -> throw new IllegalArgumentException("unknown package kind");
+        }
+        if (kind == Kind.CERT) {
+            String userFile = user.replaceAll("[^A-Za-z0-9._-]", "_") + "-" + sid + ".p12";
+            streams.add(Pref.str("certificateLocation0", "cert/" + userFile));
+            streams.add(Pref.str("clientPassword0", cfg.certPassword));
+            app.add(Pref.str("certificateLocation", "cert/" + APP_WIDE + userFile));
+            app.add(Pref.str("clientPassword", cfg.certPassword));
+            files.add(new Entry("certs/" + userFile, clientP12));
+            files.add(new Entry("certs/" + APP_WIDE + userFile, clientP12));
         }
         Map<String, List<Pref>> sections = new LinkedHashMap<>();
         sections.put("cot_streams", streams);
@@ -156,7 +217,7 @@ public final class Packages {
         entries.add(new Entry("certs/jtak-" + sid + ".pref", asciiXml(prefs(sections))));
         entries.addAll(files);
         List<String> names = entries.stream().map(Entry::name).toList();
-        String title = user == null || user.isEmpty() ? cfg.name : cfg.name + " - " + user;
+        String title = user.isEmpty() ? cfg.name : cfg.name + " - " + user;
         List<Entry> all = new ArrayList<>();
         all.add(new Entry("MANIFEST/manifest.xml",
                 manifest(CotEvent.newUid(), title, true, names).getBytes(StandardCharsets.UTF_8)));
@@ -164,21 +225,20 @@ public final class Packages {
         return zip(all);
     }
 
-    /** Builds the profile ATAK downloads right after enrollment or on connect. */
-    public static byte[] profile(Config cfg, boolean enrollment, byte[] trustStore, List<Pref> extra)
-            throws IOException {
+    /** The profile ATAK downloads right after enrollment or on connect. */
+    public static List<Entry> profile(Config cfg, boolean enrollment, byte[] trustStore, List<Pref> extra) {
         return profile(cfg, enrollment, trustStore, extra, List.of());
     }
 
-    /** Builds a profile package with extra files from device profiles added after the built-in ones. */
-    public static byte[] profile(Config cfg, boolean enrollment, byte[] trustStore, List<Pref> extra,
-            List<Entry> files) throws IOException {
-        String sid = cfg.nodeId.length() > 6 ? cfg.nodeId.substring(0, 6) : cfg.nodeId;
+    /** A profile package with extra files from device profiles added after the built-in ones. */
+    public static List<Entry> profile(Config cfg, boolean enrollment, byte[] trustStore, List<Pref> extra, List<Entry> files) {
+        String sid = shortId(cfg);
         String folder = "profile-" + sid;
         String trustPath = folder + "/truststore-" + sid + ".p12";
         List<Pref> app = new ArrayList<>(List.of(
                 Pref.bool("deviceProfileEnableOnConnect", true),
                 Pref.bool("repoStartupSync", true)));
+        app.addAll(apiPorts(cfg));
         app.addAll(extra);
         Map<String, List<Pref>> sections = new LinkedHashMap<>();
         sections.put("com.atakmap.app_preferences", app);
@@ -196,7 +256,7 @@ public final class Packages {
         all.add(new Entry("MANIFEST/manifest.xml",
                 manifest(CotEvent.newUid(), cfg.name + label, true, names).getBytes(StandardCharsets.UTF_8)));
         all.addAll(entries);
-        return zip(all);
+        return all;
     }
 
     /** The tak:// link ATAK opens to enroll with a user name and password or token. */
@@ -212,6 +272,6 @@ public final class Packages {
     }
 
     private static String enc(String s) {
-        return URLEncoder.encode(s == null ? "" : s, StandardCharsets.UTF_8);
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 }

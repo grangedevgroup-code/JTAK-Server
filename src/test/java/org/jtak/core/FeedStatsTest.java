@@ -2,6 +2,7 @@ package org.jtak.core;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jtak.cot.CotEvent;
@@ -65,5 +66,57 @@ class FeedStatsTest {
         }
         assertEquals(Inputs.SYNC_LIMIT, stats.cached().size());
         assertTrue(stats.cached().stream().anyMatch(m -> m.event.uid.equals("new")), "an event that is still good was dropped for a newer one");
+    }
+
+    @Test
+    void theRateIsMeasuredFromTheFirstEventToTheLast() throws Exception {
+        event("a", 1, 1, later());
+        assertFalse(stats.json("feed").containsKey("dataFeedMsgAvgRatePerSec"));
+        Thread.sleep(20);
+        event("b", 1, 1, later());
+        double rate = (Double) stats.json("feed").get("dataFeedMsgAvgRatePerSec");
+        assertTrue(rate > 0 && rate <= 100, rate + " events a second");
+        assertEquals(rate * EVENT_BYTES, (Double) stats.json("feed").get("dataFeedMsgAvgBytesPerSec"), 0.001);
+    }
+
+    @Test
+    void aFullFeedOfCurrentEventsTakesNoNewOnes() {
+        for (int i = 0; i < Inputs.SYNC_LIMIT; i++) {
+            event("current-" + i, 1, 1, later());
+        }
+        event("one-too-many", 1, 1, later());
+        event("current-1", 2, 2, later());
+        assertEquals(Inputs.SYNC_LIMIT, stats.cached().size());
+        assertTrue(stats.cached().stream().noneMatch(m -> m.event.uid.equals("one-too-many")));
+        assertTrue(stats.cached().stream().anyMatch(m -> m.event.uid.equals("current-1") && m.event.lat == 2));
+    }
+
+    @Test
+    void aFeedThatIsNotSyncedKeepsNoEvents() {
+        stats.record(new Message(CotEvent.create("a", "a-f-G", 60), null, Set.of()), EVENT_BYTES, false);
+        assertEquals(1L, stats.json("feed").get("dataFeedMsgCount"));
+        assertEquals(List.of(), List.copyOf(stats.cached()));
+    }
+
+    @Test
+    void placesOnTheEquatorAndAtGreenwichCount() {
+        event("a", 0, 5, later());
+        event("b", 6, 0, later());
+        assertEquals(Map.of("minLat", 0.0, "maxLat", 6.0, "minLon", 0.0, "maxLon", 5.0), stats.json("feed").get("bbox"));
+    }
+
+    @Test
+    void eventsAreKeptForAnHourAndTypesUpToALimit() {
+        Instant start = Instant.now();
+        stats.clock = java.time.InstantSource.fixed(start);
+        event("a", 1, 1, start.plus(Duration.ofDays(1)));
+        stats.clock = java.time.InstantSource.fixed(start.plus(Duration.ofHours(1)));
+        assertEquals(1, stats.cached().size());
+        stats.clock = java.time.InstantSource.fixed(start.plus(Duration.ofHours(1)).plusMillis(1));
+        assertEquals(0, stats.cached().size());
+        for (int i = 0; i <= Inputs.MAX_TYPES; i++) {
+            stats.record(new Message(CotEvent.create("t", "a-f-" + i, 60), null, Set.of()), EVENT_BYTES, false);
+        }
+        assertEquals(Inputs.MAX_TYPES, ((List<?>) stats.json("feed").get("dataFeedCotTypes")).size());
     }
 }

@@ -76,6 +76,9 @@ class DataApiTest {
         live.expect(200, BLUE, "POST", "/api/cot", withDetail("PIC-TEXT", "<image>" + Base64.getEncoder().encodeToString("hello there".getBytes()) + "</image>"));
         live.until(BLUE, "/api/cot/history?uid=PIC-TEXT", "PIC-TEXT");
         live.expect(404, BLUE, "GET", "/api/cot/PIC-TEXT/image", null);
+        live.expect(200, BLUE, "POST", "/api/cot", withDetail("PIC-EMPTY", "<image/>"));
+        live.until(BLUE, "/api/cot/history?uid=PIC-EMPTY", "PIC-EMPTY");
+        live.expect(404, BLUE, "GET", "/api/cot/PIC-EMPTY/image", null);
     }
 
     @Test
@@ -88,6 +91,10 @@ class DataApiTest {
         live.expect(204, ADMIN, "DELETE", "/api/repeated/MARK", null);
         live.expect(404, ADMIN, "DELETE", "/api/repeated/MARK", null);
         try (ServerTest.TakClient bea = live.device(BLUE, "D-1", "BEA")) {
+            assertEquals("D-1", ServerTest.waitFor(() -> live.server.broker.latest("D-1") == null ? "" : "D-1", "D-1", WAIT_MILLIS));
+            live.expect(200, ADMIN, "POST", "/api/repeated/D-1", "", "D-1");
+            live.expect(204, ADMIN, "DELETE", "/api/repeated/D-1", null);
+            assertTrue(bea.next("t-x-d-d", WAIT_MILLIS).toXmlString().contains("uid=\"D-1\""));
             live.expect(200, BLUE, "DELETE", "/api/cot/MARK", null, "true");
             assertTrue(bea.next("t-x-d-d", WAIT_MILLIS).toXmlString().contains("uid=\"MARK\""));
             live.expect(200, BLUE, "DELETE", "/api/cot/NEVER", null, "true");
@@ -102,6 +109,8 @@ class DataApiTest {
         live.expect(404, ADMIN, "POST", "/api/users/nobody/revoke", "", "no such user");
         live.expect(404, ADMIN, "POST", "/api/certs/00ff/revoke", "", "no such certificate");
         live.expect(400, ADMIN, "PUT", "/api/users/chief", "{\"admin\":false}", "you cannot remove your own administrator access");
+        live.expect(400, ADMIN, "PUT", "/api/users/CHIEF%20", "{\"admin\":false}", "you cannot remove your own administrator access");
+        live.expect(400, ADMIN, "PUT", "/api/users/chief", "{\"disabled\":true}", "you cannot disable your own account");
         live.expect(400, ADMIN, "PUT", "/api/users/blair", "{\"password\":\"short\"}", "error");
         live.expect(200, ADMIN, "PUT", "/api/users/blair", "{\"inGroups\":[\"Blue\"],\"out\":[\"Blue\",\"Red\"]}", "\"in\":[\"Blue\"]", "\"out\":[\"Blue\",\"Red\"]");
         live.expect(200, ADMIN, "PUT", "/api/users/blair", "{\"groups\":[\"Blue\"]}", "\"out\":[\"Blue\"]");
@@ -154,5 +163,35 @@ class DataApiTest {
             assertTrue(one.next("b-f-t-r", WAIT_MILLIS).toXmlString().contains("name=\"plan\""));
         }
         live.expect(401, NOBODY, "GET", file + "/download", null);
+    }
+
+    @Test
+    void severalEventsInOneElementAreAllPublished() throws Exception {
+        String wrapped = "<?xml version='1.0'?><events>" + withDetail("WRAP-1", "").replaceFirst("<\\?xml[^>]*>", "") + withDetail("WRAP-2", "").replaceFirst("<\\?xml[^>]*>", "") + "</events>";
+        live.expect(200, BLUE, "POST", "/api/cot", wrapped, "\"published\":2", "WRAP-1", "WRAP-2");
+        String odd = withDetail("ODDER", "<track course='-1' speed='1000000'/><remarks> </remarks><link relation='p-p' uid=''/><link relation='x' uid='Y'/>");
+        live.expect(200, BLUE, "POST", "/api/cot", odd, "ODDER");
+        live.until(BLUE, "/api/cot/history?uid=ODDER", "ODDER");
+        live.get(BLUE, "/api/cot/history?uid=ODDER&xml=yes", "!course", "!speed", "!remarks", "!parent", "!xml");
+        live.get(BLUE, "/api/cot/history?uid=ODDER&xml=1", "\"xml\"");
+        live.expect(200, ADMIN, "POST", "/api/cot?groups=Blue", withDetail("INGROUP", ""), "INGROUP");
+        live.expect(200, BLUE, "POST", "/api/cot?groups=Blue", withDetail("OWNGROUP", ""), "OWNGROUP");
+    }
+
+    @Test
+    void onlyCurrentObjectsAreRepeated() throws Exception {
+        org.jtak.cot.CotEvent over = org.jtak.cot.CotEvent.create("OVER-1", "a-n-G", 600);
+        over.stale = java.time.Instant.parse("2020-01-01T00:00:00Z");
+        live.server.history.record(new org.jtak.core.Message(over, null, java.util.Set.of("Blue")));
+        live.until(BLUE, "/api/cot/history?uid=OVER-1&start=2019-01-01T00:00:00Z", "OVER-1");
+        for (String uid : List.of("OVER-1", "NEVER-SEEN")) {
+            live.expect(404, ADMIN, "POST", "/api/repeated/" + uid, "", "no current object");
+        }
+        live.expect(404, ADMIN, "GET", "/api/users/nobody-here", null, "no such user");
+        live.expect(200, BLUE, "POST", "/api/files?name=ready.zip&keywords=missionpackage", "zip", "[\"missionpackage\"]");
+        live.expect(404, BLUE, "GET", "/api/files/none/download", null, "file not found");
+        String uid = fileUid(BLUE, "name=lost.txt");
+        java.nio.file.Files.delete(live.server.files.blob(Json.str(live.server.files.get(uid), "hash", "")));
+        live.expect(404, BLUE, "GET", "/api/files/" + uid + "/download", null, "file not found");
     }
 }

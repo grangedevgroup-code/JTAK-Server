@@ -13,7 +13,11 @@ import org.jtak.http.Router;
 import org.jtak.http.WebSocket;
 import org.jtak.store.Collection;
 import org.jtak.util.Apk;
+import org.jtak.util.Digests;
+import org.jtak.util.HeaderText;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
+import org.jtak.util.WebCalls;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -45,6 +49,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -66,9 +71,15 @@ final class PluginRoutes {
             + "with the jtak plugin command or by editing plugins.json in the data folder";
     private static final Set<String> HOP = Set.of("connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
             "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length", "expect");
+    // Headers with secrets of the caller, or with what only this server may say about the caller.
+    private static final Set<String> KEPT_BACK = Set.of("cookie", "authorization", "x-csrf-token", "forwarded", "x-real-ip");
+    private static final List<String> CALLER_PREFIXES = List.of("x-jtak-", "x-golangtakserver-", "x-forwarded-", "sec-websocket");
+
+    // Every PNG picture starts with this many fixed bytes.
+    private static final int PNG_MARK_BYTES = 8;
 
     private final Api api;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
+    private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER).build();
     private final Interceptors interceptors = new Interceptors();
     private Collection repo;
@@ -81,7 +92,7 @@ final class PluginRoutes {
         return api.server.plugins;
     }
 
-    private synchronized Collection repo() throws IOException {
+    private synchronized Collection repo() {
         if (repo == null) {
             repo = api.server.store("atak-plugins.jsonl");
         }
@@ -184,10 +195,8 @@ final class PluginRoutes {
     /** Running JTAK plugins that host official TAK Server plugins. */
     private List<ServerPlugins.Def> pluginHosts() {
         List<ServerPlugins.Def> out = new ArrayList<>();
-        for (String n : plugins().names()) {
-            ServerPlugins.Def d = plugins().def(n);
-            if (d != null && plugins().enabled(d) && Json.bool(plugins().manifest(d), "takPluginHost", false)
-                    && !plugins().httpAddr(n).isEmpty()) {
+        for (ServerPlugins.Def d : plugins().defs()) {
+            if (plugins().enabled(d) && Json.bool(plugins().manifest(d), "takPluginHost", false) && !plugins().httpAddr(d.name()).isEmpty()) {
                 out.add(d);
             }
         }
@@ -204,15 +213,10 @@ final class PluginRoutes {
         if (admin) {
             b.header("X-JTAK-Admin", "true");
         }
-        try {
-            return HOST_HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted", e);
-        }
+        return WebCalls.text(HOST_HTTP, b.build());
     }
 
-    private static final HttpClient HOST_HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private static final HttpClient HOST_HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build();
 
     /** The official plugins a plugin host reports, in the plugin manager's format. */
     private List<Map<String, Object>> hostedPlugins(ServerPlugins.Def host) {
@@ -265,7 +269,7 @@ final class PluginRoutes {
                 HttpResponse<String> r = hostCall(d, "POST", "/official/toggle?status=" + on + "&name="
                         + URLEncoder.encode(name, StandardCharsets.UTF_8), true);
                 found |= r.statusCode() == 200;
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 LOG.finest("plugin host " + d.name() + " did not answer");
             }
         }
@@ -277,13 +281,11 @@ final class PluginRoutes {
 
     // True when a path has a dot folder, also when its dots or slashes are percent encoded any number of times.
     static boolean leavesFolder(String path) {
-        String p = path;
-        for (int i = 0; i <= path.length() && p.contains("%"); i++) {
-            String next = p.replaceAll("(?i)%25", "%").replaceAll("(?i)%2e", ".").replaceAll("(?i)%2f", "/").replaceAll("(?i)%5c", "/");
-            if (next.equals(p)) {
-                break;
-            }
+        String p = "";
+        String next = path;
+        while (!next.equals(p)) {
             p = next;
+            next = p.replaceAll("(?i)%25", "%").replaceAll("(?i)%2e", ".").replaceAll("(?i)%2f", "/").replaceAll("(?i)%5c", "/");
         }
         return List.of(p.replace('\\', '/').split("/")).stream().anyMatch(s -> s.equals(".") || s.equals(".."));
     }
@@ -312,14 +314,13 @@ final class PluginRoutes {
         if (addr.isEmpty()) {
             return Response.json(503, Json.map("error", "the plugin is not running"));
         }
-        String uri = "http://" + addr + "/" + rest + (q.rawQuery == null || q.rawQuery.isEmpty() ? "" : "?" + q.rawQuery);
+        String uri = "http://" + addr + "/" + rest + (q.rawQuery.isEmpty() ? "" : "?" + q.rawQuery);
         HttpRequest.Builder b =
                 HttpRequest.newBuilder(URI.create(uri))
                         .timeout(Duration.ofSeconds(UPLOAD_TIMEOUT_SECONDS));
         for (Map.Entry<String, String> h : q.headers().entrySet()) {
             String k = h.getKey();
-            if (HOP.contains(k) || k.equals("cookie") || k.equals("authorization") || k.equals("x-csrf-token")
-                    || k.startsWith("x-jtak-") || k.startsWith("x-golangtakserver-") || k.startsWith("sec-websocket")) {
+            if (HOP.contains(k) || KEPT_BACK.contains(k) || CALLER_PREFIXES.stream().anyMatch(k::startsWith)) {
                 continue;
             }
             try {
@@ -332,10 +333,11 @@ final class PluginRoutes {
         b.header("X-JTAK-Base", base).header("X-GolangTAKServer-Base", base);
         b.header("X-Forwarded-For", q.remote).header("X-Forwarded-Proto", q.secure ? "https" : "http");
         Identity id = Api.who(q);
-        if (id != null && !id.anonymous()) {
-            String groups = String.join(",", id.inGroups());
+        if (id != null) {
+            String user = HeaderText.encode(id.name(), "");
+            String groups = id.inGroups().stream().map(g -> HeaderText.encode(g, ",")).collect(Collectors.joining(","));
             for (String p : List.of("X-JTAK-", "X-GolangTAKServer-")) {
-                b.header(p + "User", id.name()).header(p + "Admin", String.valueOf(id.admin())).header(p + "Groups", groups);
+                b.header(p + "User", user).header(p + "Admin", String.valueOf(id.admin())).header(p + "Groups", groups);
             }
         }
         boolean hasBody = !q.method.equals("GET") && !q.method.equals("HEAD") && !q.method.equals("DELETE");
@@ -353,7 +355,7 @@ final class PluginRoutes {
         Response out = new Response(resp.statusCode());
         resp.headers().map().forEach((k, v) -> {
             String lk = k.toLowerCase(Locale.ROOT);
-            if (!HOP.contains(lk) && !lk.equals("set-cookie") && !lk.equals(":status") && !v.isEmpty()) {
+            if (!HOP.contains(lk) && !lk.equals("set-cookie")) {
                 out.header(k, String.join(", ", v));
             }
         });
@@ -371,9 +373,8 @@ final class PluginRoutes {
 
     private Response intercept(Request q) {
         Identity id = Api.who(q);
-        boolean plugin = id.name().startsWith("plugin-") && plugins().exists(id.name().substring(7))
-                && id.name().equalsIgnoreCase(ServerPlugins.user(id.name().substring(7)))
-                && "token".equals(id.via());
+        String accounts = ServerPlugins.user("");
+        boolean plugin = id.name().startsWith(accounts) && plugins().exists(id.name().substring(accounts.length())) && "token".equals(id.via());
         if (!id.admin() && !plugin) {
             return Response.json(403, Json.map("error", "only server plugins and administrators can intercept messages"));
         }
@@ -475,13 +476,9 @@ final class PluginRoutes {
                 CompletableFuture<Map<String, Object>> f = new CompletableFuture<>();
                 i.pending.put(id, f);
                 try {
-                    List<String> groups =
-                            from == null || from.identity() == null
-                                    ? List.of()
-                                    : new ArrayList<>(from.identity().inGroups());
                     i.ws.sendText(Json.write(Json.map("id", id, "xml", cur.toXmlString(), "type", cur.type,
-                            "uid", cur.uid, "source", from == null || from.uid == null ? "" : from.uid, "groups", groups)));
-                    Map<String, Object> v = f.get(i.timeout, TimeUnit.MILLISECONDS);
+                            "uid", cur.uid, "source", from.uid, "groups", new ArrayList<>(from.identity().inGroups()))));
+                    Map<String, Object> v = Interruptible.answer(f, i.timeout, TimeUnit.MILLISECONDS);
                     String action = Json.str(v, "action", "").toLowerCase(Locale.ROOT);
                     if (action.equals("drop")) {
                         return null;
@@ -493,10 +490,7 @@ final class PluginRoutes {
                             LOG.warning("interceptor " + i.name + " returned invalid CoT; keeping the original");
                         }
                     }
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    return cur;
-                } catch (Exception ex) {
+                } catch (IOException | java.util.concurrent.TimeoutException ex) {
                     LOG.finest("interceptor " + i.name + " did not answer in time");
                 } finally {
                     i.pending.remove(id);
@@ -531,7 +525,7 @@ final class PluginRoutes {
                 throw new HttpException(400, "bad atakVersion");
             }
             Files.move(tmp, repoDir().resolve(hash + ".apk"), StandardCopyOption.REPLACE_EXISTING);
-            if (meta.icon() != null && meta.icon().length > 8) {
+            if (meta.icon() != null && meta.icon().length > PNG_MARK_BYTES) {
                 Files.write(repoDir().resolve(hash + ".png"), meta.icon());
             }
             String id = UUID.randomUUID().toString();
@@ -563,7 +557,7 @@ final class PluginRoutes {
     }
 
     private Received receive(InputStream source, Path target) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        MessageDigest md = Digests.sha256();
         long total = 0;
         long limit = (long) api.config().maxUploadMB << 20;
         try (InputStream in = new DigestInputStream(source, md); OutputStream os = Files.newOutputStream(target)) {
@@ -610,7 +604,7 @@ final class PluginRoutes {
 
     private static String first(String... v) {
         for (String s : v) {
-            if (s != null && !s.isBlank()) {
+            if (!s.isBlank()) {
                 return s.strip();
             }
         }
@@ -745,7 +739,7 @@ final class PluginRoutes {
             }
             Path p = repoDir().resolve(Json.str(m, "hash", "") + ".apk");
             if (Files.exists(p)) {
-                out.add(new Packages.Entry("apks/" + Json.str(m, "file", "plugin.apk"), Files.readAllBytes(p)));
+                out.add(new Packages.Entry("apks/" + Json.str(m, "file", "plugin.apk"), p));
             }
         }
         return out;

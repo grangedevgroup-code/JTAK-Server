@@ -1,10 +1,6 @@
 package org.jtak;
 
-import org.jtak.cot.CotEvent;
-import org.jtak.net.Tls;
-import org.jtak.pki.CertAuthority;
-import org.jtak.util.Json;
-
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -16,9 +12,12 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
-
 import javax.net.ssl.SSLSocket;
+import org.jtak.auth.Tokens;
+import org.jtak.cot.CotEvent;
+import org.jtak.net.Tls;
+import org.jtak.pki.CertAuthority;
+import org.jtak.util.Json;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -36,7 +35,17 @@ final class LiveServer implements AutoCloseable {
     final Config config = new Config();
     private final HttpClient http = HttpClient.newHttpClient();
 
-    LiveServer(Consumer<Config> change) throws Exception {
+    /** A change to the settings before the server starts. */
+    @FunctionalInterface
+    interface Settings {
+        void change(Config config) throws IOException;
+    }
+
+    LiveServer(Settings change) throws Exception {
+        this("test", change);
+    }
+
+    LiveServer(String version, Settings change) throws Exception {
         System.setProperty("jtak.localAgent", "false");
         dir = Files.createTempDirectory("jtak-live");
         config.bind = "127.0.0.1";
@@ -48,9 +57,9 @@ final class LiveServer implements AutoCloseable {
         config.httpsPort = ServerTest.freePort();
         config.enrollPort = ServerTest.freePort();
         config.historyDays = 1;
-        change.accept(config);
+        change.change(config);
         config.save(dir.resolve("config.json"));
-        server = new Server(dir, "test");
+        server = new Server(dir, version);
         addUser(ADMIN, true, "Blue");
         addUser(BLUE, false, "Blue");
         addUser(RED, false, "Red");
@@ -71,12 +80,25 @@ final class LiveServer implements AutoCloseable {
         HttpRequest.BodyPublisher content = body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body);
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + config.httpPort + path)).method(method, content);
         if (!who.isEmpty()) {
-            b.header("Authorization", ServerTest.basic(who, PASSWORD));
+            b.header("Authorization", signIn(who));
         }
         if (body != null) {
             b.header("Content-Type", "application/json");
         }
         return http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    // The sign-in header for a user name, one of the server's own tokens or a whole header value.
+    private static String signIn(String who) {
+        if (who.startsWith("Bearer ")) {
+            return who;
+        }
+        return who.startsWith(Tokens.PREFIX) ? "Bearer " + who : ServerTest.basic(who, PASSWORD);
+    }
+
+    /** Signs a user in with a token, which spares a test with many requests a password check for each. */
+    String token(String user) throws Exception {
+        return server.tokens.create(user, "test", 1).token();
     }
 
     /** Sends a request, checks the status and every expected part of the answer, and returns the answer. */
@@ -109,14 +131,19 @@ final class LiveServer implements AutoCloseable {
         return ServerTest.unzip(r.body());
     }
 
-    /** Connects a device over TLS as a user and reports its position. */
-    ServerTest.TakClient device(String user, String uid, String callsign) throws Exception {
+    /** Connects a device over TLS as a user without saying which device it is. */
+    ServerTest.TakClient connect(String user) throws Exception {
         CertAuthority.Issued own = server.ca.issueClient(user, Duration.ofDays(1));
-        server.directory.recordCert(own.cert(), user, uid, "test");
+        server.directory.recordCert(own.cert(), user, "", "test");
         SSLSocket s = (SSLSocket) Tls.context(own.key(), new X509Certificate[] {own.cert()}, List.of(server.ca.cert()))
                 .getSocketFactory().createSocket("127.0.0.1", config.tlsPort);
         s.startHandshake();
-        ServerTest.TakClient c = new ServerTest.TakClient(s);
+        return new ServerTest.TakClient(s);
+    }
+
+    /** Connects a device over TLS as a user and reports its position. */
+    ServerTest.TakClient device(String user, String uid, String callsign) throws Exception {
+        ServerTest.TakClient c = connect(user);
         c.send(ServerTest.sa(uid, callsign));
         assertEquals("yes", ServerTest.waitFor(() -> server.broker.byUid(uid) == null ? "no" : "yes", "yes", 10_000), callsign + " did not connect");
         return c;

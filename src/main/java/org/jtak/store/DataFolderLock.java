@@ -1,5 +1,7 @@
 package org.jtak.store;
 
+import org.jtak.util.PrivateFiles;
+
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -7,8 +9,6 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.nio.file.attribute.UserPrincipal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.logging.Level;
@@ -45,19 +45,19 @@ public final class DataFolderLock implements AutoCloseable {
         boolean created = !Files.exists(file);
         FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         if (created) {
-            shareWithFolderOwner(dataDir, file);
+            PrivateFiles.shareWithOwner(dataDir, file, "rw-rw----");
         }
-        FileLock lock;
+        FileLock lock = null;
         try {
             lock = channel.tryLock();
         } catch (OverlappingFileLockException e) {
-            lock = null;
-        } catch (IOException e) {
-            channel.close();
-            throw e;
+            LOG.log(Level.FINEST, "another server in this process holds " + file, e);
+        } finally {
+            if (lock == null) {
+                channel.close();
+            }
         }
         if (lock == null) {
-            channel.close();
             throw new InUseException(dataDir);
         }
         return new DataFolderLock(channel, lock);
@@ -84,19 +84,6 @@ public final class DataFolderLock implements AutoCloseable {
             return probe.lock.isValid();
         } catch (IOException e) {
             return false;
-        }
-    }
-
-    // Gives the lock file to the folder's owner so the service account can still lock it after root created it.
-    private static void shareWithFolderOwner(Path dataDir, Path file) {
-        try {
-            UserPrincipal owner = Files.getOwner(dataDir);
-            if (!owner.equals(Files.getOwner(file))) {
-                Files.setOwner(file, owner);
-            }
-            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-rw----"));
-        } catch (UnsupportedOperationException | IOException e) {
-            LOG.log(Level.FINE, "could not hand the lock file " + file + " to the data folder owner", e);
         }
     }
 

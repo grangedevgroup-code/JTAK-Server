@@ -145,7 +145,7 @@ public final class Hpack {
             {"www-authenticate", ""},
     };
 
-    private static final int[] TREE = buildTree();
+    static final int[] TREE = buildTree();
 
     /** A binary trie over the Huffman codes, two ints per node, leaves stored as minus symbol minus one. */
     private static int[] buildTree() {
@@ -191,8 +191,6 @@ public final class Hpack {
                     node = 0;
                     depth = 0;
                     allOnes = true;
-                } else if (v == 0) {
-                    throw new HpackException("bad Huffman code");
                 } else {
                     node = v;
                 }
@@ -293,7 +291,7 @@ public final class Hpack {
         }
 
         private void evict() {
-            while (size > maxSize && !dynamic.isEmpty()) {
+            while (size > maxSize) {
                 Field f = dynamic.removeLast();
                 size -= f.name.length() + f.value.length() + 32;
             }
@@ -328,7 +326,7 @@ public final class Hpack {
             }
             boolean huff = (b[pos] & 0x80) != 0;
             int len = integer(7);
-            if (len < 0 || len > end - pos) {
+            if (len > end - pos) {
                 throw new HpackException("string past the end of the block");
             }
             String s = huff ? huffmanDecode(b, pos, len) : new String(b, pos, len, StandardCharsets.ISO_8859_1);
