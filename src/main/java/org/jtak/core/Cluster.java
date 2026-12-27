@@ -846,7 +846,8 @@ public final class Cluster {
                     sock.abort();
                 }
             };
-            Thread watcher = Thread.ofVirtual().name("cluster-silence").start(Interruptible.loop(() -> endWhenSilent(target, lastHeard, incoming)));
+            String name = Json.str(peer, "name", Json.str(peer, "node", ""));
+            Thread watcher = Thread.ofVirtual().name("cluster-silence").start(Interruptible.loop(() -> endWhenSilent(name, lastHeard, incoming)));
             try {
                 run(wire, peer, target, incoming);
             } finally {
@@ -859,11 +860,11 @@ public final class Cluster {
     }
 
     // A network drops a connection without a word when a node gets a new address or a router forgets it.
-    private void endWhenSilent(String target, AtomicLong lastHeard, Incoming incoming) throws InterruptedException {
+    private void endWhenSilent(String name, AtomicLong lastHeard, Incoming incoming) throws InterruptedException {
         for (long left = waits.silence.toNanos(); left > 0; left = waits.silence.toNanos() - (System.nanoTime() - lastHeard.get())) {
             TimeUnit.NANOSECONDS.sleep(left);
         }
-        LOG.warning("cluster node " + target + " has said nothing for " + waits.silence.toSeconds() + " s, so its link is ended and made again");
+        LOG.warning("cluster node " + name + " has said nothing for " + waits.silence.toSeconds() + " s, so its link is ended and made again");
         incoming.end();
     }
 
