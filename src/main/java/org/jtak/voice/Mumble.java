@@ -159,7 +159,7 @@ public final class Mumble implements AutoCloseable {
 
         /** Sends a last message and disconnects, also when the client stopped reading. */
         void end(int type, byte[] payload) {
-            if (!Interruptible.inTime(Closing.GOODBYE_LIMIT, () -> sendNow(type, payload))) {
+            if (!Closing.farewell(() -> sendNow(type, payload))) {
                 LOG.fine("voice user " + name + " stopped reading and is cut off");
             }
             close();

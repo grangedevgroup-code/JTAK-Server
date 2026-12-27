@@ -664,7 +664,7 @@ public final class Http2 implements AutoCloseable {
 
     private void goAway(int code, String msg) {
         // A write that the other side never reads holds the lock until the connection is cut.
-        if (!Interruptible.inTime(Closing.GOODBYE_LIMIT, () -> sendGoAway(code))) {
+        if (!Closing.farewell(() -> sendGoAway(code))) {
             LOG.fine("the peer stopped reading, so its HTTP/2 connection is cut");
         }
         closeReason = msg;

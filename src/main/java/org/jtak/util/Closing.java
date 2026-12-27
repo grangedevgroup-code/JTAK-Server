@@ -2,8 +2,10 @@ package org.jtak.util;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -12,7 +14,7 @@ import javax.net.ssl.SSLSocket;
 /** Closes what is no longer needed and goes on when that fails. */
 public final class Closing {
     /** How long the last message of a connection may take before the connection is cut. */
-    public static final Duration GOODBYE_LIMIT = Duration.ofMillis(500);
+    private static final Duration GOODBYE_LIMIT = Duration.ofMillis(500);
     private static final Logger LOG = Logger.getLogger(Closing.class.getName());
 
     private Closing() {
@@ -37,11 +39,23 @@ public final class Closing {
         }
     }
 
+    /** Runs the last step of a connection to its end, also on a thread that was told to stop, and says whether it ended in time. */
+    public static boolean farewell(Runnable step) {
+        CompletableFuture<Boolean> isOver = new CompletableFuture<Boolean>().completeOnTimeout(false, GOODBYE_LIMIT.toMillis(), TimeUnit.MILLISECONDS);
+        Thread.ofVirtual().name("farewell").start(() -> {
+            try {
+                step.run();
+            } finally {
+                isOver.complete(true);
+            }
+        });
+        return isOver.join();
+    }
+
     /** Closes a TLS connection, whose own close waits without end for a write that the other side never reads. */
     private static void end(SSLSocket s) throws IOException {
         AutoCloseable inOrder = s::close;
-        boolean isOver = Interruptible.inTime(GOODBYE_LIMIT, () -> quietly(inOrder));
-        if (!isOver) {
+        if (!farewell(() -> quietly(inOrder))) {
             s.setSoLinger(true, 0);
             s.close();
         }

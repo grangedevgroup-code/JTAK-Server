@@ -1,11 +1,16 @@
 package org.jtak.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.DataInputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -13,8 +18,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.jtak.util.Interruptible;
 import org.jtak.util.TlsPair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,6 +31,7 @@ import org.junit.jupiter.api.Test;
 class WebSocketEndTest {
     private static final Duration PING = Duration.ofMillis(200);
     private static final Duration SOON = Duration.ofSeconds(3);
+    private static final Duration SHORT = Duration.ofMillis(100);
     private static final int CLOSE_FRAME = 0x88;
     private static final int PING_FRAME = 0x89;
     private static final int TEXT_FRAME = 0x81;
@@ -38,8 +46,7 @@ class WebSocketEndTest {
     void open() throws Exception {
         pair = new TlsPair();
         pair.far.setSoTimeout((int) SOON.toMillis());
-        Request q = TestRequests.of("GET", "/ws", Map.of("upgrade", "websocket", "connection", "Upgrade", "sec-websocket-key", "a2V5", "sec-websocket-version", "13"), new byte[0]);
-        Response r = WebSocket.accept(q, null, 1000, PING, ws -> {
+        Response r = WebSocket.accept(handshake(), null, 1000, PING, ws -> {
             opened.complete(ws);
             for (WebSocket.Message m; (m = ws.read()) != null; ) {
                 heard.add(m.asText());
@@ -53,6 +60,10 @@ class WebSocketEndTest {
                 ended.complete(null);
             }
         });
+    }
+
+    private static Request handshake() {
+        return TestRequests.of("GET", "/ws", Map.of("upgrade", "websocket", "connection", "Upgrade", "sec-websocket-key", "a2V5", "sec-websocket-version", "13"), new byte[0]);
     }
 
     @AfterEach
@@ -93,6 +104,45 @@ class WebSocketEndTest {
     }
 
     @Test
+    void aThreadThatWasToldToStopStillSaysGoodbye() throws Exception {
+        WebSocket ws = opened.get(SOON.toMillis(), TimeUnit.MILLISECONDS);
+        Thread.currentThread().interrupt();
+        ws.close(WebSocket.CLOSE_NORMAL);
+        assertTrue(Thread.interrupted(), "the thread forgot that it was told to stop");
+        assertEquals(WebSocket.CLOSE_NORMAL, next(CLOSE_FRAME));
+    }
+
+    @Test
+    void whoeverClosesSecondWaitsUntilTheGoodbyeIsSent() throws Exception {
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch mayWrite = new CountDownLatch(1);
+        OutputStream slow = new FilterOutputStream(OutputStream.nullOutputStream()) {
+            @Override
+            public void flush() {
+                writing.countDown();
+                Interruptible.succeeded(() -> mayWrite.await(SOON.toMillis(), TimeUnit.MILLISECONDS));
+            }
+        };
+        CompletableFuture<WebSocket> second = new CompletableFuture<>();
+        Response r = WebSocket.accept(handshake(), null, 1000, SOON, second::complete);
+        // The session is over at once, so its end is the first to close.
+        Thread first = Thread.ofVirtual().start(() -> runQuietly(r, slow));
+        assertTrue(writing.await(SOON.toMillis(), TimeUnit.MILLISECONDS));
+        Thread later = Thread.ofVirtual().start(() -> second.join().close(WebSocket.CLOSE_NORMAL));
+        assertFalse(later.join(SHORT), "the second one went on before the goodbye was sent");
+        mayWrite.countDown();
+        assertTrue(later.join(SOON) && first.join(SOON));
+    }
+
+    private void runQuietly(Response r, OutputStream out) {
+        try {
+            r.upgrade.run(pair.near, InputStream.nullInputStream(), out);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Test
     void aClientThatDoesNotAnswerTheCloseIsCutOff() throws Exception {
         opened.get(SOON.toSeconds(), TimeUnit.SECONDS).close(WebSocket.CLOSE_POLICY_VIOLATION);
         ended.get(SOON.toSeconds(), TimeUnit.SECONDS);
@@ -108,6 +158,19 @@ class WebSocketEndTest {
         assertTrue(!ended.isDone(), "a client that answers every ping was dropped");
         assertEquals(WebSocket.CLOSE_GOING_AWAY, next(CLOSE_FRAME));
         ended.get(SOON.toSeconds(), TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aLongMessageOnASlowLinkIsHeardToItsEnd() throws Exception {
+        String slow = "slowly";
+        OutputStream out = pair.far.getOutputStream();
+        out.write(new byte[] {(byte) TEXT_FRAME, (byte) (MASKED | slow.length()), 0, 0, 0, 0});
+        for (char letter : slow.toCharArray()) {
+            Interruptible.pause(PING.toMillis());
+            out.write(letter);
+        }
+        Interruptible.pauseUntil(SOON, () -> !heard.isEmpty());
+        assertEquals(List.of(slow), heard);
     }
 
     @Test

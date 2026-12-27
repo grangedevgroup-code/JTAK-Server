@@ -1,6 +1,7 @@
 package org.jtak.api;
 
 import org.jtak.auth.Identity;
+import org.jtak.core.Cluster;
 import org.jtak.core.Message;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
@@ -117,7 +118,7 @@ final class DashApiRoutes {
                 q ->
                         api.server.cluster.authorized(q.header("authorization"))
                                 ? org.jtak.http.WebSocket.accept(
-                                        q, null, 64 << 20, api.server.cluster::accept)
+                                        q, null, 64 << 20, Cluster.NODE_PING_INTERVAL, api.server.cluster::accept)
                                 : Response.text(403, CLUSTER_KEY_MISMATCH));
         r.add("GET", "/api/cluster/blob/{hash}", PUBLIC, q -> {
             if (!api.server.cluster.authorized(q.header("authorization"))) {

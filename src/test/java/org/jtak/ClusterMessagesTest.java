@@ -31,6 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLSocket;
 import org.jtak.core.ClusterTestAccess;
 import org.jtak.core.Message;
@@ -72,6 +73,7 @@ class ClusterMessagesTest {
     private static final int START_OF_TEXT = 0x01;
     private static final int END_OF_TEXT = 0x80;
     private static final int RESERVED_BITS = 0xF1;
+    private static final int PING = 0x89;
     private static final int SHORT_FRAME = 126;
     private LiveServer live;
     private int closedPort;
@@ -593,6 +595,35 @@ class ClusterMessagesTest {
         }
         try (Dialed shy = new Dialed(live.server.ca, (socket, in, out) -> drain(in))) {
             dialedAndSeen(shy.url(), "the node did not say hello");
+        }
+    }
+
+    /** A network drops a connection without a word when a node gets a new address or a router forgets it. */
+    @Test
+    void onlyADialedNodeThatWentSilentIsDialedAgain() throws Exception {
+        Duration silence = Duration.ofSeconds(1);
+        ClusterTestAccess.endAfterSilence(live.server.cluster, silence);
+        AtomicInteger seenWhileItSpoke = new AtomicInteger();
+        CountDownLatch again = new CountDownLatch(1);
+        AtomicReference<Dialed> dialed = new AtomicReference<>();
+        try (Dialed far = new Dialed(live.server.ca, (socket, in, out) -> {
+            frame(out, WHOLE_TEXT, hello("far", ""));
+            for (int i = 0; i < 8; i++) {
+                Interruptible.pause(silence.toMillis() / 4);
+                frame(out, PING, "");
+            }
+            seenWhileItSpoke.set(dialed.get().connections.get());
+            drain(in);
+        }, (socket, in, out) -> {
+            frame(out, WHOLE_TEXT, hello("far", ""));
+            again.countDown();
+            drain(in);
+        }); Node two = new Node(live.config.httpPort, hello("two", ""))) {
+            dialed.set(far);
+            two.say("t", "members", "urls", List.of(far.url()));
+            assertTrue(again.await(WAIT_MILLIS, TimeUnit.MILLISECONDS), "the silent node was not dialed again");
+            assertEquals(1, seenWhileItSpoke.get(), "a node that said something was let go");
+            live.until(ADMIN, "/api/cluster", "far-name");
         }
     }
 

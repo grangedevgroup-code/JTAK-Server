@@ -2,6 +2,7 @@ package org.jtak.http;
 
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -73,6 +74,7 @@ public final class WebSocket implements AutoCloseable {
     private final OutputStream out;
     private final int maxMessage;
     private final ReentrantLock sendLock = new ReentrantLock();
+    private final ReentrantLock closing = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final MemoryBudget.Holding memory;
     private volatile long lastHeard = System.currentTimeMillis();
@@ -81,11 +83,32 @@ public final class WebSocket implements AutoCloseable {
 
     private WebSocket(Socket socket, InputStream in, OutputStream out, int maxMessage, String protocol) {
         this.socket = socket;
-        this.in = in;
+        this.in = new Heard(in);
         this.out = out;
         this.maxMessage = maxMessage;
         this.protocol = protocol;
         this.memory = MemoryBudget.SERVER.holding(() -> Closing.quietly(socket));
+    }
+
+    /** What the other side sends, where every part that arrives shows that it is still there. */
+    private final class Heard extends FilterInputStream {
+        Heard(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            int next = super.read();
+            lastHeard = System.currentTimeMillis();
+            return next;
+        }
+
+        @Override
+        public int read(byte[] into, int offset, int length) throws IOException {
+            int count = super.read(into, offset, length);
+            lastHeard = System.currentTimeMillis();
+            return count;
+        }
     }
 
     /** True when the request asks to upgrade to a WebSocket. */
@@ -101,7 +124,8 @@ public final class WebSocket implements AutoCloseable {
         return accept(q, protocols, maxMessage, PING_INTERVAL, session);
     }
 
-    static Response accept(Request q, String[] protocols, int maxMessage, Duration pingInterval, Session session) {
+    /** Answers the handshake as the method above does, and lets go of a peer that missed several pings sent this often. */
+    public static Response accept(Request q, String[] protocols, int maxMessage, Duration pingInterval, Session session) {
         if (!q.method.equals("GET") || !isUpgrade(q)) {
             return Response.text(426, "this address only accepts WebSocket connections");
         }
@@ -186,7 +210,6 @@ public final class WebSocket implements AutoCloseable {
             if (b0 < 0) {
                 return null;
             }
-            lastHeard = System.currentTimeMillis();
             int b1 = readByte();
             boolean fin = (b0 & 0x80) != 0;
             int op = b0 & 0x0f;
@@ -358,8 +381,14 @@ public final class WebSocket implements AutoCloseable {
 
     /** Sends a close frame with the given status code once, and cuts the connection when the other side no longer reads. */
     public void close(int code) {
-        if (closed.compareAndSet(false, true) && !Interruptible.inTime(Closing.GOODBYE_LIMIT, () -> sendClose(code))) {
-            Closing.quietly(socket);
+        // Whoever closes second waits for the first, because the connection is cut as soon as they go on.
+        closing.lock();
+        try {
+            if (closed.compareAndSet(false, true) && !Closing.farewell(() -> sendClose(code))) {
+                Closing.quietly(socket);
+            }
+        } finally {
+            closing.unlock();
         }
     }
 

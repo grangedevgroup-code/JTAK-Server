@@ -72,8 +72,8 @@ class OldAddressesTest {
         live.server.broker.publish(new Message(high, null, Set.of("Blue")));
         String all = live.get(BLUE, "/Marti/LatestKML", "KML-OLD", "KML-EQUATOR", "KML-GREENWICH", "!KML-NOWHERE", "6.0,5.0,1234.0", "20.0,10.0,0");
         for (String[] each : new String[][] {{"f", "ffffff00"}, {"a", "ffffff00"}, {"h", "ff0000ff"}, {"s", "ff0000ff"}, {"j", "ff0000ff"}, {"k", "ff0000ff"}, {"n", "ff00ff00"}, {"u", "ff00ffff"}}) {
-            String shown = all.substring(all.indexOf("<name>KML-" + each[0] + "<"));
-            assertTrue(shown.indexOf("<color>" + each[1]) == shown.indexOf("<color>"), each[0] + " has the wrong color in " + shown.substring(0, 300));
+            String shown = ServerTest.between(all, "<name>KML-" + each[0] + "<", "</Placemark>");
+            assertEquals(each[1], ServerTest.between(shown, "<color>", "</color>"), each[0] + " has the wrong color in " + shown);
         }
         live.get(BLUE, "/Marti/LatestKML?secago=600", "KML-f", "!KML-OLD");
         live.get(BLUE, "/Marti/LatestKML?cotType=a-h*,a-n", "KML-h", "KML-n", "!KML-f");

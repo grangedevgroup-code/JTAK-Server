@@ -24,6 +24,7 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -80,10 +81,12 @@ public final class Cluster {
 
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
     private static final Duration DELETION_MEMORY = Duration.ofDays(90);
+    /** How often a node that dialed in is pinged, so that one that went silent may sign on again within a minute. */
+    public static final Duration NODE_PING_INTERVAL = Duration.ofSeconds(15);
 
-    /** How long a link waits for an answer and for a message to be taken, how often lost files are looked for, and how long a quiet link says nothing. */
-    record Waits(Duration answer, Duration send, Duration fileCheck, Duration quiet) {
-        static final Waits USUAL = new Waits(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofSeconds(20));
+    /** How long a link waits for an answer and for a message to be taken, how often lost files are looked for, how long a quiet link says nothing, and how long a node may stay silent. */
+    record Waits(Duration answer, Duration send, Duration fileCheck, Duration quiet, Duration silence) {
+        static final Waits USUAL = new Waits(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofSeconds(20), Duration.ofMinutes(1));
     }
 
     static final List<Store> STORES = List.of(
@@ -749,6 +752,7 @@ public final class Cluster {
     private void dialOnce(String target) throws IOException, InterruptedException {
         Incoming incoming = new Incoming();
         CompletableFuture<Map<String, Object>> hello = new CompletableFuture<>();
+        AtomicLong lastHeard = new AtomicLong(System.nanoTime());
         java.net.http.WebSocket.Listener listener =
                 new java.net.http.WebSocket.Listener() {
                     private final StringBuilder buf = new StringBuilder();
@@ -756,6 +760,7 @@ public final class Cluster {
                     @Override
                     public CompletionStage<?> onText(
                             java.net.http.WebSocket w, CharSequence data, boolean last) {
+                        lastHeard.set(System.nanoTime());
                         buf.append(data);
                         if (buf.length() > MAX_MESSAGE_BYTES) {
                             end(w);
@@ -777,6 +782,13 @@ public final class Cluster {
                                 LOG.finest("bad cluster message");
                             }
                         }
+                        w.request(1);
+                        return null;
+                    }
+
+                    @Override
+                    public CompletionStage<?> onPing(java.net.http.WebSocket w, ByteBuffer message) {
+                        lastHeard.set(System.nanoTime());
                         w.request(1);
                         return null;
                     }
@@ -834,11 +846,25 @@ public final class Cluster {
                     sock.abort();
                 }
             };
-            run(wire, peer, target, incoming);
+            Thread watcher = Thread.ofVirtual().name("cluster-silence").start(Interruptible.loop(() -> endWhenSilent(target, lastHeard, incoming)));
+            try {
+                run(wire, peer, target, incoming);
+            } finally {
+                watcher.interrupt();
+            }
         } finally {
             incoming.close();
             sock.abort();
         }
+    }
+
+    // A network drops a connection without a word when a node gets a new address or a router forgets it.
+    private void endWhenSilent(String target, AtomicLong lastHeard, Incoming incoming) throws InterruptedException {
+        for (long left = waits.silence.toNanos(); left > 0; left = waits.silence.toNanos() - (System.nanoTime() - lastHeard.get())) {
+            TimeUnit.NANOSECONDS.sleep(left);
+        }
+        LOG.warning("cluster node " + target + " has said nothing for " + waits.silence.toSeconds() + " s, so its link is ended and made again");
+        incoming.end();
     }
 
     private void dialAll() {
