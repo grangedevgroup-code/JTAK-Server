@@ -17,6 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
+import org.jtak.TestHosts;
 import org.jtak.auth.SignIn;
 import org.jtak.net.ConnectionGuard;
 import org.jtak.net.Tls;
@@ -480,8 +481,8 @@ class MqttTest {
 
     @Test
     void anAddressWithoutAPortUsesTheUsualOne() {
-        assertThrows(IOException.class, () -> MqttClient.connect("mqtt://192.0.2.1.invalid", "x", "", ""));
-        assertThrows(IOException.class, () -> MqttClient.connect("mqtts://192.0.2.1.invalid", "x", "", ""));
+        assertThrows(IOException.class, () -> MqttClient.connect("mqtt://" + TestHosts.UNKNOWN, "x", "", ""));
+        assertThrows(IOException.class, () -> MqttClient.connect("mqtts://" + TestHosts.UNKNOWN, "x", "", ""));
     }
 
     /** One client that never reads must not hold what everybody else is sent, nor its own thread for ever. */

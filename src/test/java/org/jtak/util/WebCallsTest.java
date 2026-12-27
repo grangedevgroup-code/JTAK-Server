@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
 import java.util.stream.Stream;
+import org.jtak.TestHosts;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -175,7 +176,7 @@ class WebCallsTest {
     void anAddressNobodyAnswersAtIsNamed() throws Exception {
         int closed = server.getLocalPort();
         server.close();
-        for (String host : java.util.List.of("127.0.0.1", "no-such-host.invalid")) {
+        for (String host : java.util.List.of("127.0.0.1", TestHosts.UNKNOWN)) {
             HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + host + ":" + closed + "/")).timeout(LONG).build();
             String said = String.valueOf(assertThrows(IOException.class, () -> WebCalls.text(http, request)).getMessage());
             assertTrue(said.startsWith("could not connect to " + host), said);

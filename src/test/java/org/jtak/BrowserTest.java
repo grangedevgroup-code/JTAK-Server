@@ -23,7 +23,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 abstract class BrowserTest {
     private static final String MAIN = "#main";
     private static final String DRAWN = "!!document.querySelector('#main h1') && document.querySelector('#main > .empty')?.innerText !== 'Loading...'";
-    private static final String SOCKET_FAILED = "WebSocket connection to";
     private static final int TILE_PIXELS = 256;
     private static final int FASTER = 20;
     private HttpServer tiles;
@@ -174,7 +173,7 @@ abstract class BrowserTest {
         browser.shows("#app", "You have signed out.");
         browser.untilQuiet();
         // Requests that were under way while signing out are refused.
-        browser.problems.removeIf(problem -> problem.contains("/api/") && (problem.contains("status of 401") || problem.startsWith(SOCKET_FAILED)));
+        browser.problems.removeIf(problem -> problem.contains("/api/") && (problem.contains("status of 401") || problem.startsWith(Browser.SOCKET_FAILED)));
     }
 
     void shows(String part) throws Exception {

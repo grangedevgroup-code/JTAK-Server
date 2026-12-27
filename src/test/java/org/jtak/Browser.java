@@ -33,6 +33,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** A Chromium browser without a window that a test controls, and that remembers every error its pages report. */
 final class Browser implements AutoCloseable {
+    /** How the browser reports a live connection that failed. */
+    static final String SOCKET_FAILED = "WebSocket connection to";
+    // Windows refuses a connection this way before it leaves the browser, and the page opens it again.
+    private static final String NO_ROOM_FOR_A_CONNECTION = "net::ERR_NO_BUFFER_SPACE";
     // What the browser answers when the page changes before a script has ended.
     private static final List<String> PAGE_CHANGES = List.of("Inspected target navigated or closed", "Execution context was destroyed.");
     private static final String COVERAGE = System.getenv("JTAK_BROWSER_COVERAGE");
@@ -172,7 +176,7 @@ final class Browser implements AutoCloseable {
             case "Log.entryAdded" -> {
                 Map<String, Object> entry = Json.obj(details, "entry");
                 if ("error".equals(Json.str(entry, "level", ""))) {
-                    problems.add(Json.str(entry, "text", "") + " " + Json.str(entry, "url", ""));
+                    addProblem(Json.str(entry, "text", "") + " " + Json.str(entry, "url", ""));
                 }
             }
             case "Network.requestWillBeSent" -> {
@@ -192,6 +196,14 @@ final class Browser implements AutoCloseable {
             }
             default -> {
             }
+        }
+    }
+
+    private void addProblem(String problem) {
+        if (problem.startsWith(SOCKET_FAILED) && problem.contains(NO_ROOM_FOR_A_CONNECTION)) {
+            System.err.println("the system had no room for a connection of the browser, " + problem);
+        } else {
+            problems.add(problem);
         }
     }
 

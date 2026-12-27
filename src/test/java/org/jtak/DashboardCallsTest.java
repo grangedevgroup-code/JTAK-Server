@@ -131,6 +131,20 @@ class DashboardCallsTest extends BrowserTest {
     }
 
     @Test
+    void aConnectionThatCannotBeOpenedIsTriedAgain() throws Exception {
+        bothAreReady();
+        String nobody = address().replace("http", "ws") + "api/nobody";
+        browser.run("window.RealSocket = WebSocket; "
+                + "window.WebSocket = class { constructor() { window.WebSocket = RealSocket; return new RealSocket(" + Json.write(nobody) + "); } }; sockets.at(-1).close()");
+        browser.untilTrue("sockets.length === 3 && sockets[1].readyState === 3 && sockets[2].readyState === 1");
+        Browser.until(() -> browser.problems.removeIf(problem -> problem.startsWith(Browser.SOCKET_FAILED) && problem.contains(nobody)),
+                "the connection to an address nobody answers did not fail");
+        callTheGuest();
+        press(browser, ".call-bar", "Hang up");
+        press(guest, ".call-bar", "Hang up");
+    }
+
+    @Test
     void aCallIsDeclinedOrGivenUp() throws Exception {
         bothAreReady();
         press(guest, "#call_list", "Voice");

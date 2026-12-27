@@ -122,8 +122,8 @@ class SubscriptionsOutTest {
         assertTrue(add("OUT-1", "tcp", 70_000).contains("a port from 1 to 65535"));
         assertNull(add("OUT-1", "tcp", unused));
         assertTrue(add("OUT-1", "tcp", unused).contains("already exists"));
-        assertNull(live.server.subscriptions.add("OUT-2", "udp", "no-such-host.invalid", unused, List.of()));
-        live.until(ADMIN, LIST, "cannot resolve no-such-host.invalid");
+        assertNull(live.server.subscriptions.add("OUT-2", "udp", TestHosts.UNKNOWN, unused, List.of()));
+        live.until(ADMIN, LIST, "cannot resolve " + TestHosts.UNKNOWN);
         live.until(ADMIN, LIST, "RETRY_SCHEDULED");
         live.server.subscriptions.close();
         live.get(ADMIN, LIST, "STOPPED");

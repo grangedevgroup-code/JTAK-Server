@@ -3,12 +3,15 @@ package org.jtak.voice;
 import org.jtak.Config;
 import org.jtak.Server;
 import org.jtak.TestPorts;
+import org.jtak.net.Tls;
+import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.DataInputStream;
@@ -27,16 +30,23 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -105,13 +115,19 @@ class MumbleServerTest {
         final LinkedBlockingQueue<Object[]> in = new LinkedBlockingQueue<>();
         int session;
         Map<String, Integer> channels = new HashMap<>();
+        /** The sessions the server showed during sign-in and did not take back. */
+        final Set<Integer> shown = new HashSet<>();
         byte[] key;
         byte[] serverNonce;
         byte[] clientNonce;
         String rejected;
 
         Client(String user, String password) throws Exception {
-            sock = (SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", voicePort);
+            this(user, password, voicePort);
+        }
+
+        Client(String user, String password, int port) throws Exception {
+            sock = (SSLSocket) trust.getSocketFactory().createSocket("127.0.0.1", port);
             sock.setSoTimeout(10_000);
             out = new DataOutputStream(sock.getOutputStream());
             DataInputStream din = new DataInputStream(sock.getInputStream());
@@ -149,6 +165,12 @@ class MumbleServerTest {
                 }
                 if (t == MumbleProtocol.CHANNEL_STATE) {
                     channels.put(msg.str(3), (int) msg.uint(1));
+                }
+                if (t == MumbleProtocol.USER_STATE) {
+                    shown.add((int) msg.uint(MumbleProtocol.UserState.SESSION));
+                }
+                if (t == MumbleProtocol.USER_REMOVE) {
+                    shown.remove((int) msg.uint(MumbleProtocol.UserRemove.SESSION));
                 }
                 if (t == MumbleProtocol.SERVER_SYNC) {
                     session = (int) msg.uint(1);
@@ -633,6 +655,63 @@ class MumbleServerTest {
                 org.jtak.util.Interruptible.pauseUntil(java.time.Duration.ofMillis(REPLY_MILLIS), () -> small.users().isEmpty());
                 assertEquals(List.of(), small.users(), "a client that reads nothing kept its place");
             }
+        }
+    }
+
+    private static SSLServerSocket listener() throws Exception {
+        return (SSLServerSocket) Tls.context(server.ca.key(), new X509Certificate[] {server.ca.cert()}, List.of(server.ca.cert()))
+                .getServerSocketFactory().createServerSocket(0, 5, InetAddress.getLoopbackAddress());
+    }
+
+    private static boolean isKnown(Mumble voice, int session) {
+        synchronized (voice) {
+            return voice.users.containsKey(session);
+        }
+    }
+
+    @Test
+    void whoIsDisconnectedLeavesTheListAtOnce() throws Exception {
+        try (Mumble small = new Mumble("small", (user, password, remote) -> new Mumble.Identity(user, Set.of(), false), 5, welcome); SSLServerSocket listener = listener()) {
+            small.serve(listener);
+            try (Client ann = new Client("ann", PASSWORD, listener.getLocalPort())) {
+                // Nobody can be removed while this holds the lock.
+                synchronized (small) {
+                    assertTrue(small.kick(ann.session, "test"));
+                    assertEquals(List.of(), small.users());
+                }
+            }
+        }
+    }
+
+    @Test
+    void aNewcomerIsNotShownWhoLeftMeanwhile() throws Exception {
+        AtomicInteger leaving = new AtomicInteger();
+        Mumble[] small = new Mumble[1];
+        BooleanSupplier annLeaves = () -> {
+            small[0].kick(leaving.get(), "test");
+            try {
+                Interruptible.pauseUntil(Duration.ofMillis(REPLY_MILLIS), () -> !isKnown(small[0], leaving.get()));
+            } catch (InterruptedException e) {
+                throw new IllegalStateException("interrupted while waiting for a user to leave", e);
+            }
+            return true;
+        };
+        small[0] = new Mumble("small", (user, password, remote) -> new Mumble.Identity(user, Set.of(), false, user.equals("ben") ? annLeaves : () -> true), 5, welcome);
+        try (Mumble closing = small[0]; SSLServerSocket listener = listener()) {
+            closing.serve(listener);
+            try (Client ann = new Client("ann", PASSWORD, listener.getLocalPort())) {
+                leaving.set(ann.session);
+                try (Client ben = new Client("ben", PASSWORD, listener.getLocalPort())) {
+                    assertFalse(ben.shown.contains(ann.session), "someone who left during the sign-in is shown as connected");
+                }
+            }
+        }
+    }
+
+    @Test
+    void aReplacedConnectionIsNotShownToTheNewOne() throws Exception {
+        try (Client first = new Client("ann", PASSWORD); Client second = new Client("ann", PASSWORD)) {
+            assertFalse(second.shown.contains(first.session), "the replaced connection is shown to the new one");
         }
     }
 

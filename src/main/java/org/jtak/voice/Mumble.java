@@ -317,7 +317,7 @@ public final class Mumble implements AutoCloseable {
     /** The connected users, sorted by name. */
     public synchronized List<UserInfo> users() {
         List<UserInfo> out = new ArrayList<>();
-        for (User u : users.values()) {
+        for (User u : present()) {
             out.add(
                     new UserInfo(
                             u.session,
@@ -404,6 +404,11 @@ public final class Mumble implements AutoCloseable {
             Datagrams.stop(udp, udpReader);
         }
         Closing.all(all, User::close);
+    }
+
+    // The users without those whose connection is closed, who are removed once their last message is handled.
+    private List<User> present() {
+        return users.values().stream().filter(u -> !u.closed.get()).toList();
     }
 
     private void broadcast(int type, byte[] payload) {
@@ -569,8 +574,6 @@ public final class Mumble implements AutoCloseable {
         u.admin = id.admin();
         u.signIn = new SignIn(id.name(), id.unchanged());
         User old = null;
-        List<Chan> chans;
-        List<User> others;
         boolean isFull;
         synchronized (this) {
             if (closed) {
@@ -586,8 +589,6 @@ public final class Mumble implements AutoCloseable {
                 u.session = nextSession++;
                 users.put(u.session, u);
             }
-            chans = new ArrayList<>(channels.values());
-            others = new ArrayList<>(users.values());
         }
         if (isFull) {
             refuse(u, RejectType.SERVER_FULL, "the voice server is full");
@@ -605,7 +606,7 @@ public final class Mumble implements AutoCloseable {
         if (!u.signIn.isCurrent()) {
             return false;
         }
-        welcome(u, chans, others);
+        welcome(u);
         LOG.info("voice user " + u.name + " connected from " + u.remote);
         return true;
     }
@@ -615,8 +616,7 @@ public final class Mumble implements AutoCloseable {
     }
 
     /** Sends a new user the keys, channels and people, and tells the others about them. */
-    private void welcome(User u, List<Chan> chans, List<User> others) {
-        chans.sort(Comparator.comparingInt(Chan::id));
+    private void welcome(User u) {
         OcbCrypt c = u.crypt;
         u.send(
                 CRYPT_SETUP,
@@ -633,10 +633,10 @@ public final class Mumble implements AutoCloseable {
                         .bool(CodecVersion.PREFER_ALPHA, true)
                         .bool(CodecVersion.OPUS, true)
                         .toBytes());
+        // Whoever leaves or joins from here on is announced after these lists.
         synchronized (this) {
-            for (Chan ch : chans) {
-                u.send(CHANNEL_STATE, channelState(ch, u));
-            }
+            channels.values().stream().sorted(Comparator.comparingInt(Chan::id)).forEach(ch -> u.send(CHANNEL_STATE, channelState(ch, u)));
+            List<User> others = present();
             for (User o : others) {
                 if (o != u) {
                     u.send(USER_STATE, o.state());

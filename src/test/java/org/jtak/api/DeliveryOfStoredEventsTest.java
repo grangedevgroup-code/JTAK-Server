@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jtak.TestHosts;
 import org.jtak.cot.CotEvent;
 import org.jtak.util.Interruptible;
 import org.junit.jupiter.api.Test;
@@ -86,7 +87,7 @@ class DeliveryOfStoredEventsTest {
     @Test
     void aHostThatIsNotFoundIsReported() {
         for (String proto : List.of("udp", "tcp")) {
-            Map<String, Object> state = deliver(new LegacyRoutes.Delivery(proto, "no-such-host.invalid", 9, false, 1), PLENTY, event("ONE", 0));
+            Map<String, Object> state = deliver(new LegacyRoutes.Delivery(proto, TestHosts.UNKNOWN, 9, false, 1), PLENTY, event("ONE", 0));
             assertEquals(List.of("ERROR", false), List.of(state.get("status"), state.get("active")), proto + " gave " + state);
             assertTrue(!String.valueOf(state.get("message")).isBlank(), proto + " gave no reason");
         }
