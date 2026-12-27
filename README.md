@@ -226,4 +226,4 @@ sh scripts/package.sh 0.1.0
 
 `./gradlew loadTest` connects 300 TLS clients that each report a position every second for 30 seconds and checks that every report reaches every other client. `-Djtak.load.clients=1000 -Djtak.load.seconds=20` changes its size. On a 4-core desktop that also runs the clients, 300 clients gave a 9 ms p99 latency and 1000 clients delivered every report with a 1.4 s p99.
 
-`ARCHITECTURE.md` maps the source tree and shows where to make common changes. The dashboard scripts are formatted with prettier using `.prettierrc.json`.
+The dashboard scripts are formatted with prettier using `.prettierrc.json`.
