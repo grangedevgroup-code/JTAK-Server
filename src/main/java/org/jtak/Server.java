@@ -52,6 +52,8 @@ public final class Server implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(Server.class.getName());
 
     public final Path dataDir;
+    // The time that decides which scheduled jobs are due.
+    volatile java.time.Clock clock = java.time.Clock.systemDefaultZone();
     private final org.jtak.store.DataFolderLock folderLock;
     public final String version;
     private volatile Config config;
@@ -224,7 +226,7 @@ public final class Server implements AutoCloseable {
                     1,
                     CERTIFICATE_CHECK_EVERY.toMinutes(),
                     java.util.concurrent.TimeUnit.MINUTES);
-            jobs.scheduleAtFixedRate(org.jtak.core.Jobs.repeatable("scheduled jobs", () -> scheduledJobs(java.time.ZonedDateTime.now())), 60 - java.time.LocalTime.now().getSecond(), 60,
+            jobs.scheduleAtFixedRate(org.jtak.core.Jobs.repeatable("scheduled jobs", () -> scheduledJobs(java.time.ZonedDateTime.now(clock))), 60 - java.time.LocalTime.now().getSecond(), 60,
                     java.util.concurrent.TimeUnit.SECONDS);
             jobs.scheduleWithFixedDelay(org.jtak.core.Jobs.repeatable("ending lost partner access", federation::recheck), PARTNER_CHECK_SECONDS,
                     PARTNER_CHECK_SECONDS, java.util.concurrent.TimeUnit.SECONDS);

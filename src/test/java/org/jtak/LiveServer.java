@@ -9,7 +9,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
 import javax.net.ssl.SSLSocket;
@@ -29,6 +32,8 @@ final class LiveServer implements AutoCloseable {
     static final String BLUE = "blair";
     static final String RED = "remy";
     static final String NOBODY = "";
+    // No hourly job is due in this minute, so none starts in the middle of a test.
+    private static final int QUIET_MINUTE = 1;
 
     final Path dir;
     final Server server;
@@ -60,6 +65,7 @@ final class LiveServer implements AutoCloseable {
         change.change(config);
         config.save(dir.resolve("config.json"));
         server = new Server(dir, version);
+        server.clock = Clock.fixed(ZonedDateTime.now().withMinute(QUIET_MINUTE).toInstant(), ZoneId.systemDefault());
         addUser(ADMIN, true, "Blue");
         addUser(BLUE, false, "Blue");
         addUser(RED, false, "Red");
