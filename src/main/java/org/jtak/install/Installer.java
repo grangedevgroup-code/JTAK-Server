@@ -763,6 +763,7 @@ public final class Installer {
                 for (String cmd : List.of("agent", "run")) {
                     String svc = cmd.equals("run") ? "jtak" : "jtak_agent";
                     write(supervisePath(layout, cmd), superviseScript(layout, cmd), "rwxr-xr-x");
+                    stopWithOldScript(computer.at("/etc/rc.d/" + svc), cmd);
                     write(computer.at("/etc/rc.d/" + svc), netbsdRcScript(layout, cmd), "rwxr-xr-x");
                     enableInRcConf(computer.at("/etc/rc.conf"), svc + "=YES");
                     run("/etc/rc.d/" + svc, "restart");

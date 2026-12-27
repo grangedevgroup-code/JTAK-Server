@@ -414,24 +414,26 @@ class DashboardMapTest extends BrowserTest {
         browser.untilTrue(chosen + " === 'Last used' && !!test.button('Crane')");
     }
 
-    /** The icon sets arrive after the panel is open, which draws it again. */
+    /** The icon sets arrive after the panel is open, which must leave the chosen palette and file alone. */
     @Test
-    void aPaletteChosenWhileTheIconSetsLoadStaysChosen() throws Exception {
+    void whatWasChosenWhileTheIconSetsLoadStaysChosen() throws Exception {
         signIn(ADMIN);
         browser.run("""
                 {
                   const real = window.fetch;
                   window.held = [];
                   window.fetch = (address, options) =>
-                    address === "/api/iconsets" ? new Promise((answer) => held.push(() => answer(real(address, options)))) : real(address, options);
+                    address === "/api/iconsets" ? new Promise((answer) => held.push(() => answer(Response.json([{ uid: "late-1", name: "Late" }])))) : real(address, options);
                 }
                 """);
         open("map");
         palette("upload");
         browser.untilTrue("held.length > 0");
-        browser.run("document.querySelector('select[aria-label=Palette]').dataset.old = 'yes'; held.forEach((answer) => answer()); null");
-        browser.untilTrue("document.querySelector('select[aria-label=Palette]')?.dataset.old !== 'yes'");
+        browser.choose(PANEL + " input[type=file]", Files.writeString(dir.resolve("chosen.zip"), "chosen before the list arrived"));
+        browser.run("held.forEach((answer) => answer()); null");
+        browser.untilTrue("[...document.querySelector('select[aria-label=Palette]').options].some((option) => option.innerText === 'Late')");
         assertEquals("upload", browser.run("document.querySelector('select[aria-label=Palette]').value"));
+        assertEquals("chosen.zip", browser.run("document.querySelector('" + PANEL + " input[type=file]').files[0]?.name"));
     }
 
     @Test

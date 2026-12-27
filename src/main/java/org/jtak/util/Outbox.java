@@ -121,15 +121,14 @@ public final class Outbox<T extends Outbox.Item> {
         return isAdded;
     }
 
-    // A receiver with nothing waiting may get an item that is larger than its share.
+    // Small items are measured only against other small ones, and a receiver with nothing waiting may get an item that is larger than its share.
     private boolean hasRoom(T item) {
-        long after = own + item.memory();
         long free = memory.most - memory.used.get();
-        boolean isOnlyOne = own == 0 && (item.receivers.get() > 0 || item.memory() <= free);
-        if (item.memory() > LARGE_BYTES) {
-            return isOnlyOne || after <= free / SHARE_FOR_LARGE;
+        if (item.memory() <= LARGE_BYTES) {
+            return ownSmall + item.memory() <= Math.max(ALWAYS_BYTES, free / SHARE_OF_FREE);
         }
-        return isOnlyOne || ownSmall + item.memory() <= ALWAYS_BYTES || after <= free / SHARE_OF_FREE;
+        boolean isOnlyOne = own == 0 && (item.receivers.get() > 0 || item.memory() <= free);
+        return isOnlyOne || own + item.memory() <= free / SHARE_FOR_LARGE;
     }
 
     private static long ifSmall(Item item) {

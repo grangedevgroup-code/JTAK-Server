@@ -8,6 +8,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import org.jtak.Config;
@@ -159,11 +160,14 @@ class InstallerSystemsTest {
 
     @Test
     void anOldScriptIsStoppedOnlyWhenItKeptItsNumberElsewhere() throws Exception {
-        for (boolean isOld : new boolean[] {true, false}) {
-            MadeUpComputer c = computer().answers(INIT, "init").with("update-rc.d", "useradd");
-            c.file("/etc/init.d/jtak", isOld ? "PIDFILE=" + Installer.quote(c.at("/data/jtak.pid").toString()) + "\n" : "PIDFILE=/run/jtak.pid\n");
-            installer(c, "linux").install(TCP, UDP);
-            assertEquals(isOld, c.changes().contains("/etc/init.d/jtak stop"));
+        for (Map.Entry<String, String> each : Map.of("linux", "/etc/init.d/jtak", "netbsd", "/etc/rc.d/jtak", "openbsd", "/etc/rc.d/jtak").entrySet()) {
+            for (boolean isOld : new boolean[] {true, false}) {
+                MadeUpComputer c = computer().answers(INIT, "init").with("update-rc.d", "useradd");
+                String script = each.getValue();
+                c.file(script, isOld ? "PIDFILE=" + Installer.quote(c.at("/data/jtak.pid").toString()) + "\n" : "PIDFILE=/run/jtak.pid\n");
+                installer(c, each.getKey()).install(TCP, UDP);
+                assertEquals(isOld, c.changes().contains(script + " stop"), each.getKey());
+            }
         }
     }
 

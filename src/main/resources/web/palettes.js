@@ -424,14 +424,16 @@
     }
 
     function showDropper(wanted) {
-      const choices = paletteChoices();
-      const isKnown = choices.some(([key]) => key === wanted);
-      const palette = h(
-        "select",
-        { "aria-label": "Palette" },
-        tools.options(choices, isKnown ? wanted : DEFAULT_PALETTE),
-      );
+      const palette = h("select", { "aria-label": "Palette" });
+      const problem = h("div", { class: "error" });
       const slot = h("div");
+      const listPalettes = () => {
+        const choices = paletteChoices();
+        const isKnown = choices.some(([key]) => key === wanted);
+        palette.replaceChildren(...tools.options(choices, isKnown ? wanted : DEFAULT_PALETTE));
+        problem.textContent = "Icon sets did not load. " + iconSetError;
+        problem.hidden = !iconSetError;
+      };
       const render = () => {
         if (palette.value === UPLOAD_PALETTE) {
           slot.replaceChildren(uploadPalette());
@@ -445,12 +447,15 @@
         if (palette.value !== UPLOAD_PALETTE) store("jtak-palette", palette.value);
         render();
       });
+      listPalettes();
       render();
-      const problem = iconSetError ? h("div", { class: "error" }, "Icon sets did not load. " + iconSetError) : "";
       tools.show("Add marker", problem, palette, slot);
       if (iconSets === null && !iconSetError)
         loadIconSets().then(() => {
-          if (document.body.contains(palette) && !tools.panel.hidden) showDropper(wanted);
+          const shown = palette.value;
+          listPalettes();
+          // The form keeps what was typed or chosen in it, unless the wanted palette arrived only now.
+          if (palette.value !== shown) render();
         });
     }
 

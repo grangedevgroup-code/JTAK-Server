@@ -81,6 +81,15 @@ class OutboxTest {
         assertEquals(0, memory.used());
     }
 
+    /** A receiver that is behind with large messages still gets the small ones while memory is free. */
+    @Test
+    void largeItemsTakeNoRoomFromSmallOnes() {
+        Outbox<Outbox.Sized<String>> behind = outbox();
+        assertTrue(behind.offer(new Outbox.Sized<>("a third", MEMORY / 3)));
+        int positions = 500;
+        assertEquals(positions, offered(behind, items(positions, SMALL)));
+    }
+
     @Test
     void oneItemOfAnySizeReachesAReceiverThatReads() {
         Outbox<Outbox.Sized<String>> idle = outbox();
