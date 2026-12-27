@@ -179,11 +179,11 @@ class DeliveryTest {
         broker.receive(hurt, alert);
         hurt.close();
         broker.sweep();
-        assertTrue(broker.isActiveAlert(alert.uid), "the alert ended before anyone cancelled it");
+        assertTrue(broker.isActiveAlert(alert.uid, Set.of()), "the alert ended before anyone cancelled it");
 
         alert.stale = Instant.now().minus(Broker.ALERT_KEPT_AFTER_SENDER_LEFT).minusSeconds(1);
         broker.sweep();
-        assertFalse(broker.isActiveAlert(alert.uid), "an abandoned alert repeats forever");
+        assertFalse(broker.isActiveAlert(alert.uid, Set.of()), "an abandoned alert repeats forever");
     }
 
     @Test
@@ -244,13 +244,13 @@ class DeliveryTest {
         alert.stale = Instant.now().minus(Broker.ALERT_KEPT_AFTER_SENDER_LEFT).minusSeconds(5);
         Message m = new Message(alert, null, new java.util.LinkedHashSet<>(List.of("Red")));
         broker.publish(m);
-        assertTrue(broker.isActiveAlert("SERVER-ALERT"));
+        assertTrue(broker.isActiveAlert("SERVER-ALERT", Set.of()));
         assertFalse(broker.cancelRepeat("SERVER-ALERT", new Identity("bo", false, Set.of("Blue"), Set.of("Blue"), "password")));
         assertFalse(broker.cancelRepeat("NO-ALERT", new Identity("chief", true, Set.of(), Set.of(), "password")));
         broker.sweep();
-        assertFalse(broker.isActiveAlert("SERVER-ALERT"));
+        assertFalse(broker.isActiveAlert("SERVER-ALERT", Set.of()));
         broker.publish(new Message(alert, null, new java.util.LinkedHashSet<>(List.of("Red"))));
         assertTrue(broker.cancelRepeat("SERVER-ALERT", new Identity("chief", true, Set.of(), Set.of(), "password")));
-        assertFalse(broker.isActiveAlert("SERVER-ALERT"));
+        assertFalse(broker.isActiveAlert("SERVER-ALERT", Set.of()));
     }
 }

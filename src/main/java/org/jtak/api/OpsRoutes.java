@@ -308,9 +308,9 @@ final class OpsRoutes {
         Instant since = org.jtak.util.Times.secondsBefore(Instant.now(), secago);
         StringBuilder b = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document><name>JTAK positions</name>\n");
-        for (History.Entry e : api.server.history.latestAll(q.memory())) {
+        for (History.Entry e : api.server.history.latestAll(q.memory(), Api.readableBy(id))) {
             CotEvent ev = e.event();
-            if (ev.time.isBefore(since) || !Api.mayRead(id, e)
+            if (ev.time.isBefore(since)
                     || !org.jtak.util.Geo.isOnGlobe(ev.lat, ev.lon) || !org.jtak.core.Broker.isSa(ev)) {
                 continue;
             }

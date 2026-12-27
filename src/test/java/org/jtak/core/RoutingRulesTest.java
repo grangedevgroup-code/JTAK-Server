@@ -323,11 +323,11 @@ class RoutingRulesTest {
 
     private boolean ends(Client from, Set<String> groups, boolean everyone, Message raised) {
         broker.publish(raised);
-        assertTrue(broker.isActiveAlert(raised.event.uid));
+        assertTrue(broker.isActiveAlert(raised.event.uid, Set.of()));
         Message cancel = new Message(alert(raised.event.uid, "cancel", "true"), from, groups);
         cancel.everyone = everyone;
         broker.publish(cancel);
-        return !broker.isActiveAlert(raised.event.uid);
+        return !broker.isActiveAlert(raised.event.uid, Set.of());
     }
 
     @Test
@@ -355,18 +355,20 @@ class RoutingRulesTest {
         Device rob = device("rob", RED);
         Message first = new Message(alert("SOS", "type", "911 Alert"), ann.client, BLUE);
         broker.publish(first);
-        broker.publish(new Message(alert("SOS", "type", "Ring The Bell"), rob.client, RED));
-        assertSame(first, broker.repeating().iterator().next());
+        Message ofRed = new Message(alert("SOS", "type", "Ring The Bell"), rob.client, RED);
+        broker.publish(ofRed);
+        assertEquals(List.of(first, ofRed), List.copyOf(broker.repeating()));
         Message second = new Message(alert("SOS", "type", "In Contact"), ann.client, BLUE);
         broker.publish(second);
-        assertSame(second, broker.repeating().iterator().next());
+        assertEquals(List.of(ofRed, second), List.copyOf(broker.repeating()));
 
         CotEvent cancel = CotEvent.create("OTHER", "b-a-o-can", 60);
         broker.publish(new Message(cancel, ann.client, BLUE));
-        assertTrue(broker.isActiveAlert("SOS"));
+        assertTrue(broker.isActiveAlert("SOS", BLUE));
         cancel.detail.add("link").attr("uid", "SOS");
         broker.publish(new Message(cancel, ann.client, BLUE));
-        assertFalse(broker.isActiveAlert("SOS"), "a cancellation that names the alert did not end it");
+        assertFalse(broker.isActiveAlert("SOS", BLUE), "a cancellation that names the alert did not end it");
+        assertEquals(List.of(ofRed), List.copyOf(broker.repeating()), "the alert of another group ended too");
         assertTrue(Broker.endsAlert(cancel));
         assertFalse(Broker.endsAlert(event("a-f-G")) || Broker.endsAlert(event("b-a-g")), "an ordinary message ended an alert");
     }
@@ -380,12 +382,23 @@ class RoutingRulesTest {
         broker.resumeAlert(abandoned, BLUE, null);
         assertEquals(List.of(), List.copyOf(broker.repeating()));
         broker.resumeAlert(alert("GOES-ON", "type", "911 Alert"), BLUE, null);
-        assertTrue(broker.isActiveAlert("GOES-ON"));
+        assertTrue(broker.isActiveAlert("GOES-ON", Set.of()));
         Identity rob = new Identity("rob", false, RED, RED, "tcp");
         Identity ann = new Identity("ann", false, BLUE, BLUE, "tcp");
         assertFalse(broker.cancelRepeat("NONE", ann));
         assertFalse(broker.cancelRepeat("GOES-ON", rob));
         assertTrue(broker.cancelRepeat("GOES-ON", ann));
+    }
+
+    /** Two people of a linked server come through one connection, whose account is not theirs. */
+    @Test
+    void groupsBehindALinkHaveTheirOwnAlerts() {
+        Client link = client("federate", "partner", false, Set.of("Blue", "Red"), new DeliveryTest.Received());
+        Message ofBlue = new Message(alert("SOS", "type", "911 Alert"), link, BLUE);
+        Message ofRed = new Message(alert("SOS", "type", "911 Alert"), link, RED);
+        broker.publish(ofBlue);
+        broker.publish(ofRed);
+        assertEquals(List.of(ofBlue, ofRed), List.copyOf(broker.repeating()));
     }
 
     /** A gateway, or somebody who wants to fill the memory, reports one device after another. */
@@ -437,7 +450,7 @@ class RoutingRulesTest {
         broker.sweep();
         assertNull(broker.latest("U-SERVER"));
         assertNull(broker.latest("U-GONE"));
-        assertTrue(broker.isActiveAlert("SOS"), "an alert ended while its sender is connected");
+        assertTrue(broker.isActiveAlert("SOS", Set.of()), "an alert ended while its sender is connected");
         assertFalse(Broker.isSa(event("a-f-G")) || Broker.isSa(event("b-t-f")));
     }
 }

@@ -22,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
@@ -152,17 +153,23 @@ public final class Broker {
         return latest.all();
     }
 
+    /** The newest message of a uid, whoever it was sent to, or null. */
     public Message latest(String uid) {
-        return latest.get(uid);
+        return latest(uid, any -> true);
+    }
+
+    /** The newest message of a uid among those that match, or null. */
+    public Message latest(String uid, Predicate<Message> matches) {
+        return latest.newest(uid, matches);
     }
 
     public Collection<Message> repeating() {
         return repeating.all();
     }
 
-    /** True until an alert is cancelled, even when its message expired or its sender left. */
-    public boolean isActiveAlert(String uid) {
-        return repeating.get(uid) != null;
+    /** True until an alert that reached one of these groups is cancelled, even when its message expired or its sender left, where no groups mean everyone. */
+    public boolean isActiveAlert(String uid, Set<String> groups) {
+        return repeating.newest(uid, alert -> alert.everyone || groups.isEmpty() || !Collections.disjoint(alert.groups, groups)) != null;
     }
 
     /** Goes on repeating a stored alert that nobody cancelled before the server stopped, where null readers mean that its groups decide who sees it. */
@@ -175,31 +182,19 @@ public final class Broker {
         m.everyone = groups.isEmpty();
         m.addressTo(recipients(m));
         m.addReaders(readers);
-        repeating.put(m, earlier -> false);
+        if (repeating.newest(alert.uid, m::sharesGroups) == null) {
+            repeating.put(m);
+        }
     }
 
     /** Stops repeating an alert when the reader is an administrator or can see it. */
     public boolean cancelRepeat(String uid, org.jtak.auth.Identity reader) {
-        Message alert = repeating.get(uid);
-        if (alert == null || !alert.visibleTo(reader)) {
-            return false;
-        }
-        repeating.remove(alert);
-        return true;
+        return repeating.removeIf(uid, alert -> alert.visibleTo(reader));
     }
 
     private void cancelRepeat(String uid, Message cancel) {
-        Message alert = repeating.get(uid);
-        if (alert != null && mayCancel(cancel, alert)) {
-            repeating.remove(alert);
-        }
-    }
-
-    private static boolean mayCancel(Message cancel, Message alert) {
-        boolean sameSender = cancel.from != null && alert.from != null
-                && cancel.from.identity().name().equals(alert.from.identity().name());
-        return sameSender || cancel.everyone || alert.everyone || !Collections.disjoint(cancel.groups, alert.groups)
-                || cancel.from != null && cancel.from.identity().admin();
+        boolean isAdmin = cancel.from != null && cancel.from.identity().admin();
+        repeating.removeIf(uid, alert -> isAdmin || cancel.replaces(alert));
     }
 
     public void setRepeaterSeconds(int s) {
@@ -422,9 +417,9 @@ public final class Broker {
     /** Forgets a uid that a relay or federate connection said has left, and tells local clients. */
     public void removeRemote(Client c, String uid, Set<String> groups) {
         String cs = c.relayed.remove(uid);
-        Message last = latest.get(uid);
-        boolean fromHere = last != null && last.from == c;
-        if (last != null && !fromHere || last == null && cs == null) {
+        Message last = latest.takeFrom(c, uid);
+        boolean fromHere = last != null;
+        if (!fromHere && (cs == null || latest(uid) != null)) {
             return;
         }
         byUid.remove(uid, c);
@@ -432,7 +427,6 @@ public final class Broker {
             byCallsign.remove(cs, c);
         }
         if (fromHere) {
-            latest.remove(last);
             disconnectNotice(last);
         } else {
             CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
@@ -567,7 +561,7 @@ public final class Broker {
                     cancelRepeat(link.attr("uid"), m);
                 }
             } else {
-                repeating.put(m, alert -> mayCancel(m, alert));
+                repeating.put(m);
             }
         }
         route(m);

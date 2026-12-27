@@ -24,6 +24,10 @@ class NewestMessagesTest {
         return new Client("tls", name, Identity.anonymous("Blue"), Client.NOWHERE, 1);
     }
 
+    private Message newest(String uid) {
+        return kept.newest(uid, any -> true);
+    }
+
     private static Message message(Client from, String uid, int chars) {
         CotEvent event = CotEvent.create(uid, "a-f-G", 60);
         event.detail.add("remarks").text = "x".repeat(chars);
@@ -42,14 +46,29 @@ class NewestMessagesTest {
         kept.put(message(null, "B", 1));
         kept.put(second);
         assertEquals(List.of("B", "A"), uids());
-        assertSame(second, kept.get("A"));
+        assertSame(second, newest("A"));
         assertFalse(kept.remove(first), "a newer message was removed for an older one");
-        kept.put(first, earlier -> earlier != second);
-        assertSame(second, kept.get("A"), "a message was replaced although it may not be");
         assertTrue(kept.remove(second));
-        assertNull(kept.get("A"));
+        assertNull(newest("A"));
         kept.removeIf(m -> m.event.uid.equals("B"));
         assertEquals(0, kept.size());
+    }
+
+    @Test
+    void groupsThatShareNothingHaveTheirOwnMessageOfAUid() {
+        Message blue = message(null, "A", 1);
+        Message red = new Message(blue.event, null, Set.of("Red"));
+        kept.put(blue);
+        kept.put(red);
+        assertEquals(List.of(blue, red), kept.all());
+        assertSame(blue, kept.newest("A", m -> m.groups.contains("Blue")));
+        assertTrue(kept.removeIf("A", m -> m.groups.contains("Red")));
+        assertFalse(kept.removeIf("A", m -> m.groups.contains("Red")));
+        assertEquals(List.of(blue), kept.all());
+        kept.put(red);
+        Message both = new Message(blue.event, null, Set.of("Blue", "Red"));
+        kept.put(both);
+        assertEquals(List.of(both), kept.all(), "a message for both groups did not take the place of theirs");
     }
 
     @Test
@@ -64,7 +83,7 @@ class NewestMessagesTest {
         }
         assertTrue(kept.size() > 200 && kept.size() < 400, kept.size() + " messages fit into a megabyte");
         assertEquals(List.of("SERVER", "QUIET"), uids().subList(0, 2));
-        assertTrue(kept.get("BUSY-" + (MANY - 1)) != null && kept.get("BUSY-0") == null);
+        assertTrue(newest("BUSY-" + (MANY - 1)) != null && newest("BUSY-0") == null);
     }
 
     @Test
@@ -77,7 +96,7 @@ class NewestMessagesTest {
         });
         long ofOne = kept.all().stream().filter(m -> m.from == one).count();
         assertTrue(ofOne > kept.size() / 3 && ofOne < kept.size() * 2 / 3, ofOne + " of " + kept.size() + " are from one of the two");
-        assertTrue(kept.get("ONE-" + (MANY - 1)) != null && kept.get("TWO-" + (MANY - 1)) != null);
+        assertTrue(newest("ONE-" + (MANY - 1)) != null && newest("TWO-" + (MANY - 1)) != null);
     }
 
     @Test

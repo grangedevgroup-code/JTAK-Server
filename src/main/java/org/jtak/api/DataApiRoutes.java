@@ -136,7 +136,7 @@ final class DataApiRoutes {
         String uid = q.query("uid", "");
         boolean xml = bool(q, "xml");
         Predicate<History.Entry> wanted = h -> Api.mayRead(id, h) && h.event().type.startsWith(prefix) && (uid.isEmpty() || uid.equals(h.event().uid));
-        return Response.jsonItems(() -> api.server.history.latestStream(q.memory()).filter(wanted).map(h -> view(h.event(), xml)).iterator());
+        return Response.jsonItems(() -> api.server.history.latestStream(q.memory(), wanted).map(h -> view(h.event(), xml)).iterator());
     }
 
     private static boolean bool(Request q, String k) {
@@ -247,7 +247,7 @@ final class DataApiRoutes {
     private Response delete(Request q) {
         Identity id = Api.who(q);
         String uid = q.param("uid");
-        History.Entry last = api.server.history.latest(uid);
+        History.Entry last = api.server.history.latest(uid, Api.readableBy(id));
         String type = last == null ? "a-u-G" : last.event().type;
         CotEvent e = CotEvent.create(CotEvent.newUid(), "t-x-d-d", CotEvent.CONTROL_STALE_SECONDS);
         e.detail.add("link").attr("uid", uid).attr("relation", "none").attr("type", type);
@@ -274,8 +274,8 @@ final class DataApiRoutes {
     }
 
     private Response image(Request q) {
-        History.Entry h = api.server.history.latest(q.param("uid"));
-        byte[] data = h == null || !Api.mayRead(Api.who(q), h) ? null : imageOf(h.event());
+        History.Entry h = api.server.history.latest(q.param("uid"), Api.readableBy(Api.who(q)));
+        byte[] data = h == null ? null : imageOf(h.event());
         if (data == null) {
             return Response.json(404, Json.map("error", "no image for that object"));
         }

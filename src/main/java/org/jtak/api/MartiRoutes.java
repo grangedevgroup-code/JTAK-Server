@@ -133,10 +133,11 @@ final class MartiRoutes {
             out.put(c.uid, entry);
         }
         if (!connectedOnly) {
-            for (History.Entry e : api.server.history.latestAll(q.memory())) {
+            Predicate<History.Entry> isDevice = e -> org.jtak.core.Broker.isSa(e.event()) && !e.received().isBefore(cut)
+                    && (id.admin() || e.readers() == null && receives(id, e.groups()));
+            for (History.Entry e : api.server.history.latestAll(q.memory(), isDevice)) {
                 CotEvent ev = e.event();
-                if (out.containsKey(ev.uid) || !org.jtak.core.Broker.isSa(ev) || e.received().isBefore(cut)
-                        || !(id.admin() || e.readers() == null && receives(id, e.groups()))) {
+                if (out.containsKey(ev.uid)) {
                     continue;
                 }
                 Map<String, Object> entry = Json.map("callsign", ev.callsign(), "uid", ev.uid, "username", "",
@@ -263,8 +264,8 @@ final class MartiRoutes {
     }
 
     private Response cotXml(Request q) {
-        History.Entry e = api.server.history.latest(q.param("uid"));
-        if (e == null || !Api.mayRead(Api.who(q), e)) {
+        History.Entry e = api.server.history.latest(q.param("uid"), Api.readableBy(Api.who(q)));
+        if (e == null) {
             return Response.text(404, "no event with that uid");
         }
         return Response.xml(e.event().toXmlString());
@@ -301,9 +302,8 @@ final class MartiRoutes {
         String s = q.query("search", "").toLowerCase(java.util.Locale.ROOT);
         Identity id = Api.who(q);
         List<String> out = new ArrayList<>();
-        for (History.Entry e : api.server.history.latestAll(q.memory())) {
-            if (e.event().uid.toLowerCase(java.util.Locale.ROOT).contains(s)
-                    && Api.mayRead(id, e)) {
+        for (History.Entry e : api.server.history.latestAll(q.memory(), Api.readableBy(id))) {
+            if (e.event().uid.toLowerCase(java.util.Locale.ROOT).contains(s)) {
                 out.add(e.event().uid);
             }
         }
@@ -315,9 +315,8 @@ final class MartiRoutes {
         Instant start = Api.requestTime(q.query("startDate"), Instant.EPOCH);
         Instant end = Api.requestTime(q.query("endDate"), Instant.now());
         List<Map<String, Object>> out = new ArrayList<>();
-        for (History.Entry e : api.server.history.latestAll(q.memory())) {
-            if (e.received().isBefore(start) || e.received().isAfter(end)
-                    || !Api.mayRead(id, e)) {
+        for (History.Entry e : api.server.history.latestAll(q.memory(), Api.readableBy(id))) {
+            if (e.received().isBefore(start) || e.received().isAfter(end)) {
                 continue;
             }
             out.add(Json.map("uid", e.event().uid, "callsign", e.event().callsign(), "type", e.event().type,

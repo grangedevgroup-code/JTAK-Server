@@ -11,6 +11,7 @@ import org.jtak.http.Router;
 import org.jtak.pki.CertAuthority;
 import org.jtak.pki.Pem;
 import org.jtak.util.Json;
+import org.jtak.util.Oldest;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -29,6 +30,7 @@ import static org.jtak.api.Api.USER;
 /** The JSON API behind the web dashboard, plus sign-in and sign-out. */
 final class AdminRoutes {
     private static final int MAX_LOG_LINES = 500;
+    static final int MAX_LINKS_PER_USER = 100;
     private static final int DEFAULT_LINK_MINUTES = 30;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(AdminRoutes.class.getName());
     private final Api api;
@@ -184,10 +186,8 @@ final class AdminRoutes {
             online.add(c.uid);
         }
         List<Map<String, Object>> out = new ArrayList<>();
-        for (org.jtak.store.History.Entry e : api.server.history.latestAll(q.memory())) {
-            if (!org.jtak.core.Broker.isSa(e.event()) || !Api.mayRead(id, e)) {
-                continue;
-            }
+        for (org.jtak.store.History.Entry e : api.server.history.latestAll(q.memory(),
+                stored -> org.jtak.core.Broker.isSa(stored.event()) && Api.mayRead(id, stored))) {
             org.jtak.util.Xml takv = e.event().detail.child("takv");
             out.add(Json.map("uid", e.event().uid, "callsign", e.event().callsign(), "type", e.event().type,
                     "team", e.event().groupName(), "lastSeen", e.received().toString(),
@@ -439,6 +439,7 @@ final class AdminRoutes {
         Instant expires = now.plus(Duration.ofMinutes(minutes));
         links.values().removeIf(l -> l.expires.isBefore(now));
         String token = org.jtak.auth.Accounts.secret(24);
+        Oldest.removeAbove(MAX_LINKS_PER_USER - 1, links, l -> l.user.equalsIgnoreCase(user), Link::expires);
         links.put(token, new Link(kind, user, host, expires));
         String url = plain || c.enrollPort <= 0 ? "http://" + host + ":" + c.httpPort + "/dl/" + token
                 : "https://" + host + ":" + c.enrollPort + "/dl/" + token;

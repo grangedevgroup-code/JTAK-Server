@@ -134,17 +134,19 @@ final class MapRoutes {
         Instant oldest = now.minus(Duration.ofHours(24));
         Predicate<History.Entry> isShown = e -> Api.mayRead(id, e) && !e.event().stale.isBefore(oldest)
                 && !e.event().type.startsWith("b-t-f") && !e.event().type.startsWith("b-f-t");
-        return Response.jsonItems(() -> api.server.history.latestStream(q.memory()).filter(isShown).map(e -> marker(e.event(), now)).filter(Objects::nonNull).iterator());
+        return Response.jsonItems(() -> api.server.history.latestStream(q.memory(), isShown)
+                .map(e -> marker(e, now)).filter(Objects::nonNull).iterator());
     }
 
     // What the map shows for an event, or null when it has no position.
-    private Map<String, Object> marker(CotEvent ev, Instant now) {
+    private Map<String, Object> marker(History.Entry entry, Instant now) {
+        CotEvent ev = entry.event();
         Map<String, Object> shape = ev.detail.child("model") == null ? ShapeView.of(ev) : null;
         Geo.Position position = positionOf(ev, shape);
         if (position == null) {
             return null;
         }
-        boolean isStale = ev.isStale(now) && !api.server.broker.isActiveAlert(ev.uid);
+        boolean isStale = ev.isStale(now) && !api.server.broker.isActiveAlert(ev.uid, entry.groups());
         Map<String, Object> m = Json.map("uid", ev.uid, "type", ev.type, "callsign", ev.callsign(),
                 "lat", position.lat(), "lon", position.lon(), "time", ev.time.toString(), "stale", isStale,
                 "team", ev.groupName(), "role", ev.groupRole(), "how", ev.how);

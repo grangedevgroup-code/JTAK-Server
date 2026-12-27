@@ -32,7 +32,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
 
-/** Keeps the latest event per uid and a daily log of every routed event for search and replay. */
+/** Keeps the latest event of every uid for each audience and a daily log of every routed event for search and replay. */
 public final class History implements java.io.Closeable {
     private static final Logger LOG = Logger.getLogger(History.class.getName());
 
@@ -44,7 +44,7 @@ public final class History implements java.io.Closeable {
     // Two searches at once leave no memory for others when each takes all it may.
     private static final int SEARCHES_AT_ONCE = 2;
     private final long mostSearched;
-    private final Collection latest;
+    private final LatestEvents latest;
     private final Path logDir;
     private final Supplier<Config> config;
     private LocalDate day;
@@ -58,7 +58,8 @@ public final class History implements java.io.Closeable {
     // The last report of a device goes last, because it tells which user the device belongs to.
     History(Path dir, Supplier<Config> config, long mostBytes, long mostSearched) throws IOException {
         this.mostSearched = mostSearched;
-        this.latest = new Collection(dir.resolve("latest-events.jsonl"), new Collection.Limit(mostBytes, record -> !Json.str(record, USER, "").isEmpty()));
+        this.latest = new LatestEvents(new Collection(dir.resolve("latest-events.jsonl"),
+                new Collection.Limit(mostBytes, stored -> LatestEvents.anyMatches(stored, event -> !Json.str(event, USER, "").isEmpty()))));
         this.logDir = dir.resolve("history");
         this.config = config;
         java.nio.file.Files.createDirectories(logDir);
@@ -116,14 +117,20 @@ public final class History implements java.io.Closeable {
         }
     }
 
+    // An event takes the place of those that share a group with it or come from the same device, and others stay as they are.
     private void keepLatest(Message m, Map<String, Object> rec) {
         String user = deviceUser(m);
-        latest.update(m.event.uid, old -> {
-            if (m.readers() != null && !old.isEmpty() && readers(old) == null) {
-                return old;
+        latest.update(m.event.uid, stored -> {
+            List<Map<String, Object>> replaced = stored.stream()
+                    .filter(old -> isShared(old, m) || !user.isEmpty() && user.equals(Json.str(old, USER, ""))).toList();
+            if (m.readers() != null && replaced.stream().anyMatch(old -> readers(old) == null)) {
+                return stored;
             }
-            rec.put(USER, user.isEmpty() ? Json.str(old, USER, "") : user);
-            return rec;
+            String earlierUser = replaced.stream().map(old -> Json.str(old, USER, "")).filter(name -> !name.isEmpty()).findFirst().orElse("");
+            rec.put(USER, user.isEmpty() ? earlierUser : user);
+            stored.removeAll(replaced);
+            stored.addFirst(rec);
+            return stored;
         });
     }
 
@@ -146,7 +153,7 @@ public final class History implements java.io.Closeable {
         Xml link = m.event.detail.child("link");
         String target = link == null ? "" : link.attr("uid");
         if (!target.isEmpty() && !target.equals(m.event.uid)) {
-            dropIfShared(target, m);
+            latest.remove(target, rec -> isShared(rec, m));
         }
     }
 
@@ -155,24 +162,14 @@ public final class History implements java.io.Closeable {
         Xml link = m.event.detail.child("link");
         String linked = link == null ? "" : link.attr("uid");
         for (String uid : List.of(m.event.uid, linked)) {
-            Map<String, Object> rec = latest.get(uid);
-            if (rec != null && Broker.isAlert(Json.str(rec, "type", ""))) {
-                dropIfShared(uid, m);
-            }
+            latest.remove(uid, rec -> Broker.isAlert(Json.str(rec, "type", "")) && isShared(rec, m));
         }
     }
 
-    // Drops an item only when the message reaches someone who could see it.
-    private void dropIfShared(String target, Message m) {
-        Map<String, Object> rec = latest.get(target);
-        if (rec == null) {
-            return;
-        }
+    // True when the message reaches someone who could see the stored event.
+    private static boolean isShared(Map<String, Object> rec, Message m) {
         List<String> groups = Json.strings(rec, "groups");
-        boolean isShared = m.everyone || groups.isEmpty() || !java.util.Collections.disjoint(groups, m.groups);
-        if (isShared) {
-            latest.delete(target);
-        }
+        return m.everyone || groups.isEmpty() || !java.util.Collections.disjoint(groups, m.groups);
     }
 
     /** Who a stored direct message is for, or null when its groups decide. */
@@ -199,27 +196,57 @@ public final class History implements java.io.Closeable {
         }
     }
 
+    /** The latest event of a uid, whoever it was sent to, or null. */
     public Entry latest(String uid) {
-        Map<String, Object> rec = latest.get(uid);
-        return rec == null ? null : entryOrNull(rec);
+        return latest(uid, any -> true);
     }
 
-    /** Drops the latest event for a uid so it no longer lists, returning false when there was none. */
+    /** The latest event of a uid among those that match, or null. */
+    public Entry latest(String uid, Predicate<Entry> matches) {
+        return latest.of(uid).stream().map(History::entryOrNull).filter(Objects::nonNull).filter(matches).findFirst().orElse(null);
+    }
+
+    /** The user whose device last reported itself with this uid, or an empty string. */
+    public String latestUser(String uid) {
+        Entry last = latest(uid, entry -> !entry.user().isEmpty());
+        return last == null ? "" : last.user();
+    }
+
+    /** Drops the latest events of a uid so that they no longer list, returning false when there were none. */
     public boolean forget(String uid) {
-        return latest.delete(uid);
+        return latest.remove(uid, any -> true);
     }
 
-    /** The latest event of every object, each read when its turn comes. */
+    /** Drops the latest events of a uid that match. */
+    public void forget(String uid, Predicate<Entry> matches) {
+        latest.remove(uid, rec -> {
+            Entry entry = entryOrNull(rec);
+            return entry != null && matches.test(entry);
+        });
+    }
+
+    /** Every latest event, where groups that share nothing have one of their own, each read when its turn comes. */
     public Iterable<Entry> latestAll(MemoryBudget.Room room) {
-        return () -> latestStream(room).iterator();
+        return () -> latest.stream().flatMap(events -> entries(events, room)).iterator();
     }
 
-    public Stream<Entry> latestStream(MemoryBudget.Room room) {
+    /** The latest event of every object among those that match, each read when its turn comes. */
+    public Iterable<Entry> latestAll(MemoryBudget.Room room, Predicate<Entry> matches) {
+        return () -> latestStream(room, matches).iterator();
+    }
+
+    public Stream<Entry> latestStream(MemoryBudget.Room room, Predicate<Entry> matches) {
         Turns turns = new Turns();
-        return latest.stream().map(record -> {
+        return latest.stream().map(events -> {
             turns.next();
-            holdFor(Json.str(record, "xml", "").getBytes(StandardCharsets.UTF_8), room);
-            return entryOrNull(record);
+            return entries(events, room).filter(matches).findFirst().orElse(null);
+        }).filter(Objects::nonNull);
+    }
+
+    private static Stream<Entry> entries(List<Map<String, Object>> events, MemoryBudget.Room room) {
+        return events.stream().map(event -> {
+            holdFor(Json.str(event, "xml", "").getBytes(StandardCharsets.UTF_8), room);
+            return entryOrNull(event);
         }).filter(Objects::nonNull);
     }
 
@@ -345,23 +372,26 @@ public final class History implements java.io.Closeable {
         int days = config.get().historyDays;
         int chatDays = config.get().geochatDays;
         int removed = 0;
-        for (Map<String, Object> rec : (Iterable<Map<String, Object>>) latest.stream()::iterator) {
-            Entry e = entryOrNull(rec);
-            if (e == null) {
-                latest.delete(Json.str(rec, "uid", ""));
-                removed++;
-                continue;
-            }
-            boolean chat = e.event().type.startsWith("b-t-f");
-            int keep = chat && chatDays > 0 ? chatDays : days;
-            Instant now = Instant.now();
-            boolean old = keep > 0 && e.received().isBefore(now.minus(java.time.Duration.ofDays(keep)));
-            if (old && (chat || e.event().isStale(now))) {
-                latest.delete(e.event().uid);
+        for (List<Map<String, Object>> events : (Iterable<List<Map<String, Object>>>) latest.stream()::iterator) {
+            Predicate<Map<String, Object>> isOver = event -> isOver(event, days, chatDays);
+            if (events.stream().anyMatch(isOver) && latest.remove(Json.str(events.getFirst(), "uid", ""), isOver)) {
                 removed++;
             }
         }
         return removed;
+    }
+
+    // True for a stored event that cannot be read, or that is out of date and older than its kind is kept.
+    private static boolean isOver(Map<String, Object> rec, int days, int chatDays) {
+        Entry e = entryOrNull(rec);
+        if (e == null) {
+            return true;
+        }
+        boolean chat = e.event().type.startsWith("b-t-f");
+        int keep = chat && chatDays > 0 ? chatDays : days;
+        Instant now = Instant.now();
+        boolean old = keep > 0 && e.received().isBefore(now.minus(java.time.Duration.ofDays(keep)));
+        return old && (chat || e.event().isStale(now));
     }
 
     /** Removes GeoChat lines from daily logs older than the given days and returns how many went. */

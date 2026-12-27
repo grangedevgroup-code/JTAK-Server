@@ -733,7 +733,7 @@ final class MissionRoutes {
 
     // True when the viewer may see an item that a shared container mission lists, judged by the item's own reports.
     private boolean showsItem(Identity viewer, Map<String, Object> m, String uid) {
-        return !sharedContainer(m) || viewer.admin() || contents.latestVisible(uid, viewer) != null;
+        return !sharedContainer(m) || viewer.admin() || api.latestVisible(uid, viewer) != null;
     }
 
     Map<String, Object> missionJson(Identity viewer, Map<String, Object> m, Opts o) {

@@ -43,6 +43,24 @@ public final class Message extends Outbox.Item {
         return from == null ? author : from.identity();
     }
 
+    /** True when it reaches a group that another message reached. */
+    boolean sharesGroups(Message other) {
+        return everyone || other.everyone || !java.util.Collections.disjoint(groups, other.groups);
+    }
+
+    /** True when it takes the place of an earlier message with its uid, which people in other groups cannot do. */
+    boolean replaces(Message earlier) {
+        return sharesGroups(earlier) || isFromSameUser(earlier);
+    }
+
+    // The account of a link to another server says nothing about who sent a message there.
+    private boolean isFromSameUser(Message earlier) {
+        Identity user = sender();
+        Identity earlierUser = earlier.sender();
+        boolean isKnown = user != null && earlierUser != null && !user.anonymous() && (from == null || !from.linksServers());
+        return isKnown && user.name().equals(earlierUser.name());
+    }
+
     static final String FLOW_TAGS = "_flow-tags_";
     private static final String ROUTING = "marti";
     private static final int EVENT_BYTES = 1 << 10;

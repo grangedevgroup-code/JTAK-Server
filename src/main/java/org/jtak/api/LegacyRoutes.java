@@ -434,16 +434,7 @@ final class LegacyRoutes {
             return Response.text(400, "either uid or cotId must be specified as a request parameter");
         }
         Identity id = Api.who(q);
-        Message m = api.server.broker.latest(uid);
-        CotEvent e = null;
-        if (m != null && m.visibleTo(id)) {
-            e = m.event;
-        } else {
-            History.Entry h = api.server.history.latest(uid);
-            if (h != null && Api.mayRead(id, h)) {
-                e = h.event();
-            }
-        }
+        CotEvent e = api.latestVisible(uid, id);
         if (e == null) {
             return Response.text(404, "no event for uid " + uid);
         }

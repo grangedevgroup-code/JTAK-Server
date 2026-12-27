@@ -104,7 +104,7 @@ final class MissionContents {
                 if (Missions.item(x, uid) != null) {
                     continue;
                 }
-                Map<String, Object> it = item(uid, creator, latestVisible(uid, id));
+                Map<String, Object> it = item(uid, creator, api.latestVisible(uid, id));
                 Missions.list(x, "items").add(it);
                 Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
                 ch.put("item", it);
@@ -278,7 +278,7 @@ final class MissionContents {
 
     /** Stores the item someone adds with the mission, so everyone who gets the mission gets the item too. */
     void keepItem(Map<String, Object> m, String uid, Identity adder) {
-        CotEvent latest = latestVisible(uid, adder);
+        CotEvent latest = api.latestVisible(uid, adder);
         if (latest != null) {
             missions.ms().setCot(MissionRoutes.name(m), uid, latest.toXmlString());
         }
@@ -290,21 +290,8 @@ final class MissionContents {
         if (kept != null) {
             return kept;
         }
-        CotEvent latest = latestVisible(uid, id);
+        CotEvent latest = api.latestVisible(uid, id);
         return latest == null ? null : latest.toXmlString();
-    }
-
-    // The newest event for a uid that the caller's groups may see, from live traffic or else from history.
-    CotEvent latestVisible(String uid, Identity id) {
-        Message live = api.server.broker.latest(uid);
-        if (live != null && live.visibleTo(id)) {
-            return live.event;
-        }
-        History.Entry stored = api.server.history.latest(uid);
-        if (stored != null && Api.mayRead(id, stored)) {
-            return stored.event();
-        }
-        return null;
     }
 
     private static String stripDeclaration(String x) {

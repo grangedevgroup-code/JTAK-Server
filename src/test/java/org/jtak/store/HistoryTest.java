@@ -262,6 +262,48 @@ class HistoryTest {
         }
     }
 
+    private List<String> callsigns(String group) {
+        List<History.Entry> shown = StreamSupport.stream(history.latestAll(MemoryBudget.UNLIMITED, e -> e.groups().contains(group)).spliterator(), false).toList();
+        return shown.stream().map(e -> e.event().callsign()).toList();
+    }
+
+    private static Message named(String callsign, String... groups) {
+        CotEvent event = CotEvent.create("RED-1", "a-f-G", 60);
+        event.detail.add("contact").attr("callsign", callsign);
+        return message(event, groups);
+    }
+
+    @Test
+    void groupsThatShareNothingHaveTheirOwnLatestEventOfAUid() throws Exception {
+        history.record(named("Romeo", "Red"));
+        history.record(named("Fake", "Blue"));
+        history.close();
+        history = new History(dir, () -> config);
+        assertEquals(List.of("Romeo"), callsigns("Red"));
+        assertEquals(List.of("Fake"), callsigns("Blue"));
+        assertEquals("Fake", history.latest("RED-1").event().callsign());
+        assertEquals(List.of("RED-1", "RED-1"), uids(history.latestAll(MemoryBudget.UNLIMITED)));
+        assertEquals(List.of("RED-1"), uids(history.latestAll(MemoryBudget.UNLIMITED, any -> true)), "somebody in both groups is given the uid twice");
+
+        CotEvent delete = CotEvent.create("delete", "t-x-d-d", 60);
+        delete.detail.add("link").attr("uid", "RED-1");
+        history.record(message(delete, "Blue"));
+        assertEquals(List.of("Romeo"), callsigns("Red"));
+        assertEquals(List.of(), callsigns("Blue"));
+        history.record(named("Fake", "Blue"));
+        history.record(named("Everybody", "Blue", "Red"));
+        assertEquals(List.of("Everybody"), callsigns("Red"));
+        assertEquals(1, uids(history.latestAll(MemoryBudget.UNLIMITED)).size());
+    }
+
+    @Test
+    void aUidHasALimitedNumberOfEvents() {
+        IntStream.range(0, 100).forEach(number -> history.record(named("Name " + number, "Group " + number)));
+        assertEquals(16, uids(history.latestAll(MemoryBudget.UNLIMITED)).size());
+        assertEquals(List.of(), callsigns("Group 0"));
+        assertEquals(List.of("Name 99"), callsigns("Group 99"));
+    }
+
     @Test
     void onlyWhatPeopleMaySeeIsKeptAsLatest() {
         for (String control : List.of("t-x-c-t", "t-b")) {

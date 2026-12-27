@@ -1,7 +1,9 @@
 package org.jtak.api;
 
 import org.jtak.Config;
+import org.jtak.auth.Identity;
 import org.jtak.core.Qos;
+import org.jtak.core.Sequences;
 import org.jtak.cot.CotEvent;
 import org.jtak.http.Request;
 import org.jtak.http.Response;
@@ -13,8 +15,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static org.jtak.api.Api.ADMIN;
 import static org.jtak.api.Api.PUBLIC;
@@ -25,7 +25,7 @@ final class ConfigRoutes {
     // Client certificates may be valid for up to ten years.
     private static final int MAX_VALIDITY_DAYS = 3650;
     private final Api api;
-    private final Map<String, AtomicLong> sequences = new ConcurrentHashMap<>();
+    private final Sequences sequences = new Sequences();
 
     ConfigRoutes(Api api) {
         this.api = api;
@@ -54,11 +54,20 @@ final class ConfigRoutes {
         r.add("GET", "/Marti/api/cachedInputConfig", ADMIN, q -> Response.apiResult("com.bbn.marti.config.Input", inputs()));
         r.add("GET", "/Marti/api/ver", PUBLIC, q -> Response.ok(api.server.version));
         r.add("GET", "/Marti/api/groupprefix", USER, q -> Response.apiResult("java.lang.String", api.config().ldapGroupPrefix));
-        r.add("GET", "/Marti/api/sync/sequence/{key}", USER, q -> Response.ok(Long.toString(
-                sequences.computeIfAbsent(q.param("key"), k -> new AtomicLong()).incrementAndGet())));
+        r.add("GET", "/Marti/api/sync/sequence/{key}", USER, this::nextInSequence);
         r.add("GET", "/Marti/api/repeater/remove/{uid}", USER, q -> Response.json(api.endAlert(q)));
         r.add("POST", "/locate/api", USER, this::locate);
         r.add("GET", "/Marti/api/cot", USER, this::cotByUids);
+    }
+
+    private Response nextInSequence(Request q) {
+        String name = q.param("key");
+        if (name.length() > Sequences.MAX_NAME_CHARS) {
+            return Response.text(400, "the name of a sequence has up to 256 characters");
+        }
+        Identity who = Api.who(q);
+        long next = sequences.next(name, who.anonymous() ? "" : who.name());
+        return next == 0 ? Response.text(409, "you already started 1000 sequences; use one of them") : Response.ok(Long.toString(next));
     }
 
     private Response qosConf() {
@@ -257,7 +266,7 @@ final class ConfigRoutes {
     private Response cotByUids(Request q) {
         org.jtak.auth.Identity id = Api.who(q);
         String[] uids = q.query("uids", "").split(",");
-        return Response.xmlItems("events", () -> Arrays.stream(uids).map(uid -> api.server.history.latest(uid.strip()))
-                .filter(e -> e != null && Api.mayRead(id, e)).map(e -> e.event().toXml()).iterator());
+        return Response.xmlItems("events", () -> Arrays.stream(uids).map(uid -> api.server.history.latest(uid.strip(), Api.readableBy(id)))
+                .filter(java.util.Objects::nonNull).map(e -> e.event().toXml()).iterator());
     }
 }

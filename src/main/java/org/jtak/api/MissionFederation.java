@@ -421,7 +421,7 @@ final class MissionFederation implements Rol.App {
                 if (uid.isEmpty() || Missions.item(x, uid) != null) {
                     continue;
                 }
-                Map<String, Object> it = routes.contents.item(uid, creator, routes.contents.latestVisible(uid, who));
+                Map<String, Object> it = routes.contents.item(uid, creator, api.latestVisible(uid, who));
                 Missions.list(x, "items").add(it);
                 Map<String, Object> ch = Missions.change("ADD_CONTENT", creator, uid);
                 ch.put("item", it);

@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import javax.net.ssl.SSLContext;
 import org.jtak.net.Tls;
@@ -202,6 +203,22 @@ class UserSocketsTest {
             live.server.directory.setPassword(CHANGING, PASSWORD);
             new Socket(live, page, ServerTest.basic(CHANGING, PASSWORD)).mustStay();
         }
+    }
+
+    @Test
+    void aNewConnectionDoesNotWaitForASecondPasswordCheck() throws Exception {
+        Predicate<String> usual = live.server.directory.usesSecondStep;
+        AtomicInteger checks = new AtomicInteger();
+        live.server.directory.usesSecondStep = name -> {
+            checks.incrementAndGet();
+            return usual.test(name);
+        };
+        try {
+            new Socket(live, "/api/stream", ServerTest.basic(CHANGING, PASSWORD)).mustStay();
+        } finally {
+            live.server.directory.usesSecondStep = usual;
+        }
+        assertEquals(1, checks.get(), "password checks for one connection");
     }
 
     private static final String DEVICE = "/takproto/1";

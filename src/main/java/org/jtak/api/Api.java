@@ -14,6 +14,7 @@ import org.jtak.store.History;
 import org.jtak.util.Failures;
 import org.jtak.util.Hosts;
 import org.jtak.util.Json;
+import org.jtak.util.Oldest;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -39,7 +40,10 @@ public final class Api {
     public static final String FULL_SIGN_IN = "full-sign-in";
     public static final String ADMIN = "admin";
     static final String SESSION_COOKIE = "JTAKSESSION";
+    /** The attribute of a request with the mark of the password it was signed in with. */
+    private static final String PASSWORD_MARK = "passwordMark";
     private static final SecureRandom RNG = new SecureRandom();
+    static final int MAX_SESSIONS_PER_USER = 1000;
     static final long SESSION_SECONDS = Duration.ofHours(12).toSeconds();
 
     final Server server;
@@ -59,7 +63,7 @@ public final class Api {
     public Api(Server server) {
         this.server = server;
         server.directory.onPasswordChanged(this::endSessions);
-        this.sockets = new UserSockets(server, this::identify);
+        this.sockets = new UserSockets(server, this::isStillSignedIn);
         new MartiRoutes(this).register(router);
         new SyncRoutes(this).register(router);
         new MissionRoutes(this).register(router);
@@ -233,9 +237,11 @@ public final class Api {
                     }
                 }
                 if (c > 0) {
+                    String passwordMark = server.directory.passwordMark(dec.substring(0, c));
                     Identity id = server.directory.authenticate(dec.substring(0, c), dec.substring(c + 1));
                     if (id != null) {
                         r.attrs.put("via", "basic");
+                        r.attrs.put(PASSWORD_MARK, passwordMark);
                         return id;
                     }
                 }
@@ -293,6 +299,7 @@ public final class Api {
         String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(b);
         Instant now = clock.instant();
         sessions.values().removeIf(s -> s.expires.isBefore(now));
+        Oldest.removeAbove(MAX_SESSIONS_PER_USER - 1, sessions, s -> s.identity.name().equalsIgnoreCase(id.name()), Session::expires);
         sessions.put(sid, new Session(id, now.plusSeconds(SESSION_SECONDS)));
         return sid;
     }
@@ -328,6 +335,15 @@ public final class Api {
             }
             return h.handle(q);
         };
+    }
+
+    /** True while the password, token, certificate or session that a request was signed in with still counts. */
+    boolean isStillSignedIn(Request r) {
+        if ("basic".equals(r.attrs.get("via"))) {
+            // Checking the password itself again takes long enough for a new connection to miss events.
+            return server.directory.passwordMark(who(r).name()).equals(r.attrs.get(PASSWORD_MARK));
+        }
+        return identify(r) != null;
     }
 
     /** Checks a request against an access level, storing its identity, and returns the refusal or null. */
@@ -469,8 +485,17 @@ public final class Api {
         if (c != null) {
             return c.identity().anonymous() ? "" : c.identity().name();
         }
-        History.Entry last = server.history.latest(uid);
-        return last == null ? "" : last.user();
+        return server.history.latestUser(uid);
+    }
+
+    /** The newest event of a uid that a person may see, from live traffic or else from history, or null. */
+    org.jtak.cot.CotEvent latestVisible(String uid, Identity id) {
+        org.jtak.core.Message live = server.broker.latest(uid, m -> m.visibleTo(id));
+        if (live != null) {
+            return live.event;
+        }
+        History.Entry stored = server.history.latest(uid, readableBy(id));
+        return stored == null ? null : stored.event();
     }
 
     /** Ends an alert the caller can see and takes it off the map, returning false when none was active. */
@@ -478,7 +503,7 @@ public final class Api {
         String uid = q.param("uid");
         boolean wasActive = server.broker.cancelRepeat(uid, who(q));
         if (wasActive) {
-            server.history.forget(uid);
+            server.history.forget(uid, e -> mayRead(who(q), e));
         }
         return wasActive;
     }
@@ -542,6 +567,11 @@ public final class Api {
     // True when the identity may replace or change this file record.
     static boolean mayChangeFile(Identity id, Map<String, Object> rec) {
         return id.admin() || !id.anonymous() && id.name().equals(Json.str(rec, "submitter", ""));
+    }
+
+    /** Tells which stored events a person may see. */
+    static java.util.function.Predicate<History.Entry> readableBy(Identity id) {
+        return e -> mayRead(id, e);
     }
 
     /** True when the person may see this stored event. */

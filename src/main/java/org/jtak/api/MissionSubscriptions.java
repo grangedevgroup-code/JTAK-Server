@@ -287,15 +287,13 @@ final class MissionSubscriptions {
             if (!missions.showsSubscription(q, m, s) || !listed.add(uid)) {
                 continue;
             }
-            History.Entry stored = api.server.history.latest(uid);
-            boolean seen = stored != null && Api.mayRead(Api.who(q), stored);
-            History.Entry dev = seen ? stored : null;
+            History.Entry dev = api.server.history.latest(uid, Api.readableBy(Api.who(q)));
             CotEvent ev = dev == null ? null : dev.event();
             data.add(Json.map("uid", uid, "callsign", ev == null ? "" : ev.callsign(),
                     "username", Json.str(s, "username", ""), "team", ev == null ? "" : ev.groupName(),
                     "role", ev == null ? "" : ev.groupRole(),
                     "lastEventTime", dev == null ? "" : Missions.iso(dev.received()),
-                    "lastStatus", connectionStatus(uid, stored != null && !seen)));
+                    "lastStatus", connectionStatus(uid, dev == null && api.server.history.latest(uid) != null)));
         }
         return Response.json(data);
     }
