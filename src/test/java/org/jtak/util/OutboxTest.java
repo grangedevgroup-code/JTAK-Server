@@ -67,6 +67,20 @@ class OutboxTest {
         assertEquals(0, memory.used());
     }
 
+    /** One large message on its way must not cost its receiver the positions and alerts that come after it. */
+    @Test
+    void smallItemsFitBehindALargeOneWhenMemoryIsShort() {
+        Outbox<Outbox.Sized<String>> reading = outbox();
+        assertTrue(reading.offer(new Outbox.Sized<>("huge", MEMORY)));
+        int fits = (int) (Outbox.ALWAYS_BYTES / SMALL);
+        assertEquals(fits, offered(reading, items(MANY, SMALL)));
+        assertEquals("huge", reading.poll().value);
+        assertEquals("item 0", reading.poll().value);
+        assertTrue(offered(reading, items(1, SMALL)) > 0, "nothing fits after the large item was written");
+        reading.close();
+        assertEquals(0, memory.used());
+    }
+
     @Test
     void oneItemOfAnySizeReachesAReceiverThatReads() {
         Outbox<Outbox.Sized<String>> idle = outbox();

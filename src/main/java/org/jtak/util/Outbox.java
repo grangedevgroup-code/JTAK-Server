@@ -15,8 +15,8 @@ public final class Outbox<T extends Outbox.Item> {
     // Large items get less, so that small ones still fit behind them.
     private static final int SHARE_FOR_LARGE = 3;
     private static final long LARGE_BYTES = 64L << 10;
-    // A receiver that keeps up has no more than this waiting, so it still gets messages when memory is short.
-    private static final long ALWAYS_BYTES = 64L << 10;
+    // A receiver may always have this much waiting in small items, so one that keeps up gets them even when memory is short.
+    static final long ALWAYS_BYTES = 64L << 10;
     private static final long RECHECK_NANOS = Duration.ofMillis(200).toNanos();
     private static final Memory SERVER = new Memory(MemoryShare.bytes(MemoryShare.ON_ITS_WAY_PERCENT));
 
@@ -67,6 +67,7 @@ public final class Outbox<T extends Outbox.Item> {
     // The item being written, which stays in memory until the receiver has read it.
     private T taken;
     private long own;
+    private long ownSmall;
     private boolean closed;
 
     public Outbox(int mostItems) {
@@ -110,6 +111,7 @@ public final class Outbox<T extends Outbox.Item> {
         boolean isAdded = !closed && queue.size() < mostItems && hasRoom(item);
         if (isAdded) {
             own += item.memory();
+            ownSmall += ifSmall(item);
             if (item.receivers.getAndIncrement() == 0) {
                 memory.used.addAndGet(item.memory());
             }
@@ -124,8 +126,14 @@ public final class Outbox<T extends Outbox.Item> {
         long after = own + item.memory();
         long free = memory.most - memory.used.get();
         boolean isOnlyOne = own == 0 && (item.receivers.get() > 0 || item.memory() <= free);
-        long share = free / (item.memory() > LARGE_BYTES ? SHARE_FOR_LARGE : SHARE_OF_FREE);
-        return isOnlyOne || after <= Math.max(ALWAYS_BYTES, share);
+        if (item.memory() > LARGE_BYTES) {
+            return isOnlyOne || after <= free / SHARE_FOR_LARGE;
+        }
+        return isOnlyOne || ownSmall + item.memory() <= ALWAYS_BYTES || after <= free / SHARE_OF_FREE;
+    }
+
+    private static long ifSmall(Item item) {
+        return item.memory() > LARGE_BYTES ? 0 : item.memory();
     }
 
     /** The next item, which counts as waiting until the one after it is asked for, or null when none came in this time. */
@@ -191,6 +199,7 @@ public final class Outbox<T extends Outbox.Item> {
 
     private void letGo(T item) {
         own -= item.memory();
+        ownSmall -= ifSmall(item);
         if (item.receivers.decrementAndGet() == 0) {
             memory.used.addAndGet(-item.memory());
         }
