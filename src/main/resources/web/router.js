@@ -30,7 +30,9 @@ function pagePluginView(p) {
 let openings = 0;
 
 export async function route() {
-  if (!session.me) return;
+  const main = document.getElementById("main");
+  // Until the menu is drawn there is no place for a page, and drawing it opens the current address.
+  if (!session.me || !main) return;
   const opening = ++openings;
   // A slow page must not replace one opened after it.
   const isCurrent = () => opening === openings;
@@ -38,7 +40,6 @@ export async function route() {
   const page = visiblePages().find((p) => p.id === id) || dashboardPages.find((p) => p.id === "overview");
   for (const a of document.querySelectorAll(".navmenu a[data-page]"))
     a.classList.toggle("active", a.dataset.page === page.id);
-  const main = document.getElementById("main");
   const title = () => h("h1", null, page.title);
   document.body.classList.toggle("page-full", page.id === "map");
   main.replaceChildren(title(), h("div", { class: "empty" }, "Loading..."));

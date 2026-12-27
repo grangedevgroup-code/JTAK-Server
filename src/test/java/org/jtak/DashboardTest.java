@@ -251,4 +251,25 @@ class DashboardTest extends BrowserTest {
         browser.run("held.forEach((answer) => answer()); new Promise((done) => setTimeout(done, 100))");
         assertEquals(true, browser.run("!!document.querySelector('#main h1')"), "the next person was signed out");
     }
+
+    /** The page knows who is signed in a moment before it has drawn its menu. */
+    @Test
+    void anAddressChangedWhileTheDashboardStartsIsOpened() throws Exception {
+        openSignIn();
+        browser.type("input[name=username]", ADMIN);
+        browser.type("input[name=password]", PASSWORD);
+        browser.run("""
+                {
+                  const real = window.fetch;
+                  window.held = [];
+                  window.fetch = (address, options) =>
+                    address === "/api/status" ? new Promise((answer) => held.push(() => answer(real(address, options)))) : real(address, options);
+                }
+                """);
+        browser.click("Log in");
+        browser.untilTrue("held.length > 0");
+        browser.run("new Promise((changed) => { window.addEventListener('hashchange', () => setTimeout(changed), { once: true }); location.hash = '#/chat'; })");
+        browser.run("held.forEach((answer) => answer()); null");
+        browser.untilTrue("document.querySelector('#navmenu a.active')?.dataset.page === 'chat' && document.querySelector('#main h1')?.innerText === 'Chat'");
+    }
 }
