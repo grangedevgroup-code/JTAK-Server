@@ -216,7 +216,11 @@ public final class Http2 implements AutoCloseable {
 
     /** Lists a stream, and ends it at once when the connection closed in the meantime, so that nobody waits for it. */
     void add(Stream s) {
-        streams.put(s.id, s);
+        // Settings that arrive in between would otherwise not count for this stream.
+        synchronized (windowLock) {
+            s.sendWindow = peerInitialWindow;
+            streams.put(s.id, s);
+        }
         if (closed) {
             s.fail(new IOException(closeReason));
         }
@@ -729,9 +733,6 @@ public final class Http2 implements AutoCloseable {
 
         Stream(int id) {
             this.id = id;
-            synchronized (windowLock) {
-                this.sendWindow = peerInitialWindow;
-            }
         }
 
         /** The request headers a client sent, on the server side. */

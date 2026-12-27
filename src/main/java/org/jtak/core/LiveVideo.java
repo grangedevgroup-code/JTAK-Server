@@ -1,6 +1,7 @@
 package org.jtak.core;
 
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import org.jtak.Config;
 import org.jtak.auth.Directory;
 import org.jtak.auth.Identity;
@@ -209,15 +210,26 @@ public final class LiveVideo {
 
     /** A video connection whose addresses on this server let this person watch without being asked for a sign-in. */
     public Map<String, Object> watchable(Map<String, Object> video, Identity id, String certSerial) {
-        return withPasses(video, id, certSerial, OWN_PASS_LIFE);
+        return withPasses(video, id, certSerial, OWN_PASS_LIFE, path -> true);
     }
 
-    /** A video connection as this person shares it, whose addresses let the people who get it watch for a day. */
+    /** A video connection as this person shares it, whose addresses let the people who get it watch for a day when their groups receive that stream. */
     public Map<String, Object> shared(Map<String, Object> video, Identity id, String certSerial) {
-        return withPasses(video, id, certSerial, SHARED_PASS_LIFE);
+        List<String> readers = Json.strings(video, "groups");
+        return withPasses(video, id, certSerial, SHARED_PASS_LIFE, path -> isOpenTo(readers, path));
     }
 
-    private Map<String, Object> withPasses(Map<String, Object> video, Identity id, String certSerial, java.time.Duration life) {
+    // Somebody could otherwise list another group's stream under a harmless name and have an administrator share it.
+    private boolean isOpenTo(List<String> readers, String path) {
+        Registry.Stream st = registry.get(path);
+        if (st == null || st.meta("groups") == null) {
+            return false;
+        }
+        List<String> groups = groups(st);
+        return groups.isEmpty() || (!readers.isEmpty() && groups.containsAll(readers));
+    }
+
+    private Map<String, Object> withPasses(Map<String, Object> video, Identity id, String certSerial, java.time.Duration life, Predicate<String> mayOpen) {
         if (!running() || id.anonymous() || Json.bool(cfg(), "anonymousRead", false)) {
             return video;
         }
@@ -230,7 +242,7 @@ public final class LiveVideo {
             String url = Json.str(f, "url", "");
             String path = url.startsWith(own) ? Registry.cleanPath(url.substring(own.length())) : null;
             Map<String, Object> feed = new java.util.LinkedHashMap<>(f);
-            String pass = path == null ? null : passes.issue(holder, path, life);
+            String pass = path == null || !mayOpen.test(path) ? null : passes.issue(holder, path, life);
             if (pass != null) {
                 String login = VideoPass.LOGIN + ":" + pass + "@";
                 feed.put("url", "rtsp://" + login + url.substring("rtsp://".length()));

@@ -42,6 +42,7 @@ class Http2FramesTest {
     // Credit goes back once a quarter of the window is used up.
     private static final int GIVEN_BACK_MIB = 5;
     private static final int HALF_A_MIB = 512 << 10;
+    private static final int INITIAL_WINDOW_SETTING = 4;
     // The token of a partner with a long name and many groups.
     private static final int LONG_TOKEN_CHARS = 8000;
 
@@ -624,6 +625,37 @@ class Http2FramesTest {
             client.add(late);
             assertTrue(late.isClosed());
             assertEquals("closed", assertTimeoutPreemptively(Duration.ofSeconds(3), () -> assertThrows(IOException.class, late::responseHeaders)).getMessage());
+        }
+    }
+
+    /** Without this, a call opened in the instant the peer's settings arrive would stop for good after the small first window. */
+    @Test
+    void aStreamOpenedWhileTheSettingsArriveMayUseTheWholeWindow() throws Exception {
+        Socket[] ends = pair();
+        try (Peer server = new Peer(ends[1]); Http2 client = Http2.client(ends[0])) {
+            server.in.readNBytes(Http2.PREFACE.length);
+            Http2.Stream opening = client.new Stream(1);
+            server.send(Http2.SETTINGS, 0, 0, setting(INITIAL_WINDOW_SETTING, MIB));
+            server.send(Http2.WINDOW_UPDATE, 0, 0, number(MIB));
+            Frame settings = server.next(Http2.SETTINGS);
+            while (settings.flags != Http2.ACK) {
+                settings = server.next(Http2.SETTINGS);
+            }
+            client.add(opening);
+            Thread.ofVirtual().start(() -> {
+                try {
+                    opening.sendData(new byte[HALF_A_MIB], 0, HALF_A_MIB, true);
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            });
+            int arrived = 0;
+            Frame data;
+            do {
+                data = server.next(Http2.DATA);
+                arrived += data.data.length;
+            } while (data.flags != Http2.END_STREAM);
+            assertEquals(HALF_A_MIB, arrived);
         }
     }
 

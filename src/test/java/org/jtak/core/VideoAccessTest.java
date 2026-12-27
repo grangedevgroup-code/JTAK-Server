@@ -85,6 +85,27 @@ class VideoAccessTest {
         assertEquals(VideoPass.LOGIN, video.check(VideoPass.LOGIN, PASSWORD, false, "roof", "test").user());
     }
 
+    /** Without this, a video that points to another group's stream opens it as soon as an administrator shares that video. */
+    @Test
+    void aSharedVideoOnlyOpensStreamsItsReadersMayWatch() throws Exception {
+        video.start();
+        new FakeCamera(video.registry, "square").stream.setMeta("groups", List.of());
+        Identity chief = new Identity("chief", true, Set.of(), Set.of(), "basic");
+        assertTrue(sharedUrl(chief, "roof", List.of("Blue")).contains(VideoPass.LOGIN), "the camera's own group cannot play it");
+        assertTrue(sharedUrl(chief, "square", List.of("Red")).contains(VideoPass.LOGIN), "a camera for everybody does not play for one group");
+        assertTrue(sharedUrl(chief, "square", List.of()).contains(VideoPass.LOGIN), "a camera for everybody does not play for everybody");
+        for (List<String> readers : List.of(List.of("Red"), List.of("Blue", "Red"), List.<String>of())) {
+            assertFalse(sharedUrl(chief, "roof", readers).contains(VideoPass.LOGIN), "the stream was opened to " + readers);
+        }
+        assertFalse(sharedUrl(chief, "not-live-yet", List.of("Red")).contains(VideoPass.LOGIN), "a stream was opened before it started");
+    }
+
+    private String sharedUrl(Identity who, String stream, List<String> readers) {
+        String url = "rtsp://127.0.0.1:" + config.video.get("rtspPort") + "/" + stream;
+        Map<String, Object> connection = Json.map("groups", readers, "feeds", List.of(Json.map("url", url)));
+        return Json.str(Json.objects(video.shared(connection, who, ""), "feeds").getFirst(), "url", "");
+    }
+
     @Test
     void onlyKnownPeopleGetAddressesWithAPass() throws Exception {
         Identity blair = new Identity("blair", false, Set.of("Blue"), Set.of("Blue"), "basic");

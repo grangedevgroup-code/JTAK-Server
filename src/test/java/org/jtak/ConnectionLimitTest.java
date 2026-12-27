@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -30,6 +31,7 @@ class ConnectionLimitTest {
     private static final int PER_ADDRESS = 6;
     private static final int READ_WAIT_MILLIS = 400;
     private static final int SIGN_IN_WAIT_MILLIS = 15_000;
+    private static final int SIGN_IN_TRIES = 5;
     private static final long CLOSE_WAIT_MILLIS = 8000;
     private static final long SETTLE_MILLIS = 8000;
     private static Server server;
@@ -166,12 +168,32 @@ class ConnectionLimitTest {
         }
         CertAuthority.Issued is = server.ca.issueClient("alice", Duration.ofDays(1));
         SSLContext ctx = Tls.context(is.key(), new X509Certificate[] {is.cert()}, List.of(server.ca.cert()));
-        try (SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket("127.0.0.1", tls)) {
-            s.setSoTimeout(READ_WAIT_MILLIS);
-            s.startHandshake();
+        try (SSLSocket s = signedIn(ctx)) {
             Thread.sleep(2500);
             assertTrue(!closedByServer(s), "a signed-in TAK client was closed by the handshake allowance");
         }
+    }
+
+    /** Signs a TAK client in, again when a busy computer needed longer for it than the allowance of one second. */
+    private static SSLSocket signedIn(SSLContext ctx) throws IOException {
+        IOException last = null;
+        for (int k = 0; k < SIGN_IN_TRIES; k++) {
+            SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket("127.0.0.1", tls);
+            try {
+                s.setSoTimeout(READ_WAIT_MILLIS);
+                s.startHandshake();
+                while (server.broker.clients().isEmpty()) {
+                    if (closedByServer(s)) {
+                        throw new EOFException("the server ended a sign-in that took too long");
+                    }
+                }
+                return s;
+            } catch (IOException e) {
+                last = e;
+                s.close();
+            }
+        }
+        throw last;
     }
 
     private static String readHead(InputStream in) throws IOException {
