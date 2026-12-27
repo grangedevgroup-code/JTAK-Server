@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.CRC32;
 
@@ -588,6 +589,7 @@ public final class Turn implements AutoCloseable {
         return a.getAddress().getHostAddress() + "|" + a.getPort();
     }
 
+    // Opens a port of the range, or any free port when other programs or Windows hold the whole usual range.
     private DatagramSocket listenRelay() {
         int span = cfg.portMax - cfg.portMin + 1;
         int start = RANDOM.nextInt(span);
@@ -599,13 +601,28 @@ public final class Turn implements AutoCloseable {
                 continue;
             }
         }
+        boolean isUsualRange = cfg.portMin == DEFAULT_RELAY_PORT_MIN && cfg.portMax == DEFAULT_RELAY_PORT_MAX;
+        DatagramSocket other = isUsualRange && allocs.size() < span ? listenAnywhere() : null;
+        warnNoPort(other == null ? "so a call cannot use the relay" : "so calls use other relay ports, which a firewall or router may not let through");
+        return other;
+    }
+
+    private static DatagramSocket listenAnywhere() {
+        try {
+            return new DatagramSocket();
+        } catch (SocketException e) {
+            LOG.log(Level.WARNING, "the system gave the call relay no port", e);
+            return null;
+        }
+    }
+
+    private void warnNoPort(String result) {
         long now = System.currentTimeMillis();
         if (now - lastFullWarning > FULL_WARNING_INTERVAL_MS) {
             lastFullWarning = now;
-            LOG.warning("no relay port free in " + cfg.portMin + "-" + cfg.portMax + "; other programs hold them or, on Windows, "
+            LOG.warning("no relay port free in " + cfg.portMin + "-" + cfg.portMax + ", " + result + "; other programs hold the ports or, on Windows, "
                     + "they fall in a reserved range (netsh int ipv4 show excludedportrange protocol=udp), so set calls.relayPorts to another range");
         }
-        return null;
     }
 
     private volatile long lastFullWarning;

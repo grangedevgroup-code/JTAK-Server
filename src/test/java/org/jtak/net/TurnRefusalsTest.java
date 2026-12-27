@@ -13,12 +13,14 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.Predicate;
@@ -221,6 +223,34 @@ class TurnRefusalsTest {
                 assertEquals(508, c.ask(Turn.ALLOCATE, OVER_UDP));
             }
             assertThrows(IOException.class, () -> Turn.listen("0.0.0.0", port, new Turn.Settings("test", user -> SECRET, HERE, 0, 0, 0, null)).close());
+        }
+    }
+
+    @Test
+    void callsWorkWhenTheUsualRelayPortsAreTaken() throws Exception {
+        int usualPorts = Turn.DEFAULT_RELAY_PORT_MAX - Turn.DEFAULT_RELAY_PORT_MIN + 1;
+        List<AutoCloseable> open = new ArrayList<>();
+        try (Turn relay = relay(2 * usualPorts, null)) {
+            for (int port = Turn.DEFAULT_RELAY_PORT_MIN; port <= Turn.DEFAULT_RELAY_PORT_MAX; port++) {
+                try {
+                    open.add(new DatagramSocket(port));
+                } catch (SocketException e) {
+                    // A port that cannot be opened is taken already.
+                    continue;
+                }
+            }
+            for (int i = 0; i < usualPorts; i++) {
+                Client c = new Client(relay);
+                open.add(c);
+                assertEquals(0, c.ask(Turn.ALLOCATE, OVER_UDP), "relay " + i);
+            }
+            Client oneTooMany = new Client(relay);
+            open.add(oneTooMany);
+            assertEquals(508, oneTooMany.ask(Turn.ALLOCATE, OVER_UDP));
+        } finally {
+            for (AutoCloseable one : open) {
+                one.close();
+            }
         }
     }
 
