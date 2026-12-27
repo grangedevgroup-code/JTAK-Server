@@ -216,6 +216,9 @@ public final class Packages {
         List<Entry> entries = new ArrayList<>();
         entries.add(new Entry("certs/jtak-" + sid + ".pref", asciiXml(prefs(sections))));
         entries.addAll(files);
+        if (cfg.mapSources) {
+            entries.addAll(MapSources.entries());
+        }
         List<String> names = entries.stream().map(Entry::name).toList();
         String title = user.isEmpty() ? cfg.name : cfg.name + " - " + user;
         List<Entry> all = new ArrayList<>();
@@ -245,7 +248,11 @@ public final class Packages {
         List<Entry> entries = new ArrayList<>(List.of(
                 new Entry(folder + "/preference.pref", asciiXml(prefs(sections))),
                 new Entry(trustPath, trustStore)));
-        for (Entry f : files) {
+        List<Entry> more = new ArrayList<>(files);
+        if (enrollment && cfg.mapSources) {
+            more.addAll(MapSources.entries());
+        }
+        for (Entry f : more) {
             if (entries.stream().noneMatch(e -> e.name().equals(f.name()))) {
                 entries.add(f);
             }

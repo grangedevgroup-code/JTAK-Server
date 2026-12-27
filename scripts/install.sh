@@ -35,7 +35,10 @@ detect_os() {
 }
 
 detect_arch() {
-	case "$(uname -m)" in
+	m="$(uname -m)"
+	# NetBSD names the family of boards there and the processor only with -p.
+	if [ "$m" = evbarm ]; then m="$(uname -p)"; fi
+	case "$m" in
 		x86_64 | amd64) echo x64 ;;
 		aarch64 | arm64 | armv8*) echo aarch64 ;;
 		ppc64le) echo ppc64le ;;
@@ -43,7 +46,7 @@ detect_arch() {
 		riscv64) echo riscv64 ;;
 		mips64 | mips64el) echo mips64 ;;
 		loongarch64) echo loongarch64 ;;
-		*) uname -m ;;
+		*) echo "$m" ;;
 	esac
 }
 
@@ -71,7 +74,7 @@ download() {
 	fi
 }
 
-sha256() {
+checksum_of() {
 	if have sha256sum; then
 		sha256sum "$1" | awk '{print $1}'
 	elif have shasum; then
@@ -91,11 +94,10 @@ latest_tag() {
 			return
 		fi
 	fi
-	if have curl; then
-		loc="$(curl -fsSIL --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
-		case "$loc" in
-			*/tag/*) echo "${loc##*/tag/}" ;;
-		esac
+	# GitHub answers only 60 lookups an hour from one address, but always serves the files of the latest release.
+	if download "https://github.com/$REPO/releases/latest/download/SHA256SUMS" "$WORK/latest.sums" 2>/dev/null; then
+		version="$(sed -n 's/.*jtak-server-\([0-9][0-9.]*\)\.jar$/\1/p' "$WORK/latest.sums" | head -n 1)"
+		[ -z "$version" ] || echo "$TAG_PREFIX$version"
 	fi
 }
 
@@ -298,7 +300,7 @@ main() {
 		need_tools awk
 		want="$(awk -v a="$asset" '{n = $2; sub(/^\*/, "", n); if (n == a) { print $1; exit } }' "$WORK/SHA256SUMS")"
 		[ -n "$want" ] || die "no checksum published for $asset"
-		got="$(sha256 "$archive")"
+		got="$(checksum_of "$archive")"
 		[ -n "$got" ] || die "no SHA-256 tool found to check the download"
 		[ "$got" = "$want" ] || die "checksum mismatch for $asset"
 	fi

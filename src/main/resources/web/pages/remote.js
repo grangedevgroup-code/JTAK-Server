@@ -28,8 +28,9 @@ export async function pageRemote() {
 
   const go = (action, args) => async () => {
     try {
-      await runAction(note, action, args);
-      route();
+      const result = await runAction(note, action, args);
+      // A failed action keeps its message on the page, and a page opened since then is left alone.
+      if (result?.ok && note.isConnected) route();
     } catch (ex) {
       flash(note, "error", ex.message);
     }

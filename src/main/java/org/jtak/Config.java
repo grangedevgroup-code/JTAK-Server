@@ -24,6 +24,8 @@ public final class Config {
     public int repeaterSeconds = 10;
     public String basemap = "google-satellite";
     public String tileUrl = "";
+    /** Connection packages and the enrollment profile bring Google and Esri maps. */
+    public boolean mapSources = true;
     public String address = "";
     public String nodeId = UUID.randomUUID().toString().replace("-", "");
     public String bind = "0.0.0.0";
@@ -193,6 +195,7 @@ public final class Config {
         sendLatestSa = Json.bool(m, "sendLatestSa", sendLatestSa);
         tileUrl = Json.str(m, "tileUrl", tileUrl);
         basemap = Json.str(m, "basemap", basemap);
+        mapSources = Json.bool(m, "mapSources", mapSources);
         repeaterSeconds = (int) Json.num(m, "repeaterSeconds", repeaterSeconds);
         if (m.get("extraHostNames") instanceof List<?>) {
             extraHostNames = new ArrayList<>(Json.strings(m, "extraHostNames"));
@@ -449,7 +452,7 @@ public final class Config {
                         "maxUploadMB", maxUploadMB, "queueLength", queueLength, "idleTimeoutSec", idleTimeoutSec,
                         "maxConnectionsPerAddress", maxConnectionsPerAddress, "maxConnections", maxConnections,
                         "handshakeTimeoutSec", handshakeTimeoutSec),
-                "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "storeForwardChat", storeForwardChat, "repeaterSeconds", repeaterSeconds,
+                "protobuf", protobuf, "sendLatestSa", sendLatestSa, "basemap", basemap, "tileUrl", tileUrl, "mapSources", mapSources, "storeForwardChat", storeForwardChat, "repeaterSeconds", repeaterSeconds,
                 "retention", Json.map("saveHistory", saveHistory, "historyDays", historyDays, "fileDays", fileDays, "missionDays", missionDays,
                         "packageDays", packageDays, "geochatDays", geochatDays, "exemptKeywords", exemptKeywords,
                         "schedule", retentionSchedule, "missionArchive", Json.map("schedule", archiveSchedule,

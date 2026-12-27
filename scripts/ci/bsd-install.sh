@@ -2,6 +2,10 @@
 # Installs JTAK on a BSD virtual machine with Java from the system packages and checks the service end to end.
 set -eu
 fail() { echo "FAIL: $*" >&2; sudo tail -40 /var/log/jtak.log 2>/dev/null || true; exit 1; }
+# The published release goes in first, so that its download and checksum run with this system's own tools and without GitHub's lookup.
+sudo sh -c 'echo "127.0.0.1 api.github.com" >> /etc/hosts'
+sudo sh scripts/install.sh </dev/null >/tmp/release.log 2>&1 || { tail -20 /tmp/release.log; fail "the published release does not install"; }
+grep 'is installed' /tmp/release.log
 { sudo env JTAK_ARCHIVE="$PWD/dist/jtak-ci-portable.tar.gz" sh scripts/install.sh </dev/null 2>&1 || echo "INSTALL-FAILED"; } | tee /tmp/install.log
 ! grep -q INSTALL-FAILED /tmp/install.log || fail install
 grep 'is installed' /tmp/install.log

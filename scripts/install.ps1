@@ -12,6 +12,23 @@
         return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
 
+    function Get-Text([string]$Address) {
+        $content = (Invoke-WebRequest -UseBasicParsing -Uri $Address).Content
+        if ($content -is [byte[]]) { return [Text.Encoding]::ASCII.GetString($content) }
+        return $content
+    }
+
+    # GitHub answers only 60 lookups an hour from one address, but always serves the files of the latest release.
+    function Get-LatestTag {
+        try {
+            return (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
+        } catch {
+            Write-Verbose 'GitHub did not answer the lookup'
+        }
+        if ((Get-Text "https://github.com/$Repo/releases/latest/download/SHA256SUMS") -match 'jtak-server-([0-9.]+)\.jar') { return 'v' + $Matches[1] }
+        throw "could not find a JTAK Server release at https://github.com/$Repo/releases"
+    }
+
     if (-not (Test-Admin)) {
         if ($PSCommandPath) {
             Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath) + $args)
@@ -31,12 +48,11 @@
             if ($env:JTAK_VERSION -and $env:JTAK_VERSION -ne 'latest') {
                 $tag = 'v' + $env:JTAK_VERSION.TrimStart('v')
             } else {
-                $tag = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
+                $tag = Get-LatestTag
             }
             $version = $tag.TrimStart('v')
             $base = "https://github.com/$Repo/releases/download/$tag"
-            $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS").Content
-            if ($sums -is [byte[]]) { $sums = [Text.Encoding]::ASCII.GetString($sums) }
+            $sums = Get-Text "$base/SHA256SUMS"
             # PowerShell can run emulated on Windows on Arm, so the operating system's architecture decides.
             $os = $env:PROCESSOR_ARCHITEW6432
             if (-not $os) { $os = $env:PROCESSOR_ARCHITECTURE }
@@ -76,6 +92,8 @@
         if (($path -split ';') -notcontains $bin) {
             [Environment]::SetEnvironmentVariable('Path', "$path;$bin", 'Machine')
         }
+        # Windows gives the new command only to windows opened later, so this one is told here.
+        if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
 
         Write-Host "Installed JTAK Server $((Get-Content (Join-Path $Prefix 'VERSION')).Trim()) into $Prefix"
         $extra = @()

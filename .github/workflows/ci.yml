@@ -242,7 +242,15 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Install the way users do, piped into iex in Windows PowerShell
+      - name: Install the published release the way users do, while GitHub refuses the lookup
+        shell: powershell
+        run: |
+          Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n127.0.0.1 api.github.com"
+          Get-Content -Raw .\scripts\install.ps1 | iex
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          jtak version
+          if ($LASTEXITCODE -ne 0) { throw 'the command jtak does not work in the window of the install' }
+      - name: Install this build over it, piped into iex in Windows PowerShell
         shell: powershell
         run: |
           $env:JTAK_ARCHIVE = "$PWD\dist\jtak-ci-windows-${{ matrix.arch }}.zip"

@@ -1,10 +1,12 @@
 package org.jtak.api;
 
 import org.jtak.Config;
+import org.jtak.util.Xml;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -98,6 +100,41 @@ class ConnectionPackageTest {
         Map<String, String> profile = files(Packages.zip(Packages.profile(config, true, TRUST, List.of(), extra)));
         assertEquals("\u0002", profile.get("maps/a.xml"), "the first file of a name wins");
         assertTrue(files(Packages.zip(Packages.profile(config, false, TRUST, List.of(), List.of()))).get("MANIFEST/manifest.xml").contains("Connection Profile"));
+    }
+
+    private static long maps(Map<String, String> files) {
+        return files.entrySet().stream().filter(file -> file.getValue().contains("<customMapSource>")).peek(file ->
+                assertTrue(files.get("MANIFEST/manifest.xml").contains("zipEntry=\"" + file.getKey() + "\""), file.getKey() + " is not in the manifest, so ATAK would not import it")).count();
+    }
+
+    @Test
+    void devicesGetMapsWithTheirConnection() throws IOException {
+        for (boolean wanted : List.of(true, false)) {
+            config.mapSources = wanted;
+            long count = wanted ? MapSources.ALL.size() : 0;
+            for (Packages.Kind kind : Packages.Kind.values()) {
+                assertEquals(count, maps(connection(kind)), "maps in the package " + kind);
+            }
+            assertEquals(count, maps(files(Packages.zip(Packages.profile(config, true, TRUST, List.of())))), "maps in the enrollment profile");
+        }
+        config.mapSources = true;
+        assertEquals(0, maps(files(Packages.zip(Packages.profile(config, false, TRUST, List.of())))), "a device that connects again already has the maps");
+    }
+
+    @Test
+    void everyMapFileIsWhatAtakReads() {
+        assertEquals(List.of("Google Satellite", "Google Hybrid", "Google Streets", "Google Terrain", "Esri Satellite", "Esri Firefly"), MapSources.ALL.stream().map(MapSources.Source::name).toList());
+        for (MapSources.Source map : MapSources.ALL) {
+            Xml file = Xml.parse(map.xml());
+            assertEquals("customMapSource", file.name);
+            assertEquals(map.name(), file.child("name").text);
+            assertEquals(map.url(), file.child("url").text);
+            assertEquals(Integer.toString(map.maxZoom()), file.child("maxZoom").text);
+            assertTrue(List.of("jpg", "png").contains(file.child("tileType").text), map.name());
+            assertEquals(map.url().contains("{$serverpart}"), file.child("serverParts") != null, map.name());
+            String tile = map.url().replace("{$serverpart}", "1").replace("{$x}", "20789").replace("{$y}", "46081").replace("{$z}", "17");
+            assertEquals("https", URI.create(tile).getScheme(), tile);
+        }
     }
 
     @Test

@@ -192,7 +192,8 @@ class DashboardStatesTest extends BrowserTest {
         answersWith("GET /api/control/actions/action-1", "{\"running\":true}");
         asked("GET /api/control/actions/action-1", 3);
         answersWith("GET /api/control/actions/action-1", "{\"ok\":false,\"message\":\"tailscale did not stop\",\"output\":\"line one\"}");
-        browser.untilTrue("document.querySelector('pre.log')?.innerText === 'line one' || document.querySelector('#main').innerText.includes('State')");
+        browser.untilTrue("document.querySelector('pre.log')?.innerText === 'line one'");
+        shows("tailscale did not stop");
         answersWith("GET /api/control/actions/action-1", "{\"pending\":true}");
         open("overview");
         browser.click("Restart JTAK Server");
@@ -201,6 +202,23 @@ class DashboardStatesTest extends BrowserTest {
         browser.click("Restart JTAK Server");
         shows("Restarting. This page reloads when the server is back.");
         assertFalse(browser.text("#main").contains("null"), browser.text("#main"));
+    }
+
+    @Test
+    void anActionThatEndsLaterLeavesTheNextPageAlone() throws Exception {
+        signIn(ADMIN);
+        browser.run("{ const real = window.setTimeout; window.setTimeout = (run, millis, ...more) => real(run, millis >= 2000 ? 1 : millis, ...more); }");
+        answersWith("GET /api/control", "{\"version\":\"1\",\"agent\":{\"version\":\"1\",\"serviceManager\":\"systemd\",\"os\":\"Linux\",\"vpn\":{\"tailscale\":{\"installed\":true,\"state\":\"Running\"}}}}");
+        answersWith("POST /api/control/actions", "{\"id\":\"action-1\"}");
+        answersWith("GET /api/control/actions/action-1", "{\"running\":true}");
+        open("remote");
+        browser.click("Disconnect");
+        asked("GET /api/control/actions/action-1", 1);
+        open("settings");
+        browser.fill("General", "Server name", "Not saved yet");
+        answersWith("GET /api/control/actions/action-1", "{\"ok\":true}");
+        browser.run("new Promise((done) => setTimeout(done, 500))");
+        assertEquals("Not saved yet", browser.run("test.field('Server name', test.panel('General')).value"), "the end of an action on another page emptied this form");
     }
 
     @Test

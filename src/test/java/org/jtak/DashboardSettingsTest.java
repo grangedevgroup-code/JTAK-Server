@@ -37,8 +37,11 @@ class DashboardSettingsTest extends BrowserTest {
         browser.fill(GENERAL, "Keep history (days)", 12);
         browser.fill(GENERAL, "Keep files (days)", 34);
         browser.fill(GENERAL, "Send latest positions", false);
+        assertTrue(live.server.config().mapSources, "devices get maps unless that is turned off");
+        browser.fill(GENERAL, "Maps for devices", false);
         saved("Save settings");
         shows("Settings saved.");
+        assertFalse(live.server.config().mapSources);
         assertEquals("Harbor", live.server.config().name);
         assertEquals(List.of("Blue", "Red"), live.server.config().defaultGroups);
         assertEquals("12 34 false", live.server.config().historyDays + " " + live.server.config().fileDays + " " + live.server.config().sendLatestSa);

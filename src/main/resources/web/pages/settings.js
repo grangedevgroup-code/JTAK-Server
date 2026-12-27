@@ -43,6 +43,7 @@ function generalSettingsPanel(cfg, submit) {
     http: num(cfg.ports.http),
     anon: h("input", { type: "checkbox", checked: cfg.auth.allowAnonymous }),
     groups: Object.assign(text.cloneNode(), { value: cfg.auth.defaultGroups.join(", ") }),
+    maps: h("input", { type: "checkbox", checked: cfg.mapSources }),
     protobuf: h("input", { type: "checkbox", checked: cfg.protobuf }),
     latest: h("input", { type: "checkbox", checked: cfg.sendLatestSa }),
     saveHistory: h("input", { type: "checkbox", checked: cfg.retention.saveHistory }),
@@ -66,6 +67,7 @@ function generalSettingsPanel(cfg, submit) {
               for (const k of ["tls", "tcp", "udp", "https", "enroll", "http"]) c.ports[k] = Number(fields[k].value);
               c.auth.allowAnonymous = fields.anon.checked;
               c.auth.defaultGroups = commaList(fields.groups.value);
+              c.mapSources = fields.maps.checked;
               c.protobuf = fields.protobuf.checked;
               c.sendLatestSa = fields.latest.checked;
               c.retention.saveHistory = fields.saveHistory.checked;
@@ -88,6 +90,11 @@ function generalSettingsPanel(cfg, submit) {
         field("HTTP port", fields.http),
         field("Default groups", fields.groups),
         field("Anonymous access", fields.anon, "Lets unsigned clients on plain TCP and HTTP in."),
+        field(
+          "Maps for devices",
+          fields.maps,
+          "Adds Google and Esri maps to connection packages. They appear in the imagery list of ATAK and WinTAK and need internet.",
+        ),
         field("TAK protocol (protobuf)", fields.protobuf),
         field("Send latest positions", fields.latest, "New clients receive the last known position of everyone."),
         field("Save message history", fields.saveHistory),
