@@ -42,4 +42,6 @@
       { enableHighAccuracy: true, timeout: 20000 },
     );
   });
+  // The page comes with the button off, because a tap before this point would do nothing.
+  button.disabled = false;
 })();

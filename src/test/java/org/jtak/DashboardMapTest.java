@@ -443,6 +443,7 @@ class DashboardMapTest extends BrowserTest {
         browser.untilTrue("getComputedStyle(document.querySelector('main')).maxWidth === '420px' && getComputedStyle(document.querySelector('#send')).minHeight === '44px'");
         browser.type("#name", "Yankee");
         browser.type("#remarks", "at the gate");
+        browser.untilTrue("!document.querySelector('#send').disabled");
         browser.clickOn("#send");
         browser.shows("#status", "Accuracy about 8 m.");
         live.until(ADMIN, "/api/map", "Yankee");
@@ -457,6 +458,21 @@ class DashboardMapTest extends BrowserTest {
         browser.shows("#status", "Sign in to the dashboard first");
         expected("401", "/locate/api");
         live.server.changeConfig(c -> c.allowAnonymous = true);
+    }
+
+    /** On a slow connection the page is there before its script, and a tap would do nothing without a word. */
+    @Test
+    void aPositionCannotBeSentBeforeThePageIsReady() throws Exception {
+        browser.call("Network.setBlockedURLs", "urls", List.of("*/web/locate.js"));
+        try {
+            browser.open(address() + "locate");
+            browser.untilTrue("document.readyState === 'complete' && document.querySelector('#send')?.disabled === true");
+        } finally {
+            browser.call("Network.setBlockedURLs", "urls", List.of());
+        }
+        browser.problems.removeIf(problem -> problem.contains("/web/locate.js"));
+        browser.reload();
+        browser.untilTrue("document.querySelector('#send')?.disabled === false");
     }
 
     private String scale() throws Exception {
