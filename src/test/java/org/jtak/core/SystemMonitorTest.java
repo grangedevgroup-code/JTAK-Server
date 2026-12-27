@@ -38,6 +38,15 @@ class SystemMonitorTest {
     }
 
     @Test
+    void aContainerIsNotShownTheFreeMemoryOfTheWholeComputer() throws Exception {
+        put("proc/meminfo", "MemTotal: 9000000000000 kB\nMemAvailable: 8000000000000 kB\n");
+        put("sys/fs/cgroup/memory.max", "1073741824\n");
+        Map<String, Object> memory = map(new SystemMonitor(root, root, NO_TOOL).snapshot(), "memory");
+        assertTrue((Long) memory.get("usedBytes") >= 0, "used memory: " + memory.get("usedBytes"));
+        assertTrue((Long) memory.get("availableBytes") <= (Long) memory.get("totalBytes"));
+    }
+
+    @Test
     void readsWhatLinuxReports() throws Exception {
         put("etc/hostname", "tak-host\n");
         put("proc/cpuinfo", "processor : 0\nmodel name : Test CPU\nmodel name : second\n");

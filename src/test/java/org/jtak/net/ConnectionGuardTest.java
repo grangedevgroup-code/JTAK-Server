@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -283,6 +284,52 @@ class ConnectionGuardTest {
             long pausedMillis = TimeUnit.NANOSECONDS.toMillis(lastFailure[0] - firstFailure[0]);
             assertTrue(pausedMillis >= 300, "the accept loop retried without pausing: " + pausedMillis + " ms");
         }
+    }
+
+    /** How much the system takes for a client that reads nothing, before and after its sign-in. */
+    private static long[] keptForASilentClient(boolean isContainer) throws Exception {
+        ConnectionGuard guard = ConnectionGuard.uncapped();
+        guard.buffers = new SystemBuffers(isContainer);
+        long[] kept = new long[2];
+        CountDownLatch done = new CountDownLatch(1);
+        try (ServerSocket ss = listener()) {
+            serve(guard, ss, s -> {
+                try (s) {
+                    kept[0] = s.getSendBufferSize();
+                    guard.signedIn(s);
+                    kept[1] = s.getSendBufferSize();
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                } finally {
+                    done.countDown();
+                }
+            });
+            try (Socket client = connect(ss)) {
+                assertTrue(done.await(SETTLE_MILLIS, TimeUnit.MILLISECONDS));
+                assertEquals(-1, client.getInputStream().read());
+            }
+        }
+        return kept;
+    }
+
+    @Test
+    void inAContainerTheSystemKeepsLittleForAClient() throws Exception {
+        long[] kept = keptForASilentClient(true);
+        assertTrue(kept[0] <= 128 << 10, "a client without a sign-in gets " + kept[0]);
+        assertTrue(kept[1] > kept[0] && kept[1] <= 400 << 10, "a client that signed in gets " + kept[1]);
+    }
+
+    @Test
+    void outsideOfAContainerTheSystemChoosesTheBuffers() throws Exception {
+        long[] kept = keptForASilentClient(false);
+        assertEquals(kept[0], kept[1]);
+    }
+
+    @Test
+    void aClientThatIsGoneAlreadyIsNoFault() throws Exception {
+        Socket gone = new Socket();
+        gone.close();
+        assertDoesNotThrow(() -> new SystemBuffers(true).forStranger(gone));
     }
 
     @Test

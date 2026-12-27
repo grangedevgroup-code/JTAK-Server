@@ -194,6 +194,16 @@ class UserSocketsTest {
         new Socket(live, "/api/stream", ServerTest.basic(CHANGING, PASSWORD)).mustEnd();
     }
 
+    @Test
+    void aPasswordChangedDuringTheSignInEndsTheNewConnection() throws Exception {
+        for (String page : List.of("/api/stream", DEVICE)) {
+            whileSigningIn(() -> live.server.directory.setPassword(CHANGING, "Another-pass-2026"));
+            new Socket(live, page, ServerTest.basic(CHANGING, PASSWORD)).mustEnd();
+            live.server.directory.setPassword(CHANGING, PASSWORD);
+            new Socket(live, page, ServerTest.basic(CHANGING, PASSWORD)).mustStay();
+        }
+    }
+
     private static final String DEVICE = "/takproto/1";
 
     @Test

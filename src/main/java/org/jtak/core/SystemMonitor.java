@@ -1,5 +1,6 @@
 package org.jtak.core;
 
+import org.jtak.util.ContainerMemory;
 import org.jtak.util.Hosts;
 import org.jtak.util.Interruptible;
 import org.jtak.util.Json;
@@ -141,7 +142,8 @@ public final class SystemMonitor {
         long total = os.getTotalMemorySize();
         long available = os.getFreeMemorySize();
         long memAvail = meminfoKb(read(root.resolve("proc/meminfo")), "MemAvailable");
-        if (memAvail >= 0) {
+        // The file tells about the whole computer, also inside a container that may use only a part of its memory.
+        if (memAvail >= 0 && !ContainerMemory.isLimited(root)) {
             available = memAvail * 1024;
         }
         long rss = -1;

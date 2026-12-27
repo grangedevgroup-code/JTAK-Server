@@ -2,6 +2,7 @@ package org.jtak.api;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.jtak.Server;
@@ -22,9 +23,11 @@ final class UserSockets {
 
     private final Server server;
     private final Set<Open> sockets = ConcurrentHashMap.newKeySet();
+    private final Function<Request, Identity> signInOf;
 
-    UserSockets(Server server) {
+    UserSockets(Server server, Function<Request, Identity> signInOf) {
         this.server = server;
+        this.signInOf = signInOf;
         server.directory.onUserChanged(name -> Thread.ofVirtual().name("sockets-" + name).start(() -> endChanged(name)));
         server.directory.onOutsideUserSwitched(name -> end(name, open -> !open.isDevice));
         server.directory.onPasswordChanged(this::endPasswordSignIns);
@@ -49,7 +52,8 @@ final class UserSockets {
             Open socket = new Open(user, signIn, serial, ws, isDevice);
             sockets.add(socket);
             try {
-                if (hasOtherRights(user, serial) || q.clientCert != null && server.directory.isShutOut(q.clientCert)) {
+                // The password, token or certificate may have been taken away before the connection was in the list.
+                if (signInOf.apply(q) == null || hasOtherRights(user, serial)) {
                     ws.close(WebSocket.CLOSE_POLICY_VIOLATION);
                 }
                 session.run(ws);

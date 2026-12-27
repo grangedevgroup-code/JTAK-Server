@@ -59,7 +59,7 @@ public final class Api {
     public Api(Server server) {
         this.server = server;
         server.directory.onPasswordChanged(this::endSessions);
-        this.sockets = new UserSockets(server);
+        this.sockets = new UserSockets(server, this::identify);
         new MartiRoutes(this).register(router);
         new SyncRoutes(this).register(router);
         new MissionRoutes(this).register(router);

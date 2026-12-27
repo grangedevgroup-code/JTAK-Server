@@ -64,6 +64,7 @@ public final class ConnectionGuard {
     private boolean watching;
     volatile long writeAllowanceMillis = WRITE_ALLOWANCE_MILLIS;
     volatile Duration replacedAfter = REPLACED_AFTER;
+    volatile SystemBuffers buffers = SystemBuffers.ofThisComputer();
     volatile long memory = Runtime.getRuntime().maxMemory();
     // Told why a connection was refused, at most once per warning gap.
     public volatile Consumer<String> onRefused;
@@ -134,6 +135,7 @@ public final class ConnectionGuard {
         try {
             expect(s);
             strangers.put(s, System.nanoTime());
+            buffers.forStranger(s);
             threads.start(() -> {
                 try {
                     serve.accept(s);
@@ -151,7 +153,8 @@ public final class ConnectionGuard {
     }
 
     private void end(Socket s) {
-        signedIn(s);
+        ready(s);
+        strangers.remove(s);
         release(s);
     }
 
@@ -270,7 +273,9 @@ public final class ConnectionGuard {
     // Keeps a connection whose client has signed in, also when the server is full.
     public void signedIn(Socket s) {
         ready(s);
-        strangers.remove(s);
+        if (strangers.remove(s) != null) {
+            buffers.forSignedIn(s);
+        }
     }
 
     // Notes a sign of life from a connection that nobody has to sign in on.
