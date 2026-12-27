@@ -33,8 +33,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** A Chromium browser without a window that a test controls, and that remembers every error its pages report. */
 final class Browser implements AutoCloseable {
+    // What the browser answers when the page changes before a script has ended.
+    private static final List<String> PAGE_CHANGES = List.of("Inspected target navigated or closed", "Execution context was destroyed.");
     private static final String COVERAGE = System.getenv("JTAK_BROWSER_COVERAGE");
     private static final long ANSWER_SECONDS = 30;
+    private static final long SHORT_ANSWER_SECONDS = 5;
     private static final long WAIT_MILLIS = 30_000;
     private static final long LOOK_EVERY_MILLIS = 20;
     // Finds parts of a page by what a person sees on them.
@@ -180,7 +183,9 @@ final class Browser implements AutoCloseable {
                 }
                 unanswered.put(id, Json.str(Json.obj(details, "request"), "url", ""));
             }
-            case "Network.loadingFinished", "Network.loadingFailed" -> unanswered.remove(Json.str(details, "requestId", ""));
+            case "Network.webSocketCreated" -> unanswered.put(Json.str(details, "requestId", ""), Json.str(details, "url", ""));
+            case "Network.loadingFinished", "Network.loadingFailed", "Network.webSocketHandshakeResponseReceived", "Network.webSocketClosed" ->
+                    unanswered.remove(Json.str(details, "requestId", ""));
             case "Page.javascriptDialogOpening" -> {
                 questions.add(Json.str(details, "message", ""));
                 send(lastId.incrementAndGet(), "Page.handleJavaScriptDialog", "accept", saysYes, "promptText", typed);
@@ -206,18 +211,57 @@ final class Browser implements AutoCloseable {
 
     /** Asks the browser for something, with names and values in turn, and returns its answer. */
     Map<String, Object> call(String method, Object... params) throws IOException {
+        return result(method, ask(method, params));
+    }
+
+    private Map<String, Object> ask(String method, Object... params) throws IOException {
+        CompletableFuture<Map<String, Object>> answer = asked(method, params);
+        try {
+            return Interruptible.answer(answer, ANSWER_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new IOException("the browser did not answer " + method + " " + Json.write(Json.map(params)) + ", " + stateOfThePage() + ", and waits for " + unanswered.values(), e);
+        }
+    }
+
+    private CompletableFuture<Map<String, Object>> asked(String method, Object... params) {
         long id = lastId.incrementAndGet();
         CompletableFuture<Map<String, Object>> answer = new CompletableFuture<>();
         answers.put(id, answer);
         send(id, method, params);
-        Map<String, Object> got = answered(answer);
-        assertTrue(!got.containsKey("error"), () -> method + " gave " + Json.write(got));
-        return Json.obj(got, "result");
+        return answer;
+    }
+
+    // Tells a page that hangs from an answer that was lost.
+    private String stateOfThePage() {
+        try {
+            return "says " + Json.write(Interruptible.answer(asked("Runtime.evaluate", "expression", "document.readyState + ' ' + location.href"), SHORT_ANSWER_SECONDS, TimeUnit.SECONDS));
+        } catch (TimeoutException | IOException e) {
+            return "answers nothing else either";
+        }
+    }
+
+    private static Map<String, Object> result(String asked, Map<String, Object> answer) {
+        assertTrue(!answer.containsKey("error"), () -> asked + " gave " + Json.write(answer));
+        return Json.obj(answer, "result");
     }
 
     /** Runs a script in the page, waits for its promise and returns its value. */
     Object run(String script) throws IOException {
-        Map<String, Object> got = call("Runtime.evaluate", "expression", script, "awaitPromise", true, "returnByValue", true, "userGesture", true);
+        return value(script, evaluate(script));
+    }
+
+    // Runs a script that only looks at the page, which gives null while the page changes to another one.
+    private Object look(String script) throws IOException {
+        Map<String, Object> answer = evaluate(script);
+        return PAGE_CHANGES.contains(Json.str(Json.obj(answer, "error"), "message", "")) ? null : value(script, answer);
+    }
+
+    private Map<String, Object> evaluate(String script) throws IOException {
+        return ask("Runtime.evaluate", "expression", script, "awaitPromise", true, "returnByValue", true, "userGesture", true);
+    }
+
+    private static Object value(String script, Map<String, Object> answer) {
+        Map<String, Object> got = result(script, answer);
         assertTrue(!got.containsKey("exceptionDetails"), () -> script + " failed with " + Json.write(got));
         return Json.obj(got, "result").get("value");
     }
@@ -245,12 +289,21 @@ final class Browser implements AutoCloseable {
         }
     }
 
-    /** Waits until a script gives true. */
+    /** A way to run a script in the page. */
+    private interface Script {
+        Object run(String script) throws IOException;
+    }
+
+    /** Waits until a script that only looks at the page gives true. */
     void untilTrue(String script) throws IOException, InterruptedException {
+        untilTrue(script, this::look);
+    }
+
+    private void untilTrue(String script, Script way) throws IOException, InterruptedException {
         long end = System.currentTimeMillis() + WAIT_MILLIS;
         // What a script looks at may not be on the page yet.
         String patient = "(() => { try { return " + script + "; } catch (e) { return false; } })()";
-        while (!Boolean.TRUE.equals(run(patient))) {
+        while (!Boolean.TRUE.equals(way.run(patient))) {
             assertTrue(System.currentTimeMillis() < end, () -> script + " never became true; the page shows " + text("body") + ", reported " + problems + " and waits for " + unanswered.values());
             Thread.sleep(LOOK_EVERY_MILLIS);
         }
@@ -280,7 +333,8 @@ final class Browser implements AutoCloseable {
     }
 
     void act(String element, String action) throws IOException, InterruptedException {
-        untilTrue("(() => { const e = " + element + "; if (!e) { return false; } " + action + " return true; })()");
+        // Asking a changed page again could do it twice.
+        untilTrue("(() => { const e = " + element + "; if (!e) { return false; } " + action + " return true; })()", this::run);
     }
 
     /** Clicks the first visible button, link or label with exactly this text or name. */

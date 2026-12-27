@@ -42,6 +42,15 @@ class DashboardStatesTest extends BrowserTest {
     }
 
     @Test
+    void aPageThatIsReplacedWhileItIsAskedIsAskedAgain() throws Exception {
+        openSignIn();
+        browser.untilTrue("sessionStorage.again === 'yes' || (sessionStorage.again = 'yes', location.reload(), new Promise(() => {}))");
+        browser.untilTrue("!!document.querySelector('input[name=username]')");
+        expected("401", "/api/me");
+        browser.run("sessionStorage.clear()");
+    }
+
+    @Test
     void theReadingsOfAComputerAreShown() throws Exception {
         signIn(ADMIN);
         answersWith("GET /api/system", system("{\"model\":\"Fast One\",\"cores\":8,\"systemPercent\":75.5,\"processPercent\":3,\"load\":[1.5,1,0.25]}",
