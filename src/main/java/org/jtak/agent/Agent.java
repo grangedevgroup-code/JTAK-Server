@@ -470,6 +470,9 @@ public final class Agent implements Runnable {
             return "the staged update does not match its checksum";
         }
         String signedVersion = Json.str(args, "version", "");
+        if (fromServer && !ReleaseSignature.isSupported()) {
+            return "the update was not installed: " + ReleaseSignature.UNSUPPORTED;
+        }
         if (fromServer && !ReleaseSignature.valid(releaseKey, signedVersion, sha, Json.str(args, "signature", ""))) {
             return "the update is not signed with the JTAK release key; to install your own build, run jtak update FILE.jar as an administrator";
         }

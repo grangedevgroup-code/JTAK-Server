@@ -92,6 +92,9 @@ final class ControlRoutes {
         if (api.server.agentFiles.agentStatus() == null) {
             return error(503, "server control is not running; reinstall with the install command to set it up");
         }
+        if (!ReleaseSignature.isSupported()) {
+            return error(503, "this server cannot be updated here: " + ReleaseSignature.UNSUPPORTED);
+        }
         String name;
         try {
             name = api.server.agentFiles.stage(SyncRoutes.openUpload(q).in(), MAX_UPDATE_BYTES);

@@ -56,6 +56,9 @@ home="$(jdk_home)" || fail "no JDK package with jmods for $os-$arch"
 [ -f "$home/jmods/java.base.jmod" ] || fail "the $os JDK at $home has no jmods"
 "$home/bin/java" -version
 
+# Java 21 keeps elliptic curves and signatures in a module of their own, which the list made with a newer Java does not name.
+[ ! -f "$home/jmods/jdk.crypto.ec.jmod" ] || modules="$modules,jdk.crypto.ec"
+
 name="jtak-$version-$os-$arch"
 rm -rf "$name" out
 mkdir out

@@ -161,6 +161,45 @@ jobs:
           memory: 4G
       - run: sh scripts/ci/bsd-install.sh
 
+  # The packages for BSD bring their own Java, which is built on each system with the script of the release.
+  bsd-package:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: freebsd, version: '15.1', arch: x86-64 }
+          - { name: freebsd, version: '15.1', arch: arm64 }
+          - { name: openbsd, version: '8.0', arch: x86-64 }
+          - { name: openbsd, version: '8.0', arch: arm64 }
+          - { name: netbsd, version: '11.0', arch: x86-64 }
+          - { name: netbsd, version: '11.0', arch: arm64 }
+          - { name: dragonflybsd, version: '6.4.2', arch: x86-64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - name: Take the portable package and the list of Java modules
+        run: |
+          mkdir rel
+          cp "$RUNNER_TEMP"/dist/jtak-ci-portable.tar.gz rel/
+          tar xzf "$RUNNER_TEMP"/dist/jtak-ci-linux-x64.tar.gz -O --wildcards '*/runtime/release' | grep '^MODULES=' | cut -d'"' -f2 | tr ' ' ',' > rel/modules.txt
+          cat rel/modules.txt
+      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: ${{ matrix.os.name }}
+          version: ${{ matrix.os.version }}
+          architecture: ${{ matrix.os.arch }}
+          memory: 4G
+      - shell: cpa.sh {0}
+        run: sh scripts/ci/bsd-runtime.sh
+
   cpu-install:
     needs: package
     runs-on: ubuntu-latest

@@ -15,6 +15,8 @@ import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.Provider;
+import java.security.Security;
 import java.security.Signature;
 import java.time.Instant;
 import java.util.Base64;
@@ -63,6 +65,23 @@ public class UpdatesTest {
         s.initSign(key.getPrivate());
         s.update(ReleaseSignature.signedLine(version, sha(program)));
         return Base64.getEncoder().encodeToString(s.sign());
+    }
+
+    /** The Java in the NetBSD packages up to 0.1.68 came without elliptic curves. */
+    @Test
+    void aJavaThatCannotCheckSignaturesStillRunsTheServer() throws Exception {
+        Provider curves = Security.getProvider("SunEC");
+        int place = List.of(Security.getProviders()).indexOf(curves) + 1;
+        Security.removeProvider(curves.getName());
+        try (LiveServer live = new LiveServer(c -> { })) {
+            live.expect(200, LiveServer.ADMIN, "GET", "/api/update", null);
+            AgentFiles agent = aliveAgent(Files.createTempDirectory("jtak-update"));
+            assertEquals(ReleaseSignature.UNSUPPORTED, new Updates(Config::new, agent, "0.9.0").blocked());
+            assertTrue(!ReleaseSignature.valid(ReleaseSignature.releaseKey(), "0.9.1", "", ""), "accepted without a check");
+        } finally {
+            Security.insertProviderAt(curves, place);
+        }
+        assertTrue(ReleaseSignature.isSupported());
     }
 
     @Test

@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PublicKey;
+import java.security.Security;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
@@ -19,11 +20,22 @@ public final class ReleaseSignature {
     /** No signature file is longer than this. */
     public static final int MAX_FILE_BYTES = 1024;
 
+    /** What to do when this Java cannot check signatures. */
+    public static final String UNSUPPORTED = "its Java cannot check the signature of an update; run the install command again to get a newer one";
+
     private ReleaseSignature() {
     }
 
-    /** The key that signs published releases. */
+    /** True when this Java can check signatures, which the one in the NetBSD packages up to 0.1.68 cannot. */
+    public static boolean isSupported() {
+        return Security.getProviders("KeyFactory." + ALGORITHM) != null;
+    }
+
+    /** The key that signs published releases, or null when this Java cannot check signatures. */
     public static PublicKey releaseKey() {
+        if (!isSupported()) {
+            return null;
+        }
         return Failures.builtIn(() -> KeyFactory.getInstance(ALGORITHM).generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(RELEASE_KEY))));
     }
 

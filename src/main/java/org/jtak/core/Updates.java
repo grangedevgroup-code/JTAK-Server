@@ -112,7 +112,7 @@ public final class Updates {
         if (agent.agentStatus() == null) {
             return "server control is not running; reinstall with the install command to set it up";
         }
-        return "";
+        return ReleaseSignature.isSupported() ? "" : ReleaseSignature.UNSUPPORTED;
     }
 
     private String releasesUrl() {
