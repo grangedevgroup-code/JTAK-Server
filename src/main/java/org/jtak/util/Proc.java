@@ -79,9 +79,15 @@ public final class Proc {
         }
     }
 
+    /** What a running program has started, and nothing for an ended one, because on Windows its number may belong to the parent of strangers. */
+    public static List<ProcessHandle> startedBy(ProcessHandle program) {
+        List<ProcessHandle> started = program.descendants().toList();
+        return program.isAlive() ? started : List.of();
+    }
+
     // Waits for the end of what it kills, because Windows keeps the output file in use until then.
     private static void kill(Process p) throws InterruptedException {
-        List<ProcessHandle> family = Stream.concat(p.descendants(), Stream.of(p.toHandle())).toList();
+        List<ProcessHandle> family = Stream.concat(startedBy(p.toHandle()).stream(), Stream.of(p.toHandle())).toList();
         family.forEach(ProcessHandle::destroyForcibly);
         try {
             CompletableFuture.allOf(family.stream().map(ProcessHandle::onExit).toArray(CompletableFuture[]::new)).get(KILL_SECONDS, TimeUnit.SECONDS);

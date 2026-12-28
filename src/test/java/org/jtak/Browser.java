@@ -391,7 +391,7 @@ final class Browser implements AutoCloseable {
     public void close() throws IOException {
         saveCoverage();
         socket.abort();
-        process.descendants().forEach(ProcessHandle::destroy);
+        org.jtak.util.Proc.startedBy(process.toHandle()).forEach(ProcessHandle::destroy);
         process.destroy();
         assertTrue(Interruptible.succeeded(() -> process.waitFor(ANSWER_SECONDS, TimeUnit.SECONDS)), "the browser did not end");
         http.close();

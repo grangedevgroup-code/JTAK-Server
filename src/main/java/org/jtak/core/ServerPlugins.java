@@ -605,7 +605,7 @@ public final class ServerPlugins implements AutoCloseable {
     }
 
     private static void terminate(ProcessHandle proc) {
-        List<ProcessHandle> kids = proc.descendants().toList();
+        List<ProcessHandle> kids = org.jtak.util.Proc.startedBy(proc);
         proc.destroy();
         kids.forEach(ProcessHandle::destroy);
         boolean ended = proc.onExit().thenApply(p -> true).completeOnTimeout(false, 5, TimeUnit.SECONDS).join();

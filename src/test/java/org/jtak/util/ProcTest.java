@@ -49,6 +49,30 @@ class ProcTest {
         assertEquals("0 started", r.code() + " " + r.output().strip());
     }
 
+    /** An ended program shares its number with the parent of strangers on Windows, so nothing may count as started by it. */
+    @Test
+    void anEndedProgramHasStartedNothing() throws Exception {
+        Process parent = new ProcessBuilder(command("start")).start();
+        assertEquals("started", new String(parent.getInputStream().readNBytes("started".length()), java.nio.charset.StandardCharsets.UTF_8));
+        parent.waitFor();
+        assertEquals(List.of(), Proc.startedBy(parent.toHandle()));
+    }
+
+    @Test
+    void whatARunningProgramStartedIsFound() throws Exception {
+        Process parent = new ProcessBuilder(command("wait with a helper")).start();
+        List<ProcessHandle> started = List.of();
+        try {
+            assertEquals("started", new String(parent.getInputStream().readNBytes("started".length()), java.nio.charset.StandardCharsets.UTF_8));
+            started = Proc.startedBy(parent.toHandle());
+            // Windows adds a console window to the family of each program.
+            assertEquals(1, started.stream().filter(p -> p.info().command().orElse("").contains("java")).count());
+        } finally {
+            started.forEach(ProcessHandle::destroyForcibly);
+            parent.destroyForcibly();
+        }
+    }
+
     @Test
     void questionsSeeEndOfInput() throws Exception {
         assertEquals("no input yes", Proc.run(LIMIT_SECONDS, command("ask")).output().strip());
