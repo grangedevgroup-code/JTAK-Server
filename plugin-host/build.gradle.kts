@@ -15,7 +15,7 @@ java {
     }
 }
 
-val protobufVersion = "4.37.0"
+val protobufVersion = "4.37.1"
 
 val protoc: Configuration = configurations.create("protoc")
 

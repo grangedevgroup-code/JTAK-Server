@@ -153,7 +153,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+      - uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
         with:
           operating_system: ${{ matrix.os.name }}
           version: ${{ matrix.os.version }}
@@ -191,7 +191,7 @@ jobs:
           cp "$RUNNER_TEMP"/dist/jtak-ci-portable.tar.gz rel/
           tar xzf "$RUNNER_TEMP"/dist/jtak-ci-linux-x64.tar.gz -O --wildcards '*/runtime/release' | grep '^MODULES=' | cut -d'"' -f2 | tr ' ' ',' > rel/modules.txt
           cat rel/modules.txt
-      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+      - uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
         with:
           operating_system: ${{ matrix.os.name }}
           version: ${{ matrix.os.version }}
